@@ -149,6 +149,10 @@ def _build_island_structure_exclusion_mask(sea_mask: np.ndarray) -> np.ndarray:
         ):
             struct_mask[labels == idx] = 255
     if bool(np.any(struct_mask)):
+        # 填充闭合基地建筑群与海兽培育池围栏的内部空洞，隔离围栏内游动海兽且对外部开阔海面零召回影响
+        contours, _ = cv2.findContours(struct_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            cv2.drawContours(struct_mask, contours, -1, 255, thickness=cv2.FILLED)
         struct_mask = cv2.dilate(
             struct_mask,
             cv2.getStructuringElement(

@@ -31,6 +31,7 @@ from backend.engine.modules.island._floater_patrol import (
     SAFE_DRAG_Y_MIN,
     compute_micro_pan_drag,
     compute_playfield_mad,
+    is_playfield_stationary,
     needs_micro_pan_for_target,
 )
 from backend.engine.modules.island._supply_helpers import _STAGE1_CAMERA_RESET_KEY
@@ -112,9 +113,9 @@ class _VirtualPanSeaWorld:
 
     def render(self) -> CapturedFrame:
         self.frame_seq += 1
-        if self.overlay_mode == "equip":
+        if self.overlay_mode in ("equip", "seabeast"):
             img = synthesize_non_hud_frame(self.tpl_store, with_red_back=True, bg_color_bgr=(60, 72, 92))
-            return CapturedFrame(frame_bgr=img, timestamp_s=float(self.frame_seq), frame_id=f"v_equip_{self.frame_seq}")
+            return CapturedFrame(frame_bgr=img, timestamp_s=float(self.frame_seq), frame_id=f"v_{self.overlay_mode}_{self.frame_seq}")
         if self.overlay_mode in ("ad_modal", "paid_modal", "congrats"):
             img = synthesize_non_hud_frame(self.tpl_store, with_red_back=False, bg_color_bgr=(50, 56, 70))
             return CapturedFrame(frame_bgr=img, timestamp_s=float(self.frame_seq), frame_id=f"v_{self.overlay_mode}_{self.frame_seq}")
@@ -155,7 +156,7 @@ class _VirtualPanSeaWorld:
 
     def handle_click(self, x: float, y: float, label: str = "") -> None:
         self.click_log.append((x, y, label))
-        if self.overlay_mode == "equip":
+        if self.overlay_mode in ("equip", "seabeast"):
             if x <= 140 and y >= 1450:
                 self.overlay_mode = None
             return
@@ -200,6 +201,9 @@ class _VirtualPanSeaWorld:
                     self.overlay_mode = "ad_modal"
                 elif kind == "paid_trap":
                     self.overlay_mode = "paid_modal"
+                elif kind == "seabeast":
+                    obj["clicks"] = int(obj.get("clicks", 0)) + 1
+                    self.overlay_mode = "seabeast"
                 return
 
     def handle_drag(self, x1: float, y1: float, x2: float, y2: float, label: str = "") -> None:
@@ -274,6 +278,8 @@ def _build_ctx_with_world(
                 return [OcrLine("建筑皮肤", 0.99, (250, 20, 450, 60)), OcrLine("购买钻石", 0.99, (260, 500, 460, 560))]
             if world.overlay_mode == "congrats":
                 return [OcrLine("恭喜获得", 0.99, (250, 80, 460, 140))]
+            if world.overlay_mode == "seabeast":
+                return [OcrLine("海兽培育", 0.99, (250, 80, 460, 140))]
         return []
 
     bundle.ocr._resolver = lambda _roi_bgr, frame_id, roi_name, roi_bbox: _ocr_resolver(
@@ -486,6 +492,70 @@ def test_playfield_mad_suppresses_small_wave_shimmer_and_detects_real_pan() -> N
     # 异常极小帧不抛 cv2.error，安全返回 0.0
     tiny = np.zeros((100, 100, 3), dtype=np.uint8)
     assert compute_playfield_mad(tiny, tiny) == 0.0
+
+    # Issue #249：静止画面叠加全局云影亮度漂移（+10灰度）与顶部系统跑马灯横幅（y=300..400），
+    # 去跑马灯去均值 MAD + 零位移相关系数仍须稳定判为静止（不空拉十余次）
+    frame_cloud_marquee = np.clip(frame_a.astype(np.int16) + 10, 0, 255).astype(np.uint8)
+    cv2.rectangle(frame_cloud_marquee, (150, 300), (740, 405), (45, 35, 25), -1)
+    stationary_cloud, zm_mad_cloud, corr_cloud = is_playfield_stationary(frame_a, frame_cloud_marquee)
+    assert stationary_cloud is True
+    assert zm_mad_cloud < PATROL_EDGE_MAD_THRESHOLD
+    assert corr_cloud >= 0.70
+
+    # 真实单步 280px 平移必须判为非静止
+    stationary_moved, zm_mad_moved, _corr_moved = is_playfield_stationary(frame_a, frame_moved)
+    assert stationary_moved is False
+    assert zm_mad_moved >= PATROL_EDGE_MAD_THRESHOLD
+
+
+def test_seabeast_pen_hole_fill_excludes_interior_creature_keeps_exterior_floater() -> None:
+    """Issue #249：闭合海兽培育池围栏内部空洞自动填充，围栏内游动海兽不被误检，围栏外开阔海域漂浮物正常检出。"""
+    from backend.vision.floater_vision import detect_full_sea_floaters
+
+    tpl_store = VisionTemplateStore()
+    img = _make_clean_sea_hud(tpl_store)
+    # 构造宽>340、高>340 的闭合矩形围栏（模拟海兽培育池），内部保留纯蓝海水并放入鲜橙海兽
+    cv2.rectangle(img, (220, 460), (620, 860), (40, 175, 235), 24)
+    _draw_floater(img, 420, 660, body_bgr=(35, 130, 240))
+    # 围栏外部开阔海面放置 1 个真实漂浮物
+    _draw_floater(img, 420, 1060, body_bgr=(40, 215, 240))
+
+    dets, _ = detect_full_sea_floaters(img, include_forbidden_candidates=True)
+    assert len(dets) == 1
+    assert abs(dets[0].cx - 420) <= 25 and abs(dets[0].cy - 1060) <= 25
+
+
+@pytest.mark.asyncio
+async def test_rejected_seabeast_never_reclicked_across_overlapping_serpentine_rows(
+    tmp_path: Path,
+) -> None:
+    """Issue #249：误触海兽弹出红返回面板后记入本轮跨视口去重记忆，后续重叠行/列不再重复点击海兽。"""
+    tpl_store = VisionTemplateStore()
+    world = _VirtualPanSeaWorld(
+        tpl_store,
+        world_objects=[
+            # 位于地图中部的海兽目标（将被多个重叠 S 行与相邻列反复经过）
+            {"wx": 440.0, "wy": 720.0, "kind": "seabeast", "bgr": (65, 95, 235)},
+            # 同海域另放 1 个真实普通漂浮物，确保海兽去重不会误伤远端真目标
+            {"wx": 780.0, "wy": 1060.0, "kind": "normal", "bgr": (40, 215, 240)},
+        ],
+        bounds_x=(-300.0, 300.0),
+        bounds_y=(-400.0, 400.0),
+    )
+    ctx, _bundle, _store = _build_ctx_with_world(tmp_path, world)
+    unit = IslandFloaterModule().task_units()[0]
+    draft = await unit.execute(
+        ctx,
+        entry=EntryVerificationResult(
+            verified=True, target_name="island.floater:scan", skipped_in_place=True
+        ),
+    )
+    assert draft.claimed_made_progress is True
+    # 真实漂浮物必被打捞，海兽在整个多行高重叠 S 型巡航中至多误点 1 次（绝不反复点击）
+    assert world.world_objects[1].get("checked") is True
+    assert int(world.world_objects[0].get("clicks", 0)) <= 1
+    red_back_clicks = [c for c in world.click_log if "retreat_red_back" in c[2]]
+    assert len(red_back_clicks) <= 1
 
 
 @pytest.mark.asyncio

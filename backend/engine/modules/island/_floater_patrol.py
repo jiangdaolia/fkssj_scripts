@@ -88,20 +88,35 @@ PATROL_DRAG_DOWN: tuple[float, float, float, float] = (450.0, 1010.0, 450.0, 630
 # Phase 1 西北角（左上角）快速归位拖拽（归位完成后即由 Phase 2 从左上角启动 100% 全图 S 型扫描）
 PATROL_HOME_NORTH_DRAG: tuple[float, float, float, float] = (450.0, 580.0, 450.0, 980.0)
 PATROL_HOME_WEST_DRAG: tuple[float, float, float, float] = (280.0, 820.0, 620.0, 820.0)
-PATROL_HOME_MAX_STEPS = 16
-PATROL_MAX_COLS = 24
+PATROL_HOME_MAX_STEPS = 10
+PATROL_MAX_COLS = 18
 PATROL_MAX_ROWS = 20
 
-# 快速利落单步滑动 + 每步截一帧判别（smoothstep 慢停 + drag_end_dwell 抑制惯性过冲）
+# 快速利落单步滑动 + 每步截一帧判别（smoothstep 慢停 + drag_end_dwell + 适度回弹稳态等待）
 PATROL_DRAG_DURATION_S = 0.18
 PATROL_DRAG_STEPS = 8
-PATROL_PAN_SETTLE_S = 0.20
-PATROL_HOME_SETTLE_S = 0.18
+PATROL_PAN_SETTLE_S = 0.24
+PATROL_HOME_SETTLE_S = 0.22
 
-# 经 60 帧实机网格标定：(21, 21) 高斯平滑后真实平移 blur_mad >= 2.64，真实撞边 <= 2.28
-PATROL_EDGE_MAD_THRESHOLD = 2.45
+# 经 60 帧实机网格与实机撞墙标定（去跑马灯中央海面 [160:730, 430:1280]）：
+# 全部 50 步真平移：zm_mad >= 2.73 且 corr <= 0.59；全部 9 步真撞边：zm_mad <= 2.21，有纹理撞边 corr >= 0.727
+PATROL_EDGE_MAD_THRESHOLD = 2.55
+PATROL_EDGE_CORR_THRESHOLD = 0.70
 PATROL_EDGE_CONFIRM_STEPS = 2
 _PLAYFIELD_BLUR_KSIZE = 21
+_PLAYFIELD_CORR_MIN_STD = 4.0
+
+# 跨视口非漂浮物（海兽/建筑面板）去重记忆常量
+_SEABEAST_PANEL_KEYWORDS: tuple[str, ...] = ("海兽", "巨兽", "培育", "喂养", "进化", "海域霸主")
+_REJECT_WORLD_RADIUS_DEFAULT_PX = 95.0
+_REJECT_WORLD_RADIUS_PANEL_PX = 140.0
+_REJECT_WORLD_RADIUS_SEABEAST_PX = 180.0
+_REJECT_TEMPLATE_MATCH_THRESHOLD = 0.88
+_REJECT_TEMPLATE_MAX_BGR_MAD = 18.0
+_REJECT_TEMPLATE_MAX_WORLD_DIST_PX = 360.0
+_MAX_REJECTED_TEMPLATES = 16
+_MAX_REJECTED_WORLD_ZONES = 24
+_EST_LIVE_DRAG_GAIN = 0.72
 
 _FLOATER_VERIFY_PATCH_HALF_PX = 45
 _FLOATER_CHANGE_MAD_THRESHOLD = 3.0
@@ -200,18 +215,126 @@ def compute_local_patch_mad(
     return float(np.mean(np.abs(patch_a.astype(np.int16) - patch_b.astype(np.int16))))
 
 
-def compute_playfield_mad(frame_a_bgr: np.ndarray, frame_b_bgr: np.ndarray) -> float:
-    """计算去除四边 HUD 并经低通高斯平滑抑制海浪闪烁后的中央海面灰度 MAD，用于判定是否撞边。"""
-    roi_a = crop_ref(frame_a_bgr, 150, 260, 740, 1360)
-    roi_b = crop_ref(frame_b_bgr, 150, 260, 740, 1360)
+def _compute_playfield_motion_metrics(
+    frame_a_bgr: np.ndarray, frame_b_bgr: np.ndarray
+) -> tuple[float, float]:
+    """在避开顶部系统跑马灯与四边 HUD 的中央海面 [160:730, 430:1280] 计算去均值高斯 MAD 与零位移相关系数。"""
+    roi_a = crop_ref(frame_a_bgr, 160, 430, 730, 1280)
+    roi_b = crop_ref(frame_b_bgr, 160, 430, 730, 1280)
     if roi_a.size == 0 or roi_a.shape != roi_b.shape:
-        return 0.0
+        return (0.0, 1.0)
     ga = cv2.cvtColor(roi_a, cv2.COLOR_BGR2GRAY).astype(np.float32)
     gb = cv2.cvtColor(roi_b, cv2.COLOR_BGR2GRAY).astype(np.float32)
     if ga.shape[0] >= _PLAYFIELD_BLUR_KSIZE and ga.shape[1] >= _PLAYFIELD_BLUR_KSIZE:
         ga = cv2.GaussianBlur(ga, (_PLAYFIELD_BLUR_KSIZE, _PLAYFIELD_BLUR_KSIZE), 0)
         gb = cv2.GaussianBlur(gb, (_PLAYFIELD_BLUR_KSIZE, _PLAYFIELD_BLUR_KSIZE), 0)
-    return float(np.mean(np.abs(ga - gb)))
+    za = ga - float(np.mean(ga))
+    zb = gb - float(np.mean(gb))
+    zm_mad = float(np.mean(np.abs(za - zb)))
+    std_a = float(np.std(za))
+    std_b = float(np.std(zb))
+    if std_a >= _PLAYFIELD_CORR_MIN_STD and std_b >= _PLAYFIELD_CORR_MIN_STD:
+        corr = float(np.mean(za * zb) / (std_a * std_b))
+    else:
+        corr = 0.0
+    return (zm_mad, corr)
+
+
+def compute_playfield_mad(frame_a_bgr: np.ndarray, frame_b_bgr: np.ndarray) -> float:
+    """计算去除跑马灯与四边 HUD 并经去均值低通平滑后的中央海面灰度 MAD，用于判定是否撞边。"""
+    zm_mad, _corr = _compute_playfield_motion_metrics(frame_a_bgr, frame_b_bgr)
+    return zm_mad
+
+
+def is_playfield_stationary(
+    frame_a_bgr: np.ndarray, frame_b_bgr: np.ndarray
+) -> tuple[bool, float, float]:
+    """双条件判定画面是否已撞墙静止：去均值 MAD 低于阈值或高纹理零位移相关性高于阈值。"""
+    zm_mad, corr = _compute_playfield_motion_metrics(frame_a_bgr, frame_b_bgr)
+    stationary = zm_mad < PATROL_EDGE_MAD_THRESHOLD or corr >= PATROL_EDGE_CORR_THRESHOLD
+    return (stationary, zm_mad, corr)
+
+
+class _RejectedNonFloaterMemory:
+    """本轮巡海有界非漂浮物（海兽/建筑面板）去重记忆：结合外观模板与估算世界坐标防跨行复点。"""
+
+    def __init__(self, *, drag_gain: float = _EST_LIVE_DRAG_GAIN) -> None:
+        self._drag_gain = max(0.1, float(drag_gain))
+        self.cam_x = 0.0
+        self.cam_y = 0.0
+        self._templates: list[tuple[np.ndarray, int, int, float, float]] = []
+        self._world_zones: list[tuple[float, float, float]] = []
+
+    def record_pan(self, drag_dx: float, drag_dy: float) -> None:
+        self.cam_x -= self._drag_gain * float(drag_dx)
+        self.cam_y -= self._drag_gain * float(drag_dy)
+
+    def record_rejected(
+        self,
+        frame_bgr: np.ndarray,
+        det: FloaterDetection,
+        *,
+        radius_px: float = _REJECT_WORLD_RADIUS_DEFAULT_PX,
+    ) -> None:
+        wx = self.cam_x + float(det.cx)
+        wy = self.cam_y + float(det.cy)
+        self._world_zones.append((wx, wy, float(radius_px)))
+        if len(self._world_zones) > _MAX_REJECTED_WORLD_ZONES:
+            del self._world_zones[0]
+
+        bx1, by1, bx2, by2 = det.bbox
+        w = max(1, int(bx2) - int(bx1))
+        h = max(1, int(by2) - int(by1))
+        if 18 <= w <= 260 and 18 <= h <= 260:
+            px1 = max(0, int(bx1) - 6)
+            py1 = max(0, int(by1) - 6)
+            px2 = min(REF_WIN_W, int(bx2) + 6)
+            py2 = min(REF_WIN_H, int(by2) + 6)
+            patch = crop_ref(frame_bgr, px1, py1, px2, py2)
+            if patch.size > 0 and patch.shape[0] >= 18 and patch.shape[1] >= 18:
+                self._templates.append((patch.copy(), w, h, wx, wy))
+                if len(self._templates) > _MAX_REJECTED_TEMPLATES:
+                    del self._templates[0]
+
+    def matches(self, frame_bgr: np.ndarray, det: FloaterDetection) -> bool:
+        wx = self.cam_x + float(det.cx)
+        wy = self.cam_y + float(det.cy)
+        for rx, ry, radius in self._world_zones:
+            if (wx - rx) ** 2 + (wy - ry) ** 2 <= radius * radius:
+                return True
+        if not self._templates:
+            return False
+        bx1, by1, bx2, by2 = det.bbox
+        dw = max(1, int(bx2) - int(bx1))
+        dh = max(1, int(by2) - int(by1))
+        sx1 = max(0, int(bx1) - 14)
+        sy1 = max(0, int(by1) - 14)
+        sx2 = min(REF_WIN_W, int(bx2) + 14)
+        sy2 = min(REF_WIN_H, int(by2) + 14)
+        search_bgr = crop_ref(frame_bgr, sx1, sy1, sx2, sy2)
+        if search_bgr.size == 0:
+            return False
+        max_dist_sq = _REJECT_TEMPLATE_MAX_WORLD_DIST_PX * _REJECT_TEMPLATE_MAX_WORLD_DIST_PX
+        for tpl, tw, th, tx, ty in self._templates:
+            if (wx - tx) ** 2 + (wy - ty) ** 2 > max_dist_sq:
+                continue
+            if not (0.65 <= dw / tw <= 1.55 and 0.65 <= dh / th <= 1.55):
+                continue
+            if search_bgr.shape[0] < tpl.shape[0] or search_bgr.shape[1] < tpl.shape[1]:
+                continue
+            res = cv2.matchTemplate(search_bgr, tpl, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            if float(max_val) < _REJECT_TEMPLATE_MATCH_THRESHOLD:
+                continue
+            mx, my = int(max_loc[0]), int(max_loc[1])
+            matched_crop = search_bgr[my : my + tpl.shape[0], mx : mx + tpl.shape[1]]
+            if matched_crop.shape == tpl.shape:
+                bgr_mad = float(
+                    np.mean(np.abs(matched_crop.astype(np.int16) - tpl.astype(np.int16)))
+                )
+                if bgr_mad <= _REJECT_TEMPLATE_MAX_BGR_MAD:
+                    return True
+        return False
 
 
 def needs_micro_pan_for_target(
@@ -429,12 +552,15 @@ def _handle_non_hud_overlay_after_click(
             trigger_desc="direct_ad_entry",
         )
 
-    # 2. OCR 读取弹窗文本，先严格执行付费/高危/无关面板拦截
+    # 2. OCR 读取弹窗文本，先严格执行付费/高危/海兽等非漂浮物面板拦截
     lines = ocr_roi(ctx, overlay_frame, _MODAL_BODY_OCR_ROI, roi_name="floater_overlay_body")
     joined = "".join(str(line.text or "") for line in lines)
     if any(kw in joined for kw in _PAID_HAZARD_KEYWORDS):
         _ok, final_frame = _safe_retreat_to_clean_hud(ctx, overlay_frame, settle_s=settle_s)
         return ("paid_hazard_aborted", None, final_frame)
+    if any(kw in joined for kw in _SEABEAST_PANEL_KEYWORDS):
+        _ok, final_frame = _safe_retreat_to_clean_hud(ctx, overlay_frame, settle_s=settle_s)
+        return ("dismissed_seabeast", None, final_frame)
 
     # 3. 「恭喜获得」奖励结算层 -> 点安全空白点收下并回干净 HUD
     if ad_sig.settlement_modal_detected or any(kw in joined for kw in _REWARD_CONGRATS_KEYWORDS):
@@ -495,9 +621,10 @@ def _handle_non_hud_overlay_after_click(
             trigger_desc=akw,
         )
 
-    # 6. 其他未知/误触面板 -> 立即安全关闭退回干净 HUD，严禁误操作
+    # 6. 其他未知/误触面板（含红返回全屏建筑/海兽面板）-> 立即安全关闭退回干净 HUD，严禁误操作
+    overlay_has_red_back = bool(ports.vision.check_clean_hud(overlay_frame.frame_bgr).has_red_back_button)
     _ok, final_frame = _safe_retreat_to_clean_hud(ctx, overlay_frame, settle_s=settle_s)
-    return ("dismissed_unknown", None, final_frame)
+    return ("dismissed_red_back_panel" if overlay_has_red_back else "dismissed_unknown", None, final_frame)
 
 
 def _play_rewarded_ad_for_floater(
@@ -705,8 +832,10 @@ def _execute_patrol_drag_step(
     settle_s: float,
     base_settle: float,
     stream_timeout_s: float,
-) -> tuple[bool, CapturedFrame | None, float]:
-    """执行单步安全平移、截一帧并确保回到干净 HUD，仅在发生真实位移时重置漂浮物冷却。"""
+    prev2_frame: CapturedFrame | None = None,
+    rejected_memory: _RejectedNonFloaterMemory | None = None,
+) -> tuple[bool, CapturedFrame | None, bool]:
+    """执行单步安全平移、截一帧并确保回到干净 HUD，返回 `(ok, nxt_frame, is_stationary)`。"""
     ports = require_ports(ctx)
     x1, y1, x2, y2 = drag_vec
     safe_drag(
@@ -725,7 +854,7 @@ def _execute_patrol_drag_step(
     nxt_frame = _grab_stable_frame(ctx, prefer_stream=False, stream_timeout_s=stream_timeout_s)
     if nxt_frame is None:
         outcome.aborted_reason = "frame_capture_lost"
-        return (False, None, 0.0)
+        return (False, None, True)
 
     if not is_clean_hud_frame(ctx, nxt_frame):
         ok_retreat, nxt_frame = _safe_retreat_to_clean_hud(
@@ -733,15 +862,20 @@ def _execute_patrol_drag_step(
         )
         if not ok_retreat:
             outcome.aborted_reason = "hud_retreat_failed"
-            return (False, nxt_frame, 0.0)
+            return (False, nxt_frame, True)
 
     outcome.frames_processed += 1
-    step_mad = compute_playfield_mad(prev_frame.frame_bgr, nxt_frame.frame_bgr)
-    if step_mad >= PATROL_EDGE_MAD_THRESHOLD:
+    stationary, _zm_mad, _corr = is_playfield_stationary(prev_frame.frame_bgr, nxt_frame.frame_bgr)
+    if not stationary and prev2_frame is not None:
+        stationary_2, _zm2, _c2 = is_playfield_stationary(prev2_frame.frame_bgr, nxt_frame.frame_bgr)
+        stationary = stationary_2
+    if not stationary:
+        if rejected_memory is not None:
+            rejected_memory.record_pan(x2 - x1, y2 - y1)
         reset_cd = getattr(ports.vision, "reset_floater_cooldown", None)
         if callable(reset_cd):
             reset_cd()
-    return (True, nxt_frame, step_mad)
+    return (True, nxt_frame, stationary)
 
 
 def _restore_micro_pan_offset(
@@ -754,6 +888,7 @@ def _restore_micro_pan_offset(
     live_mode: bool,
     base_settle: float,
     stream_timeout_s: float,
+    rejected_memory: _RejectedNonFloaterMemory | None = None,
 ) -> CapturedFrame:
     """微平移避黑名单清空目标后，按单轴正交分步反向回正，保证 S 型巡航行轨不偏移漏扫。"""
     rem_dx = -float(net_micro_dx)
@@ -780,7 +915,7 @@ def _restore_micro_pan_offset(
             else:
                 rem_dx = 0.0
             continue
-        ok, nxt_frame, restore_mad = _execute_patrol_drag_step(
+        ok, nxt_frame, restore_stationary = _execute_patrol_drag_step(
             ctx,
             frame,
             drag_vec,
@@ -790,11 +925,12 @@ def _restore_micro_pan_offset(
             settle_s=PATROL_PAN_SETTLE_S,
             base_settle=base_settle,
             stream_timeout_s=stream_timeout_s,
+            rejected_memory=rejected_memory,
         )
         if not ok or nxt_frame is None:
             return frame
         frame = nxt_frame
-        if restore_mad < PATROL_EDGE_MAD_THRESHOLD:
+        if restore_stationary:
             if restore_axis == "y":
                 rem_dy = 0.0
             else:
@@ -814,8 +950,9 @@ def _scan_and_salvage_viewport(
     allow_micro_pan: bool,
     click_cfg: _PatrolClickConfig,
     restore_micro_pan: bool = True,
+    rejected_memory: _RejectedNonFloaterMemory | None = None,
 ) -> tuple[CapturedFrame, dict[str, int]]:
-    """在当前停靠视口内清空全部可打捞海面漂浮物与白杆浮标（含单轴微平移避 10 类付费黑名单及回正）。"""
+    """在当前停靠视口内清空全部可打捞海面漂浮物与白杆浮标（含单轴微平移避黑名单、回正与跨行非漂浮物去重）。"""
     ports = require_ports(ctx)
     live_mode = _is_live_clock(ctx)
     base_settle = max(0.35, post_click_settle_s(ctx)) if live_mode else 0.0
@@ -838,7 +975,7 @@ def _scan_and_salvage_viewport(
             apply_cooldown=True,
             include_forbidden_candidates=allow_micro_pan,
         )
-        # 过滤本停靠视口内已经点击过的近似坐标（避免无变化目标死循环）
+        # 过滤本视口已尝试坐标及本轮已确认的非漂浮物（海兽/建筑面板）
         fresh = [
             d
             for d in detections
@@ -846,6 +983,7 @@ def _scan_and_salvage_viewport(
                 (float(d.cx) - px) ** 2 + (float(d.cy) - py) ** 2 <= 42.0**2
                 for px, py in attempted_pts
             )
+            and not (rejected_memory is not None and rejected_memory.matches(cur_frame.frame_bgr, d))
         ]
         if not fresh:
             break
@@ -890,7 +1028,7 @@ def _scan_and_salvage_viewport(
                         continue
                 else:
                     micro_pans_used += 1
-                    ok_pan, panned_frame, pan_mad = _execute_patrol_drag_step(
+                    ok_pan, panned_frame, pan_stationary = _execute_patrol_drag_step(
                         ctx,
                         cur_frame,
                         drag_vec,
@@ -900,11 +1038,12 @@ def _scan_and_salvage_viewport(
                         settle_s=PATROL_PAN_SETTLE_S,
                         base_settle=base_settle,
                         stream_timeout_s=click_cfg.stream_timeout_s,
+                        rejected_memory=rejected_memory,
                     )
                     if not ok_pan or panned_frame is None:
                         return cur_frame, cur_owned
                     cur_frame = panned_frame
-                    if pan_mad < PATROL_EDGE_MAD_THRESHOLD:
+                    if pan_stationary:
                         # 贴墙无法继续微平移：若目标本身不命中 10 类硬黑名单则安全直点，否则当圈跳过
                         if (
                             cand.forbidden_zone is None
@@ -921,6 +1060,7 @@ def _scan_and_salvage_viewport(
                         continue
 
         attempted_pts.append((float(direct_target.cx), float(direct_target.cy)))
+        pre_click_frame = cur_frame
         ok, kind, ev, next_frame, cur_owned = _attempt_single_target_click(
             ctx,
             cur_frame,
@@ -930,6 +1070,25 @@ def _scan_and_salvage_viewport(
         )
         cur_frame = next_frame
         _record_click_outcome(outcome, ok=ok, kind=kind, ev=ev)
+
+        if rejected_memory is not None and kind in (
+            "dismissed_seabeast",
+            "dismissed_red_back_panel",
+            "dismissed_unknown",
+            "paid_hazard_aborted",
+        ):
+            rej_radius = (
+                _REJECT_WORLD_RADIUS_SEABEAST_PX
+                if kind == "dismissed_seabeast"
+                else (
+                    _REJECT_WORLD_RADIUS_PANEL_PX
+                    if kind == "dismissed_red_back_panel"
+                    else _REJECT_WORLD_RADIUS_DEFAULT_PX
+                )
+            )
+            rejected_memory.record_rejected(
+                pre_click_frame.frame_bgr, direct_target, radius_px=rej_radius
+            )
 
         if not is_clean_hud_frame(ctx, cur_frame):
             ok_retreat, cur_frame = _safe_retreat_to_clean_hud(
@@ -961,6 +1120,7 @@ def _scan_and_salvage_viewport(
             live_mode=live_mode,
             base_settle=base_settle,
             stream_timeout_s=click_cfg.stream_timeout_s,
+            rejected_memory=rejected_memory,
         )
 
     return cur_frame, cur_owned
@@ -974,6 +1134,7 @@ def _home_to_top_left_corner(
     live_mode: bool,
     base_settle: float,
     stream_timeout_s: float,
+    rejected_memory: _RejectedNonFloaterMemory | None = None,
 ) -> CapturedFrame | None:
     """Phase 1：从装备厂锚点快速归位至基地大地图西北角（左上角：先抵北墙，再抵西墙）。"""
     cur_frame = anchor_frame
@@ -982,12 +1143,13 @@ def _home_to_top_left_corner(
         ("home_west", PATROL_HOME_WEST_DRAG),
     ):
         stale_edge_steps = 0
+        prev2_frame: CapturedFrame | None = None
         for step_idx in range(PATROL_HOME_MAX_STEPS):
             raise_if_interrupted(ctx)
             if ctx.should_preempt():
                 outcome.preempted = True
                 return cur_frame
-            ok, nxt_frame, step_mad = _execute_patrol_drag_step(
+            ok, nxt_frame, stationary = _execute_patrol_drag_step(
                 ctx,
                 cur_frame,
                 drag_vec,
@@ -997,11 +1159,14 @@ def _home_to_top_left_corner(
                 settle_s=PATROL_HOME_SETTLE_S,
                 base_settle=base_settle,
                 stream_timeout_s=stream_timeout_s,
+                prev2_frame=prev2_frame,
+                rejected_memory=rejected_memory,
             )
             if not ok or nxt_frame is None:
                 return None
+            prev2_frame = cur_frame
             cur_frame = nxt_frame
-            if step_mad < PATROL_EDGE_MAD_THRESHOLD:
+            if stationary:
                 stale_edge_steps += 1
                 if stale_edge_steps >= PATROL_EDGE_CONFIRM_STEPS:
                     break
@@ -1020,6 +1185,7 @@ def _run_serpentine_full_map_sweep(
     live_mode: bool,
     base_settle: float,
     stream_timeout_s: float,
+    rejected_memory: _RejectedNonFloaterMemory | None = None,
 ) -> tuple[CapturedFrame, dict[str, int]]:
     """Phase 2：自左上角（西北角）出发执行小步幅 S 型往复行全图覆盖，直至确认抵达南边墙。"""
     cur_frame = nw_frame
@@ -1034,6 +1200,7 @@ def _run_serpentine_full_map_sweep(
         before_owned=cur_owned,
         allow_micro_pan=True,
         click_cfg=click_cfg,
+        rejected_memory=rejected_memory,
     )
     if outcome.preempted or outcome.aborted_reason:
         return cur_frame, cur_owned
@@ -1044,6 +1211,7 @@ def _run_serpentine_full_map_sweep(
         row_drag = PATROL_DRAG_RIGHT if going_right else PATROL_DRAG_LEFT
         dir_tag = "east" if going_right else "west"
         stale_edge_steps = 0
+        prev2_frame: CapturedFrame | None = None
 
         for col_idx in range(PATROL_MAX_COLS):
             raise_if_interrupted(ctx)
@@ -1051,7 +1219,7 @@ def _run_serpentine_full_map_sweep(
                 outcome.preempted = True
                 return cur_frame, cur_owned
 
-            ok, nxt_frame, step_mad = _execute_patrol_drag_step(
+            ok, nxt_frame, stationary = _execute_patrol_drag_step(
                 ctx,
                 cur_frame,
                 row_drag,
@@ -1061,11 +1229,14 @@ def _run_serpentine_full_map_sweep(
                 settle_s=PATROL_PAN_SETTLE_S,
                 base_settle=base_settle,
                 stream_timeout_s=stream_timeout_s,
+                prev2_frame=prev2_frame,
+                rejected_memory=rejected_memory,
             )
             if not ok or nxt_frame is None:
                 return cur_frame, cur_owned
 
-            if step_mad < PATROL_EDGE_MAD_THRESHOLD:
+            prev2_frame = cur_frame
+            if stationary:
                 stale_edge_steps += 1
                 if stale_edge_steps >= PATROL_EDGE_CONFIRM_STEPS:
                     cur_frame = nxt_frame
@@ -1081,19 +1252,21 @@ def _run_serpentine_full_map_sweep(
                 before_owned=cur_owned,
                 allow_micro_pan=True,
                 click_cfg=click_cfg,
+                rejected_memory=rejected_memory,
             )
             if outcome.preempted or outcome.aborted_reason:
                 return cur_frame, cur_owned
 
         # 当前行抵达东/西墙 -> 小步向下换行（连续 2 步无位移则确认抵达南墙，底行已全扫完毕）
         moved_down = False
+        down_prev2: CapturedFrame | None = None
         for down_try in range(PATROL_EDGE_CONFIRM_STEPS):
             raise_if_interrupted(ctx)
             if ctx.should_preempt():
                 outcome.preempted = True
                 return cur_frame, cur_owned
 
-            ok_down, down_frame, down_mad = _execute_patrol_drag_step(
+            ok_down, down_frame, down_stationary = _execute_patrol_drag_step(
                 ctx,
                 cur_frame,
                 PATROL_DRAG_DOWN,
@@ -1103,11 +1276,14 @@ def _run_serpentine_full_map_sweep(
                 settle_s=PATROL_PAN_SETTLE_S,
                 base_settle=base_settle,
                 stream_timeout_s=stream_timeout_s,
+                prev2_frame=down_prev2,
+                rejected_memory=rejected_memory,
             )
             if not ok_down or down_frame is None:
                 return cur_frame, cur_owned
+            down_prev2 = cur_frame
             cur_frame = down_frame
-            if down_mad >= PATROL_EDGE_MAD_THRESHOLD:
+            if not down_stationary:
                 moved_down = True
                 break
 
@@ -1123,6 +1299,7 @@ def _run_serpentine_full_map_sweep(
             before_owned=cur_owned,
             allow_micro_pan=True,
             click_cfg=click_cfg,
+            rejected_memory=rejected_memory,
         )
         if outcome.preempted or outcome.aborted_reason:
             return cur_frame, cur_owned
@@ -1218,6 +1395,9 @@ def run_sea_patrol_salvage(
             return outcome
         outcome.frames_processed += 1
 
+        rejected_memory = _RejectedNonFloaterMemory(
+            drag_gain=_EST_LIVE_DRAG_GAIN if live_mode else 1.0
+        )
         nw_frame = _home_to_top_left_corner(
             ctx,
             anchor_frame,
@@ -1225,6 +1405,7 @@ def run_sea_patrol_salvage(
             live_mode=live_mode,
             base_settle=base_settle,
             stream_timeout_s=stream_timeout_s,
+            rejected_memory=rejected_memory,
         )
         if nw_frame is None or outcome.preempted or outcome.aborted_reason:
             return outcome
@@ -1238,6 +1419,7 @@ def run_sea_patrol_salvage(
             live_mode=live_mode,
             base_settle=base_settle,
             stream_timeout_s=stream_timeout_s,
+            rejected_memory=rejected_memory,
         )
         return outcome
     finally:
@@ -1252,6 +1434,7 @@ __all__ = [
     "PATROL_DRAG_LEFT",
     "PATROL_DRAG_RIGHT",
     "PATROL_DRAG_STEPS",
+    "PATROL_EDGE_CORR_THRESHOLD",
     "PATROL_EDGE_MAD_THRESHOLD",
     "PATROL_HOME_NORTH_DRAG",
     "PATROL_HOME_WEST_DRAG",
@@ -1263,6 +1446,7 @@ __all__ = [
     "compute_local_patch_mad",
     "compute_micro_pan_drag",
     "compute_playfield_mad",
+    "is_playfield_stationary",
     "needs_micro_pan_for_target",
     "run_sea_patrol_salvage",
 ]
