@@ -169,6 +169,10 @@ def test_plan_world_popup_wait_uses_earliest_countdown_and_respects_bounds() -> 
     ws_mining_only = _make_world_status([(0, FleetState.GARRISONED, None)])
     assert plan_world_popup_wait(ws_mining_only, remaining_wait_budget_s=120.0).should_wait is False
     assert plan_world_popup_wait(ws_short, remaining_wait_budget_s=0.0).should_wait is False
+    # 剩余预算不足覆盖最短倒计时 -> 直接放弃等待，绝不空耗预算
+    plan_short_budget = plan_world_popup_wait(ws_short, remaining_wait_budget_s=3.0)
+    assert plan_short_budget.should_wait is False
+    assert plan_short_budget.reason == "budget_insufficient"
 
 
 class _RealtimeMarchSim(_RadarWorldSimulator):
@@ -554,5 +558,88 @@ async def test_e2e_popup_countdown_wait_dispatches_all_non_refugee_before_batch_
     assert {"补位橙箱", "补位海盗"} <= set(sim.claim_order)
     assert [p.bottom_title for p in sim.pins] == ["解救难民"]
     assert rep.pipeline_report.outcome.persistent_schedule is True
+    assert sim.screen == "hud"
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_leaving_world_map_during_popup_wait_degrades_honestly(tmp_path: Path) -> None:
+    """审查回归（ADR-0014）：大地图目标弹窗等船倒计时结束后若已意外离开世界大地图，须诚实返回 DEGRADED。"""
+
+    class _DriftOffPopupSim(_RealtimeMarchSim):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._drifted = False
+
+        def render_frame(self) -> tuple[str, Any]:
+            if len(self.dispatch_order) >= 1 and self.screen == "popup" and self._clock is not None:
+                if not self._drifted and self._active_trips:
+                    arrive_ms = next(iter(self._active_trips.values()))[1]
+                    if arrive_ms - int(self._clock.now_ms()) <= 0:
+                        # 倒计时结束瞬间模拟被挤回未知非世界界面
+                        self._drifted = True
+                        self.screen = "hud"
+            return super().render_frame()
+
+    sim = _DriftOffPopupSim(
+        pins=[
+            SimPin(220, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE, "征收科技点", cta_word="征收"),
+            SimPin(420, 520, RadarQuality.PURPLE, "box", RadarPinState.IDLE, "打捞宝箱", cta_word="打捞"),
+        ],
+        fleets=[SimFleet("舰队一", "220.00万", "空闲中")],
+        outbound_s=5,
+        return_s=0,
+        dispatch_time_cost_s=0.0,
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.DEGRADED
+    assert "意外离开世界大地图" in rep.pipeline_report.outcome.error_reason
+    assert sim.screen == "hud"
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_popup_wait_no_timer_combat_survives_second_poll_and_dispatches(tmp_path: Path) -> None:
+    """审查回归：舰队处于无秒表行军/交战态持续 5s 时，第 1 次 3s 复检同签名不得误判停摆，须等完并成功派第 2 单。"""
+
+    class _NoTimerCombatSim(_RealtimeMarchSim):
+        def _sync_clock(self) -> None:
+            if self._clock is None:
+                return
+            now = int(self._clock.now_ms())
+            done_fleets: list[int] = []
+            for idx, (pin, arrive_ms, home_ms) in self._active_trips.items():
+                if now >= arrive_ms and pin.state is RadarPinState.IN_PROGRESS:
+                    pin.state = RadarPinState.CLAIMABLE
+                if now >= home_ms:
+                    self.fleets[idx].state = "空闲中"
+                    done_fleets.append(idx)
+                else:
+                    # 模拟交战态：无 MM:SS 倒计时
+                    self.fleets[idx].state = "交战中"
+            for idx in done_fleets:
+                self._active_trips.pop(idx, None)
+
+    sim = _NoTimerCombatSim(
+        pins=[
+            SimPin(220, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE, "征收科技点", cta_word="征收"),
+            SimPin(420, 520, RadarQuality.PURPLE, "box", RadarPinState.IDLE, "打捞宝箱", cta_word="打捞"),
+        ],
+        fleets=[SimFleet("舰队一", "220.00万", "空闲中")],
+        outbound_s=5,
+        return_s=0,
+        dispatch_time_cost_s=0.0,
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    assert len(sim.dispatch_order) == 2
+    assert sim.claim_order == ["征收科技点"]
     assert sim.screen == "hud"
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)

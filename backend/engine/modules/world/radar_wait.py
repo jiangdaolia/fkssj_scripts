@@ -1,10 +1,10 @@
-"""联盟情报海图内短等轮询与行军计时追踪纯领域模块（无 I/O、零副作用）。
+"""联盟情报海图内短等轮询、大地图弹窗等船倒计时与行军计时追踪纯领域模块（无 I/O、零副作用）。
 
 职责：
 1. 将舰队原始行军完成时刻（raw ETA）与调度器唤醒缓冲（`+ MARCH_WAKE_BUFFER_S`）解耦；
 2. 维护在途图钉与派出舰队的绑定关系，支持舰队复用后补领旧图钉不误屏蔽新计时，并隔离已领奖舰队的过期计时；
-3. 在三船全忙（或强队在途导致战斗门槛暂不足）但仍有待派图钉、或全图在途待领奖/补位且最早返航足够短时，
-   计算有界海图内轮询计划（`InMapWaitPlan`）。
+3. 提供大地图目标弹窗原地等舰队倒计时计划（`plan_world_popup_wait`）、派兵失败归类（`classify_dispatch_skip`）
+   与海图内波间短等计划（`MarchTimerTracker.plan_in_map_wait`）。
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Sequence
 
 from backend.engine.modules.world.fleet_state import FleetState, WorldFleetStatus
+from backend.engine.modules.world.radar_vision import RadarEventType
 
 MARCH_WAKE_BUFFER_S: int = 10
 DEFAULT_IN_PROGRESS_ESTIMATE_S: int = 20
@@ -24,6 +25,58 @@ IN_MAP_OVERDUE_WINDOW_S: float = 5.0
 POPUP_COUNTDOWN_BUFFER_S: float = 1.5
 POPUP_FALLBACK_POLL_S: float = 3.0
 POPUP_MAX_WAIT_ROUNDS: int = 4
+POPUP_NO_TIMER_SAME_SIG_LIMIT: int = 2
+
+
+@dataclass(frozen=True)
+class DispatchSkipClassification:
+    """派兵预检/选队失败原因的纯领域归类。"""
+
+    gasoline_exhausted: bool = False
+    no_idle_fleets: bool = False
+    waiting_for_stronger_fleet: bool = False
+    recoverable: bool = False
+
+
+def classify_dispatch_skip(
+    reason_text: str,
+    *,
+    eff_type: RadarEventType,
+    has_marching_now: bool,
+    latest_gasoline: int | None,
+    petrol_per_fleet: int,
+) -> DispatchSkipClassification:
+    """统一归类 precheck/dispatch 失败原因（纯函数，无闭包陈旧状态风险）。"""
+    gas_hit = (latest_gasoline is not None and latest_gasoline < petrol_per_fleet) or (
+        "战力门槛" not in reason_text
+        and (
+            "不足单队耗油" in reason_text
+            or "汽油不足" in reason_text
+            or "汽油余额" in reason_text
+        )
+    )
+    if gas_hit:
+        return DispatchSkipClassification(gasoline_exhausted=True, recoverable=True)
+    if "无空闲" in reason_text and (eff_type is not RadarEventType.FIXED or has_marching_now):
+        return DispatchSkipClassification(no_idle_fleets=True, recoverable=True)
+    if has_marching_now and ("战力" in reason_text or "战力门槛" in reason_text):
+        return DispatchSkipClassification(waiting_for_stronger_fleet=True, recoverable=True)
+    return DispatchSkipClassification()
+
+
+def _clamp_wait_seconds(
+    rem_s: float,
+    *,
+    poll_interval_s: float,
+    buffer_s: float,
+    max_single_wait_s: float,
+    remaining_wait_budget_s: float,
+) -> float:
+    return min(
+        max(poll_interval_s, rem_s + buffer_s),
+        max_single_wait_s,
+        remaining_wait_budget_s,
+    )
 
 
 @dataclass(frozen=True)
@@ -61,10 +114,14 @@ def plan_world_popup_wait(
         rem_s = max(0, min(marching_rems))
         if rem_s > max_single_wait_s:
             return WorldPopupWaitPlan(should_wait=False, reason="too_long")
-        wait_s = min(
-            max(IN_MAP_POLL_INTERVAL_S, float(rem_s) + countdown_buffer_s),
-            max_single_wait_s,
-            remaining_wait_budget_s,
+        if float(rem_s) > remaining_wait_budget_s:
+            return WorldPopupWaitPlan(should_wait=False, reason="budget_insufficient")
+        wait_s = _clamp_wait_seconds(
+            float(rem_s),
+            poll_interval_s=IN_MAP_POLL_INTERVAL_S,
+            buffer_s=countdown_buffer_s,
+            max_single_wait_s=max_single_wait_s,
+            remaining_wait_budget_s=remaining_wait_budget_s,
         )
         return WorldPopupWaitPlan(should_wait=True, wait_seconds=wait_s, reason="countdown")
     wait_s = min(fallback_poll_s, max_single_wait_s, remaining_wait_budget_s)
@@ -89,6 +146,7 @@ class InMapWaitContext:
     dispatch_cap_hit: bool = False
     empty_map: bool = False
     waiting_for_stronger_fleet: bool = False
+    allow_fleet_return_wait: bool = True
     max_single_wait_s: float = IN_MAP_MAX_SINGLE_WAIT_S
     poll_interval_s: float = IN_MAP_POLL_INTERVAL_S
     arrival_grace_s: float = IN_MAP_ARRIVAL_GRACE_S
@@ -205,14 +263,6 @@ class MarchTimerTracker:
         ]
         return min(candidates) if candidates else None
 
-    @staticmethod
-    def _clamp_wait_seconds(rem_s: float, ctx: InMapWaitContext) -> float:
-        return min(
-            max(ctx.poll_interval_s, rem_s + ctx.arrival_grace_s),
-            ctx.max_single_wait_s,
-            ctx.remaining_wait_budget_s,
-        )
-
     def plan_in_map_wait(self, ctx: InMapWaitContext) -> InMapWaitPlan:
         """决定是否留在海图内短等舰队返航或任务完成，而不提前退回基地。"""
         if (
@@ -230,7 +280,8 @@ class MarchTimerTracker:
 
         # 场景 1：海图仍有待派图钉且当前无可用空闲队（三船全忙，或弱队空闲但强队在途）-> 短等返航续派
         if (
-            ctx.has_pending_dispatch
+            ctx.allow_fleet_return_wait
+            and ctx.has_pending_dispatch
             and (ctx.no_idle_fleets or ctx.waiting_for_stronger_fleet)
             and not ctx.dispatch_cap_hit
         ):
@@ -240,7 +291,13 @@ class MarchTimerTracker:
                     return InMapWaitPlan(should_wait=False)
                 return InMapWaitPlan(
                     should_wait=True,
-                    wait_seconds=self._clamp_wait_seconds(rem_s, ctx),
+                    wait_seconds=_clamp_wait_seconds(
+                        rem_s,
+                        poll_interval_s=ctx.poll_interval_s,
+                        buffer_s=ctx.arrival_grace_s,
+                        max_single_wait_s=ctx.max_single_wait_s,
+                        remaining_wait_budget_s=ctx.remaining_wait_budget_s,
+                    ),
                     reason="fleet_return",
                     retry_dispatch_on_timeout=True,
                 )
@@ -266,7 +323,13 @@ class MarchTimerTracker:
                 if rem_s <= ctx.max_single_wait_s:
                     return InMapWaitPlan(
                         should_wait=True,
-                        wait_seconds=self._clamp_wait_seconds(rem_s, ctx),
+                        wait_seconds=_clamp_wait_seconds(
+                            rem_s,
+                            poll_interval_s=ctx.poll_interval_s,
+                            buffer_s=ctx.arrival_grace_s,
+                            max_single_wait_s=ctx.max_single_wait_s,
+                            remaining_wait_budget_s=ctx.remaining_wait_budget_s,
+                        ),
                         reason="in_progress_claim",
                         retry_dispatch_on_timeout=False,
                     )
@@ -276,6 +339,7 @@ class MarchTimerTracker:
 
 __all__ = [
     "DEFAULT_IN_PROGRESS_ESTIMATE_S",
+    "DispatchSkipClassification",
     "IN_MAP_ARRIVAL_GRACE_S",
     "IN_MAP_MAX_SINGLE_WAIT_S",
     "IN_MAP_OVERDUE_WINDOW_S",
@@ -288,7 +352,9 @@ __all__ = [
     "POPUP_COUNTDOWN_BUFFER_S",
     "POPUP_FALLBACK_POLL_S",
     "POPUP_MAX_WAIT_ROUNDS",
+    "POPUP_NO_TIMER_SAME_SIG_LIMIT",
     "WorldPopupWaitPlan",
+    "classify_dispatch_skip",
     "fleet_bar_signature",
     "plan_world_popup_wait",
 ]

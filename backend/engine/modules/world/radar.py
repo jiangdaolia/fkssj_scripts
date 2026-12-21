@@ -53,6 +53,7 @@ from backend.engine.modules.world.layout import (
     RADAR_SHORTCUT_PT,
 )
 from backend.engine.modules.world.navigator import RadarEntry, WorldNavigator
+from backend.engine.modules.world._radar_wait_io import wait_for_fleet_on_popup
 from backend.engine.modules.world.radar_vision import (
     LevelProgress,
     RadarEventType,
@@ -70,11 +71,9 @@ from backend.engine.modules.world.radar_wait import (
     IN_MAP_POLL_INTERVAL_S,
     IN_MAP_TOTAL_WAIT_BUDGET_S,
     MARCH_WAKE_BUFFER_S,
-    POPUP_MAX_WAIT_ROUNDS,
     InMapWaitContext,
     MarchTimerTracker,
-    fleet_bar_signature,
-    plan_world_popup_wait,
+    classify_dispatch_skip,
 )
 from backend.engine.safety_runtime import CircuitBreakerReport, CircuitBreakerTrippedError, FaultCode
 from backend.vision.ports import CapturedFrame
@@ -529,74 +528,6 @@ class WorldRadarTask(BaseAutonomousTask):
             },
         )
 
-    async def _wait_for_fleet_on_popup(
-        self,
-        ctx: TaskExecutionContext,
-        *,
-        popup_frame: CapturedFrame,
-        world_status: WorldFleetStatus,
-        mission: DispatchMission,
-        eff_type: RadarEventType,
-        timer_tracker: MarchTimerTracker,
-        remaining_wait_budget_s: float,
-        classify_skip: Any,
-    ) -> tuple[CapturedFrame, WorldFleetStatus, Any, float, bool, bool, bool]:
-        """在世界大地图目标弹窗原地等舰队倒计时结束再看有没有船。
-
-        返回 `(popup_frame, world_status, verdict, remaining_budget_s, timer_progressed, exhausted, preempted)`。
-        """
-        cur_frame = popup_frame
-        cur_ws = world_status
-        verdict = self._fleet.precheck(ctx, mission, cur_ws)
-        budget = remaining_wait_budget_s
-        progressed_any = False
-
-        for _ in range(POPUP_MAX_WAIT_ROUNDS):
-            popup_plan = plan_world_popup_wait(cur_ws, remaining_wait_budget_s=budget)
-            if not popup_plan.should_wait:
-                return (cur_frame, cur_ws, verdict, budget, progressed_any, True, False)
-            prev_sig = fleet_bar_signature(cur_ws)
-            waited_s = 0.0
-            while waited_s < popup_plan.wait_seconds and budget > 0.0:
-                slice_s = min(IN_MAP_POLL_INTERVAL_S, popup_plan.wait_seconds - waited_s, budget)
-                if slice_s <= 0.0:
-                    break
-                slice_start_ms = ctx.now_ms()
-                _io.sleep_hard_interruptible(ctx, slice_s)
-                elapsed_s = max(slice_s, (ctx.now_ms() - slice_start_ms) / 1000.0)
-                waited_s += elapsed_s
-                budget = max(0.0, budget - elapsed_s)
-                if ctx.should_preempt():
-                    return (cur_frame, cur_ws, verdict, budget, progressed_any, False, True)
-
-            recheck_start_ms = ctx.now_ms()
-            cur_frame = _io.capture(ctx)
-            ov = self._classify_overlay(ctx, cur_frame)
-            if ov is not None and ov.kind == "paid_hazard_subcard":
-                await self._trip_paid_hazard_breaker(ctx, cur_frame, ov.detail or "购买💎")
-            new_ws = self._fleet.read_world_status(ctx, cur_frame)
-            budget = max(0.0, budget - max(0.0, (ctx.now_ms() - recheck_start_ms) / 1000.0))
-            if new_ws is None:
-                return (cur_frame, cur_ws, verdict, budget, progressed_any, True, False)
-            cur_ws = new_ws
-            if timer_tracker.record_world_status(cur_ws, ctx.now_ms()):
-                progressed_any = True
-            verdict = self._fleet.precheck(ctx, mission, cur_ws)
-            if verdict.proceed:
-                return (cur_frame, cur_ws, verdict, budget, progressed_any, False, False)
-            has_marching_now = any(s.state is FleetState.MARCHING for s in cur_ws.slots)
-            gas_hit, idle_hit, stronger_hit, _ = classify_skip(
-                verdict.reason,
-                eff_type=eff_type,
-                has_marching_now=has_marching_now,
-            )
-            if gas_hit or not (idle_hit or stronger_hit):
-                return (cur_frame, cur_ws, verdict, budget, progressed_any, False, False)
-            if fleet_bar_signature(cur_ws) == prev_sig:
-                return (cur_frame, cur_ws, verdict, budget, progressed_any, True, False)
-
-        return (cur_frame, cur_ws, verdict, budget, progressed_any, True, False)
-
     # ------------------------------------------------------------------
     # Stage 4: execute（先领全奖 → 后派可派 → 安全检查点 → 三类定时分流）
     # ------------------------------------------------------------------
@@ -907,31 +838,33 @@ class WorldRadarTask(BaseAutonomousTask):
             )
             return cands
 
-        def _classify_dispatch_skip(
-            reason_text: str,
-            *,
-            eff_type: RadarEventType,
-            has_marching_now: bool,
-        ) -> tuple[bool, bool, bool, bool]:
-            """统一归类 precheck/dispatch 失败原因：(gasoline_exhausted, no_idle, wait_stronger, recoverable)。"""
-            gas_hit = (
-                (latest_gasoline is not None and latest_gasoline < self._fleet.petrol_per_fleet)
-                or (
-                    "战力门槛" not in reason_text
-                    and (
-                        "不足单队耗油" in reason_text
-                        or "汽油不足" in reason_text
-                        or "汽油余额" in reason_text
-                    )
-                )
+        def _preempted_draft() -> TaskExecutionDraft:
+            _publish_output(scan)
+            return TaskExecutionDraft.preempted(
+                claimed_made_progress=bool(evidences),
+                action_evidences=evidences,
+                event=self._build_summary_event(
+                    claimed=claimed_total,
+                    dispatched=dispatched_total,
+                    warnings=warnings,
+                    pure_claim_mode=pure_claim_mode,
+                    preempted=True,
+                ),
             )
-            if gas_hit:
-                return (True, False, False, True)
-            if "无空闲" in reason_text and (eff_type is not RadarEventType.FIXED or has_marching_now):
-                return (False, True, False, True)
-            if has_marching_now and ("战力" in reason_text or "战力门槛" in reason_text):
-                return (False, False, True, True)
-            return (False, False, False, False)
+
+        def _degraded_draft(reason: str) -> TaskExecutionDraft:
+            _publish_output(scan)
+            return TaskExecutionDraft.degraded(
+                reason,
+                claimed_made_progress=bool(evidences),
+                action_evidences=evidences,
+                event=self._build_summary_event(
+                    claimed=claimed_total,
+                    dispatched=dispatched_total,
+                    warnings=warnings,
+                    pure_claim_mode=pure_claim_mode,
+                ),
+            )
 
         # --------------------------------------------------------------
         # 多波连贯闭环：收割绿勾（刷出储存池新任务） <-> 持续派兵 <-> 海图内短等返航续派
@@ -941,6 +874,7 @@ class WorldRadarTask(BaseAutonomousTask):
             wave_timer_progressed = False
             waiting_for_stronger_fleet = False
             popup_wait_exhausted = False
+            popup_wait_frozen = False
             wave_claim_rounds, preempt_draft = _drain_claimable_pins(max_rounds=MAX_CLAIM_ROUNDS)
             if preempt_draft is not None:
                 return preempt_draft
@@ -1232,54 +1166,51 @@ class WorldRadarTask(BaseAutonomousTask):
                     else:
                         mission = DispatchMission(kind=DispatchKind.NON_COMBAT, power_margin_pct=margin_pct)
 
+                    waited_on_popup = False
                     if world_status is not None:
                         verdict = self._fleet.precheck(ctx, mission, world_status)
                         if not verdict.proceed:
                             has_marching_now = any(s.state is FleetState.MARCHING for s in world_status.slots)
-                            gas_hit, idle_hit, stronger_hit, rec = _classify_dispatch_skip(
+                            skip_cls = classify_dispatch_skip(
                                 verdict.reason,
                                 eff_type=eff_type,
                                 has_marching_now=has_marching_now,
+                                latest_gasoline=latest_gasoline,
+                                petrol_per_fleet=self._fleet.petrol_per_fleet,
                             )
                             # 在世界大地图目标弹窗原地等舰队倒计时结束再看有没有船（不中途退回海图）
-                            if (idle_hit or stronger_hit) and not gas_hit:
-                                (
-                                    popup_frame,
-                                    world_status,
-                                    verdict,
-                                    remaining_wait_budget_s,
-                                    popup_progressed,
-                                    popup_exhausted,
-                                    popup_preempted,
-                                ) = await self._wait_for_fleet_on_popup(
+                            if (skip_cls.no_idle_fleets or skip_cls.waiting_for_stronger_fleet) and not skip_cls.gasoline_exhausted:
+                                popup_res = await wait_for_fleet_on_popup(
                                     ctx,
+                                    fleet_service=self._fleet,
                                     popup_frame=popup_frame,
                                     world_status=world_status,
                                     mission=mission,
                                     eff_type=eff_type,
                                     timer_tracker=timer_tracker,
                                     remaining_wait_budget_s=remaining_wait_budget_s,
-                                    classify_skip=_classify_dispatch_skip,
+                                    latest_gasoline=latest_gasoline,
+                                    classify_overlay=self._classify_overlay,
+                                    on_paid_hazard=self._trip_paid_hazard_breaker,
                                 )
+                                popup_frame = popup_res.popup_frame
+                                world_status = popup_res.world_status
                                 latest_world_status = world_status
-                                if world_status.coarse_gasoline is not None:
-                                    latest_gasoline = world_status.coarse_gasoline
-                                if popup_progressed:
+                                verdict = popup_res.verdict
+                                remaining_wait_budget_s = popup_res.remaining_wait_budget_s
+                                latest_gasoline = popup_res.latest_gasoline
+                                waited_on_popup = popup_res.waited_any
+                                if popup_res.timer_progressed:
                                     wave_timer_progressed = True
-                                if popup_exhausted:
+                                if popup_res.exhausted:
                                     popup_wait_exhausted = True
-                                if popup_preempted:
-                                    _publish_output(scan)
-                                    return TaskExecutionDraft.preempted(
-                                        claimed_made_progress=bool(evidences),
-                                        action_evidences=evidences,
-                                        event=self._build_summary_event(
-                                            claimed=claimed_total,
-                                            dispatched=dispatched_total,
-                                            warnings=warnings,
-                                            pure_claim_mode=pure_claim_mode,
-                                            preempted=True,
-                                        ),
+                                if popup_res.frozen:
+                                    popup_wait_frozen = True
+                                if popup_res.preempted:
+                                    return _preempted_draft()
+                                if popup_res.left_world_map:
+                                    return _degraded_draft(
+                                        "大地图目标弹窗等船倒计时期间意外离开世界大地图，转局部任务降级交由 exit_gate 规范撤退"
                                     )
 
                         if not verdict.proceed:
@@ -1295,15 +1226,19 @@ class WorldRadarTask(BaseAutonomousTask):
                                 skip_reason = f"{verdict.reason}；{recall.reason}"
                             else:
                                 skip_reason = verdict.reason
-                            gas_hit, idle_hit, stronger_hit, rec = _classify_dispatch_skip(
+                            skip_cls = classify_dispatch_skip(
                                 verdict.reason,
                                 eff_type=eff_type,
                                 has_marching_now=has_marching_now,
+                                latest_gasoline=latest_gasoline,
+                                petrol_per_fleet=self._fleet.petrol_per_fleet,
                             )
-                            gasoline_exhausted = gasoline_exhausted or gas_hit
-                            no_idle_fleets = no_idle_fleets or idle_hit
-                            waiting_for_stronger_fleet = waiting_for_stronger_fleet or stronger_hit
-                            recoverable_skip = recoverable_skip or rec
+                            gasoline_exhausted = gasoline_exhausted or skip_cls.gasoline_exhausted
+                            no_idle_fleets = no_idle_fleets or skip_cls.no_idle_fleets
+                            waiting_for_stronger_fleet = (
+                                waiting_for_stronger_fleet or skip_cls.waiting_for_stronger_fleet
+                            )
+                            recoverable_skip = recoverable_skip or skip_cls.recoverable
 
                 # 通过预检：签发 `world_target_cta` 强证明点击白名单动作钮并走 `WorldFleetService.dispatch`
                 if skip_reason is None and mission is not None:
@@ -1321,6 +1256,8 @@ class WorldRadarTask(BaseAutonomousTask):
                     )
                     if cta_proof is None or not callable(ctx_clicker):
                         skip_reason = f"未验明目标弹窗白名单动作钮（期望 {'/'.join(eff_type.expected_cta_words)}）"
+                        if waited_on_popup:
+                            recoverable_skip = True
                     else:
                         _io.raise_if_interrupted(ctx)
                         ctx_clicker(cta_proof, label=f"world_radar:cta:{cta_proof.action_word}")
@@ -1335,6 +1272,7 @@ class WorldRadarTask(BaseAutonomousTask):
                             wave_dispatched += 1
                             pending_idle_skip_warning = None
                             popup_wait_exhausted = False
+                            popup_wait_frozen = False
                             in_flight_dispatched_slots.add(cand.slot_key)
                             if outcome.plan is not None:
                                 timer_tracker.bind_dispatched_slot(cand.slot_key, outcome.plan.fleet_indices)
@@ -1354,15 +1292,19 @@ class WorldRadarTask(BaseAutonomousTask):
                             has_marching_now = latest_world_status is not None and any(
                                 s.state is FleetState.MARCHING for s in latest_world_status.slots
                             )
-                            gas_hit, idle_hit, stronger_hit, rec = _classify_dispatch_skip(
+                            skip_cls = classify_dispatch_skip(
                                 skip_reason,
                                 eff_type=eff_type,
                                 has_marching_now=has_marching_now,
+                                latest_gasoline=latest_gasoline,
+                                petrol_per_fleet=self._fleet.petrol_per_fleet,
                             )
-                            gasoline_exhausted = gasoline_exhausted or gas_hit
-                            no_idle_fleets = no_idle_fleets or idle_hit
-                            waiting_for_stronger_fleet = waiting_for_stronger_fleet or stronger_hit
-                            recoverable_skip = recoverable_skip or rec
+                            gasoline_exhausted = gasoline_exhausted or skip_cls.gasoline_exhausted
+                            no_idle_fleets = no_idle_fleets or skip_cls.no_idle_fleets
+                            waiting_for_stronger_fleet = (
+                                waiting_for_stronger_fleet or skip_cls.waiting_for_stronger_fleet
+                            )
+                            recoverable_skip = recoverable_skip or skip_cls.recoverable
 
                 if skip_reason is not None:
                     if (no_idle_fleets or waiting_for_stronger_fleet) and recoverable_skip:
@@ -1454,8 +1396,8 @@ class WorldRadarTask(BaseAutonomousTask):
                 empty_wait_streak = 0
                 continue
 
-            # 3) 海图内短等：当本波无可继续派发（仅剩在途任务待收割/从储存池补位，或选队瞬态无船）时被动等绿勾
-            if popup_wait_exhausted:
+            # 3) 海图内短等：仅在静态卡死帧跳过；单枚超 45s 仅禁止重复返航等船，仍允许被动等其他短在途绿勾收割
+            if popup_wait_frozen:
                 break
             has_in_progress_pins = bool(in_flight_dispatched_slots) or any(
                 state_overrides.get(p.slot_key, p.state) is RadarPinState.IN_PROGRESS
@@ -1480,6 +1422,7 @@ class WorldRadarTask(BaseAutonomousTask):
                     dispatch_cap_hit=(dispatched_total >= MAX_DISPATCHES_PER_RUN),
                     empty_map=scan.empty_map,
                     waiting_for_stronger_fleet=waiting_for_stronger_fleet,
+                    allow_fleet_return_wait=(not popup_wait_exhausted),
                 )
             )
             if wait_plan.should_wait and (wave_idx + 1) < MAX_WORK_CYCLES:
@@ -1496,35 +1439,15 @@ class WorldRadarTask(BaseAutonomousTask):
                     poll_start_ms = ctx.now_ms()
                     _io.sleep_hard_interruptible(ctx, step_s)
                     if ctx.should_preempt():
-                        _publish_output(scan)
-                        return TaskExecutionDraft.preempted(
-                            claimed_made_progress=bool(evidences),
-                            action_evidences=evidences,
-                            event=self._build_summary_event(
-                                claimed=claimed_total,
-                                dispatched=dispatched_total,
-                                warnings=warnings,
-                                pure_claim_mode=pure_claim_mode,
-                                preempted=True,
-                            ),
-                        )
+                        return _preempted_draft()
                     poll_frame = _io.capture(ctx)
                     v_poll = self._verify_radar(ctx, poll_frame)
                     if v_poll is not None and not v_poll.verified:
                         ov = self._classify_overlay(ctx, poll_frame)
                         if ov is not None and ov.kind == "paid_hazard_subcard":
                             await self._trip_paid_hazard_breaker(ctx, poll_frame, ov.detail or "购买💎")
-                        _publish_output(scan)
-                        return TaskExecutionDraft.degraded(
-                            "海图短等轮询期间意外离开联盟情报海图，转局部任务降级交由 exit_gate 规范撤退",
-                            claimed_made_progress=bool(evidences),
-                            action_evidences=evidences,
-                            event=self._build_summary_event(
-                                claimed=claimed_total,
-                                dispatched=dispatched_total,
-                                warnings=warnings,
-                                pure_claim_mode=pure_claim_mode,
-                            ),
+                        return _degraded_draft(
+                            "海图短等轮询期间意外离开联盟情报海图，转局部任务降级交由 exit_gate 规范撤退"
                         )
                     map_frame = poll_frame
                     scan = scan_radar_map(ctx, map_frame)
