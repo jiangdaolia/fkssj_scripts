@@ -3170,6 +3170,294 @@ def test_homeland_execute_burst_tap_retries_stamina_ocr_after_settle_and_updates
     assert state.evidences[-1].frame_id == stamina_calls[1][0]
 
 
+def test_homeland_execute_burst_tap_retries_once_when_unselected_single_tap_only_selects(
+    tmp_path: Path,
+) -> None:
+    """回归 #255：未选中生成器规划 taps=1 时，首击仅选中不产出，须自动补点 1 下并成功产出。"""
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        _BatchRunState,
+        _execute_burst_tap,
+    )
+    from backend.engine.modules.island._homeland_solver import BurstTapAction
+    from backend.engine.modules.island._homeland_vision import (
+        WorkshopFrameSnapshot,
+        WorkshopModalState,
+    )
+
+    icon_store = HomelandIconStore(override_dir=tmp_path / "burst_select_retry_overrides")
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "burst_select_retry_tpl")
+    sim = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={(6, 3): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main")},
+        stamina=105,
+        coins=40,
+    )
+    sim.screen = "workshop"
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    # 模拟实机行为：首次点击未选中生成器仅选中、不产出也不耗体；第二次点击才产出
+    orig_click = harness.bundle.raw_input.click
+    tap_count = 0
+
+    def _select_then_spawn_click(x: float, y: float, *args: Any, **kwargs: Any) -> None:
+        nonlocal tap_count
+        tap_count += 1
+        if tap_count == 1:
+            sim.taps_on_board.append((6, 3))
+            sim.selected_cell = (6, 3)
+            return
+        orig_click(x, y, *args, **kwargs)
+
+    harness.bundle.raw_input.click = _select_then_spawn_click  # type: ignore[method-assign]
+
+    cur_frame = harness.bundle.ports.window.capture_frame()
+    snap_stub = WorkshopFrameSnapshot(
+        in_workshop=True,
+        has_warehouse_anchor=True,
+        has_shelter_anchor=True,
+        stamina=105,
+        coins=40,
+        ready_order_button=None,
+        flying_coins_active=False,
+        modal=WorkshopModalState(is_open=False, kind="none", top_v=200.0, bot_v=200.0),
+        board=None,
+        orders=(),
+    )
+    action = BurstTapAction(
+        producer_coord=(6, 3),
+        producer_name="咸鱼风干机",
+        producer_level=5,
+        taps=1,
+        target_chain="fish_main",
+        target_item="生鱼片",
+        target_level=2,
+        deficit=1,
+        is_consumable_producer=False,
+    )
+    state = _BatchRunState(
+        cur_frame=cur_frame,
+        empty_cells=62,
+        latest_stamina=105,
+        last_selected=(6, 2),
+    )
+    progressed, preempted = _execute_burst_tap(
+        harness.ctx,
+        snap_stub,
+        action,
+        state,
+        timings=HomelandBatchTimings(
+            burst_tap_interval_s=0.0,
+            burst_settle_s=0.0,
+            stamina_retry_delay_s=0.0,
+        ),
+    )
+
+    assert (progressed, preempted) == (True, False)
+    assert tap_count == 2
+    assert state.latest_stamina == 104
+    assert state.burst_taps_total == 1
+    assert state.last_selected == (6, 3)
+    assert (6, 3) not in state.cooldown_generators
+
+
+def test_homeland_learned_cells_fallback_prevents_repeated_relearning_of_sparkling_producer(
+    tmp_path: Path,
+) -> None:
+    """回归 #255：本轮已学出身份的带闪光/绿框生成器在下帧未匹配时复用已学身份，且盘面变动后失效。"""
+    from backend.engine.modules.island._homeland_batch import (
+        _apply_learned_cells_fallback,
+        _BatchRunState,
+    )
+    from backend.engine.modules.island._homeland_vision import (
+        BoardCell as VisionBoardCell,
+        BoardRecognitionResult,
+        BoardScanStats,
+    )
+
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "learned_fallback_tpl")
+    frame = synthesize_clean_hud_frame(tpl_store)
+    state = _BatchRunState(cur_frame=frame)
+    state.learned_cells[(6, 2)] = VisionBoardCell(
+        row=6,
+        col=2,
+        kind="PRODUCER",
+        name="咸鱼风干机",
+        level=5,
+        has_lightning=True,
+        match_score=1.0,
+        via="single_tap_learned:board_clean",
+    )
+
+    board = BoardRecognitionResult(
+        cells={
+            (6, 2): VisionBoardCell(
+                row=6,
+                col=2,
+                kind="PRODUCER",
+                name="",
+                level=0,
+                has_lightning=True,
+                via="unmatched",
+            ),
+        },
+        unknown_coords=[(6, 2)],
+        unlocked_cobweb_coords=[],
+        flying_coins_active=False,
+        stats=BoardScanStats(unknown_count=1),
+    )
+    _apply_learned_cells_fallback(board, state)
+    assert board.unknown_coords == []
+    assert board.stats.unknown_count == 0
+    assert board.cells[(6, 2)].name == "咸鱼风干机"
+    assert board.cells[(6, 2)].level == 5
+    assert board.cells[(6, 2)].kind == "PRODUCER"
+    assert board.cells[(6, 2)].via == "learned_session_reuse"
+
+    # 坐标发生盘面变动后必须自动失效，不再错误复用旧身份
+    state.invalidate_coord((6, 2))
+    assert (6, 2) not in state.learned_cells
+
+
+def test_homeland_batch_no_progress_cap_marks_completed_cleanly_false_without_10h_cooldown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归 #255：触发 no_progress_cap 属于异常中止而非自然收敛，须返回 completed_cleanly=False 并不写 10h 冷却。"""
+    import backend.engine.modules.island._homeland_batch as batch_mod
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        run_homeland_workshop_batch_phase,
+    )
+    from backend.engine.modules.island._homeland_solver import BurstTapAction, WorkshopPlan
+    from backend.engine.modules.island.homeland import HomelandWorkshopSettings
+
+    icon_store = HomelandIconStore(override_dir=tmp_path / "no_progress_overrides")
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "no_progress_tpl")
+    sim = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={(6, 3): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main")},
+        stamina=105,
+        coins=40,
+    )
+    sim.screen = "workshop"
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    monkeypatch.setattr(
+        batch_mod,
+        "plan_next_action",
+        lambda *_args, **_kwargs: WorkshopPlan(
+            kind="burst_tap",
+            burst_tap=BurstTapAction(
+                producer_coord=(6, 3),
+                producer_name="咸鱼风干机",
+                producer_level=5,
+                taps=1,
+                target_chain="fish_main",
+                target_item="生鱼片",
+                target_level=2,
+                deficit=1,
+                is_consumable_producer=False,
+            ),
+        ),
+    )
+    monkeypatch.setattr(batch_mod, "_dispatch_plan", lambda *_args, **_kwargs: (False, False))
+
+    start_frame = harness.bundle.ports.window.capture_frame()
+    outcome = asyncio.run(
+        run_homeland_workshop_batch_phase(
+            harness.ctx,
+            frame=start_frame,
+            settings=HomelandWorkshopSettings(enabled=True, auto_compose=True, submit_orders=True),
+            icon_store=icon_store,
+            timings=HomelandBatchTimings(
+                max_iterations=10,
+                max_no_progress_rounds=2,
+                burst_tap_interval_s=0.0,
+                burst_settle_s=0.0,
+            ),
+        )
+    )
+    assert outcome.metrics.get("stopReason") == "no_progress_cap"
+    assert outcome.completed_cleanly is False
+
+
+def test_homeland_learn_order_slot_rejects_world_announcement_marquee_noise(
+    tmp_path: Path,
+) -> None:
+    """回归 #255：订单合成树弹窗标题 OCR 遇世界公告跑马灯噪声时严禁落盘，多行时优先取合法物品名。"""
+    from backend.engine.modules.island._homeland_vision import (
+        UnmatchedOrderSlot,
+        is_plausible_homeland_item_name,
+        learn_order_slot_once,
+    )
+    from backend.vision.ports import OcrLine
+
+    assert not is_plausible_homeland_item_name("你有点烦i招募传说+品质英雄机器屠")
+    assert is_plausible_homeland_item_name("咸鱼风干机")
+    assert is_plausible_homeland_item_name("海藻酒")
+
+    store = HomelandIconStore(override_dir=tmp_path / "order_noise_overrides")
+    frame = np.full((1674, 894, 3), 200, dtype=np.uint8)
+    modal_frame = np.full((1674, 894, 3), 40, dtype=np.uint8)
+    slot = UnmatchedOrderSlot(tray_index=0, slot_x=120, slot_y=340, checked=False)
+
+    # 场景 A：仅识别到世界公告跑马灯 + 等级 -> 必须拒绝落盘并返回 None
+    def _ocr_only_marquee(_img: np.ndarray, _roi: tuple[int, int, int, int], roi_name: str) -> list[OcrLine]:
+        if roi_name == "homeland_recipe_title":
+            return [
+                OcrLine(text="你有点烦i招募传说+品质英雄机器屠", confidence=0.99, bbox=(10, 20, 420, 50)),
+                OcrLine(text="等级7", confidence=0.99, bbox=(10, 100, 120, 130)),
+            ]
+        return []
+
+    res_noise = learn_order_slot_once(
+        frame,
+        slot,
+        icon_store=store,
+        click_pt_fn=lambda _x, _y: None,
+        capture_frame_fn=lambda: modal_frame,
+        ocr_roi_fn=_ocr_only_marquee,
+    )
+    assert res_noise is None
+    assert not (tmp_path / "order_noise_overrides" / "index.json").exists()
+
+    # 场景 B：跑马灯与真实物品名共存 -> 自动过滤跑马灯并落盘真实物品名
+    def _ocr_mixed(_img: np.ndarray, _roi: tuple[int, int, int, int], roi_name: str) -> list[OcrLine]:
+        if roi_name == "homeland_recipe_title":
+            return [
+                OcrLine(text="你有点烦i招募传说+品质英雄机器屠", confidence=0.99, bbox=(10, 10, 420, 35)),
+                OcrLine(text="海藻酒", confidence=0.99, bbox=(10, 45, 160, 75)),
+                OcrLine(text="等级7", confidence=0.99, bbox=(10, 100, 120, 130)),
+            ]
+        return []
+
+    res_clean = learn_order_slot_once(
+        frame,
+        slot,
+        icon_store=store,
+        click_pt_fn=lambda _x, _y: None,
+        capture_frame_fn=lambda: modal_frame,
+        ocr_roi_fn=_ocr_mixed,
+    )
+    assert res_clean is not None
+    assert res_clean.name == "海藻酒"
+    assert res_clean.level == 7
+    assert store.has("海藻酒", 7, "order_clean")
+
+
 def test_homeland_e2e_test_module_has_zero_skip_or_xfail_markers() -> None:
     """AST 守护：工坊端到端离线回放与契约测试文件严禁使用 skip / skipif / xfail 豁免。"""
     import ast

@@ -129,6 +129,7 @@ class _BatchRunState:
     failed_merges: set[tuple[Coord, Coord]] = field(default_factory=set)
     cooldown_generators: set[Coord] = field(default_factory=set)
     bubble_coords: set[Coord] = field(default_factory=set)
+    learned_cells: dict[Coord, VisionBoardCell] = field(default_factory=dict)
     learned_unknown_attempted: dict[Coord, np.ndarray | None] = field(default_factory=dict)
     learned_order_attempted: set[tuple[int, int, int]] = field(default_factory=set)
     evidences: list[ActionEvidence] = field(default_factory=list)
@@ -162,12 +163,14 @@ class _BatchRunState:
             self.failed_merges = {
                 pair for pair in self.failed_merges if pair[0] != coord and pair[1] != coord
             }
+        self.learned_cells.pop(coord, None)
         self.learned_unknown_attempted.pop(coord, None)
 
     def invalidate_after_order_submit(self) -> None:
         """交单成功后订单槽位与盘面成品均已变化，清理订单学习记录与跨圈拖拽/未知缓存。"""
         self.learned_order_attempted.clear()
         self.failed_merges.clear()
+        self.learned_cells.clear()
         self.learned_unknown_attempted.clear()
 
     def to_metrics(self) -> dict[str, Any]:
@@ -527,8 +530,45 @@ def _learn_single_unknown_cell(
 
     if res.persisted_cobweb or res.persisted_icon_path is not None:
         state.unknown_cells_learned += 1
+        if res.cell.name and res.cell.level > 0 and res.cell.kind not in ("COBWEB", "BUBBLE", "UNKNOWN"):
+            state.learned_cells[rc] = res.cell
         return "learned"
     return "unparsed"
+
+
+def _apply_learned_cells_fallback(
+    board: Any,
+    state: _BatchRunState,
+) -> None:
+    """对本轮已通过详情栏确认身份且未发生盘面变动的棋子（如带闪光/选中框的生成器）复用身份，防止同格无限重学。"""
+    if board is None or not state.learned_cells:
+        return
+    remaining_unknowns: list[Coord] = []
+    for rc in board.unknown_coords:
+        cached = state.learned_cells.get(rc)
+        cur_cell = board.cells.get(rc)
+        if (
+            cached is not None
+            and cur_cell is not None
+            and cur_cell.kind not in ("EMPTY", "WOOD", "COBWEB", "BUBBLE")
+            and not cur_cell.name
+        ):
+            board.cells[rc] = VisionBoardCell(
+                row=rc[0],
+                col=rc[1],
+                kind=cached.kind,
+                name=cached.name,
+                level=cached.level,
+                has_check=cur_cell.has_check,
+                has_lightning=cur_cell.has_lightning or cached.has_lightning,
+                match_score=cached.match_score,
+                via="learned_session_reuse",
+                patch_sig=cur_cell.patch_sig,
+            )
+            continue
+        remaining_unknowns.append(rc)
+    board.unknown_coords = remaining_unknowns
+    board.stats.unknown_count = len(remaining_unknowns)
 
 
 def _unknown_learn_sort_key(
@@ -1128,6 +1168,7 @@ def _execute_burst_tap(
 
     pr, pc = action.producer_coord
     px, py = cell_center(pr, pc)
+    was_selected = state.last_selected == (pr, pc)
     stamina_before = snap.stamina if snap.stamina is not None else state.latest_stamina
     empty_before = live_empty_cells
     empty_coords_before = (
@@ -1263,6 +1304,84 @@ def _execute_burst_tap(
     # 连点期间若被意外模态弹窗遮挡，仅当圈关闭恢复重试，严禁误把生成器拉入本轮冷却集合
     if modal_interrupted:
         return True, False
+
+    # 未选中生成器仅连点 1 下时，首击可能仅完成选中而不触发产出；在冷却判定前补点 1 下并复核
+    if taps_sent == 1 and not was_selected and not producer_emptied and empty_after > 0:
+        raise_if_interrupted(ctx)
+        if ctx.should_preempt():
+            return False, True
+        try:
+            retry_clicked = homeland_context_click(
+                ctx,
+                after_frame,
+                px,
+                py,
+                label=f"homeland:batch:burst_{pr}_{pc}_select_retry",
+                safe_radius_px=6.0,
+                settle_s=timings.burst_tap_interval_s,
+                action_word="产出",
+            )
+        except ForbiddenClickError:
+            state.cooldown_generators.add((pr, pc))
+            retry_clicked = False
+        if retry_clicked:
+            if sleep_preemptible(ctx, timings.burst_settle_s):
+                return False, True
+            after_frame = capture_frame(ctx)
+            state.cur_frame = after_frame
+            retry_ocr = make_ctx_ocr_fn(ctx, after_frame)
+            stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=retry_ocr)
+            if stamina_after is None:
+                retry_stamina, _, retry_frame, retry_preempted = _retry_stamina_ocr_once(
+                    ctx,
+                    state,
+                    timings=timings,
+                )
+                if retry_preempted:
+                    return False, True
+                if retry_stamina is not None and retry_frame is not None:
+                    stamina_after = retry_stamina
+                    after_frame = retry_frame
+            empty_after = count_empty_board_cells(after_frame.frame_bgr)
+            producer_emptied = is_empty_cell(after_frame.frame_bgr, pr, pc)
+            if stamina_after is not None:
+                state.latest_stamina = stamina_after
+            state.empty_cells = empty_after
+            stamina_spent = (
+                max(0, stamina_before - stamina_after)
+                if stamina_before is not None and stamina_after is not None
+                else 0
+            )
+            cells_filled = max(0, empty_before - empty_after)
+            if producer_emptied:
+                state.prev_board.pop((pr, pc), None)
+                state.invalidate_coord((pr, pc))
+                state.secondary_producers_depleted += 1
+                state.last_selected = None
+            else:
+                state.last_selected = (pr, pc)
+            if cells_filled > 0:
+                for r in range(ROWS):
+                    for c in range(COLS):
+                        if (r, c) in empty_coords_before and not is_empty_cell(after_frame.frame_bgr, r, c):
+                            state.invalidate_coord((r, c))
+            if stamina_spent > 0 or cells_filled > 0 or producer_emptied:
+                state.burst_taps_total += 1
+                state.evidences.append(
+                    ActionEvidence(
+                        kind="homeland_burst_tap",
+                        summary=(
+                            f"批量连点 {action.producer_name} 1 下（首击选中后补点产出，"
+                            f"消耗工坊体力 {stamina_spent}，产出 {cells_filled} 格"
+                            f"{'，生成器耗尽消失' if producer_emptied else ''}）"
+                        ),
+                        before=f"stamina={stamina_before},empty={empty_before}",
+                        after=f"stamina={stamina_after},empty={empty_after}",
+                        delta=max(1, cells_filled, stamina_spent),
+                        frame_id=after_frame.frame_id,
+                    )
+                )
+                return True, False
 
     # 连点既未耗体又未产出 -> 读详情栏判定生成器冷却并临时加入本轮 cooldown_generators 避让
     is_cd, check_frame = _detect_generator_cooldown_after_dry_burst(
@@ -1436,6 +1555,7 @@ async def run_homeland_workshop_batch_phase(
         learned_this_round = 0
         board_frame = state.cur_frame
         if snap.board is not None:
+            _apply_learned_cells_fallback(snap.board, state)
             state.empty_cells = sum(
                 1 for cell in snap.board.cells.values() if cell.kind == "EMPTY"
             )
@@ -1487,6 +1607,7 @@ async def run_homeland_workshop_batch_phase(
                     rc for rc in refreshed_board.unknown_coords if rc not in state.bubble_coords
                 ]
                 refreshed_board.stats.unknown_count = len(refreshed_board.unknown_coords)
+            _apply_learned_cells_fallback(refreshed_board, state)
             snap.board = refreshed_board
             state.empty_cells = sum(
                 1 for cell in refreshed_board.cells.values() if cell.kind == "EMPTY"
@@ -1542,7 +1663,8 @@ async def run_homeland_workshop_batch_phase(
         else:
             state.no_progress_rounds += 1
             if state.no_progress_rounds >= eff_timings.max_no_progress_rounds:
-                return state.make_result(completed_cleanly=True, stop_reason="no_progress_cap")
+                # 连续无进展中止属于异常保护而非自然收敛，绝不提前写入 10 小时持久化冷却
+                return state.make_result(completed_cleanly=False, stop_reason="no_progress_cap")
 
     # 跑满 max_iterations 上限时未达 noop/deadlock 自然收敛（仍可能存在可消耗工坊体力或未完结工作），
     # 返回 completed_cleanly=False，绝不提前写入 10 小时持久化冷却，待下次唤醒继续收尾。

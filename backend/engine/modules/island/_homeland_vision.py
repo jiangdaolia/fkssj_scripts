@@ -592,6 +592,32 @@ OcrRoiCallable = Callable[
 _DETAIL_TITLE_RE = re.compile(r"(.+?)[(（]\s*等级\s*(\d+)\s*[)）]")
 _INT_RE = re.compile(r"\+?\s*(\d+)")
 _SHOP_LIMIT_RE = re.compile(r"日限购\s*(\d+)\s*/\s*(\d+)")
+_ANNOUNCEMENT_NOISE_KEYWORDS: tuple[str, ...] = (
+    "招募",
+    "恭喜",
+    "品质",
+    "英雄",
+    "传说",
+    "神话",
+    "史诗",
+    "系统",
+    "公告",
+    "抽中",
+    "玩家",
+)
+_ITEM_NAME_FORBIDDEN_CHARS: tuple[str, ...] = ("+", "【", "】", "[", "]", ":", "：", "!", "！", "，", "。", "·")
+
+
+def is_plausible_homeland_item_name(raw_name: str) -> bool:
+    """校验 OCR 识别的工坊物品名是否合法，拦截世界公告跑马灯等噪声文本污染热覆盖图标库。"""
+    clean = normalize_homeland_item_name(raw_name)
+    if not clean or len(clean) > 10:
+        return False
+    if any(ch in clean for ch in _ITEM_NAME_FORBIDDEN_CHARS):
+        return False
+    if any(kw in clean for kw in _ANNOUNCEMENT_NOISE_KEYWORDS):
+        return False
+    return True
 
 ModalKind = HomelandModalKind
 
@@ -1223,7 +1249,7 @@ def learn_unknown_cell_once(
         board_cells[target_rc] = cell
         return CellLearnResult(cell=cell, after_frame=after_frame, last_selected=cur_selected)
 
-    if detail.name and detail.level > 0:
+    if detail.name and detail.level > 0 and is_plausible_homeland_item_name(detail.name):
         if web and not lgt:
             cell = BoardCell(
                 row=r,
@@ -1307,12 +1333,27 @@ def learn_order_slot_once(
     title_lines = _run_ocr(ocr_roi_fn, modal_frame, WORKSHOP_RECIPE_TITLE_ROI, "homeland_recipe_title")
     item_name = ""
     item_level = 0
+    candidate_names: list[str] = []
     for ln in title_lines:
         lm = re.search(r"等级\s*(\d+)", ln.text)
         if lm:
             item_level = int(lm.group(1))
         elif ln.bbox[1] < 90 and len(ln.text.strip()) >= 1 and "X" not in ln.text:
-            item_name = normalize_homeland_item_name(ln.text)
+            cand = normalize_homeland_item_name(ln.text)
+            if is_plausible_homeland_item_name(cand):
+                candidate_names.append(cand)
+
+    if candidate_names:
+        catalog = get_default_homeland_chains()
+        known = next(
+            (
+                cand
+                for cand in candidate_names
+                if catalog.lookup_item(cand) is not None or catalog.is_known_producer_name(cand)
+            ),
+            "",
+        )
+        item_name = known or candidate_names[0]
 
     click_pt_fn(*modal_state.close_pt)
 
