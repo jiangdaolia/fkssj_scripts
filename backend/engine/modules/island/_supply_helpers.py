@@ -280,6 +280,7 @@ _FACTORY_TITLE_TRAD_TO_SIMP: dict[int, int | str | None] = str.maketrans(
         "傢": "家",
         "飾": "饰",
         "藥": "药",
+        "葯": "药",
         "軍": "军",
     }
 )
@@ -313,10 +314,14 @@ def _build_unambiguous_factory_2char_prefixes() -> dict[str, str]:
 _UNAMBIGUOUS_FACTORY_2CHAR_PREFIXES: dict[str, str] = (
     _build_unambiguous_factory_2char_prefixes()
 )
-# 实机 macOS Vision OCR 高频 2 字形近误识白名单（仅在显式识别到等级后生效，避免开放 2 字通配编辑距离误判）
+# 实机 macOS Vision OCR 高频形近误识白名单（仅在显式识别到等级后生效，避免开放通配编辑距离误判）
 _FACTORY_TITLE_2CHAR_OCR_ALIASES: dict[str, str] = {
     "选神": "选种厂",
     "选钟": "选种厂",
+    "藝品": "药品厂",
+    "艺品": "药品厂",
+    "藝品厂": "药品厂",
+    "艺品厂": "药品厂",
 }
 
 
