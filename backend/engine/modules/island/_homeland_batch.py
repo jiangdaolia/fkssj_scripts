@@ -131,11 +131,14 @@ class _BatchRunState:
     bubble_coords: set[Coord] = field(default_factory=set)
     learned_cells: dict[Coord, VisionBoardCell] = field(default_factory=dict)
     learned_unknown_attempted: dict[Coord, np.ndarray | None] = field(default_factory=dict)
+    learned_order_slots: dict[tuple[int, int, int], Any] = field(default_factory=dict)
+    learned_order_empty_clicks: dict[tuple[int, int, int], int] = field(default_factory=dict)
     learned_order_attempted: set[tuple[int, int, int]] = field(default_factory=set)
     evidences: list[ActionEvidence] = field(default_factory=list)
     no_progress_rounds: int = 0
     consecutive_flying_coin_waits: int = 0
     latest_stamina: int | None = None
+    stamina_exhausted: bool = False
     latest_coins: int | None = None
     empty_cells: int = 0
     orders_submitted: int = 0
@@ -168,6 +171,8 @@ class _BatchRunState:
 
     def invalidate_after_order_submit(self) -> None:
         """交单成功后订单槽位与盘面成品均已变化，清理订单学习记录与跨圈拖拽/未知缓存。"""
+        self.learned_order_slots.clear()
+        self.learned_order_empty_clicks.clear()
         self.learned_order_attempted.clear()
         self.failed_merges.clear()
         self.learned_cells.clear()
@@ -366,10 +371,15 @@ def _build_solver_state(
             SolverWorkshopOrder(tray_index=ready_tray_idx, items=(), reward=0, ready=True)
         )
 
+    effective_stamina = (
+        0
+        if state.stamina_exhausted
+        else (snap.stamina if snap.stamina is not None else state.latest_stamina)
+    )
     return WorkshopBoardState(
         cells=solver_cells,
         orders=tuple(solver_orders),
-        stamina=snap.stamina if snap.stamina is not None else state.latest_stamina,
+        stamina=effective_stamina,
         failed_merges=frozenset(state.failed_merges),
     )
 
@@ -702,8 +712,8 @@ def _learn_single_order_slot(
     *,
     icon_store: HomelandIconStore,
     timings: HomelandBatchTimings,
-) -> tuple[Any, bool]:
-    """单点学习单个未命中订单槽位并关闭合成树弹窗。返回 `(learned_item, opened_modal)`。"""
+) -> tuple[Any, bool, bool]:
+    """单点学习单个未命中订单槽位并关闭合成树弹窗。返回 `(learned_item, opened_modal, open_clicked)`。"""
     frame_holder: list[CapturedFrame] = [state.cur_frame]
     open_clicked = False
     modal_opened = False
@@ -757,7 +767,7 @@ def _learn_single_order_slot(
     if open_clicked:
         state.cur_frame = capture_frame(ctx)
         state.last_selected = None
-    return learned, modal_opened
+    return learned, modal_opened, open_clicked
 
 
 def _learn_unmatched_orders_if_needed(
@@ -782,13 +792,30 @@ def _learn_unmatched_orders_if_needed(
         rem_unmatched = []
         for slot in order.unmatched_slots:
             slot_key = (slot.tray_index, slot.slot_x, slot.slot_y)
+            cached_order_item = state.learned_order_slots.get(slot_key)
+            if cached_order_item is not None:
+                # 本轮已通过点击弹窗学出该订单槽位身份：直接复用，绝不每轮重复点击同一订单图标
+                from backend.engine.modules.island._homeland_vision import WorkshopOrderItem
+
+                new_items.append(
+                    WorkshopOrderItem(
+                        name=cached_order_item.name,
+                        level=cached_order_item.level,
+                        checked=slot.checked,
+                        slot_x=slot.slot_x,
+                        slot_y=slot.slot_y,
+                        match_score=cached_order_item.match_score,
+                        via="order_session_reuse",
+                    )
+                )
+                continue
             if slot_key in state.learned_order_attempted:
                 rem_unmatched.append(slot)
                 continue
             raise_if_interrupted(ctx)
             if ctx.should_preempt():
                 return tuple(updated_orders), True
-            learned, modal_opened = _learn_single_order_slot(
+            learned, modal_opened, open_clicked = _learn_single_order_slot(
                 ctx,
                 slot,
                 state,
@@ -797,11 +824,18 @@ def _learn_unmatched_orders_if_needed(
             )
             if learned is not None:
                 new_items.append(learned)
+                state.learned_order_slots[slot_key] = learned
+                state.learned_order_empty_clicks.pop(slot_key, None)
                 state.learned_order_attempted.discard(slot_key)
             else:
-                # 仅成功打开合成树弹窗但仍未解析出名称等级时记入尝试集；未验真未开窗仅当圈跳过
+                # 打开合成树弹窗仍未解析，或连续点击 2 次均未开窗时记入尝试集，避免死循环重复点同一订单图标
                 if modal_opened:
                     state.learned_order_attempted.add(slot_key)
+                elif open_clicked:
+                    cnt = state.learned_order_empty_clicks.get(slot_key, 0) + 1
+                    state.learned_order_empty_clicks[slot_key] = cnt
+                    if cnt >= 2:
+                        state.learned_order_attempted.add(slot_key)
                 rem_unmatched.append(slot)
         updated_orders.append(
             VisionWorkshopOrder(
@@ -909,7 +943,11 @@ def _execute_use_consumable(
     timings: HomelandBatchTimings,
 ) -> tuple[bool, bool]:
     """合规收集家园币或体力瓶（体力瓶严守当前工坊体力 < 200 逐瓶点击并复核）。"""
-    stamina_before = snap.stamina if snap.stamina is not None else state.latest_stamina
+    stamina_before = (
+        0
+        if state.stamina_exhausted
+        else (snap.stamina if snap.stamina is not None else state.latest_stamina)
+    )
     if action.consumable_kind == "stamina_bottle":
         if (
             not solver_cfg.use_stamina_bottles
@@ -1007,6 +1045,7 @@ def _execute_use_consumable(
             if stamina_before is not None and stamina_after is not None
             else 0
         )
+        state.stamina_exhausted = False
         state.consumables_used_bottles += 1
         state.evidences.append(
             ActionEvidence(
@@ -1169,7 +1208,11 @@ def _execute_burst_tap(
     pr, pc = action.producer_coord
     px, py = cell_center(pr, pc)
     was_selected = state.last_selected == (pr, pc)
-    stamina_before = snap.stamina if snap.stamina is not None else state.latest_stamina
+    stamina_before = (
+        0
+        if state.stamina_exhausted
+        else (snap.stamina if snap.stamina is not None else state.latest_stamina)
+    )
     empty_before = live_empty_cells
     empty_coords_before = (
         {rc for rc, c in snap.board.cells.items() if c.kind == "EMPTY"}
@@ -1212,11 +1255,14 @@ def _execute_burst_tap(
     # 连点期间若弹出意外模态弹窗（工坊体力不足/系统提示等），先安全关窗再重读状态
     modal_interrupted = False
     modal_recovered = False
+    hit_buy_stamina_modal = False
     post_modal = detect_modal(
         after_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, after_frame)
     )
     if post_modal.is_open:
         modal_interrupted = True
+        if post_modal.kind == "buy_stamina":
+            hit_buy_stamina_modal = True
         modal_snap = WorkshopFrameSnapshot(
             in_workshop=True,
             has_warehouse_anchor=True,
@@ -1240,6 +1286,10 @@ def _execute_burst_tap(
         modal_recovered = recovered
         if recovered:
             after_frame = state.cur_frame
+        if hit_buy_stamina_modal:
+            # 游戏主动弹出「购买体力」弹窗即权威确认当前工坊体力已耗尽，强制归零避免 0 体力漏读引发死循环
+            state.stamina_exhausted = True
+            state.latest_stamina = 0
 
     after_ocr = make_ctx_ocr_fn(ctx, after_frame)
     stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
@@ -1257,7 +1307,10 @@ def _execute_burst_tap(
     empty_after = count_empty_board_cells(after_frame.frame_bgr)
     producer_emptied = is_empty_cell(after_frame.frame_bgr, pr, pc)
 
-    if stamina_after is not None:
+    if hit_buy_stamina_modal:
+        stamina_after = 0
+        state.latest_stamina = 0
+    elif stamina_after is not None:
         state.latest_stamina = stamina_after
     state.empty_cells = empty_after
 
@@ -1329,6 +1382,37 @@ def _execute_burst_tap(
                 return False, True
             after_frame = capture_frame(ctx)
             state.cur_frame = after_frame
+            retry_modal = detect_modal(
+                after_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, after_frame)
+            )
+            if retry_modal.is_open:
+                retry_hit_buy_stamina = retry_modal.kind == "buy_stamina"
+                retry_modal_snap = WorkshopFrameSnapshot(
+                    in_workshop=True,
+                    has_warehouse_anchor=True,
+                    has_shelter_anchor=True,
+                    stamina=stamina_before,
+                    coins=state.latest_coins,
+                    ready_order_button=None,
+                    flying_coins_active=False,
+                    modal=retry_modal,
+                    board=None,
+                    orders=(),
+                )
+                recovered, preempted = _recover_unexpected_modal(
+                    ctx,
+                    state,
+                    retry_modal_snap,
+                    label_prefix="homeland:batch:burst_select_retry_modal_recover",
+                )
+                if preempted:
+                    return False, True
+                if recovered:
+                    after_frame = state.cur_frame
+                if retry_hit_buy_stamina:
+                    state.stamina_exhausted = True
+                    state.latest_stamina = 0
+                return True, False
             retry_ocr = make_ctx_ocr_fn(ctx, after_frame)
             stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=retry_ocr)
             if stamina_after is None:
@@ -1486,7 +1570,7 @@ async def run_homeland_workshop_batch_phase(
             include_board=True,
             include_orders=True,
         )
-        if snap.stamina is not None:
+        if snap.stamina is not None and not state.stamina_exhausted:
             state.latest_stamina = snap.stamina
         if snap.coins is not None:
             state.latest_coins = snap.coins
@@ -1537,7 +1621,7 @@ async def run_homeland_workshop_batch_phase(
             state.consecutive_flying_coin_waits = 0
 
         # 4.5 干净在场态下顶部工坊体力 OCR 瞬时漏读时，短等后重新截帧再 OCR 一遍（同步补读缺失家园币）
-        if snap.stamina is None:
+        if snap.stamina is None and not state.stamina_exhausted:
             retry_stamina, retry_coins, _, retry_preempted = _retry_stamina_ocr_once(
                 ctx,
                 state,

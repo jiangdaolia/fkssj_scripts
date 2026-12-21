@@ -765,9 +765,14 @@ def check_workshop_anchors(
 
 
 def read_stamina(img: np.ndarray, *, ocr_roi_fn: OcrRoiCallable | None) -> int | None:
-    """读取顶部工坊体力数值（0..999）。"""
+    """读取顶部工坊体力数值（0..999），过滤回体倒计时（含冒号）并兼容 X/Y 分数格式。"""
     for ln in _run_ocr(ocr_roi_fn, img, WORKSHOP_STAMINA_ROI, "homeland_stamina"):
-        digits = "".join(ch for ch in ln.text if ch.isdigit())
+        raw = str(ln.text or "").strip()
+        if not raw or ":" in raw or "：" in raw:
+            continue
+        if "/" in raw:
+            raw = raw.split("/", 1)[0]
+        digits = "".join(ch for ch in raw if ch.isdigit())
         if digits:
             val = int(digits)
             if 0 <= val <= 999:

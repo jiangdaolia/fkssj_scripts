@@ -3458,6 +3458,201 @@ def test_homeland_learn_order_slot_rejects_world_announcement_marquee_noise(
     assert store.has("海藻酒", 7, "order_clean")
 
 
+def test_homeland_burst_tap_buy_stamina_modal_marks_exhausted_and_exits_cleanly(
+    tmp_path: Path,
+) -> None:
+    """回归 #257：体力归 0 且顶部体力 OCR 漏读回退旧值时，点生成器弹出购买体力弹窗须立即标记耗尽并干净收尾，绝不死循环。"""
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        run_homeland_workshop_batch_phase,
+    )
+    from backend.engine.modules.island._homeland_vision import read_stamina
+    from backend.engine.modules.island.homeland import HomelandWorkshopSettings
+    from backend.vision.ports import OcrLine
+
+    # 1. read_stamina 过滤回体倒计时（含冒号）并兼容 X/Y 分数格式
+    dummy_img = np.zeros((1674, 894, 3), dtype=np.uint8)
+    assert (
+        read_stamina(
+            dummy_img,
+            ocr_roi_fn=lambda _img, _roi, _name: [
+                OcrLine(text="01:58", confidence=0.98, bbox=(10, 5, 90, 30)),
+            ],
+        )
+        is None
+    )
+    assert (
+        read_stamina(
+            dummy_img,
+            ocr_roi_fn=lambda _img, _roi, _name: [
+                OcrLine(text="0/100", confidence=0.98, bbox=(10, 5, 90, 30)),
+            ],
+        )
+        == 0
+    )
+
+    # 2. 模拟体力归 0 后顶部单字符 "0" OCR 漏读，但首轮缓存了 latest_stamina=1；
+    #    点击生成器弹出 buy_stamina 弹窗 -> 关窗并标记 stamina_exhausted=True -> 下一轮立即 noop(stamina_reserved) 干净退出
+    icon_store = HomelandIconStore(override_dir=tmp_path / "stamina_exhausted_overrides")
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "stamina_exhausted_tpl")
+    sim = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={(6, 3): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main")},
+        orders=[
+            SimOrder(
+                tray_index=0,
+                reward=20,
+                items=[("生鱼片", 2)],
+            )
+        ],
+        stamina=1,
+        coins=40,
+    )
+    sim.screen = "workshop"
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    # 覆写 OCR：当体力归 0 时模拟单字符 "0" 漏读返回 []
+    orig_resolver = harness.bundle.ocr._resolver
+
+    def _drop_zero_stamina(roi_bgr: Any, frame_id: str | None, roi_name: str | None, roi: Any) -> Any:
+        if roi_name == "homeland_stamina" and sim.stamina <= 0:
+            return []
+        return orig_resolver(roi_bgr, frame_id, roi_name, roi)
+
+    harness.bundle.ocr._resolver = _drop_zero_stamina
+
+    # 覆写点击：当体力为 0 且点击生成器时，直接打开 buy_stamina 弹窗
+    orig_click = harness.bundle.raw_input.click
+    buy_stamina_popups = 0
+
+    def _popup_buy_stamina_when_zero(x: float, y: float, *args: Any, **kwargs: Any) -> None:
+        nonlocal buy_stamina_popups
+        if sim.screen == "workshop" and not sim.active_modal and sim.stamina <= 0:
+            from backend.engine.modules.island._homeland_vision import cell_center
+
+            px, py = cell_center(6, 3)
+            if abs(x - px) < 40 and abs(y - py) < 40:
+                buy_stamina_popups += 1
+                sim.active_modal = "stamina"
+                return
+        orig_click(x, y, *args, **kwargs)
+
+    harness.bundle.raw_input.click = _popup_buy_stamina_when_zero  # type: ignore[method-assign]
+
+    start_frame = harness.bundle.ports.window.capture_frame()
+    outcome = asyncio.run(
+        run_homeland_workshop_batch_phase(
+            harness.ctx,
+            frame=start_frame,
+            settings=HomelandWorkshopSettings(enabled=True, auto_compose=True, submit_orders=True),
+            icon_store=icon_store,
+            timings=HomelandBatchTimings(
+                max_iterations=20,
+                burst_tap_interval_s=0.0,
+                burst_settle_s=0.0,
+                stamina_retry_delay_s=0.0,
+                modal_close_settle_s=0.0,
+            ),
+        )
+    )
+
+    assert outcome.completed_cleanly is True
+    assert outcome.metrics.get("stopReason") == "stamina_reserved"
+    assert outcome.metrics.get("latestStamina") == 0
+    assert buy_stamina_popups <= 1, "最多触发一次购买体力弹窗后即应识别体力耗尽并收尾，严禁死循环"
+
+
+def test_homeland_learn_unmatched_order_caches_learned_slot_and_stops_repeated_taps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归 #257：本轮已点击学出的订单槽位须缓存在 learned_order_slots 中，后续帧即使图形仍未命中也不得重复点击；交单后清空。"""
+    import backend.engine.modules.island._homeland_batch as batch_mod
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        _BatchRunState,
+        _learn_unmatched_orders_if_needed,
+    )
+    from backend.engine.modules.island._homeland_vision import (
+        UnmatchedOrderSlot,
+        WorkshopFrameSnapshot,
+        WorkshopModalState,
+        WorkshopOrder,
+        WorkshopOrderItem,
+    )
+
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "order_cache_tpl")
+    icon_store = HomelandIconStore(override_dir=tmp_path / "order_cache_icons")
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    cur_frame = harness.bundle.ports.window.capture_frame()
+    state = _BatchRunState(cur_frame=cur_frame)
+    slot = UnmatchedOrderSlot(tray_index=0, slot_x=83, slot_y=340, checked=False)
+    snap = WorkshopFrameSnapshot(
+        in_workshop=True,
+        has_warehouse_anchor=True,
+        has_shelter_anchor=True,
+        stamina=0,
+        coins=40,
+        ready_order_button=None,
+        flying_coins_active=False,
+        modal=WorkshopModalState(is_open=False, kind="none", top_v=200.0, bot_v=200.0),
+        board=None,
+        orders=(WorkshopOrder(tray_index=0, reward=20, items=(), unmatched_slots=(slot,)),),
+    )
+
+    learn_calls = 0
+
+    def _fake_learn_single(*_args: Any, **_kwargs: Any) -> tuple[WorkshopOrderItem, bool, bool]:
+        nonlocal learn_calls
+        learn_calls += 1
+        return (
+            WorkshopOrderItem(
+                name="鱼丸",
+                level=4,
+                checked=False,
+                slot_x=83,
+                slot_y=340,
+                match_score=1.0,
+                via="order_popup_learned:order_clean",
+            ),
+            True,
+            True,
+        )
+
+    monkeypatch.setattr(batch_mod, "_learn_single_order_slot", _fake_learn_single)
+    timings = HomelandBatchTimings(learn_tap_settle_s=0.0)
+
+    orders_1, preempted_1 = _learn_unmatched_orders_if_needed(
+        harness.ctx, snap, state, icon_store=icon_store, timings=timings
+    )
+    assert preempted_1 is False
+    assert learn_calls == 1
+    assert orders_1[0].items[0].name == "鱼丸"
+
+    # 第二轮即使 recognize_orders 仍返回同一 unmatched slot，也不得再次点击订单里的鱼丸
+    orders_2, preempted_2 = _learn_unmatched_orders_if_needed(
+        harness.ctx, snap, state, icon_store=icon_store, timings=timings
+    )
+    assert preempted_2 is False
+    assert learn_calls == 1
+    assert orders_2[0].items[0].name == "鱼丸"
+    assert orders_2[0].items[0].via == "order_session_reuse"
+
+    # 交单后缓存自动失效
+    state.invalidate_after_order_submit()
+    assert state.learned_order_slots == {}
+
+
 def test_homeland_e2e_test_module_has_zero_skip_or_xfail_markers() -> None:
     """AST 守护：工坊端到端离线回放与契约测试文件严禁使用 skip / skipif / xfail 豁免。"""
     import ast
