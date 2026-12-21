@@ -125,6 +125,15 @@ def test_march_timer_tracker_respects_max_wait_and_budget_bounds() -> None:
     assert plan_stronger.reason == "fleet_return"
     assert plan_stronger.retry_dispatch_on_timeout is True
 
+    # 仍有空闲队且海图残留未展开底卡的 IDLE 图钉（has_pending_dispatch=True, no_idle_fleets=False）->
+    # 不得落空放弃收尾，须走场景 2 被动等在途绿勾
+    plan_tail_claim = tracker.plan_in_map_wait(
+        _make_wait_ctx(t0, has_pending_dispatch=True, no_idle_fleets=False, waiting_for_stronger_fleet=False)
+    )
+    assert plan_tail_claim.should_wait is True
+    assert plan_tail_claim.reason == "in_progress_claim"
+    assert plan_tail_claim.retry_dispatch_on_timeout is False
+
 
 class _RealtimeMarchSim(_RadarWorldSimulator):
     """基于 FakeClock 自动推进舰队行军与任务完成的仿真器。
@@ -420,5 +429,39 @@ async def test_e2e_leaving_radar_map_during_in_map_wait_degrades_honestly(tmp_pa
     assert rep.pipeline_report is not None
     assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.DEGRADED
     assert "意外离开联盟情报海图" in rep.pipeline_report.outcome.error_reason
+    assert sim.screen == "hud"
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_unopened_pin_with_idle_fleet_still_waits_to_claim_in_progress_pins(tmp_path: Path) -> None:
+    """实机收尾回归：仍有 1 支空闲舰队且 1 枚边角图钉点击未展开底卡（仍为 IDLE 态），
+    另有 2 枚短在途图钉即将完成时，须走场景 2 原地被动等绿勾把最后 2 个奖全部领完再撤退。"""
+    sim = _RealtimeMarchSim(
+        pins=[
+            SimPin(220, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE, "征收科技点", cta_word="征收"),
+            SimPin(420, 520, RadarQuality.PURPLE, "box", RadarPinState.IDLE, "打捞宝箱", cta_word="打捞"),
+            SimPin(
+                794, 1083, RadarQuality.BLUE, "box", RadarPinState.IDLE,
+                "未展开底卡图钉", cta_word="打捞", fail_open_card=True,
+            ),
+        ],
+        fleets=[
+            SimFleet("舰队一", "220.00万", "空闲中"),
+            SimFleet("舰队二", "180.00万", "空闲中"),
+            SimFleet("舰队三", "150.00万", "空闲中"),
+        ],
+        outbound_s=4,
+        return_s=0,
+        dispatch_time_cost_s=0.5,
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    assert len(sim.dispatch_order) == 2
+    assert set(sim.claim_order) == {"征收科技点", "打捞宝箱"}
+    assert rep.pipeline_report.outcome.persistent_schedule is True
     assert sim.screen == "hud"
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
