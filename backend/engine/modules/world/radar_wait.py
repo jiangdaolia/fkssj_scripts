@@ -21,6 +21,54 @@ IN_MAP_MAX_SINGLE_WAIT_S: float = 45.0
 IN_MAP_TOTAL_WAIT_BUDGET_S: float = 180.0
 IN_MAP_ARRIVAL_GRACE_S: float = 2.0
 IN_MAP_OVERDUE_WINDOW_S: float = 5.0
+POPUP_COUNTDOWN_BUFFER_S: float = 1.5
+POPUP_FALLBACK_POLL_S: float = 3.0
+POPUP_MAX_WAIT_ROUNDS: int = 4
+
+
+@dataclass(frozen=True)
+class WorldPopupWaitPlan:
+    """大地图目标弹窗原地等舰队倒计时结束的决策结果。"""
+
+    should_wait: bool
+    wait_seconds: float = 0.0
+    reason: str = "none"
+
+
+def fleet_bar_signature(ws: WorldFleetStatus | None) -> tuple[tuple[int, FleetState, int | None], ...]:
+    """提取大地图左下「我的舰队」条状态与倒计时签名，用于判定等待前后计时是否真实推进。"""
+    if ws is None:
+        return ()
+    return tuple((int(s.index), s.state, s.march_remaining_s) for s in ws.slots)
+
+
+def plan_world_popup_wait(
+    ws: WorldFleetStatus | None,
+    *,
+    remaining_wait_budget_s: float,
+    max_single_wait_s: float = IN_MAP_MAX_SINGLE_WAIT_S,
+    countdown_buffer_s: float = POPUP_COUNTDOWN_BUFFER_S,
+    fallback_poll_s: float = POPUP_FALLBACK_POLL_S,
+) -> WorldPopupWaitPlan:
+    """基于大地图左下实时舰队倒计时，计算在当前目标弹窗原地等待至最早倒计时结束的计划。"""
+    if ws is None or remaining_wait_budget_s <= 0.0:
+        return WorldPopupWaitPlan(should_wait=False)
+    marching_slots = [s for s in ws.slots if s.state is FleetState.MARCHING]
+    if not marching_slots:
+        return WorldPopupWaitPlan(should_wait=False, reason="no_marching_fleet")
+    marching_rems = [int(s.march_remaining_s) for s in marching_slots if s.march_remaining_s is not None]
+    if marching_rems:
+        rem_s = max(0, min(marching_rems))
+        if rem_s > max_single_wait_s:
+            return WorldPopupWaitPlan(should_wait=False, reason="too_long")
+        wait_s = min(
+            max(IN_MAP_POLL_INTERVAL_S, float(rem_s) + countdown_buffer_s),
+            max_single_wait_s,
+            remaining_wait_budget_s,
+        )
+        return WorldPopupWaitPlan(should_wait=True, wait_seconds=wait_s, reason="countdown")
+    wait_s = min(fallback_poll_s, max_single_wait_s, remaining_wait_budget_s)
+    return WorldPopupWaitPlan(should_wait=True, wait_seconds=wait_s, reason="marching_no_timer")
 
 
 @dataclass(frozen=True)
@@ -237,4 +285,10 @@ __all__ = [
     "InMapWaitPlan",
     "MARCH_WAKE_BUFFER_S",
     "MarchTimerTracker",
+    "POPUP_COUNTDOWN_BUFFER_S",
+    "POPUP_FALLBACK_POLL_S",
+    "POPUP_MAX_WAIT_ROUNDS",
+    "WorldPopupWaitPlan",
+    "fleet_bar_signature",
+    "plan_world_popup_wait",
 ]

@@ -70,8 +70,11 @@ from backend.engine.modules.world.radar_wait import (
     IN_MAP_POLL_INTERVAL_S,
     IN_MAP_TOTAL_WAIT_BUDGET_S,
     MARCH_WAKE_BUFFER_S,
+    POPUP_MAX_WAIT_ROUNDS,
     InMapWaitContext,
     MarchTimerTracker,
+    fleet_bar_signature,
+    plan_world_popup_wait,
 )
 from backend.engine.safety_runtime import CircuitBreakerReport, CircuitBreakerTrippedError, FaultCode
 from backend.vision.ports import CapturedFrame
@@ -526,6 +529,74 @@ class WorldRadarTask(BaseAutonomousTask):
             },
         )
 
+    async def _wait_for_fleet_on_popup(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        popup_frame: CapturedFrame,
+        world_status: WorldFleetStatus,
+        mission: DispatchMission,
+        eff_type: RadarEventType,
+        timer_tracker: MarchTimerTracker,
+        remaining_wait_budget_s: float,
+        classify_skip: Any,
+    ) -> tuple[CapturedFrame, WorldFleetStatus, Any, float, bool, bool, bool]:
+        """在世界大地图目标弹窗原地等舰队倒计时结束再看有没有船。
+
+        返回 `(popup_frame, world_status, verdict, remaining_budget_s, timer_progressed, exhausted, preempted)`。
+        """
+        cur_frame = popup_frame
+        cur_ws = world_status
+        verdict = self._fleet.precheck(ctx, mission, cur_ws)
+        budget = remaining_wait_budget_s
+        progressed_any = False
+
+        for _ in range(POPUP_MAX_WAIT_ROUNDS):
+            popup_plan = plan_world_popup_wait(cur_ws, remaining_wait_budget_s=budget)
+            if not popup_plan.should_wait:
+                return (cur_frame, cur_ws, verdict, budget, progressed_any, True, False)
+            prev_sig = fleet_bar_signature(cur_ws)
+            waited_s = 0.0
+            while waited_s < popup_plan.wait_seconds and budget > 0.0:
+                slice_s = min(IN_MAP_POLL_INTERVAL_S, popup_plan.wait_seconds - waited_s, budget)
+                if slice_s <= 0.0:
+                    break
+                slice_start_ms = ctx.now_ms()
+                _io.sleep_hard_interruptible(ctx, slice_s)
+                elapsed_s = max(slice_s, (ctx.now_ms() - slice_start_ms) / 1000.0)
+                waited_s += elapsed_s
+                budget = max(0.0, budget - elapsed_s)
+                if ctx.should_preempt():
+                    return (cur_frame, cur_ws, verdict, budget, progressed_any, False, True)
+
+            recheck_start_ms = ctx.now_ms()
+            cur_frame = _io.capture(ctx)
+            ov = self._classify_overlay(ctx, cur_frame)
+            if ov is not None and ov.kind == "paid_hazard_subcard":
+                await self._trip_paid_hazard_breaker(ctx, cur_frame, ov.detail or "购买💎")
+            new_ws = self._fleet.read_world_status(ctx, cur_frame)
+            budget = max(0.0, budget - max(0.0, (ctx.now_ms() - recheck_start_ms) / 1000.0))
+            if new_ws is None:
+                return (cur_frame, cur_ws, verdict, budget, progressed_any, True, False)
+            cur_ws = new_ws
+            if timer_tracker.record_world_status(cur_ws, ctx.now_ms()):
+                progressed_any = True
+            verdict = self._fleet.precheck(ctx, mission, cur_ws)
+            if verdict.proceed:
+                return (cur_frame, cur_ws, verdict, budget, progressed_any, False, False)
+            has_marching_now = any(s.state is FleetState.MARCHING for s in cur_ws.slots)
+            gas_hit, idle_hit, stronger_hit, _ = classify_skip(
+                verdict.reason,
+                eff_type=eff_type,
+                has_marching_now=has_marching_now,
+            )
+            if gas_hit or not (idle_hit or stronger_hit):
+                return (cur_frame, cur_ws, verdict, budget, progressed_any, False, False)
+            if fleet_bar_signature(cur_ws) == prev_sig:
+                return (cur_frame, cur_ws, verdict, budget, progressed_any, True, False)
+
+        return (cur_frame, cur_ws, verdict, budget, progressed_any, True, False)
+
     # ------------------------------------------------------------------
     # Stage 4: execute（先领全奖 → 后派可派 → 安全检查点 → 三类定时分流）
     # ------------------------------------------------------------------
@@ -869,6 +940,7 @@ class WorldRadarTask(BaseAutonomousTask):
             wave_claimed_before = claimed_total
             wave_timer_progressed = False
             waiting_for_stronger_fleet = False
+            popup_wait_exhausted = False
             wave_claim_rounds, preempt_draft = _drain_claimable_pins(max_rounds=MAX_CLAIM_ROUNDS)
             if preempt_draft is not None:
                 return preempt_draft
@@ -1164,6 +1236,54 @@ class WorldRadarTask(BaseAutonomousTask):
                         verdict = self._fleet.precheck(ctx, mission, world_status)
                         if not verdict.proceed:
                             has_marching_now = any(s.state is FleetState.MARCHING for s in world_status.slots)
+                            gas_hit, idle_hit, stronger_hit, rec = _classify_dispatch_skip(
+                                verdict.reason,
+                                eff_type=eff_type,
+                                has_marching_now=has_marching_now,
+                            )
+                            # 在世界大地图目标弹窗原地等舰队倒计时结束再看有没有船（不中途退回海图）
+                            if (idle_hit or stronger_hit) and not gas_hit:
+                                (
+                                    popup_frame,
+                                    world_status,
+                                    verdict,
+                                    remaining_wait_budget_s,
+                                    popup_progressed,
+                                    popup_exhausted,
+                                    popup_preempted,
+                                ) = await self._wait_for_fleet_on_popup(
+                                    ctx,
+                                    popup_frame=popup_frame,
+                                    world_status=world_status,
+                                    mission=mission,
+                                    eff_type=eff_type,
+                                    timer_tracker=timer_tracker,
+                                    remaining_wait_budget_s=remaining_wait_budget_s,
+                                    classify_skip=_classify_dispatch_skip,
+                                )
+                                latest_world_status = world_status
+                                if world_status.coarse_gasoline is not None:
+                                    latest_gasoline = world_status.coarse_gasoline
+                                if popup_progressed:
+                                    wave_timer_progressed = True
+                                if popup_exhausted:
+                                    popup_wait_exhausted = True
+                                if popup_preempted:
+                                    _publish_output(scan)
+                                    return TaskExecutionDraft.preempted(
+                                        claimed_made_progress=bool(evidences),
+                                        action_evidences=evidences,
+                                        event=self._build_summary_event(
+                                            claimed=claimed_total,
+                                            dispatched=dispatched_total,
+                                            warnings=warnings,
+                                            pure_claim_mode=pure_claim_mode,
+                                            preempted=True,
+                                        ),
+                                    )
+
+                        if not verdict.proceed:
+                            has_marching_now = any(s.state is FleetState.MARCHING for s in world_status.slots)
                             if (
                                 eff_type is RadarEventType.FIXED
                                 and world_status.idle_count == 0
@@ -1214,12 +1334,13 @@ class WorldRadarTask(BaseAutonomousTask):
                             dispatched_total += 1
                             wave_dispatched += 1
                             pending_idle_skip_warning = None
+                            popup_wait_exhausted = False
                             in_flight_dispatched_slots.add(cand.slot_key)
                             if outcome.plan is not None:
                                 timer_tracker.bind_dispatched_slot(cand.slot_key, outcome.plan.fleet_indices)
                             state_overrides[cand.slot_key] = RadarPinState.IN_PROGRESS
                             evidences.append(outcome.evidence)
-                            # 读一次出征后世界大地图舰队条获取行军倒计时（用于精确海图内短等与 WAITING_SCHEDULE）
+                            # 读一次出征后世界大地图舰队条获取行军倒计时（不因三船刚满中断当前派发波，下枚图钉前往弹窗原地等船）
                             post_frame = _io.capture(ctx)
                             post_ws = self._fleet.read_world_status(ctx, post_frame)
                             if post_ws is not None:
@@ -1228,8 +1349,6 @@ class WorldRadarTask(BaseAutonomousTask):
                                     latest_gasoline = post_ws.coarse_gasoline
                                 if timer_tracker.record_world_status(post_ws, ctx.now_ms()):
                                     wave_timer_progressed = True
-                                if post_ws.slots and post_ws.idle_count == 0:
-                                    no_idle_fleets = True
                         else:
                             skip_reason = outcome.reason or "选队出征未通过双保险校验"
                             has_marching_now = latest_world_status is not None and any(
@@ -1322,19 +1441,22 @@ class WorldRadarTask(BaseAutonomousTask):
             has_pending_dispatch = bool(remaining_candidates) or has_unknown_idle
             last_has_pending_dispatch = has_pending_dispatch
 
-            # 2) 本波有新进展、仍有空闲船且海图上存在新出现的可派候选 -> 继续派满
+            # 2) 本波有新进展、仍有可用船且海图上存在新出现的可派候选 -> 继续前往派完
             if (
                 (wave_dispatched > 0 or wave_select_claimed > 0)
                 and not gasoline_exhausted
                 and not no_idle_fleets
                 and not waiting_for_stronger_fleet
+                and not popup_wait_exhausted
                 and dispatched_total < MAX_DISPATCHES_PER_RUN
                 and has_pending_dispatch
             ):
                 empty_wait_streak = 0
                 continue
 
-            # 3) 海图内短等返航/出绿勾：避免三船刚满（或强队在途）而首队几秒内即归来时白白退回基地
+            # 3) 海图内短等：当本波无可继续派发（仅剩在途任务待收割/从储存池补位，或选队瞬态无船）时被动等绿勾
+            if popup_wait_exhausted:
+                break
             has_in_progress_pins = bool(in_flight_dispatched_slots) or any(
                 state_overrides.get(p.slot_key, p.state) is RadarPinState.IN_PROGRESS
                 for p in scan.pins

@@ -14,8 +14,12 @@ from backend.engine.modules.world.radar_vision import RadarPinState, RadarQualit
 from backend.engine.modules.world.radar_wait import (
     IN_MAP_MAX_SINGLE_WAIT_S,
     MARCH_WAKE_BUFFER_S,
+    POPUP_COUNTDOWN_BUFFER_S,
+    POPUP_FALLBACK_POLL_S,
     InMapWaitContext,
     MarchTimerTracker,
+    fleet_bar_signature,
+    plan_world_popup_wait,
 )
 from tests.test_world_radar_e2e import (
     STORE,
@@ -135,6 +139,38 @@ def test_march_timer_tracker_respects_max_wait_and_budget_bounds() -> None:
     assert plan_tail_claim.retry_dispatch_on_timeout is False
 
 
+def test_plan_world_popup_wait_uses_earliest_countdown_and_respects_bounds() -> None:
+    ws_short = _make_world_status(
+        [
+            (0, FleetState.MARCHING, 14),
+            (1, FleetState.MARCHING, 6),
+            (2, FleetState.GARRISONED, None),
+        ]
+    )
+    plan = plan_world_popup_wait(ws_short, remaining_wait_budget_s=120.0)
+    assert plan.should_wait is True
+    assert plan.reason == "countdown"
+    assert plan.wait_seconds == pytest.approx(6.0 + POPUP_COUNTDOWN_BUFFER_S)
+    assert fleet_bar_signature(ws_short) == (
+        (0, FleetState.MARCHING, 14),
+        (1, FleetState.MARCHING, 6),
+        (2, FleetState.GARRISONED, None),
+    )
+
+    ws_far = _make_world_status([(0, FleetState.MARCHING, int(IN_MAP_MAX_SINGLE_WAIT_S) + 10)])
+    assert plan_world_popup_wait(ws_far, remaining_wait_budget_s=120.0).should_wait is False
+
+    ws_no_timer = _make_world_status([(0, FleetState.MARCHING, None)])
+    plan_fb = plan_world_popup_wait(ws_no_timer, remaining_wait_budget_s=120.0)
+    assert plan_fb.should_wait is True
+    assert plan_fb.reason == "marching_no_timer"
+    assert plan_fb.wait_seconds == pytest.approx(POPUP_FALLBACK_POLL_S)
+
+    ws_mining_only = _make_world_status([(0, FleetState.GARRISONED, None)])
+    assert plan_world_popup_wait(ws_mining_only, remaining_wait_budget_s=120.0).should_wait is False
+    assert plan_world_popup_wait(ws_short, remaining_wait_budget_s=0.0).should_wait is False
+
+
 class _RealtimeMarchSim(_RadarWorldSimulator):
     """基于 FakeClock 自动推进舰队行军与任务完成的仿真器。
 
@@ -157,6 +193,7 @@ class _RealtimeMarchSim(_RadarWorldSimulator):
         self.dispatch_time_cost_s = float(dispatch_time_cost_s)
         # fleet_idx -> (pin, arrive_ms, home_ms)
         self._active_trips: dict[int, tuple[SimPin, int, int]] = {}
+        self.event_log: list[str] = []
 
     def _sync_clock(self) -> None:
         if self._clock is None:
@@ -190,8 +227,12 @@ class _RealtimeMarchSim(_RadarWorldSimulator):
         active_pin = self.active_popup_pin
         checked_indices = [i for i, fl in enumerate(self.fleets) if fl.checked and fl.state == "空闲中"]
         prev_dispatches = len(self.dispatch_order)
+        prev_claims = len(self.claim_order)
         super().on_click(x, y, label)
+        if len(self.claim_order) > prev_claims:
+            self.event_log.append(f"claim:{self.claim_order[-1]}")
         if was_fs and len(self.dispatch_order) > prev_dispatches and active_pin is not None:
+            self.event_log.append(f"dispatch:{active_pin.bottom_title}")
             if self._clock is not None and self.dispatch_time_cost_s > 0.0:
                 self._clock.advance(self.dispatch_time_cost_s)
             now = int(self._clock.now_ms()) if self._clock is not None else 0
@@ -415,7 +456,6 @@ async def test_e2e_leaving_radar_map_during_in_map_wait_degrades_honestly(tmp_pa
     sim = _DriftOffMapSim(
         pins=[
             SimPin(220, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE, "征收科技点", cta_word="征收"),
-            SimPin(420, 520, RadarQuality.PURPLE, "box", RadarPinState.IDLE, "打捞宝箱", cta_word="打捞"),
         ],
         fleets=[SimFleet("舰队一", "220.00万", "空闲中")],
         outbound_s=30,
@@ -462,6 +502,57 @@ async def test_e2e_unopened_pin_with_idle_fleet_still_waits_to_claim_in_progress
     assert rep.ok is True and rep.pipeline_report is not None
     assert len(sim.dispatch_order) == 2
     assert set(sim.claim_order) == {"征收科技点", "打捞宝箱"}
+    assert rep.pipeline_report.outcome.persistent_schedule is True
+    assert sim.screen == "hud"
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_popup_countdown_wait_dispatches_all_non_refugee_before_batch_claim_and_refill_loop(
+    tmp_path: Path,
+) -> None:
+    """新交互契约：一直前往 → 无船时在大地图目标弹窗原地等倒计时结束再派出，
+    先把当前海图除未开启「救援难民」外的全部情报（含「救助海豚」）派完，再一次性收割所有绿勾，
+    领奖刷出新情报后立刻转入下一轮前往，直至全部情报结束。"""
+    refill_1 = SimPin(180, 940, RadarQuality.ORANGE, "box", RadarPinState.IDLE, "补位橙箱", cta_word="打捞")
+    refill_2 = SimPin(420, 940, RadarQuality.PURPLE, "swords", RadarPinState.IDLE, "补位海盗", cta_word="攻击", recommended_power_text="100.00万")
+    sim = _RealtimeMarchSim(
+        pins=[
+            SimPin(220, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE, "征收科技点", cta_word="征收", refill_on_claim=(refill_1,)),
+            SimPin(420, 520, RadarQuality.PURPLE, "tools", RadarPinState.IDLE, "征收种子", cta_word="征收", refill_on_claim=(refill_2,)),
+            SimPin(620, 520, RadarQuality.BLUE, "tools", RadarPinState.IDLE, "征收金属", cta_word="征收"),
+            SimPin(220, 760, RadarQuality.ORANGE, "flag", RadarPinState.IDLE, "占领橙宝", cta_word="占领"),
+            SimPin(420, 760, RadarQuality.PURPLE, "siren", RadarPinState.IDLE, "救助海豚", cta_word="救助"),
+            SimPin(620, 760, RadarQuality.BLUE, "box", RadarPinState.IDLE, "打捞蓝箱", cta_word="打捞"),
+            # 救援难民（refugee=False）：全程不点击、不派船
+            SimPin(790, 760, RadarQuality.ORANGE, "heart", RadarPinState.IDLE, "解救难民", cta_word="解救", popup_style="refugee"),
+        ],
+        fleets=[
+            SimFleet("舰队一", "220.00万", "空闲中"),
+            SimFleet("舰队二", "180.00万", "空闲中"),
+            SimFleet("舰队三", "150.00万", "空闲中"),
+        ],
+        outbound_s=5,
+        return_s=3,
+        dispatch_time_cost_s=1.0,
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim, radar_cfg={"refugee": False})
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+
+    # 1) 首波必须先把当前海图全部 6 枚可执行情报（含救助海豚）连续派完，中途零零散散不领奖
+    assert len(sim.event_log) == 16
+    assert all(ev.startswith("dispatch:") for ev in sim.event_log[:6]), f"event_log={sim.event_log}"
+    assert "dispatch:救助海豚" in sim.event_log[:6]
+    assert not any("难民" in ev for ev in sim.event_log)
+
+    # 2) 首波派完后批量领奖，刷出 2 枚新情报并立刻续派，最终 8 派 8 领，海图仅剩未开启的救援难民
+    assert len(sim.dispatch_order) == 8
+    assert len(sim.claim_order) == 8
+    assert {"补位橙箱", "补位海盗"} <= set(sim.claim_order)
+    assert [p.bottom_title for p in sim.pins] == ["解救难民"]
     assert rep.pipeline_report.outcome.persistent_schedule is True
     assert sim.screen == "hud"
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
