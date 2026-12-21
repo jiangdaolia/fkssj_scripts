@@ -31,6 +31,7 @@ from backend.engine.modules.island._floater_patrol import (
     SAFE_DRAG_Y_MIN,
     compute_micro_pan_drag,
     compute_playfield_mad,
+    is_playfield_stationary,
     needs_micro_pan_for_target,
 )
 from backend.engine.modules.island._supply_helpers import _STAGE1_CAMERA_RESET_KEY
@@ -112,9 +113,9 @@ class _VirtualPanSeaWorld:
 
     def render(self) -> CapturedFrame:
         self.frame_seq += 1
-        if self.overlay_mode == "equip":
+        if self.overlay_mode in ("equip", "seabeast"):
             img = synthesize_non_hud_frame(self.tpl_store, with_red_back=True, bg_color_bgr=(60, 72, 92))
-            return CapturedFrame(frame_bgr=img, timestamp_s=float(self.frame_seq), frame_id=f"v_equip_{self.frame_seq}")
+            return CapturedFrame(frame_bgr=img, timestamp_s=float(self.frame_seq), frame_id=f"v_{self.overlay_mode}_{self.frame_seq}")
         if self.overlay_mode in ("ad_modal", "paid_modal", "congrats"):
             img = synthesize_non_hud_frame(self.tpl_store, with_red_back=False, bg_color_bgr=(50, 56, 70))
             return CapturedFrame(frame_bgr=img, timestamp_s=float(self.frame_seq), frame_id=f"v_{self.overlay_mode}_{self.frame_seq}")
@@ -155,7 +156,7 @@ class _VirtualPanSeaWorld:
 
     def handle_click(self, x: float, y: float, label: str = "") -> None:
         self.click_log.append((x, y, label))
-        if self.overlay_mode == "equip":
+        if self.overlay_mode in ("equip", "seabeast"):
             if x <= 140 and y >= 1450:
                 self.overlay_mode = None
             return
@@ -200,6 +201,9 @@ class _VirtualPanSeaWorld:
                     self.overlay_mode = "ad_modal"
                 elif kind == "paid_trap":
                     self.overlay_mode = "paid_modal"
+                elif kind == "seabeast":
+                    obj["clicks"] = int(obj.get("clicks", 0)) + 1
+                    self.overlay_mode = "seabeast"
                 return
 
     def handle_drag(self, x1: float, y1: float, x2: float, y2: float, label: str = "") -> None:
@@ -274,6 +278,8 @@ def _build_ctx_with_world(
                 return [OcrLine("建筑皮肤", 0.99, (250, 20, 450, 60)), OcrLine("购买钻石", 0.99, (260, 500, 460, 560))]
             if world.overlay_mode == "congrats":
                 return [OcrLine("恭喜获得", 0.99, (250, 80, 460, 140))]
+            if world.overlay_mode == "seabeast":
+                return [OcrLine("海兽培育", 0.99, (250, 80, 460, 140))]
         return []
 
     bundle.ocr._resolver = lambda _roi_bgr, frame_id, roi_name, roi_bbox: _ocr_resolver(
@@ -486,6 +492,122 @@ def test_playfield_mad_suppresses_small_wave_shimmer_and_detects_real_pan() -> N
     # 异常极小帧不抛 cv2.error，安全返回 0.0
     tiny = np.zeros((100, 100, 3), dtype=np.uint8)
     assert compute_playfield_mad(tiny, tiny) == 0.0
+
+    # Issue #249：静止画面叠加全局云影亮度漂移（+10灰度）与顶部系统跑马灯横幅（y=300..400），
+    # 去跑马灯去均值 MAD + 零位移相关系数仍须稳定判为静止（不空拉十余次）
+    frame_cloud_marquee = np.clip(frame_a.astype(np.int16) + 10, 0, 255).astype(np.uint8)
+    cv2.rectangle(frame_cloud_marquee, (150, 300), (740, 405), (45, 35, 25), -1)
+    stationary_cloud, zm_mad_cloud, corr_cloud = is_playfield_stationary(frame_a, frame_cloud_marquee)
+    assert stationary_cloud is True
+    assert zm_mad_cloud < PATROL_EDGE_MAD_THRESHOLD
+    assert corr_cloud >= 0.70
+
+    # 真实单步 280px 平移必须判为非静止
+    stationary_moved, zm_mad_moved, _corr_moved = is_playfield_stationary(frame_a, frame_moved)
+    assert stationary_moved is False
+    assert zm_mad_moved >= PATROL_EDGE_MAD_THRESHOLD
+
+
+def test_seabeast_pen_hole_fill_excludes_interior_creature_keeps_exterior_floater() -> None:
+    """Issue #249：闭合海兽培育池围栏内部空洞自动填充；且顶/右/底实心 HUD + 左侧岛岸闭合时绝不误填东岸开阔海面。"""
+    from backend.vision.floater_vision import detect_full_sea_floaters
+
+    tpl_store = VisionTemplateStore()
+    img = _make_clean_sea_hud(tpl_store)
+    # 构造位于无 HUD 作业区内且宽>340、高>340 的闭合矩形围栏（模拟海兽培育池），内部保留纯蓝海水并放入鲜橙海兽
+    cv2.rectangle(img, (260, 530), (660, 930), (40, 175, 235), 24)
+    _draw_floater(img, 460, 730, body_bgr=(35, 130, 240))
+    # 围栏外部开阔海面放置 1 个真实漂浮物
+    _draw_floater(img, 460, 1120, body_bgr=(40, 215, 240))
+
+    dets, _ = detect_full_sea_floaters(img, include_forbidden_candidates=True)
+    assert len(dets) == 1
+    assert abs(dets[0].cx - 460) <= 25 and abs(dets[0].cy - 1120) <= 25
+
+    # P0 回归：顶/右/底实心 HUD 条 + 左侧基地岛屿海岸线围合整片东岸开阔海面 -> 东岸开阔海面漂浮物须 100% 检出
+    east_coast = _make_clean_sea_hud(tpl_store)
+    cv2.rectangle(east_coast, (0, 0), (894, 240), (65, 75, 95), -1)  # 顶 HUD
+    cv2.rectangle(east_coast, (755, 210), (894, 1674), (65, 75, 95), -1)  # 右商城列 HUD
+    cv2.rectangle(east_coast, (0, 1465), (894, 1674), (65, 75, 95), -1)  # 底导航 HUD
+    cv2.rectangle(east_coast, (0, 220), (260, 1480), (75, 110, 145), -1)  # 左侧基地岛屿海岸线
+    _draw_floater(east_coast, 460, 760, body_bgr=(40, 215, 240))
+    _draw_floater(east_coast, 560, 1020, body_bgr=(50, 90, 230))
+    east_dets, _ = detect_full_sea_floaters(east_coast, include_forbidden_candidates=True)
+    assert len(east_dets) == 2
+
+
+@pytest.mark.asyncio
+async def test_rejected_seabeast_never_reclicked_across_overlapping_serpentine_rows(
+    tmp_path: Path,
+) -> None:
+    """Issue #249：误触海兽弹出红返回面板后记入本轮跨视口去重记忆，后续重叠行/列不再重复点击海兽。"""
+    from backend.engine.modules.island._floater_patrol import (
+        _RejectedNonFloaterMemory,
+        _handle_non_hud_overlay_after_click,
+    )
+    from backend.vision.ports import FloaterDetection
+
+    tpl_store = VisionTemplateStore()
+    world = _VirtualPanSeaWorld(
+        tpl_store,
+        world_objects=[
+            # 位于地图中部的海兽目标（将被多个重叠 S 行与相邻列反复经过）
+            {"wx": 440.0, "wy": 720.0, "kind": "seabeast", "bgr": (65, 95, 235)},
+            # 同海域另放 1 个真实普通漂浮物，确保海兽去重不会误伤远端真目标
+            {"wx": 780.0, "wy": 1060.0, "kind": "normal", "bgr": (40, 215, 240)},
+        ],
+        bounds_x=(-300.0, 300.0),
+        bounds_y=(-400.0, 400.0),
+    )
+    ctx, bundle, _store = _build_ctx_with_world(tmp_path, world)
+    unit = IslandFloaterModule().task_units()[0]
+    draft = await unit.execute(
+        ctx,
+        entry=EntryVerificationResult(
+            verified=True, target_name="island.floater:scan", skipped_in_place=True
+        ),
+    )
+    assert draft.claimed_made_progress is True
+    # 真实漂浮物必被打捞，海兽在多行高重叠 S 型巡航中恰被首次误触 1 次后即全程去重
+    assert world.world_objects[1].get("checked") is True
+    assert int(world.world_objects[0].get("clicks", 0)) == 1
+    red_back_clicks = [c for c in world.click_log if "retreat_red_back" in c[2]]
+    assert len(red_back_clicks) == 1
+
+    # 单元测试 _RejectedNonFloaterMemory：世界坐标微漂移（radius < dist <= 360）仍由同色 BGR 模板命中，
+    # 而近距异色真实漂浮物绝不被误杀
+    mem = _RejectedNonFloaterMemory(drag_gain=1.0)
+    f_mem = _make_clean_sea_hud(tpl_store)
+    _draw_floater(f_mem, 300, 620, body_bgr=(65, 95, 235))
+    _draw_floater(f_mem, 520, 620, body_bgr=(65, 95, 235))  # 同色同形漂移 220px
+    _draw_floater(f_mem, 520, 820, body_bgr=(40, 215, 240))  # 异色真漂浮物相距 297px
+    det_orig = FloaterDetection(
+        cx=300, cy=620, bbox=(270, 595, 330, 645), area=1500, score=0.9, ripple_ratio=0.1, sat_p90=160.0
+    )
+    det_same_drifted = FloaterDetection(
+        cx=520, cy=620, bbox=(490, 595, 550, 645), area=1500, score=0.9, ripple_ratio=0.1, sat_p90=160.0
+    )
+    det_diff_color = FloaterDetection(
+        cx=520, cy=820, bbox=(490, 795, 550, 845), area=1500, score=0.9, ripple_ratio=0.1, sat_p90=160.0
+    )
+    mem.record_rejected(f_mem, det_orig, radius_px=95.0)
+    assert mem.matches(f_mem, det_same_drifted) is True
+    assert mem.matches(f_mem, det_diff_color) is False
+
+    # P1 回归：「恭喜获得」结算窗包含“海兽经验”时仍必须归类为 reward 而非误拒为 dismissed_seabeast
+    world.overlay_mode = "congrats"
+    bundle.ocr._resolver = lambda _bgr, _fid, roi_name, _roi: (
+        [OcrLine("恭喜获得", 0.99, (250, 80, 460, 140)), OcrLine("海兽经验x100", 0.99, (250, 180, 460, 230))]
+        if roi_name == "floater_overlay_body"
+        else []
+    )
+    kind_r, ev_r, _final_r = _handle_non_hud_overlay_after_click(
+        ctx,
+        world.render(),
+        click_pt=(440.0, 700.0),
+        settle_s=0.0,
+    )
+    assert kind_r == "reward" and ev_r is not None and ev_r.kind == "floater_reward_claimed"
 
 
 @pytest.mark.asyncio

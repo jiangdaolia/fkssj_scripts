@@ -120,7 +120,10 @@ def _exclude_system_marquee(
     return out
 
 
-def _build_island_structure_exclusion_mask(sea_mask: np.ndarray) -> np.ndarray:
+def _build_island_structure_exclusion_mask(
+    sea_mask: np.ndarray,
+    play_mask: np.ndarray | None = None,
+) -> np.ndarray:
     """隔离大块基地建筑群、浮桥、待扩建地块与海兽培育池，同时完整保留紧密成群的漂浮物。"""
     fg_all = (~sea_mask).astype(np.uint8) * 255
     fg_all = cv2.morphologyEx(
@@ -149,6 +152,20 @@ def _build_island_structure_exclusion_mask(sea_mask: np.ndarray) -> np.ndarray:
         ):
             struct_mask[labels == idx] = 255
     if bool(np.any(struct_mask)):
+        # 仅在扣除四边 HUD 后的作业区内填充闭合建筑/海兽培育池围栏内部空洞，
+        # 杜绝「左岸岛屿 + 顶/右/底 HUD」闭合将整片东岸开阔海面误填为空洞
+        hole_src = (
+            (struct_mask & play_mask)
+            if play_mask is not None and play_mask.shape == struct_mask.shape
+            else struct_mask
+        )
+        contours, _ = cv2.findContours(hole_src, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            filled = np.zeros_like(struct_mask)
+            for cnt in contours:
+                if cv2.contourArea(cnt) <= 260_000.0:
+                    cv2.drawContours(filled, [cnt], -1, 255, thickness=cv2.FILLED)
+            struct_mask = struct_mask | filled
         struct_mask = cv2.dilate(
             struct_mask,
             cv2.getStructuringElement(
@@ -215,7 +232,7 @@ def detect_full_sea_floaters(
     safe_center_mask = cv2.erode(
         play_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41))
     )
-    struct_mask = _build_island_structure_exclusion_mask(sea)
+    struct_mask = _build_island_structure_exclusion_mask(sea, play_mask=play_mask)
     green_px = _compute_green_check_mask(h_ch, s_ch, v_ch) & (play_mask > 0)
 
     fg_play = ((~sea) & (play_mask > 0)).astype(np.uint8) * 255
