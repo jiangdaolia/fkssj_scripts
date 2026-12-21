@@ -37,13 +37,17 @@ MUSEUM_PAN_START_PT: tuple[float, float] = (460.0, 1180.0)
 MUSEUM_PAN_END_PT: tuple[float, float] = (410.0, 500.0)
 MUSEUM_PAN_DRAG_COUNT: int = 2
 
-# 居中后博物馆建筑主体默认点击点及左右抗漂移备选点（均位于安全区 x=240..620, y=580..920）
-MUSEUM_BUILDING_DEFAULT_PT: tuple[float, float] = (420.0, 775.0)
+# 居中后博物馆建筑主体默认点击点及抗漂移备选点（2026-12-20 实机复校：主体覆盖 x=420..735, y=500..950；
+# 全部点严守安全区 x<=645, y<=860，彻底远离左侧海面与 10 类付费黑名单）
+MUSEUM_BUILDING_DEFAULT_PT: tuple[float, float] = (565.0, 770.0)
 MUSEUM_BUILDING_FALLBACK_PTS: tuple[tuple[float, float], ...] = (
-    (315.0, 785.0),
-    (530.0, 770.0),
+    (585.0, 710.0),
+    (495.0, 815.0),
+    (635.0, 780.0),
 )
-MUSEUM_BUILDING_SEARCH_ROI: tuple[int, int, int, int] = (140, 380, 740, 1020)
+MUSEUM_BUILDING_SEARCH_ROI: tuple[int, int, int, int] = (120, 340, 740, 1020)
+# 博物馆左上方黄船「OPEN」招牌中心 → 博物馆建筑主体核心的实测相对偏移向量
+_MUSEUM_OPEN_SIGN_OFFSET: tuple[float, float] = (272.0, 318.0)
 
 # 博物馆展厅底部右侧「寻宝」入口按钮（位于 resident_active_refresh x>=730 左侧安全区）
 MUSEUM_HALL_FOOTER_ROI: tuple[int, int, int, int] = (560, 1450, 880, 1650)
@@ -700,13 +704,18 @@ def pan_to_museum_building(ctx: TaskExecutionContext, *, settle_s: float) -> Cap
 def locate_museum_building_click_point(
     ctx: TaskExecutionContext, frame: CapturedFrame
 ) -> tuple[float, float]:
-    """在当前基地视口中定位博物馆建筑可点击中心点（安全回退至标定默认点）。"""
+    """在当前基地视口中定位博物馆建筑可点击中心点（支持 MUSEUM 招牌与相邻黄船 OPEN 招牌相对锚定，严格避开黑名单）。"""
     lines = ocr_roi(ctx, frame, MUSEUM_BUILDING_SEARCH_ROI, roi_name="museum_building_sign")
     pt = find_ocr_button_center(lines, MUSEUM_BUILDING_SEARCH_ROI, ("MUSEUM", "USEUM", "EUM", "博物馆"))
     if pt is not None:
-        # 严格限制在安全区内（远离右侧商城列 x>=755 与左侧快捷栏 x<145）
-        cx = min(max(pt[0], 180.0), 710.0)
-        cy = min(max(pt[1], 420.0), 960.0)
+        # 严格限制在安全区内（远离左侧快捷栏 x<145、右侧商城列 x>=755、trial_sweep x>=675 及 material_pack y>=910）
+        cx = min(max(pt[0], 180.0), 645.0)
+        cy = min(max(pt[1], 420.0), 880.0)
+        return (cx, cy)
+    open_pt = find_ocr_button_center(lines, MUSEUM_BUILDING_SEARCH_ROI, ("OPEN",))
+    if open_pt is not None:
+        cx = min(max(open_pt[0] + _MUSEUM_OPEN_SIGN_OFFSET[0], 420.0), 645.0)
+        cy = min(max(open_pt[1] + _MUSEUM_OPEN_SIGN_OFFSET[1], 600.0), 860.0)
         return (cx, cy)
     return MUSEUM_BUILDING_DEFAULT_PT
 
