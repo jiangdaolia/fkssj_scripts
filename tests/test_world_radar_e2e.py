@@ -1287,8 +1287,8 @@ async def test_e2e_expired_early_march_does_not_discard_active_march_timer_and_c
     assert out.wake_at_ms is not None
     end_ms = bundle.clock.now_ms()
     wake_delta_s = (out.wake_at_ms - end_ms) / 1000.0
-    # 仍在途第 2 队为 00:07，唤醒等待应在 (7 + MARCH_WAKE_BUFFER_S) 附近，绝不退回 75s
-    assert 5.0 <= wake_delta_s <= (7 + MARCH_WAKE_BUFFER_S + 3), f"wake_delta_s={wake_delta_s}"
+    # 仍在途第 2 队为 00:07，海图短等 7s+宽限后唤醒等待仍紧贴真实倒计时残余，绝不退回 75s
+    assert 0.5 <= wake_delta_s <= (7 + MARCH_WAKE_BUFFER_S + 3), f"wake_delta_s={wake_delta_s}"
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
 
 
