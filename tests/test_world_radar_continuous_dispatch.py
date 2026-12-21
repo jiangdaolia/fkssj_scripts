@@ -643,3 +643,59 @@ async def test_e2e_popup_wait_no_timer_combat_survives_second_poll_and_dispatche
     assert sim.claim_order == ["征收科技点"]
     assert sim.screen == "hud"
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_in_map_claim_wait_covers_post_arrival_battle_animation_delay(tmp_path: Path) -> None:
+    """实机回归：行军倒计时归零到达目标后，击退海盗/占领宝藏需约 4~6s 交战结算动画才亮绿勾；
+    海图等绿勾宽限须覆盖该结算窗口，在同一次运行内直接收割完毕而非提前撤退。"""
+
+    class _BattleAnimationDelaySim(_RealtimeMarchSim):
+        def __init__(self, *args: Any, battle_delay_s: int = 6, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._battle_delay_s = int(battle_delay_s)
+
+        def _sync_clock(self) -> None:
+            if self._clock is None:
+                return
+            now = int(self._clock.now_ms())
+            done_fleets: list[int] = []
+            for idx, (pin, arrive_ms, home_ms) in self._active_trips.items():
+                claim_ready_ms = arrive_ms + self._battle_delay_s * 1000
+                if now >= claim_ready_ms and pin.state is RadarPinState.IN_PROGRESS:
+                    pin.state = RadarPinState.CLAIMABLE
+                if now >= home_ms + self._battle_delay_s * 1000:
+                    self.fleets[idx].state = "空闲中"
+                    done_fleets.append(idx)
+                elif now < arrive_ms:
+                    rem_s = max(1, int((arrive_ms - now + 999) // 1000))
+                    self.fleets[idx].state = f"00:{rem_s:02d}"
+                else:
+                    self.fleets[idx].state = "交战中"
+            for idx in done_fleets:
+                self._active_trips.pop(idx, None)
+
+    sim = _BattleAnimationDelaySim(
+        pins=[
+            SimPin(
+                420, 520, RadarQuality.ORANGE, "swords", RadarPinState.IDLE,
+                "击退海盗", cta_word="攻击", recommended_power_text="100.00万",
+            ),
+        ],
+        fleets=[SimFleet("舰队一", "220.00万", "空闲中")],
+        outbound_s=3,
+        return_s=0,
+        battle_delay_s=6,
+        dispatch_time_cost_s=0.0,
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    assert sim.dispatch_order == ["击退海盗(orange,k=1)"]
+    assert sim.claim_order == ["击退海盗"]
+    assert len(sim.pins) == 0
+    assert rep.pipeline_report.outcome.persistent_schedule is True
+    assert sim.screen == "hud"
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
