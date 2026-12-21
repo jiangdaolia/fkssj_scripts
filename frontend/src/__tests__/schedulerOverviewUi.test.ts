@@ -614,4 +614,110 @@ describe('日志抽屉调度总览、单任务控制与首页简报集成验证'
     expect(text).toContain('常规休眠唤醒：04:00')
     expect(text).not.toContain('已冻结')
   })
+
+  it('SchedulerOverviewPanel 为活跃队列每项渲染「立即启动」按钮，冷却态可点并触发 trigger-task，暂停/停机态正确禁用', async () => {
+    const snapAtMs = 1_700_000_000_000
+    const triggered: Array<{ taskId: string; displayName: string }> = []
+    const root = createMemoryNode('root')
+    const app = memoryRenderer.createApp({
+      render: () =>
+        h(SchedulerOverviewPanel, {
+          scheduler: {
+            queueState: 'quiescent',
+            runningTaskId: null,
+            runningDisplayName: null,
+            nextWakeAtMs: snapAtMs + 600_000,
+            nextWakeKind: 'regular',
+            moduleDemandTable: [],
+            bootstrapTasks: [
+              {
+                taskId: 'island.building:collector',
+                displayName: '海湾资源收集器',
+                state: 'finished',
+                reason: 'cycle',
+                canPause: false,
+                canClearDegraded: false,
+                canTrigger: false,
+              },
+            ],
+            tasks: [
+              {
+                taskId: 'island.floater:scan',
+                groupId: 'island.floater:scan',
+                displayName: '外海漂浮物打捞',
+                state: 'waiting',
+                reason: 'waiting_schedule',
+                configuredTier: 'P3',
+                effectiveTier: 'P3',
+                waitSummary: '下次 15:20:00',
+                wakeAtMs: snapAtMs + 600_000,
+                canPause: true,
+                canClearDegraded: false,
+                canTrigger: true,
+                manualTriggered: false,
+              },
+              {
+                taskId: 'island.museum:explore',
+                groupId: 'island.museum:explore',
+                displayName: '博物馆探宝派遣',
+                state: 'suspended',
+                reason: 'manual_paused',
+                configuredTier: 'P3',
+                effectiveTier: 'P3',
+                canPause: true,
+                canClearDegraded: false,
+                canTrigger: true,
+                manualTriggered: false,
+              },
+              {
+                taskId: 'battle.trial:sweep',
+                groupId: 'battle.trial:sweep',
+                displayName: '试炼副本免费扫荡',
+                state: 'suspended',
+                reason: 'degraded',
+                configuredTier: 'P3',
+                effectiveTier: 'P3',
+                canPause: true,
+                canClearDegraded: true,
+                canTrigger: true,
+                manualTriggered: false,
+              },
+            ],
+          },
+          nowMs: snapAtMs,
+          snapshotUpdatedAtMs: snapAtMs,
+          isStarted: true,
+          online: true,
+          runStatus: 'cooling',
+          onTriggerTask: (payload: { taskId: string; displayName: string }) => {
+            triggered.push(payload)
+          },
+        }),
+    })
+    registerAntStubs(app)
+    app.mount(root)
+    mounted = app
+    await flushMicrotasks()
+
+    const buttons = collectNodes(root).filter(
+      (n) => n.tag === 'button' && collectText(n).trim() === '立即启动'
+    )
+    expect(buttons).toHaveLength(3)
+
+    // 1. 定时等待中的漂浮物可点并触发 trigger-task
+    expect(Boolean(buttons[0].props.disabled)).toBe(false)
+    ;(buttons[0].props.onClick as (() => void) | undefined)?.()
+    expect(triggered).toEqual([{ taskId: 'island.floater:scan', displayName: '外海漂浮物打捞' }])
+
+    // 2. 任务暂停中的博物馆按钮禁用
+    expect(Boolean(buttons[1].props.disabled)).toBe(true)
+
+    // 3. 任务降级中的试炼副本仍可直接启动（顺带解除降级）
+    expect(Boolean(buttons[2].props.disabled)).toBe(false)
+    ;(buttons[2].props.onClick as (() => void) | undefined)?.()
+    expect(triggered).toEqual([
+      { taskId: 'island.floater:scan', displayName: '外海漂浮物打捞' },
+      { taskId: 'battle.trial:sweep', displayName: '试炼副本免费扫荡' },
+    ])
+  })
 })

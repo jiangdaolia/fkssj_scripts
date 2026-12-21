@@ -46,6 +46,10 @@ class ExecutionEngine(Protocol):
         self, account_id: int, task_id: str
     ) -> dict[str, Any]: ...
 
+    async def trigger_task_now(
+        self, account_id: int, task_id: str
+    ) -> dict[str, Any]: ...
+
 
 class EngineSink:
     """执行引擎向本地 SQLite 状态仓单向异步推送快照、事件与兑换结果的唯一写入端口。"""

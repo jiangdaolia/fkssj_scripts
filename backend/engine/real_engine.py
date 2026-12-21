@@ -27,7 +27,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal, Mapping
+from typing import Any, Awaitable, Callable, Iterable, Literal, Mapping
 
 from backend.engine.capabilities import CapabilityStatus
 from backend.engine.core import (
@@ -40,6 +40,7 @@ from backend.engine.core import (
     ModuleDemandTable,
     ModuleRegistry,
     SharedResourceLedger,
+    TaskControlConflictError,
     TaskDescriptor,
     TaskScheduler,
     TaskStepRecord,
@@ -53,6 +54,7 @@ from backend.engine.core import (
     detect_changed_task_targets,
     resolve_clear_degradation_target,
     resolve_effective_task_registry,
+    resolve_trigger_task_target,
 )
 from backend.engine.core.contracts import PriorityTier, TaskState
 from backend.engine.display_sleep_guard import (
@@ -309,6 +311,7 @@ class _RealAccountSession:
     anchor_stage_completed_at_ms: int | None = None
     farm_stage_completed_at_ms: int | None = None
     last_overlay_signature: tuple[Any, ...] | None = None
+    manual_single_bypass_hosting_window: bool = False
 
     def set_wake_window(
         self,
@@ -1850,7 +1853,7 @@ class RealExecutionEngine:
             sess = self._sessions.get(account_id)
             if sess is None or sess.epoch != epoch:
                 return True
-            if sess.paused:
+            if sess.paused or sess.manual_single_bypass_hosting_window:
                 return False
             hosting_time = self._extract_hosting_time(sess.desired_config)
             return not is_within_hosting_window(hosting_time, self._now_ms())
@@ -2845,6 +2848,26 @@ class RealExecutionEngine:
             "revision": int(new_rev or 0),
         }
 
+    @staticmethod
+    def _reset_gather_failure_counters(
+        session: _RealAccountSession, task_ids: Iterable[str]
+    ) -> None:
+        if session.modular_ctx is None:
+            return
+        from backend.engine.modules.island.gather import (
+            GATHER_AUTO_CONSECUTIVE_FAILURES_KEY,
+        )
+
+        gather_failures = session.modular_ctx.get_output(
+            GATHER_AUTO_CONSECUTIVE_FAILURES_KEY
+        )
+        if isinstance(gather_failures, dict):
+            for cleared_tid in task_ids:
+                if cleared_tid.startswith("island.gather.") and ":" in cleared_tid:
+                    scene_key = cleared_tid.split(":", 1)[0].rsplit(".", 1)[-1].strip()
+                    if scene_key in gather_failures:
+                        gather_failures[scene_key] = 0
+
     async def clear_task_degradation(
         self, account_id: int, task_id: str
     ) -> dict[str, Any]:
@@ -2908,20 +2931,7 @@ class RealExecutionEngine:
             }
 
         # 手工解除主动补采子任务降级时，同步清零该子场景本会话内的自动偶发连败计数
-        if session.modular_ctx is not None:
-            from backend.engine.modules.island.gather import (
-                GATHER_AUTO_CONSECUTIVE_FAILURES_KEY,
-            )
-
-            gather_failures = session.modular_ctx.get_output(
-                GATHER_AUTO_CONSECUTIVE_FAILURES_KEY
-            )
-            if isinstance(gather_failures, dict):
-                for cleared_tid in cleared_list:
-                    if cleared_tid.startswith("island.gather.") and ":" in cleared_tid:
-                        scene_key = cleared_tid.split(":", 1)[0].rsplit(".", 1)[-1].strip()
-                        if scene_key in gather_failures:
-                            gather_failures[scene_key] = 0
+        self._reset_gather_failure_counters(session, cleared_list)
 
         # 刷新完整会话快照（同步更新 evt-state.scheduler 与业务卡片 layout.alert，绝不打破当前休眠/暂停态）
         await self._push_session_snapshot(session, now_ms=now_ms)
@@ -2934,6 +2944,86 @@ class RealExecutionEngine:
             "message": f"已解除 {len(cleared_list)} 项任务的当前会话降级状态",
             "scheduler": snap_after["scheduler"] if snap_after is not None else None,
             "revision": int(snap_after["revision"]) if snap_after is not None else 0,
+        }
+
+    async def trigger_task_now(
+        self, account_id: int, task_id: str
+    ) -> dict[str, Any]:
+        """活跃调度队列单任务一键直接启动（仅执行该单任务及必要前置建账，倒计时按本次执行结果重算）。"""
+        now_ms = self._now_ms()
+        tdesc = resolve_trigger_task_target(self._module_registry, task_id)
+        session = self._sessions.get(account_id)
+        if session is None or session.stopped:
+            raise TaskControlConflictError(
+                "当前角色未处于活跃托管会话，请先启动托管后再直接启动单任务"
+            )
+        if session.paused or (session.safety is not None and session.safety.is_paused):
+            raise TaskControlConflictError(
+                "当前角色处于手动暂停状态，请先继续运行后再直接启动单任务"
+            )
+        if session.run_status in ("starting", "stopping", "error", "stopped"):
+            raise TaskControlConflictError(
+                "当前角色状态暂不支持单任务直接启动，请等待托管就绪后再试"
+            )
+        if session.scheduler is None:
+            raise TaskControlConflictError("调度器正在初始化，请稍后再试")
+
+        tdesc, cleared_degraded, already_queued = session.scheduler.request_manual_trigger(
+            tdesc.task_id,
+            ctx=session.modular_ctx,
+            now_ms=now_ms,
+        )
+        if cleared_degraded:
+            if session.safety is not None:
+                session.safety.degradation.clear_task_degraded(tdesc.task_id)
+            if session.modular_ctx is not None:
+                session.modular_ctx.degradation.clear_task_degraded(tdesc.task_id)
+            self._reset_gather_failure_counters(session, (tdesc.task_id,))
+
+        is_in_active_wave = session.run_status == "running"
+        if cleared_degraded and not is_in_active_wave:
+            await self._push_session_snapshot(session, now_ms=now_ms)
+            snap_after = self._sink.store.get_runtime_snapshot(account_id)
+            scheduler_snap = (
+                snap_after["scheduler"]
+                if snap_after is not None
+                else self._build_session_scheduler_snapshot(session, now_ms=now_ms)
+            )
+            new_rev = int(snap_after["revision"]) if snap_after is not None else 0
+        else:
+            scheduler_snap = self._build_session_scheduler_snapshot(session, now_ms=now_ms)
+            new_rev = int(
+                (
+                    await self._sink.update_snapshot_scheduler(
+                        account_id,
+                        scheduler_snap,
+                        updated_at=now_ms,
+                    )
+                )
+                or 0
+            )
+
+        self._signal_event_threadsafe(session.wake_event)
+
+        if already_queued:
+            msg = f"「{tdesc.display_name}」已在直启队列中，等待立即执行"
+        elif is_in_active_wave:
+            msg = f"已将「{tdesc.display_name}」加入优先直启，当前步骤完成后立即执行"
+        elif cleared_degraded:
+            msg = f"已解除降级并触发「{tdesc.display_name}」立即执行"
+        else:
+            msg = f"已触发「{tdesc.display_name}」立即执行"
+
+        return {
+            "accountId": int(account_id),
+            "taskId": tdesc.task_id,
+            "displayName": tdesc.display_name,
+            "triggered": True,
+            "clearedDegraded": bool(cleared_degraded),
+            "queued": bool(is_in_active_wave or already_queued),
+            "message": msg,
+            "scheduler": scheduler_snap,
+            "revision": new_rev,
         }
 
     # ------------------------------------------------------------------
@@ -3074,18 +3164,23 @@ class RealExecutionEngine:
                 await self._push_session_snapshot(session, now_ms=self._now_ms())
             return "paused_wait"
 
-        # 3. 托管时间窗与窗首 1~5 分钟随机复工抖动门控（窗外与抖动期零截屏、零抢焦）
+        # 3. 托管时间窗与窗首 1~5 分钟随机复工抖动门控（窗外与抖动期零截屏、零抢焦；若存在用户主动直启的单任务则临时放行单任务波次）
         now_ms = self._now_ms()
         hosting_time = self._extract_hosting_time(session.desired_config)
         in_window = is_within_hosting_window(hosting_time, now_ms)
-        if not in_window:
+        pending_manual_tid = (
+            session.scheduler.peek_manual_trigger()
+            if session.scheduler is not None
+            else None
+        )
+        if not in_window and pending_manual_tid is None:
             await self._enter_resting_if_needed(
                 session, hosting_time=hosting_time, now_ms=now_ms
             )
             self.sync_overlay_for_scheduler(account_id, now_ms=now_ms)
             return "resting_wait"
 
-        if await self._startup_buffer_pending(session):
+        if pending_manual_tid is None and await self._startup_buffer_pending(session):
             return "startup_wait"
 
         # 确保扁平 TaskScheduler、共享资源账本与上下文已完整绑定
@@ -3137,6 +3232,39 @@ class RealExecutionEngine:
                 paused_targets=ctx.runtime_state.get("pausedTasks", ()),
             )
         assert session.scheduler is not None
+
+        # 3.5 活跃调度队列一键直接启动（冷却/休息态单任务唤醒：仅执行该单任务及必要前置建账，绝不顺带唤醒其余未到期任务）
+        pending_manual_tid = session.scheduler.peek_manual_trigger()
+        if pending_manual_tid is not None and session.run_status in ("cooling", "resting"):
+            if session.scheduler.prepare_for_manual_trigger_wave(
+                task_id=pending_manual_tid,
+                now_ms=now_ms,
+                ctx=ctx,
+            ):
+                await ctx.hydrate_persisted_state()
+                session.set_wake_window(
+                    cooldown_tier="",
+                    next_wake_min_at=None,
+                    next_wake_max_at=None,
+                    next_wake_at=None,
+                )
+                session.run_status = "running"
+                session.safety.run_status = "running"
+                self._sync_overlay_state(
+                    status="running",
+                    account_name=session.account_name,
+                    show=True,
+                    session=session,
+                )
+                return await self._run_flat_scheduler_duty_step(
+                    session=session,
+                    ports=ports,
+                    account_id=account_id,
+                    initial_drain_mode="manual_single",
+                    original_t_regular=None,
+                    wake_kind="manual_trigger",
+                    manual_target_task_id=pending_manual_tid,
+                )
 
         # 4. 托管休息窗首恢复门控：默认保留 1~5 分钟随机复工抖动，仅当此刻已有到期 P0 任务时豁免抖动（仍不早于窗首）
         if session.run_status == "resting":
@@ -3411,14 +3539,16 @@ class RealExecutionEngine:
         session: _RealAccountSession,
         ports: PlatformPorts,
         account_id: int,
-        initial_drain_mode: Literal["full", "p0_lightweight"] = "full",
+        initial_drain_mode: Literal["full", "p0_lightweight", "manual_single"] = "full",
         original_t_regular: int | None = None,
         wake_kind: str = "regular",
+        manual_target_task_id: str | None = None,
     ) -> str:
-        """通过扁平 `TaskScheduler` 在 `SafetyRuntime` 安全护栏内排空任务至队列静止。"""
+        """通过扁平 `TaskScheduler` 在 `SafetyRuntime` 安全护栏内排空任务至队列静止（支持单任务手动直启波次）。"""
         assert session.safety is not None
         assert session.scheduler is not None
         scheduler = session.scheduler
+        is_manual_single_wave = initial_drain_mode == "manual_single"
 
         wave_start_ms = self._now_ms()
         session.wave_seq += 1
@@ -3442,6 +3572,8 @@ class RealExecutionEngine:
             "t_regular": original_t_regular,
             "executed_lightweight": set(),
             "idle_fill_rechecked": set(),
+            "manual_target_task_id": manual_target_task_id,
+            "manual_target_executed": False,
         }
 
         async def _on_clean_hud_ready(
@@ -3453,14 +3585,23 @@ class RealExecutionEngine:
             session.pending_guard_recovery = None
             if guard_recovered or ext_guard is not None:
                 is_human = bool(human_interrupted or ext_guard == "human")
-                await self._apply_guard_recovery_cleanup(
-                    session,
-                    now_ms=self._now_ms(),
-                    human_interrupted=is_human,
-                )
-                state_box["drain_mode"] = "full"
-                state_box["t_regular"] = None
-                state_box["executed_lightweight"].clear()
+                if state_box["drain_mode"] == "manual_single":
+                    cur_tid = state_box.get("manual_target_task_id") or scheduler.peek_manual_trigger()
+                    if cur_tid:
+                        scheduler.prepare_for_manual_trigger_wave(
+                            task_id=cur_tid,
+                            now_ms=self._now_ms(),
+                            ctx=session.modular_ctx,
+                        )
+                else:
+                    await self._apply_guard_recovery_cleanup(
+                        session,
+                        now_ms=self._now_ms(),
+                        human_interrupted=is_human,
+                    )
+                    state_box["drain_mode"] = "full"
+                    state_box["t_regular"] = None
+                    state_box["executed_lightweight"].clear()
                 state_box["idle_fill_rechecked"].clear()
             else:
                 state_box["idle_fill_rechecked"].clear()
@@ -3487,6 +3628,55 @@ class RealExecutionEngine:
             max_steps = 256
             for _ in range(max_steps):
                 cur_ms = self._now_ms()
+                if state_box["drain_mode"] == "manual_single":
+                    active_manual_tid = (
+                        state_box.get("manual_target_task_id")
+                        if not state_box.get("manual_target_executed")
+                        else None
+                    )
+                    if active_manual_tid is None:
+                        next_manual_tid = scheduler.peek_manual_trigger()
+                        if next_manual_tid is None:
+                            break
+                        scheduler.prepare_for_manual_trigger_wave(
+                            task_id=next_manual_tid,
+                            now_ms=cur_ms,
+                            ctx=ctx,
+                        )
+                        state_box["manual_target_task_id"] = next_manual_tid
+                        state_box["manual_target_executed"] = False
+                        active_manual_tid = next_manual_tid
+
+                    rec = await scheduler.step_once(
+                        ctx,
+                        on_task_running=_on_task_running,
+                        only_task_id=active_manual_tid,
+                        manual_trigger=True,
+                    )
+                    if rec is None:
+                        state_box["manual_target_executed"] = True
+                        continue
+                    step_end_ms = self._now_ms()
+                    if anchor_task_ids and rec.task_id in anchor_task_ids:
+                        session.anchor_stage_completed_at_ms = step_end_ms
+                    if rec.task_id in (_FARM_HARVEST_TASK_ID, _FARM_REPLANT_TASK_ID):
+                        session.farm_stage_completed_at_ms = step_end_ms
+                    if rec.task_id == active_manual_tid:
+                        state_box["manual_target_executed"] = True
+                    session.last_checkpoint = f"task:{rec.task_id}"
+                    tracker.record_task_step(
+                        rec,
+                        registry=self._effective_task_registry(),
+                        now_ms=step_end_ms,
+                    )
+                    await self._persist_wave_tracker(session, tracker, now_ms=step_end_ms)
+                    await self._push_task_exit_incremental_snapshot(
+                        session,
+                        rec,
+                        now_ms=step_end_ms,
+                    )
+                    continue
+
                 if (
                     state_box["drain_mode"] == "p0_lightweight"
                     and state_box["t_regular"] is not None
@@ -3502,10 +3692,19 @@ class RealExecutionEngine:
                     await ctx.hydrate_persisted_state()
                     await scheduler.refresh_eligibility(ctx)
 
-                rec = await scheduler.step_once(
-                    ctx,
-                    on_task_running=_on_task_running,
-                )
+                queued_manual_tid = scheduler.peek_manual_trigger()
+                if queued_manual_tid is not None:
+                    rec = await scheduler.step_once(
+                        ctx,
+                        on_task_running=_on_task_running,
+                        only_task_id=queued_manual_tid,
+                        manual_trigger=True,
+                    )
+                else:
+                    rec = await scheduler.step_once(
+                        ctx,
+                        on_task_running=_on_task_running,
+                    )
                 if rec is not None:
                     step_end_ms = self._now_ms()
                     if anchor_task_ids and rec.task_id in anchor_task_ids:
@@ -3558,12 +3757,16 @@ class RealExecutionEngine:
                 on_clean_hud_ready=_on_clean_hud_ready,
             )
 
+        if is_manual_single_wave:
+            session.manual_single_bypass_hosting_window = True
         try:
             if getattr(ports.clock, "is_virtual", False):
                 outcome = await _execute_guarded()
             else:
                 outcome = await asyncio.to_thread(lambda: asyncio.run(_execute_guarded()))
         finally:
+            if is_manual_single_wave:
+                session.manual_single_bypass_hosting_window = False
             if session.safety is not None:
                 session.safety.set_wave_observer(None)
         session.hud_gate_runs_total += outcome.hud_gate_runs

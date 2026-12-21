@@ -5,6 +5,7 @@ from __future__ import annotations
 from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS, CardAssembler
 from backend.engine.core.context import (
     DEFAULT_GATHER_POLL_INTERVAL_S,
+    SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY,
     CycleContext,
     ExecutionTuningConfig,
     ModuleStateProxy,
@@ -102,11 +103,13 @@ from backend.engine.core.scheduler import (
     resolve_configured_task_priorities,
 )
 from backend.engine.core.task_control import (
+    TaskControlConflictError,
     apply_paused_target_mutation,
     build_static_scheduler_snapshot,
     resolve_clear_degradation_target,
     resolve_effective_task_registry,
     resolve_pause_target,
+    resolve_trigger_task_target,
 )
 from backend.engine.core.window_mutex import (
     DEFAULT_WINDOW_LOCK_FILENAME,
@@ -173,11 +176,13 @@ __all__ = [
     "PriorityDeductedDemandPlan",
     "PriorityTier",
     "RowDeductedDemand",
+    "SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY",
     "SharedResourceLedger",
     "StageTiming",
     "StandaloneRunReport",
     "StandaloneTaskRunner",
     "SuspendedReason",
+    "TaskControlConflictError",
     "TaskDescriptor",
     "TaskEligibility",
     "TaskEligibilityStatus",
@@ -220,4 +225,5 @@ __all__ = [
     "resolve_effective_task_registry",
     "resolve_pause_target",
     "resolve_paused_task_ids",
+    "resolve_trigger_task_target",
 ]

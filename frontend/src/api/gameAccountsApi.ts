@@ -2,6 +2,7 @@ import type { PlayerRecordItem, RoleMutationPayload, RoleProfile } from '../type
 import type {
   ClearTaskDegradationResponse,
   SetTaskPausedResponse,
+  TriggerTaskResponse,
 } from '../types/logDrawer'
 import { parseJsonOrThrow } from './httpClient'
 
@@ -118,6 +119,18 @@ export function createGameAccountsApi(fetcher: typeof fetch = globalThis.fetch) 
         body: JSON.stringify({ taskId }),
       })
       return parseJsonOrThrow<ClearTaskDegradationResponse>(resp)
+    },
+
+    async triggerTaskNow(
+      accountId: number,
+      taskId: string
+    ): Promise<TriggerTaskResponse> {
+      const resp = await fetcher(`/api/game-accounts/${accountId}/tasks/trigger`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ taskId }),
+      })
+      return parseJsonOrThrow<TriggerTaskResponse>(resp)
     },
 
     async deleteAccount(id: number): Promise<{ deletedId: number }> {

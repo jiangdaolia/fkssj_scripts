@@ -85,6 +85,27 @@ def resolve_pause_target(
     return canonical_key, matched
 
 
+class TaskControlConflictError(RuntimeError):
+    """任务控制操作与当前运行状态冲突（如角色未启动/手动暂停、目标任务已暂停或正在运行），供路由映射 HTTP 409。"""
+
+
+def resolve_trigger_task_target(
+    registry: ModuleRegistry | None, task_id: str
+) -> TaskDescriptor:
+    """解析单任务一键直接启动目标（仅接受精确常态任务 task_id，禁止直接启动 bootstrap 任务）。"""
+    clean_target = str(task_id or "").strip()
+    if not clean_target:
+        raise ValueError("task_id 不能为空")
+
+    eff_reg = resolve_effective_task_registry(registry)
+    direct_task = eff_reg.get_task(clean_target)
+    if direct_task is None:
+        raise ValueError(f"未知的调度任务: {clean_target!r}")
+    if direct_task.role is TaskRole.BOOTSTRAP:
+        raise ValueError(f"前置建账任务（bootstrap）不支持单独直接启动: {clean_target!r}")
+    return direct_task
+
+
 def resolve_clear_degradation_target(
     registry: ModuleRegistry | None, task_id: str
 ) -> tuple[str, tuple[TaskDescriptor, ...]]:
@@ -145,6 +166,7 @@ def build_static_scheduler_snapshot(
     running_task_id: str | None = None,
     degraded_reasons: Mapping[str, str] | None = None,
     demand_table: ModuleDemandTable | None = None,
+    manual_triggered_ids: Iterable[str] = (),
 ) -> dict[str, Any]:
     """纯只读同步构造 `evt-state.scheduler` 载荷（直接复用已注册自治任务的 `evaluate_eligibility`）。"""
     eff_reg = resolve_effective_task_registry(registry)
@@ -205,6 +227,9 @@ def build_static_scheduler_snapshot(
         if str(x).strip()
     }
     deg_map = dict(degraded_reasons or {})
+    manual_trigger_set = {
+        str(x).strip() for x in (manual_triggered_ids or ()) if str(x).strip()
+    }
 
     schedulable_entries: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     bootstrap_entries: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
@@ -266,6 +291,8 @@ def build_static_scheduler_snapshot(
                 "waitSummary": wait_summary,
                 "canPause": False,
                 "canClearDegraded": is_degraded,
+                "canTrigger": False,
+                "manualTriggered": False,
             }
             bootstrap_entries.append(((tdesc.default_order, reg_idx, tdesc.task_id), item))
         else:
@@ -288,6 +315,8 @@ def build_static_scheduler_snapshot(
                 "wakeAtMs": wake_at_ms,
                 "canPause": True,
                 "canClearDegraded": is_degraded,
+                "canTrigger": True,
+                "manualTriggered": tdesc.task_id in manual_trigger_set,
             }
             schedulable_entries.append(((cfg_tier.rank, 0, 1, intra_order, reg_idx, tdesc.task_id), item))
 
@@ -317,9 +346,11 @@ def build_static_scheduler_snapshot(
 
 
 __all__ = [
+    "TaskControlConflictError",
     "apply_paused_target_mutation",
     "build_static_scheduler_snapshot",
     "resolve_clear_degradation_target",
     "resolve_effective_task_registry",
     "resolve_pause_target",
+    "resolve_trigger_task_target",
 ]

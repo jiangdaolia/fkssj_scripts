@@ -197,6 +197,9 @@ const adaptivePollIntervalMs = computed(() =>
     runStatus: effectiveRunStatus.value,
     queueState: normalizedScheduler.value?.queueState ?? null,
     startupActive: startupSeconds.value !== null || startupGraceWaiting.value,
+    hasManualTriggerPending: Boolean(
+      normalizedScheduler.value?.tasks.some((t) => t.manualTriggered)
+    ),
   })
 )
 
@@ -254,6 +257,29 @@ async function handleClearTaskDegradation(payload: {
     poller.reschedule()
   } catch (err) {
     message.error(err instanceof Error ? err.message : '解除任务降级失败')
+  } finally {
+    busyTaskTargetId.value = null
+  }
+}
+
+async function handleTriggerTaskNow(payload: {
+  taskId: string
+  displayName: string
+}): Promise<void> {
+  const role = activeRole.value
+  if (!role || busyTaskTargetId.value) return
+  busyTaskTargetId.value = payload.taskId
+  try {
+    const result = await gameAccountsApi.triggerTaskNow(role.id, payload.taskId)
+    projectionState.value = applySchedulerControlResult(projectionState.value, result)
+    syncRoleSchedulerSummary(role.id, projectionState.value.scheduler)
+    message.success(result.message || `已触发「${payload.displayName}」立即执行`)
+    poller.reschedule()
+    setTimeout(() => {
+      void pollDualChannelsIncremental()
+    }, 800)
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '直接启动任务失败')
   } finally {
     busyTaskTargetId.value = null
   }
@@ -853,6 +879,7 @@ onBeforeUnmount(() => {
           :busy-target-id="busyTaskTargetId"
           @pause-task="handleTaskPauseToggle"
           @clear-degraded="handleClearTaskDegradation"
+          @trigger-task="handleTriggerTaskNow"
         />
 
         <a-spin :spinning="loadingInitial">

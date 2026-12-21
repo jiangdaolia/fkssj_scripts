@@ -386,6 +386,13 @@ def evaluate_produce_skip_decision(
     proj: SchedulingProjection,
 ) -> ProduceSkipCheckResult:
     """第 0 步：0 点击跳过预判（动态账本干净时 6/6 无预留 + `next_claim_at_ms` + 缺料与按表礼让过滤 + 选种/兵工厂核查）。"""
+    if getattr(ctx, "is_manual_trigger", False):
+        return ProduceSkipCheckResult(
+            should_skip=False,
+            reason="manual_trigger",
+            next_wakeup_ms=None,
+            short_circuit_kind="none",
+        )
     fac = _fac_module()
 
     now_ms = ctx.now_ms()

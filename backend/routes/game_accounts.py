@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from backend.catalog.provider import CatalogProvider
+from backend.engine.core.task_control import TaskControlConflictError
 from backend.engine.lifecycle import AccountLifecycleScheduler
 from backend.engine.protocol import ExecutionEngine
 from backend.schema.assets import StaticAssetBundle
@@ -164,6 +165,22 @@ class ClearTaskDegradationPayload(BaseModel):
 
     @model_validator(mode="after")
     def validate_task_id(self) -> "ClearTaskDegradationPayload":
+        raw = self.taskId if self.taskId is not None else self.targetId
+        clean = str(raw or "").strip()
+        if not clean:
+            raise ValueError("taskId 不能为空")
+        self.taskId = clean
+        return self
+
+
+class TriggerTaskPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    taskId: str | None = Field(default=None, min_length=1, max_length=128)
+    targetId: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_task_id(self) -> "TriggerTaskPayload":
         raw = self.taskId if self.taskId is not None else self.targetId
         clean = str(raw or "").strip()
         if not clean:
@@ -483,6 +500,46 @@ async def clear_game_account_task_degradation(
             engine,
             payload.taskId,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"code": 200, "success": True, "data": result}
+
+
+@router.post("/{account_id}/tasks/trigger")
+async def trigger_game_account_task_now(
+    account_id: int, payload: TriggerTaskPayload, request: Request
+) -> dict[str, Any]:
+    """活跃调度队列单任务一键直接启动（仅执行该单任务及必要前置建账，倒计时按本次执行结果重算，不修改期望配置）。"""
+    store = _get_store(request)
+    existing = store.get_account(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    if not existing["isStarted"] or existing.get("runStatus") in ("stopped", "stopping", "error"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"角色档案「{existing['nickname']}」当前未处于活跃托管状态，请先启动托管后再直接启动单任务",
+        )
+    if existing.get("syncing") or existing.get("runStatus") == "starting":
+        raise HTTPException(
+            status_code=409,
+            detail=f"角色档案「{existing['nickname']}」正在启动同步中，请稍后再直接启动单任务",
+        )
+    if existing.get("runStatus") == "paused":
+        raise HTTPException(
+            status_code=409,
+            detail=f"角色档案「{existing['nickname']}」当前处于手动暂停状态，请先继续运行后再直接启动单任务",
+        )
+
+    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    assert payload.taskId is not None
+    try:
+        result = await _get_lifecycle(request).trigger_task_now_and_wait(
+            account_id,
+            engine,
+            payload.taskId,
+        )
+    except TaskControlConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"code": 200, "success": True, "data": result}

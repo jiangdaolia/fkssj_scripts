@@ -50,6 +50,8 @@ export interface NormalizedSchedulerTask {
   wakeAtMs: number | null
   canPause: boolean
   canClearDegraded: boolean
+  canTrigger: boolean
+  manualTriggered: boolean
 }
 
 export interface NormalizedSchedulerSnapshot {
@@ -251,6 +253,8 @@ export function normalizeSchedulerSnapshot(raw: unknown): NormalizedSchedulerSna
       wakeAtMs: toPositiveMsOrNull(item.wakeAtMs),
       canPause: item.canPause !== false,
       canClearDegraded: item.canClearDegraded === true,
+      canTrigger: item.canTrigger !== false,
+      manualTriggered: item.manualTriggered === true,
     })
   }
 
@@ -440,6 +444,14 @@ export interface TaskClearDegradedControlState {
   buttonLabel: string
 }
 
+export interface TaskTriggerControlState {
+  visible: boolean
+  disabled: boolean
+  taskId: string
+  buttonLabel: string
+  hintText: string
+}
+
 export function shouldShowPreserveSleepHint(ctx: TaskControlContext): boolean {
   if (!ctx.isStarted || !ctx.online) return true
   return (
@@ -510,6 +522,102 @@ export function resolveTaskClearDegradedControl(
     visible: task.canClearDegraded === true,
     taskId: task.taskId,
     buttonLabel: '解除降级',
+  }
+}
+
+export function resolveTaskTriggerControl(
+  task: Pick<
+    NormalizedSchedulerTask,
+    'taskId' | 'state' | 'reason' | 'canTrigger' | 'manualTriggered'
+  >,
+  ctx: TaskControlContext
+): TaskTriggerControlState {
+  if (!task.canTrigger) {
+    return {
+      visible: false,
+      disabled: true,
+      taskId: task.taskId,
+      buttonLabel: '',
+      hintText: '前置建账任务不支持单独直接启动',
+    }
+  }
+
+  if (
+    !ctx.isStarted ||
+    !ctx.online ||
+    ctx.runStatus === 'stopped' ||
+    ctx.runStatus === 'stopping' ||
+    ctx.runStatus === 'error' ||
+    ctx.runStatus === 'offline'
+  ) {
+    return {
+      visible: true,
+      disabled: true,
+      taskId: task.taskId,
+      buttonLabel: '立即启动',
+      hintText: '请先启动角色托管后再直接启动单任务',
+    }
+  }
+
+  if (ctx.runStatus === 'starting') {
+    return {
+      visible: true,
+      disabled: true,
+      taskId: task.taskId,
+      buttonLabel: '立即启动',
+      hintText: '角色正在启动同步中，请稍后再直接启动单任务',
+    }
+  }
+
+  if (ctx.runStatus === 'paused') {
+    return {
+      visible: true,
+      disabled: true,
+      taskId: task.taskId,
+      buttonLabel: '立即启动',
+      hintText: '角色处于手动暂停状态，请先继续运行后再直接启动单任务',
+    }
+  }
+
+  if (task.state === 'suspended' && task.reason === 'manual_paused') {
+    return {
+      visible: true,
+      disabled: true,
+      taskId: task.taskId,
+      buttonLabel: '立即启动',
+      hintText: '该任务处于任务暂停状态，请先恢复后再直接启动',
+    }
+  }
+
+  if (task.state === 'running') {
+    return {
+      visible: true,
+      disabled: true,
+      taskId: task.taskId,
+      buttonLabel: '运行中',
+      hintText: '该任务当前正在运行中',
+    }
+  }
+
+  if (task.manualTriggered) {
+    return {
+      visible: true,
+      disabled: true,
+      taskId: task.taskId,
+      buttonLabel: '待直启',
+      hintText: '已加入直启队列，即将立即执行',
+    }
+  }
+
+  const isDegraded = task.state === 'suspended' && task.reason === 'degraded'
+  return {
+    visible: true,
+    disabled: false,
+    taskId: task.taskId,
+    buttonLabel: '立即启动',
+    hintText: isDegraded
+      ? '解除本会话降级并立即单独执行该任务，倒计时按本次结果重算，不修改期望配置'
+      : '立即单独执行该任务及必要前置建账，倒计时按本次执行结果重算，不顺带唤醒其他任务',
   }
 }
 
@@ -723,13 +831,19 @@ export interface AdaptiveLogPollContext {
   runStatus: string
   queueState?: string | null
   startupActive?: boolean
+  hasManualTriggerPending?: boolean
 }
 
 export function resolveAdaptiveLogPollIntervalMs(ctx: AdaptiveLogPollContext): number {
   if (!ctx.drawerOpen) {
     return LOG_POLL_SLOW_INTERVAL_MS
   }
-  if (ctx.startupActive || ctx.runStatus === 'starting' || ctx.runStatus === 'stopping') {
+  if (
+    ctx.startupActive ||
+    ctx.hasManualTriggerPending ||
+    ctx.runStatus === 'starting' ||
+    ctx.runStatus === 'stopping'
+  ) {
     return LOG_POLL_FAST_INTERVAL_MS
   }
   if (!ctx.isStarted || !ctx.online) {

@@ -518,6 +518,8 @@ def _can_skip_farm_harvest_via_gate(
     now_ms: int,
 ) -> dict[str, Any] | None:
     """判断本轮农田是否可凭在田成熟倒计时 0 点击跳过（全田均在生长中且尚未到达「最早成熟 + 2 分钟」启动时刻）。"""
+    if getattr(ctx, "is_manual_trigger", False):
+        return None
     if not is_live_lattice_walk_supported(ctx):
         return None
     gate = ctx.get_module_output(_FARM_SKIP_GATE_KEY)

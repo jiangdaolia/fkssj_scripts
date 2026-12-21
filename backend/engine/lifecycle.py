@@ -156,6 +156,16 @@ class AccountLifecycleScheduler:
         async with self._lock_for(account_id):
             return await engine.clear_task_degradation(account_id, task_id)
 
+    async def trigger_task_now_and_wait(
+        self,
+        account_id: int,
+        engine: ExecutionEngine,
+        task_id: str,
+    ) -> dict[str, Any]:
+        """在单角色锁内串行分派活跃调度队列单任务一键直接启动（路由层零引擎类型分支）。"""
+        async with self._lock_for(account_id):
+            return await engine.trigger_task_now(account_id, task_id)
+
     async def drain(self) -> None:
         """等待当前登记的全部后台启停过渡任务完成排空。"""
         while True:

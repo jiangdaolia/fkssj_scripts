@@ -195,7 +195,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
 
         next_due = _resolve_next_due_from_runtime(ctx.runtime_state)
         now_ms = ctx.now_ms()
-        if next_due is not None and now_ms < next_due:
+        if not ctx.is_manual_trigger and next_due is not None and now_ms < next_due:
             self._record_result(
                 ctx,
                 FloaterScanResult(

@@ -418,7 +418,7 @@ class IslandBuildingFacilityBubblesTask(BaseAutonomousTask):
             runtime_state = dict(ctx.runtime_state or {})
         now_ms = live_now_ms(ctx)
         next_due = runtime_state.get("trainingBubbleNextDueAt")
-        if next_due is not None and now_ms < int(next_due):
+        if not ctx.is_manual_trigger and next_due is not None and now_ms < int(next_due):
             res = FacilityBubbleResult(
                 enabled=True,
                 claimed=False,

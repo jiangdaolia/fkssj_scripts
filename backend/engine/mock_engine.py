@@ -2615,6 +2615,122 @@ class MockEngine:
                 "revision": int(new_rev or 0),
             }
 
+    async def trigger_task_now(
+        self, account_id: int, task_id: str
+    ) -> dict[str, Any]:
+        """模拟引擎单任务一键直接启动：校验活跃状态与暂停门禁，解除降级，执行单次模拟并按本次结果更新倒计时。"""
+        from backend.engine.core.task_control import (
+            TaskControlConflictError,
+            resolve_effective_task_registry,
+            resolve_trigger_task_target,
+        )
+
+        async with self._lock:
+            now_ms = self._clock()
+            eff_reg = resolve_effective_task_registry(None)
+            tdesc = resolve_trigger_task_target(eff_reg, task_id)
+            session = self._sessions.get(account_id)
+            if session is None:
+                raise TaskControlConflictError(
+                    "当前角色未处于活跃托管会话，请先启动托管后再直接启动单任务"
+                )
+            run_status = str(session.get("runStatus") or "running")
+            if run_status == "paused":
+                raise TaskControlConflictError(
+                    "当前角色处于手动暂停状态，请先继续运行后再直接启动单任务"
+                )
+            if run_status in ("starting", "stopping", "error", "stopped"):
+                raise TaskControlConflictError(
+                    "当前角色状态暂不支持单任务直接启动，请等待托管就绪后再试"
+                )
+
+            paused_set = set(await self._sink.get_paused_tasks(account_id))
+            if tdesc.task_id in paused_set or (
+                bool(tdesc.priority_group) and tdesc.priority_group in paused_set
+            ):
+                raise TaskControlConflictError(
+                    f"任务「{tdesc.display_name}」当前处于任务暂停状态，请先恢复后再直接启动"
+                )
+
+            degraded_map: dict[str, str] = session.setdefault("degradedTasks", {})
+            before_snap = self._build_mock_scheduler_snapshot(
+                account_id,
+                desired_config=session["desiredConfig"],
+                run_status=run_status,
+                now_ms=now_ms,
+                online=True,
+                degraded_tasks=degraded_map,
+            )
+            active_ids = {str(t.get("taskId") or "") for t in (before_snap.get("tasks") or [])}
+            if tdesc.task_id not in active_ids:
+                raise ValueError(f"任务 {tdesc.task_id!r} 当前未启用或不在活跃调度队列中")
+
+            cleared_degraded = degraded_map.pop(tdesc.task_id, None) is not None
+            # 模拟引擎按本次执行结果刷新常见持久化冷却倒计时，确保倒计时随本次启动结果更新
+            next_due_map: dict[str, int] = {
+                "island.floater:scan": now_ms + 20 * 60 * 1000,
+                "island.building:facility_bubbles": now_ms + 5 * 3600 * 1000,
+                "welfare.daily:idle_chest": now_ms + 5 * 3600 * 1000,
+            }
+            if tdesc.task_id == "island.floater:scan":
+                await self._sink.update_runtime_state(
+                    account_id, now_ms=now_ms, floater_next_due_at=next_due_map[tdesc.task_id]
+                )
+            elif tdesc.task_id == "island.building:facility_bubbles":
+                await self._sink.update_runtime_state(
+                    account_id,
+                    now_ms=now_ms,
+                    training_bubble_next_due_at=next_due_map[tdesc.task_id],
+                )
+            elif tdesc.task_id == "welfare.daily:idle_chest":
+                await self._sink.update_runtime_state(
+                    account_id,
+                    now_ms=now_ms,
+                    idle_chest_next_due_at=next_due_map[tdesc.task_id],
+                )
+
+            mod = eff_reg.module_for_task(tdesc.task_id)
+            card_name = (mod.descriptor.target_card if mod is not None else "") or "登录与连接"
+            await self._sink.append_event(
+                account_id,
+                epoch=str(session.get("epoch") or "ep-1"),
+                ts=now_ms,
+                module=card_name,
+                status="success",
+                title=f"已手动直接启动「{tdesc.display_name}」",
+                desc="模拟引擎已完成单次直接启动并按本次结果刷新调度状态。",
+                meta={"taskId": tdesc.task_id, "manualTrigger": True},
+            )
+            scheduler_snap = self._build_mock_scheduler_snapshot(
+                account_id,
+                desired_config=session["desiredConfig"],
+                run_status=run_status,
+                now_ms=now_ms,
+                online=True,
+                degraded_tasks=degraded_map,
+            )
+            new_rev = await self._sink.update_snapshot_scheduler(
+                account_id,
+                scheduler_snap,
+                updated_at=now_ms,
+            )
+            msg = (
+                f"已解除降级并触发「{tdesc.display_name}」立即执行"
+                if cleared_degraded
+                else f"已触发「{tdesc.display_name}」立即执行"
+            )
+            return {
+                "accountId": int(account_id),
+                "taskId": tdesc.task_id,
+                "displayName": tdesc.display_name,
+                "triggered": True,
+                "clearedDegraded": cleared_degraded,
+                "queued": False,
+                "message": msg,
+                "scheduler": scheduler_snap,
+                "revision": int(new_rev or 0),
+            }
+
     async def _advance_single_account_grid_unlocked(
         self, account_id: int, session: dict[str, Any], target_ms: int
     ) -> None:

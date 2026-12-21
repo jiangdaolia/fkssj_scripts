@@ -171,7 +171,9 @@ class BattleTrialSweepTask(BaseAutonomousTask):
         _ = session
         raise_if_interrupted(ctx)
         wait_s = _settle_s(ctx)
-        trials_exhausted = _read_exhausted_map(ctx.daily_ledger)
+        trials_exhausted = (
+            {} if ctx.is_manual_trigger else _read_exhausted_map(ctx.daily_ledger)
+        )
         day_key = ctx.day_key
 
         entries_out: list[TrialDungeonEntryResult] = []

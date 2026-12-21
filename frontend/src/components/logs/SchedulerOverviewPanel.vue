@@ -9,6 +9,7 @@ import {
   normalizeSchedulerSnapshot,
   resolveTaskClearDegradedControl,
   resolveTaskPauseControl,
+  resolveTaskTriggerControl,
   shouldShowPreserveSleepHint,
   type NormalizedBootstrapTask,
   type NormalizedDemandTableRow,
@@ -34,6 +35,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'pause-task', payload: { targetId: string; paused: boolean; displayName: string }): void
   (e: 'clear-degraded', payload: { taskId: string; displayName: string }): void
+  (e: 'trigger-task', payload: { taskId: string; displayName: string }): void
 }>()
 
 const expanded = ref(true)
@@ -95,6 +97,7 @@ const taskRows = computed(() =>
     })
     const pauseCtrl = resolveTaskPauseControl(task, controlContext.value)
     const clearCtrl = resolveTaskClearDegradedControl(task)
+    const triggerCtrl = resolveTaskTriggerControl(task, controlContext.value)
     const displayTier = task.configuredTier || task.effectiveTier
 
     return {
@@ -105,6 +108,7 @@ const taskRows = computed(() =>
       wait,
       pauseCtrl,
       clearCtrl,
+      triggerCtrl,
     }
   })
 )
@@ -291,6 +295,23 @@ function isTargetBusy(targetId: string): boolean {
               </div>
 
               <div class="sched-task-actions">
+                <button
+                  v-if="row.triggerCtrl.visible"
+                  type="button"
+                  class="sched-action-btn is-trigger"
+                  :class="{ 'is-queued': row.task.manualTriggered }"
+                  :disabled="row.triggerCtrl.disabled || isTargetBusy(row.triggerCtrl.taskId)"
+                  :title="row.triggerCtrl.hintText"
+                  @click="
+                    emit('trigger-task', {
+                      taskId: row.triggerCtrl.taskId,
+                      displayName: row.task.displayName,
+                    })
+                  "
+                >
+                  {{ row.triggerCtrl.buttonLabel }}
+                </button>
+
                 <button
                   v-if="row.clearCtrl.visible"
                   type="button"
@@ -672,6 +693,24 @@ function isTargetBusy(targetId: string): boolean {
   border-color: #93d0b5;
   background: #ecfaf3;
   color: #166534;
+}
+
+.sched-action-btn.is-trigger {
+  border-color: #7cc4e8;
+  background: #eaf6fd;
+  color: #0b5a8a;
+  font-weight: 500;
+}
+
+.sched-action-btn.is-trigger:hover:not(:disabled) {
+  background: #d8eefb;
+  border-color: #53b1e0;
+}
+
+.sched-action-btn.is-trigger.is-queued {
+  border-color: #8fd3db;
+  background: #ebfafc;
+  color: #0e6977;
 }
 
 .sched-action-btn.is-danger {

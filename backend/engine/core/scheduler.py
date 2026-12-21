@@ -10,7 +10,10 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping
 
 from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS
-from backend.engine.core.context import CycleContext
+from backend.engine.core.context import (
+    SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY,
+    CycleContext,
+)
 from backend.engine.core.contracts import (
     AutonomousTaskUnit,
     CycleLoopPolicy,
@@ -208,6 +211,8 @@ class TaskRuntimeView:
     wake_at_ms: int | None
     can_pause: bool
     can_clear_degraded: bool
+    can_trigger: bool = False
+    manual_triggered: bool = False
     preempted: bool = False
     fact_block_reasons: dict[str, str] = field(default_factory=dict)
 
@@ -221,6 +226,8 @@ class TaskRuntimeView:
                 "waitSummary": self.wait_summary,
                 "canPause": False,
                 "canClearDegraded": self.can_clear_degraded,
+                "canTrigger": False,
+                "manualTriggered": False,
             }
         return {
             "taskId": self.task_id,
@@ -234,6 +241,8 @@ class TaskRuntimeView:
             "wakeAtMs": self.wake_at_ms,
             "canPause": self.can_pause,
             "canClearDegraded": self.can_clear_degraded,
+            "canTrigger": self.can_trigger,
+            "manualTriggered": self.manual_triggered,
         }
 
 
@@ -285,6 +294,7 @@ class _TaskSlot:
     preempt_requested_at_ms: int | None = None
     force_exit_running: bool = False
     remove_after_running: bool = False
+    manual_trigger_pending: bool = False
 
 
 class TaskScheduler:
@@ -341,6 +351,7 @@ class TaskScheduler:
         self._completed_groups_this_wave: set[str] = set()
         self._group_had_completed_this_wave: set[str] = set()
         self._group_had_degraded_this_wave: set[str] = set()
+        self._manual_trigger_queue: list[str] = []
         if ledger is not None:
             self.bind_ledger(ledger)
 
@@ -913,6 +924,7 @@ class TaskScheduler:
             ctx.projection,
         )
         self._slots.clear()
+        self._manual_trigger_queue.clear()
         await self.refresh_eligibility(ctx)
 
     async def refresh_eligibility(
@@ -962,6 +974,7 @@ class TaskScheduler:
                 module_has_enabled.setdefault(mod_id, False)
                 if demand_table is not None:
                     demand_table.clear_source(tdesc.task_id)
+                self._discard_manual_trigger(tdesc.task_id)
                 if existing is not None:
                     if existing.is_running:
                         existing.force_exit_running = True
@@ -1389,6 +1402,7 @@ class TaskScheduler:
                 continue
             slot.manual_paused = pause_flag
             if pause_flag:
+                self._discard_manual_trigger(t.task_id)
                 slot.preempted = False
                 slot.resume_context.clear()
                 if slot.is_running:
@@ -1509,6 +1523,179 @@ class TaskScheduler:
                 cleared.append(tdesc.task_id)
         self._sync_fact_dependencies(ts)
         return tuple(cleared)
+
+    def _discard_manual_trigger(self, task_id: str) -> None:
+        clean_id = str(task_id or "").strip()
+        if not clean_id:
+            return
+        self._manual_trigger_queue = [tid for tid in self._manual_trigger_queue if tid != clean_id]
+        slot = self._slots.get(clean_id)
+        if slot is not None:
+            slot.manual_trigger_pending = False
+
+    def pending_manual_trigger_ids(self) -> tuple[str, ...]:
+        """返回当前排队等待一键直接启动的任务 ID 有序元组。"""
+        active: list[str] = []
+        for tid in self._manual_trigger_queue:
+            slot = self._slots.get(tid)
+            if slot is None or slot.manual_paused or slot.descriptor.role is TaskRole.BOOTSTRAP:
+                continue
+            active.append(tid)
+        if len(active) != len(self._manual_trigger_queue):
+            self._manual_trigger_queue = active
+        return tuple(active)
+
+    def has_pending_manual_triggers(self) -> bool:
+        return bool(self.pending_manual_trigger_ids())
+
+    def peek_manual_trigger(self) -> str | None:
+        ids = self.pending_manual_trigger_ids()
+        return ids[0] if ids else None
+
+    def consume_manual_trigger(self, task_id: str) -> None:
+        self._discard_manual_trigger(task_id)
+
+    def request_manual_trigger(
+        self,
+        task_id: str,
+        *,
+        ctx: CycleContext | None = None,
+        now_ms: int | None = None,
+    ) -> tuple[TaskDescriptor, bool, bool]:
+        """登记单任务一键直接启动（绕过等待定时与今日完结限制、顺带解除局部降级；绝不唤醒其他任务）。
+
+        Returns:
+            `(descriptor, cleared_degraded, already_queued)`
+        """
+        from backend.engine.core.task_control import (
+            TaskControlConflictError,
+            resolve_trigger_task_target,
+        )
+
+        tdesc = resolve_trigger_task_target(self._registry, task_id)
+        slot = self._slots.get(tdesc.task_id)
+        if slot is None:
+            raise ValueError(f"任务 {tdesc.task_id!r} 当前未启用或不在活跃调度队列中")
+        if slot.manual_paused:
+            raise TaskControlConflictError(
+                f"任务「{tdesc.display_name}」当前处于任务暂停状态，请先恢复后再直接启动"
+            )
+        if slot.is_running:
+            raise TaskControlConflictError(
+                f"任务「{tdesc.display_name}」当前正在运行中，无需重复启动"
+            )
+        if slot.manual_trigger_pending and tdesc.task_id in self._manual_trigger_queue:
+            return tdesc, False, True
+
+        ts = self._now_ms(ctx) if now_ms is None else int(now_ms)
+        cleared_degraded = False
+        if slot.degraded or (ctx is not None and ctx.degradation.is_task_degraded(tdesc.task_id)):
+            if ctx is not None:
+                ctx.degradation.clear_task_degraded(tdesc.task_id)
+            slot.degraded = False
+            slot.degraded_reason = ""
+            slot.degraded_day_key = ""
+            cleared_degraded = True
+
+        # 仅解除该目标任务自身的冷却/当日完结/波次完结/等待阻塞，绝不动其他任何槽位
+        slot.wake_at_ms = None
+        slot.persistent_schedule = True
+        slot.wait_summary = ""
+        slot.finish_scope = None
+        slot.finished_day_key = ""
+        slot.waiting_fact_blocked = False
+        slot.fact_wait_summary = ""
+        slot.fact_block_reasons.clear()
+        slot.preempted = False
+        slot.resume_context.clear()
+        if (
+            self._cycle_loop_policy is not None
+            and self._cycle_loop_policy.is_post_triggered_task(tdesc.task_id)
+        ):
+            self._armed_post_triggers.add(tdesc.task_id)
+        if self._is_independent_loop_mode() and self._cycle_loop_policy is not None:
+            gid = self._cycle_loop_policy.group_for_task(tdesc.task_id)
+            if gid:
+                self._completed_groups_this_wave.discard(gid)
+
+        slot.manual_trigger_pending = True
+        if tdesc.task_id not in self._manual_trigger_queue:
+            self._manual_trigger_queue.append(tdesc.task_id)
+        slot.ready_since_ms = ts
+        slot.ready_seq = self._next_ready_seq()
+        self._sync_fact_dependencies(ts)
+        return tdesc, cleared_degraded, False
+
+    def prepare_for_manual_trigger_wave(
+        self,
+        *,
+        task_id: str,
+        now_ms: int,
+        ctx: CycleContext | None = None,
+    ) -> bool:
+        """从休眠/休息态唤醒执行单个手动触发任务前的最小纯内存预处理。
+
+        仅刷新本波 WAVE 前置事实与必要 bootstrap 建账槽位，绝不唤醒或复位队列中其他未到期常态任务。
+        """
+        clean_id = str(task_id or "").strip()
+        ts = int(now_ms)
+        day_key = format_shanghai_day(ts)
+        if self._current_day_key and day_key != self._current_day_key:
+            self._apply_cross_day_reset(day_key, now_ms=ts, ctx=ctx)
+        self._current_day_key = day_key
+        self.begin_wave()
+
+        slot = self._slots.get(clean_id)
+        if slot is None or slot.manual_paused or slot.descriptor.role is TaskRole.BOOTSTRAP:
+            self._discard_manual_trigger(clean_id)
+            return False
+
+        self._baseline_observed = False
+        self._fact_store.invalidate_scope(FactScope.WAVE)
+        ad_ledger = self._rewarded_ad_ledger or (
+            ctx.rewarded_ad_ledger if ctx is not None else None
+        )
+        if ad_ledger is not None and callable(getattr(ad_ledger, "reset_wave_budget", None)):
+            ad_ledger.reset_wave_budget()
+
+        # 仅允许 bootstrap 任务复位本波状态（供目标任务按需拉起前置建账），绝不触碰其余常态任务
+        for b_slot in self._slots.values():
+            if b_slot.descriptor.role is not TaskRole.BOOTSTRAP:
+                continue
+            if b_slot.finish_scope is FinishScope.CYCLE:
+                b_slot.finish_scope = None
+            if b_slot.waiting_fact_blocked:
+                b_slot.waiting_fact_blocked = False
+                b_slot.fact_wait_summary = ""
+                b_slot.fact_block_reasons.clear()
+            st, _ = self._derive_slot_state(b_slot, ts)
+            if st is TaskState.READY:
+                b_slot.ready_since_ms = ts
+                b_slot.ready_seq = self._next_ready_seq()
+
+        if slot.degraded:
+            if ctx is not None:
+                ctx.degradation.clear_task_degraded(clean_id)
+            slot.degraded = False
+            slot.degraded_reason = ""
+            slot.degraded_day_key = ""
+        slot.wake_at_ms = None
+        slot.persistent_schedule = True
+        slot.wait_summary = ""
+        slot.finish_scope = None
+        slot.finished_day_key = ""
+        slot.waiting_fact_blocked = False
+        slot.fact_wait_summary = ""
+        slot.fact_block_reasons.clear()
+        if (
+            self._cycle_loop_policy is not None
+            and self._cycle_loop_policy.is_post_triggered_task(clean_id)
+        ):
+            self._armed_post_triggers.add(clean_id)
+        slot.ready_since_ms = ts
+        slot.ready_seq = self._next_ready_seq()
+        self._sync_fact_dependencies(ts)
+        return True
 
     def _running_slot(self) -> _TaskSlot | None:
         for slot in self._slots.values():
@@ -1949,6 +2136,44 @@ class TaskScheduler:
         ):
             self.arm_post_completion_triggers(group_id, ctx=ctx, now_ms=now_ms)
 
+    def _finalize_manual_triggered_slot(
+        self,
+        slot: _TaskSlot,
+        outcome: TaskExecutionOutcome,
+        *,
+        ctx: CycleContext,
+        now_ms: int,
+    ) -> None:
+        """单任务一键直接启动执行完毕后的独立倒计时重算（仅作用于本次目标槽位，绝不覆写同组其他任务或唤醒下游）。"""
+        if not self._is_independent_loop_mode() or self._cycle_loop_policy is None:
+            return
+        if outcome.status is not TaskOutcomeStatus.COMPLETED:
+            return
+        if slot.finish_scope is not FinishScope.CYCLE:
+            return
+        if slot.manual_paused or slot.degraded or slot.is_running:
+            return
+        policy = self._cycle_loop_policy
+        group_id = policy.group_for_task(slot.descriptor.task_id)
+        if not group_id:
+            return
+        wake_at_ms: int | None = None
+        wait_summary = ""
+        if self._group_wakeup_resolver is not None:
+            resolved = self._group_wakeup_resolver(group_id, ctx, now_ms)
+            if resolved is not None:
+                wake_at_ms, wait_summary = int(resolved[0]), str(resolved[1] or "")
+        if wake_at_ms is None:
+            wake_at_ms = int(now_ms) + int(
+                round(max(1.0, float(policy.fallback_cooldown_s)) * 1000.0)
+            )
+            wait_summary = "fallback_5m"
+        slot.wake_at_ms = int(wake_at_ms)
+        slot.persistent_schedule = False
+        slot.finish_scope = None
+        slot.waiting_fact_blocked = False
+        slot.wait_summary = wait_summary
+
     def earliest_higher_priority_schedule_wake_ms(
         self,
         *,
@@ -2116,6 +2341,8 @@ class TaskScheduler:
             wake_at_ms=wake_val,
             can_pause=(tdesc.role is not TaskRole.BOOTSTRAP),
             can_clear_degraded=slot.degraded,
+            can_trigger=(tdesc.role is not TaskRole.BOOTSTRAP),
+            manual_triggered=slot.manual_trigger_pending,
             preempted=slot.preempted,
             fact_block_reasons=dict(slot.fact_block_reasons),
         )
@@ -2403,8 +2630,15 @@ class TaskScheduler:
         ctx: CycleContext,
         *,
         on_task_running: Callable[[TaskDescriptor, CycleContext], Any] | None = None,
+        only_task_id: str | None = None,
+        manual_trigger: bool = False,
     ) -> TaskStepRecord | None:
-        """单步选单并执行 1 个调度任务（含前置事实门控、按需 bootstrap、同 panel_group 共享会话与六阶段执行器）。"""
+        """单步选单并执行 1 个调度任务（含前置事实门控、按需 bootstrap、同 panel_group 共享会话与六阶段执行器）。
+
+        当指定 `only_task_id` 时，严格仅针对该目标任务（及其必要的前置建账/事实提供者）执行一步，
+        绝不派发队列中其他常态任务；若 `manual_trigger=True`，则透传手动直接启动上下文并禁用同面板批处理，
+        且仅依据本次执行结果重算目标任务自身倒计时。
+        """
         if ctx.safety is not None:
             sig = ctx.safety.check_interrupt()
             if sig is not None:
@@ -2423,13 +2657,32 @@ class TaskScheduler:
         self._sync_policy_to_context(ctx)
 
         now_ms = self._now_ms(ctx)
-        self._probe_clean_hud_wakeups_if_needed(ctx, now_ms)
-        ready_sched = self._ready_schedulable_slots(now_ms)
-        if not ready_sched:
-            return None
-
+        clean_only_id = str(only_task_id or "").strip() if only_task_id else ""
         baseline_observed = False
-        top_sched = ready_sched[0]
+        if clean_only_id:
+            self._sync_fact_dependencies(now_ms)
+            top_sched_opt = self._slots.get(clean_only_id)
+            if (
+                top_sched_opt is None
+                or top_sched_opt.descriptor.role is TaskRole.BOOTSTRAP
+                or top_sched_opt.manual_paused
+                or top_sched_opt.degraded
+                or top_sched_opt.is_running
+            ):
+                self._discard_manual_trigger(clean_only_id)
+                return None
+            st_only, _ = self._derive_slot_state(top_sched_opt, now_ms)
+            if st_only is not TaskState.READY:
+                self._discard_manual_trigger(clean_only_id)
+                return None
+            top_sched = top_sched_opt
+        else:
+            self._probe_clean_hud_wakeups_if_needed(ctx, now_ms)
+            ready_sched = self._ready_schedulable_slots(now_ms)
+            if not ready_sched:
+                return None
+            top_sched = ready_sched[0]
+
         target_slot: _TaskSlot
         fact_prereq = self._resolve_fact_prerequisite_slot(top_sched, now_ms)
         if fact_prereq is not None:
@@ -2442,6 +2695,14 @@ class TaskScheduler:
             ):
                 baseline_observed = await self._finalize_bootstrap_if_ready(ctx, now_ms)
             target_slot = top_sched
+
+        is_executing_manual_target = bool(
+            manual_trigger
+            and clean_only_id
+            and target_slot.descriptor.task_id == clean_only_id
+        )
+        if is_executing_manual_target:
+            self._discard_manual_trigger(clean_only_id)
 
         tdesc = target_slot.descriptor
         module = self._registry.module_for_task(tdesc.task_id)
@@ -2461,8 +2722,10 @@ class TaskScheduler:
                 ):
                     await self._fact_store.ensure_fact(req.fact_key, ctx)
 
-        peer_units: tuple[AutonomousTaskUnit, ...] = self._collect_ready_panel_group_peers(
-            target_slot, now_ms
+        peer_units: tuple[AutonomousTaskUnit, ...] = (
+            ()
+            if is_executing_manual_target
+            else self._collect_ready_panel_group_peers(target_slot, now_ms)
         )
         saved_resume = copy.deepcopy(target_slot.resume_context)
         target_slot.is_running = True
@@ -2486,9 +2749,16 @@ class TaskScheduler:
             SCHEDULER_PAUSED_TASK_IDS_OUTPUT_KEY,
             tuple(sorted(self._paused_targets)),
         )
+        prev_manual_flag = bool(ctx.get_output(SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY, False))
+        if manual_trigger:
+            ctx.set_output(SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY, True)
         ctx.bind_task_execution_hooks(
             task_id=tdesc.task_id,
-            preempt_check_fn=lambda: self.should_preempt_running(now_ms=self._now_ms(ctx)),
+            preempt_check_fn=(
+                (lambda: bool(target_slot.force_exit_running or target_slot.manual_paused or target_slot.degraded))
+                if manual_trigger
+                else (lambda: self.should_preempt_running(now_ms=self._now_ms(ctx)))
+            ),
             dwell_start_fn=_mark_dwell,
             resume_ctx_fn=_get_resume,
         )
@@ -2505,7 +2775,7 @@ class TaskScheduler:
             pipeline_report = await self._executor.run_task_unit(
                 unit,
                 ctx,
-                allow_panel_batch=True,
+                allow_panel_batch=not is_executing_manual_target,
                 peer_units=peer_units,
                 skip_preflight=True,
                 module_card=card_name,
@@ -2521,6 +2791,7 @@ class TaskScheduler:
             target_slot.dwell_started_at_ms = None
             target_slot.preempt_requested_at_ms = None
             ctx.bind_task_execution_hooks(task_id=None)
+            ctx.set_output(SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY, prev_manual_flag)
             raise
         except Exception as exc:
             jump_fault = extract_external_jump_fault(
@@ -2533,6 +2804,7 @@ class TaskScheduler:
                 target_slot.dwell_started_at_ms = None
                 target_slot.preempt_requested_at_ms = None
                 ctx.bind_task_execution_hooks(task_id=None)
+                ctx.set_output(SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY, prev_manual_flag)
                 if ctx.safety is not None:
                     breaker = await ctx.safety.trigger_circuit_breaker(
                         fault_code=jump_fault.fault_code,
@@ -2580,6 +2852,7 @@ class TaskScheduler:
                 exception_type=type(exc).__name__,
             )
             ctx.bind_task_execution_hooks(task_id=None)
+            ctx.set_output(SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY, prev_manual_flag)
             outcome = TaskExecutionOutcome.degraded(str(exc) or type(exc).__name__)
             st_after, rsn_after = self._derive_slot_state(target_slot, end_ms)
             return TaskStepRecord(
@@ -2595,6 +2868,8 @@ class TaskScheduler:
                 ended_at_ms=end_ms,
                 duration_ms=max(0, end_ms - now_ms),
             )
+        finally:
+            ctx.set_output(SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY, prev_manual_flag)
 
         end_ms = self._now_ms(ctx)
         preempt_req_ms = target_slot.preempt_requested_at_ms
@@ -2665,12 +2940,20 @@ class TaskScheduler:
         ):
             self._armed_post_triggers.discard(tdesc.task_id)
 
-        self._finalize_independent_group_if_complete(
-            tdesc.task_id,
-            outcome,
-            ctx=ctx,
-            now_ms=end_ms,
-        )
+        if is_executing_manual_target:
+            self._finalize_manual_triggered_slot(
+                target_slot,
+                outcome,
+                ctx=ctx,
+                now_ms=end_ms,
+            )
+        else:
+            self._finalize_independent_group_if_complete(
+                tdesc.task_id,
+                outcome,
+                ctx=ctx,
+                now_ms=end_ms,
+            )
 
         self._sync_fact_dependencies(end_ms)
 

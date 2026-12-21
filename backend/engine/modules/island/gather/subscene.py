@@ -1452,7 +1452,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         if not force_refresh:
             statuses = _sync_statuses_with_ledger(ctx, statuses)
 
-        threshold = self._resolve_trigger_ratio_threshold(ctx)
+        threshold = (
+            None if ctx.is_manual_trigger else self._resolve_trigger_ratio_threshold(ctx)
+        )
         should_run, skip_reason = should_trigger_gather_for_spec(
             self.nav_spec,
             statuses,

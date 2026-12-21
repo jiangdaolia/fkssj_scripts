@@ -27,6 +27,8 @@ from backend.vision.ports import PlatformPorts
 
 # 基地主动补采子场景（拾荒 / 钓鱼 / 潜水）默认满仓与耗氧轮询间隔（秒）单一真值常量（ADR-0011 演进修订）
 DEFAULT_GATHER_POLL_INTERVAL_S: float = 10.0
+# 单任务一键直接启动上下文标志键（仅在手动单跑目标任务及其前置建账期间置 True）
+SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY: str = "_scheduler_manual_trigger"
 
 
 @dataclass(frozen=True)
@@ -515,6 +517,11 @@ class CycleContext:
     def get_module_output(self, module_id: str, default: Any = None) -> Any:
         return self.module_outputs.get(str(module_id).strip(), default)
 
+    @property
+    def is_manual_trigger(self) -> bool:
+        """当前任务是否由控制台活跃调度队列一键直接启动触发（仅对本次执行生效）。"""
+        return bool(self.get_output(SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY, False))
+
     def record_module_skipped(
         self,
         module_id: str,
@@ -927,6 +934,11 @@ class TaskExecutionContext:
     def get_module_output(self, module_id: str, default: Any = None) -> Any:
         return self.get_output(module_id, default)
 
+    @property
+    def is_manual_trigger(self) -> bool:
+        """当前任务是否由控制台活跃调度队列一键直接启动触发（仅对本次执行生效）。"""
+        return bool(self.get_output(SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY, False))
+
     def bind_task_execution_hooks(
         self,
         *,
@@ -986,5 +998,6 @@ __all__ = [
     "DEFAULT_GATHER_POLL_INTERVAL_S",
     "ExecutionTuningConfig",
     "ModuleStateProxy",
+    "SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY",
     "TaskExecutionContext",
 ]

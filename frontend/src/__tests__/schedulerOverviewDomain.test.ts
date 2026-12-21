@@ -20,6 +20,7 @@ import {
   resolveAdaptiveLogPollIntervalMs,
   resolveTaskClearDegradedControl,
   resolveTaskPauseControl,
+  resolveTaskTriggerControl,
   shouldShowPreserveSleepHint,
 } from '../engine/schedulerOverviewDomain'
 import type { EvtStatePayload } from '../types/logDrawer'
@@ -657,5 +658,128 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
       modules: {},
     })
     expect(s5.scheduler).toBeNull()
+  })
+
+  it('resolveTaskTriggerControl 严格按角色运行态与任务状态推导一键直接启动按钮显隐、可用性与提示', () => {
+    const coolingCtx = { isStarted: true, online: true, runStatus: 'cooling' }
+    const runningCtx = { isStarted: true, online: true, runStatus: 'running' }
+    const pausedCtx = { isStarted: true, online: true, runStatus: 'paused' }
+    const stoppedCtx = { isStarted: false, online: false, runStatus: 'stopped' }
+
+    // bootstrap 任务不展示直接启动按钮
+    expect(
+      resolveTaskTriggerControl(
+        {
+          taskId: 'island.building:collector',
+          state: 'finished',
+          reason: 'cycle',
+          canTrigger: false,
+          manualTriggered: false,
+        },
+        coolingCtx
+      ).visible
+    ).toBe(false)
+
+    // 停机/手动暂停态禁用并提示
+    const stoppedCtrl = resolveTaskTriggerControl(
+      {
+        taskId: 'island.floater:scan',
+        state: 'waiting',
+        reason: 'waiting_schedule',
+        canTrigger: true,
+        manualTriggered: false,
+      },
+      stoppedCtx
+    )
+    expect(stoppedCtrl.visible).toBe(true)
+    expect(stoppedCtrl.disabled).toBe(true)
+    expect(stoppedCtrl.hintText).toContain('启动角色托管')
+
+    const accPausedCtrl = resolveTaskTriggerControl(
+      {
+        taskId: 'island.floater:scan',
+        state: 'waiting',
+        reason: 'waiting_schedule',
+        canTrigger: true,
+        manualTriggered: false,
+      },
+      pausedCtx
+    )
+    expect(accPausedCtrl.disabled).toBe(true)
+    expect(accPausedCtrl.hintText).toContain('继续运行')
+
+    // 定时等待 / 今日已完结 / 任务降级 在冷却与运行态均可用
+    for (const sample of [
+      { state: 'waiting' as const, reason: 'waiting_schedule' },
+      { state: 'finished' as const, reason: 'cycle' },
+      { state: 'finished' as const, reason: 'daily' },
+      { state: 'suspended' as const, reason: 'degraded' },
+    ]) {
+      const ctrl = resolveTaskTriggerControl(
+        {
+          taskId: 'island.floater:scan',
+          ...sample,
+          canTrigger: true,
+          manualTriggered: false,
+        },
+        coolingCtx
+      )
+      expect(ctrl.visible).toBe(true)
+      expect(ctrl.disabled).toBe(false)
+      expect(ctrl.buttonLabel).toBe('立即启动')
+    }
+
+    // 任务暂停态禁用，需先恢复
+    const taskPausedCtrl = resolveTaskTriggerControl(
+      {
+        taskId: 'island.floater:scan',
+        state: 'suspended',
+        reason: 'manual_paused',
+        canTrigger: true,
+        manualTriggered: false,
+      },
+      coolingCtx
+    )
+    expect(taskPausedCtrl.disabled).toBe(true)
+    expect(taskPausedCtrl.hintText).toContain('恢复')
+
+    // 运行中 / 待直启 禁用且展示清晰状态文案
+    const activeRunningCtrl = resolveTaskTriggerControl(
+      {
+        taskId: 'island.floater:scan',
+        state: 'running',
+        reason: '',
+        canTrigger: true,
+        manualTriggered: false,
+      },
+      runningCtx
+    )
+    expect(activeRunningCtrl.disabled).toBe(true)
+    expect(activeRunningCtrl.buttonLabel).toBe('运行中')
+
+    const queuedCtrl = resolveTaskTriggerControl(
+      {
+        taskId: 'island.floater:scan',
+        state: 'ready',
+        reason: '',
+        canTrigger: true,
+        manualTriggered: true,
+      },
+      runningCtx
+    )
+    expect(queuedCtrl.disabled).toBe(true)
+    expect(queuedCtrl.buttonLabel).toBe('待直启')
+
+    // 冷却态存在待直启任务时自动切入快速轮询
+    expect(
+      resolveAdaptiveLogPollIntervalMs({
+        drawerOpen: true,
+        isStarted: true,
+        online: true,
+        runStatus: 'cooling',
+        queueState: 'quiescent',
+        hasManualTriggerPending: true,
+      })
+    ).toBe(LOG_POLL_FAST_INTERVAL_MS)
   })
 })

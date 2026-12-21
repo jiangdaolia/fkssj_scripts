@@ -254,6 +254,8 @@ export function formatWakeKindLabel(wakeKind: WaveWakeKind): string {
       return 'P0 提前'
     case 'guard_recovery':
       return '恢复巡检'
+    case 'manual_trigger':
+      return '手动直启'
     case 'incident':
       return '突发异常'
     default:

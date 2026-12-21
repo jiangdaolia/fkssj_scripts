@@ -124,6 +124,27 @@ describe('同构角色档案 REST 客户端 (gameAccountsApi)', () => {
         )
       }
 
+      if (url === '/api/game-accounts/5/tasks/trigger' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            success: true,
+            data: {
+              accountId: 5,
+              taskId: 'island.floater:scan',
+              displayName: '外海漂浮物打捞',
+              triggered: true,
+              clearedDegraded: false,
+              queued: false,
+              message: '已触发「外海漂浮物打捞」立即执行',
+              scheduler: { queueState: 'draining', tasks: [], bootstrapTasks: [] },
+              revision: 14,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+
       return new Response(JSON.stringify({ detail: 'unexpected route' }), {
         status: 404,
         headers: { 'Content-Type': 'application/json' },
@@ -142,6 +163,11 @@ describe('同构角色档案 REST 客户端 (gameAccountsApi)', () => {
     expect(clearRes.clearedTaskIds).toEqual(['island.cargo:berth_2'])
     expect(clearRes.revision).toBe(13)
 
+    const triggerRes = await api.triggerTaskNow(5, 'island.floater:scan')
+    expect(triggerRes.triggered).toBe(true)
+    expect(triggerRes.taskId).toBe('island.floater:scan')
+    expect(triggerRes.revision).toBe(14)
+
     expect(calls).toEqual([
       {
         url: '/api/game-accounts/5/tasks/pause',
@@ -152,6 +178,11 @@ describe('同构角色档案 REST 客户端 (gameAccountsApi)', () => {
         url: '/api/game-accounts/5/tasks/clear-degradation',
         method: 'POST',
         body: { taskId: 'island.cargo:berth_2' },
+      },
+      {
+        url: '/api/game-accounts/5/tasks/trigger',
+        method: 'POST',
+        body: { taskId: 'island.floater:scan' },
       },
     ])
   })

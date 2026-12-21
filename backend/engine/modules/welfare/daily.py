@@ -405,7 +405,8 @@ class WelfareEveningTasksTask(BaseAutonomousTask):
 
         now_ms = ctx.now_ms()
         shanghai_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
-        if shanghai_dt.hour < self.evening_hour:
+        before_evening_window = shanghai_dt.hour < self.evening_hour
+        if before_evening_window and not ctx.is_manual_trigger:
             res_early = EveningTasksResult(
                 enabled=True, claimed=False, skipped_reason="before_evening_window"
             )
@@ -659,6 +660,21 @@ class WelfareEveningTasksTask(BaseAutonomousTask):
                 unmet_goal_without_progress=True,
                 no_change_attempts=no_change_attempts,
                 no_change_limit_hit=(no_change_attempts >= 3),
+            )
+
+        if before_evening_window and ctx.is_manual_trigger:
+            next_evening_ms = _evening_window_open_ms(ctx.now_ms(), self.evening_hour)
+            return TaskExecutionDraft.waiting_schedule(
+                next_evening_ms,
+                persistent=True,
+                wait_summary=f"待 {self.evening_hour:02d}:00 触发",
+                claimed_made_progress=total_claimed > 0,
+                action_evidences=tuple(action_evidences),
+                verified_noop=(total_claimed == 0),
+                verified_noop_reason=(
+                    "手动触发巡检任务面板已验真且当前无待领项" if total_claimed == 0 else ""
+                ),
+                event=ev,
             )
 
         async def _commit_evening_claimed() -> None:

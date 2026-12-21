@@ -27,6 +27,8 @@ export interface SchedulerBootstrapTaskPayload {
   waitSummary?: string
   canPause?: boolean
   canClearDegraded?: boolean
+  canTrigger?: boolean
+  manualTriggered?: boolean
 }
 
 export interface SchedulerTaskPayload {
@@ -41,6 +43,8 @@ export interface SchedulerTaskPayload {
   wakeAtMs?: number | null
   canPause?: boolean
   canClearDegraded?: boolean
+  canTrigger?: boolean
+  manualTriggered?: boolean
 }
 
 export interface SchedulerSnapshotPayload {
@@ -69,6 +73,18 @@ export interface ClearTaskDegradationResponse {
   targetId: string
   cleared: boolean
   clearedTaskIds: string[]
+  message?: string
+  scheduler: SchedulerSnapshotPayload | null
+  revision: number
+}
+
+export interface TriggerTaskResponse {
+  accountId: number
+  taskId: string
+  displayName: string
+  triggered: boolean
+  clearedDegraded: boolean
+  queued: boolean
   message?: string
   scheduler: SchedulerSnapshotPayload | null
   revision: number
@@ -394,6 +410,7 @@ export type WaveWakeKind =
   | 'regular'
   | 'p0_schedule'
   | 'guard_recovery'
+  | 'manual_trigger'
   | 'incident'
   | string
 
