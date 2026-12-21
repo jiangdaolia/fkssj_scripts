@@ -1,8 +1,13 @@
-"""托管运行期间的 macOS 防熄屏守护（基于 `caffeinate -d -i -w <pid>`）。
+"""托管期间的 macOS 防熄屏守护（基于 `caffeinate -d -i -s -u -w <pid>`）。
 
 设计约束：
-- 仅在真实 macOS 运行时（非虚拟时钟离线测试）启动 `caffeinate -d -i -w <current_pid>`；
-- 通过 `-w <current_pid>` 绑定宿主 Python 进程生命周期，即便宿主异常退出也不留孤儿进程；
+- 仅在真实 macOS 运行时（非虚拟时钟离线测试）启动 `caffeinate -d -i -s -u -w <current_pid>`：
+  - `-d`：阻止显示器空闲熄屏（含防屏保与自动锁屏）；
+  - `-i`：阻止系统空闲休眠；
+  - `-s`：插电时阻止整机系统睡眠；
+  - `-u`：启动或自愈瞬间声明用户活跃以唤醒已熄灭的屏幕（5 秒后自动回收该短暂声明，长期维持 `-d -i -s`）；
+  - `-w <current_pid>`：绑定宿主 Python 进程生命周期，即便宿主异常退出也不留孤儿进程；
+- 只要账号处于托管中（无论正在执行波次、启动缓冲、轮间冷却、托管休息、手动暂停还是人工退让），均持续保持存活并在意外退出时自动自愈；
 - `acquire()` / `release()` 线程安全且幂等，支持测试注入自定义 `DisplaySleepGuard` 验证生命周期。
 """
 
@@ -50,7 +55,7 @@ class NoopDisplaySleepGuard:
 
 
 class MacOSDisplaySleepGuard:
-    """基于 macOS 原生 `caffeinate -d -i -w <pid>` 的防熄屏与防系统空闲休眠守护。"""
+    """基于 macOS 原生 `caffeinate -d -i -s -u -w <pid>` 的全托管态防熄屏与防系统休眠守护。"""
 
     def __init__(
         self,
@@ -80,7 +85,7 @@ class MacOSDisplaySleepGuard:
                 return False
             try:
                 self._proc = subprocess.Popen(
-                    [exe, "-d", "-i", "-w", str(self._owner_pid)],
+                    [exe, "-d", "-i", "-s", "-u", "-w", str(self._owner_pid)],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,

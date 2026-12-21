@@ -774,6 +774,14 @@ class RealExecutionEngine:
             self._display_sleep_guard = MacOSDisplaySleepGuard()
         self._display_sleep_guard.acquire()
 
+    def _ensure_display_sleep_guard(self) -> None:
+        """只要存在托管会话（无论运行、冷却、休息、暂停、启动缓冲或退让），均确保防熄屏守护存活并在意外退出时自愈。"""
+        if not self._scheduler_config.prevent_display_sleep or not self._sessions:
+            return
+        if self._display_sleep_guard is not None and self._display_sleep_guard.is_active:
+            return
+        self._acquire_display_sleep_guard()
+
     def _release_display_sleep_guard(self) -> None:
         if self._display_sleep_guard is not None:
             self._display_sleep_guard.release()
@@ -2054,6 +2062,7 @@ class RealExecutionEngine:
         session = self._sessions.get(account_id)
         if session is None or session.epoch != epoch:
             return
+        self._ensure_display_sleep_guard()
         if paused:
             if session.paused and session.run_status == "paused":
                 return
@@ -2549,7 +2558,10 @@ class RealExecutionEngine:
         async with self._window_lock:
             session = self._sessions.get(account_id)
             if session is None or (session.paused and session.run_status == "paused"):
+                if session is not None:
+                    self._ensure_display_sleep_guard()
                 return
+            self._ensure_display_sleep_guard()
             now_ms = self._now_ms()
             session.paused = True
             session.run_status = "paused"
@@ -2585,7 +2597,10 @@ class RealExecutionEngine:
         async with self._window_lock:
             session = self._sessions.get(account_id)
             if session is None or (not session.paused and session.run_status != "paused"):
+                if session is not None:
+                    self._ensure_display_sleep_guard()
                 return
+            self._ensure_display_sleep_guard()
             now_ms = self._now_ms()
             next_status, resting_window = self._prepare_resume_transition(
                 session,
@@ -2936,6 +2951,7 @@ class RealExecutionEngine:
         ports = self._platform_ports
         if ports is not None and ports.window.is_streaming():
             ports.window.stop_stream()
+        self._ensure_display_sleep_guard()
 
         need_transition = (
             session.run_status != "resting"
@@ -3023,6 +3039,7 @@ class RealExecutionEngine:
         session = self._sessions.get(account_id)
         if session is None or session.stopped:
             return "stopped"
+        self._ensure_display_sleep_guard()
         ports = self._platform_ports
         if ports is None:
             return "no_ports"
@@ -3271,6 +3288,7 @@ class RealExecutionEngine:
         ports = self._platform_ports
         if ports is not None and ports.window.is_streaming():
             ports.window.stop_stream()
+        self._ensure_display_sleep_guard()
 
         tier, wake_min, wake_max, t_reg, wake_at, wake_kind = (
             self._compute_quiescent_cooldown_window(session, now_ms=now_ms)

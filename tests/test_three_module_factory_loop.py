@@ -667,7 +667,7 @@ def test_resolve_earliest_factory_claim_ms_reads_fallback_outputs_and_cooldowns(
 def test_macos_display_sleep_guard_uses_caffeinate_bound_to_owner_pid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """MacOSDisplaySleepGuard 使用 `caffeinate -d -i -w <pid>` 且 acquire/release 幂等安全。"""
+    """MacOSDisplaySleepGuard 使用 `caffeinate -d -i -s -u -w <pid>` 且 acquire/release 幂等安全并支持异常退出自愈。"""
     spawned: list[list[str]] = []
 
     class _FakeProc:
@@ -675,8 +675,11 @@ def test_macos_display_sleep_guard_uses_caffeinate_bound_to_owner_pid(
             self.cmd = cmd
             self.terminated = False
             self.waited = False
+            self.exit_code: int | None = None
 
         def poll(self) -> int | None:
+            if self.exit_code is not None:
+                return self.exit_code
             return 0 if self.terminated else None
 
         def terminate(self) -> None:
@@ -703,12 +706,20 @@ def test_macos_display_sleep_guard_uses_caffeinate_bound_to_owner_pid(
     assert guard.acquire() is True
     assert guard.acquire() is True  # 幂等不重复拉起
     assert guard.is_active is True
-    assert spawned == [["/usr/bin/caffeinate", "-d", "-i", "-w", "42424"]]
+    assert spawned == [["/usr/bin/caffeinate", "-d", "-i", "-s", "-u", "-w", "42424"]]
+
+    # 模拟 caffeinate 子进程意外退出：is_active 立即感知并在下次 acquire 自动重拉
+    procs[0].exit_code = 1
+    assert guard.is_active is False
+    assert guard.acquire() is True
+    assert guard.is_active is True
+    assert len(spawned) == 2
+    assert spawned[1] == ["/usr/bin/caffeinate", "-d", "-i", "-s", "-u", "-w", "42424"]
 
     guard.release()
     assert guard.is_active is False
-    assert procs[0].terminated is True
-    assert procs[0].waited is True
+    assert procs[1].terminated is True
+    assert procs[1].waited is True
     guard.release()  # 二次释放幂等无异常
 
 
