@@ -568,6 +568,140 @@ def test_apple_vision_ocr_locks_languages_and_converts_bottom_left_bbox() -> Non
     assert lines[1].bbox == (40, 70, 160, 90)
 
 
+def _build_fake_ocr_frameworks_by_size(
+    results_by_size: dict[tuple[int, int], list[tuple[str, float, float, float, float, float]]],
+) -> tuple[SimpleNamespace, SimpleNamespace, list[tuple[int, int]]]:
+    """按传给 CGImageCreate 的 (w, h) 返回指定识别结果，并记录每次调用图像尺寸。"""
+    seen_sizes: list[tuple[int, int]] = []
+
+    class FakeCandidate:
+        def __init__(self, text: str, conf: float) -> None:
+            self._text = text
+            self._conf = conf
+
+        def string(self) -> str:
+            return self._text
+
+        def confidence(self) -> float:
+            return self._conf
+
+    class FakeObservation:
+        def __init__(self, text: str, conf: float, x: float, y: float, w: float, h: float) -> None:
+            self._cand = FakeCandidate(text, conf)
+            self._box = SimpleNamespace(
+                origin=SimpleNamespace(x=x, y=y),
+                size=SimpleNamespace(width=w, height=h),
+            )
+
+        def topCandidates_(self, _n: int) -> list[FakeCandidate]:
+            return [self._cand]
+
+        def boundingBox(self) -> SimpleNamespace:
+            return self._box
+
+    class FakeRequest:
+        def __init__(self) -> None:
+            self._results: list[FakeObservation] = []
+
+        def setRecognitionLevel_(self, _level: int) -> None:
+            pass
+
+        def setRecognitionLanguages_(self, _langs: list[str]) -> None:
+            pass
+
+        def setUsesLanguageCorrection_(self, _flag: bool) -> None:
+            pass
+
+        def results(self) -> list[FakeObservation]:
+            return self._results
+
+    class FakeHandler:
+        def __init__(self, cg_img: tuple[str, int, int]) -> None:
+            self._size = (cg_img[1], cg_img[2])
+
+        def performRequests_error_(self, reqs: list[FakeRequest], _err: object) -> tuple[bool, None]:
+            seen_sizes.append(self._size)
+            raw_items = results_by_size.get(self._size, [])
+            for req in reqs:
+                req._results = [FakeObservation(*item) for item in raw_items]
+            return (True, None)
+
+    fake_quartz = SimpleNamespace(
+        CGMainDisplayID=lambda: 1,
+        CGDataProviderCreateWithCFData=lambda data: ("provider", len(data)),
+        CGColorSpaceCreateDeviceRGB=lambda: "rgb",
+        kCGImageAlphaPremultipliedLast=1,
+        kCGBitmapByteOrder32Big=16384,
+        kCGRenderingIntentDefault=0,
+        CGImageCreate=lambda *args: ("cg_img", int(args[0]), int(args[1])),
+    )
+    fake_vision = SimpleNamespace(
+        VNRequestTextRecognitionLevelAccurate=0,
+        VNRecognizeTextRequest=SimpleNamespace(alloc=lambda: SimpleNamespace(init=FakeRequest)),
+        VNImageRequestHandler=SimpleNamespace(
+            alloc=lambda: SimpleNamespace(initWithCGImage_options_=lambda img, _opt: FakeHandler(img))
+        ),
+    )
+    return fake_quartz, fake_vision, seen_sizes
+
+
+def test_apple_vision_ocr_upscales_small_roi_on_empty_and_maps_bbox_to_original_coords() -> None:
+    """小图 ROI 首次空结果时以 2x 放大重读一次，并将 bbox 映射回原始 ROI 坐标系。"""
+    fake_quartz, fake_vision, seen_sizes = _build_fake_ocr_frameworks_by_size(
+        {
+            (110, 40): [],
+            # Vision 左下角归一化坐标：x=0.30..0.50, y=0.25..0.75 -> 原图 110x40 上为 (33, 10, 55, 30)
+            (220, 80): [("3", 0.95, 0.30, 0.25, 0.20, 0.50)],
+        }
+    )
+    ocr = AppleVisionOcrBackend(frameworks={"Quartz": fake_quartz, "Vision": fake_vision})
+    small_roi = np.zeros((40, 110, 3), dtype=np.uint8)
+
+    lines = ocr.recognize(small_roi, frame_id="f17", roi_name="workshop_stamina")
+
+    assert seen_sizes == [(110, 40), (220, 80)]
+    assert len(lines) == 1
+    assert lines[0].text == "3"
+    assert lines[0].confidence == pytest.approx(0.95)
+    assert lines[0].bbox == (33, 10, 55, 30)
+
+
+def test_apple_vision_ocr_small_roi_first_hit_does_not_upscale() -> None:
+    """小图 ROI 首次即识别命中时只调用 1 次，不触发放大重读。"""
+    fake_quartz, fake_vision, seen_sizes = _build_fake_ocr_frameworks_by_size(
+        {
+            (110, 40): [("28", 0.98, 0.20, 0.25, 0.40, 0.50)],
+            (220, 80): [("99", 0.99, 0.20, 0.25, 0.40, 0.50)],
+        }
+    )
+    ocr = AppleVisionOcrBackend(frameworks={"Quartz": fake_quartz, "Vision": fake_vision})
+    small_roi = np.zeros((40, 110, 3), dtype=np.uint8)
+
+    lines = ocr.recognize(small_roi, frame_id="f18", roi_name="workshop_stamina")
+
+    assert seen_sizes == [(110, 40)]
+    assert len(lines) == 1
+    assert lines[0].text == "28"
+    assert lines[0].bbox == (22, 10, 66, 30)
+
+
+def test_apple_vision_ocr_large_roi_empty_does_not_upscale() -> None:
+    """大图 ROI（min(h, w) > 64）首次返回空时不触发放大重读，仅调用 1 次。"""
+    fake_quartz, fake_vision, seen_sizes = _build_fake_ocr_frameworks_by_size(
+        {
+            (200, 120): [],
+            (400, 240): [("不应触发", 0.99, 0.10, 0.10, 0.50, 0.50)],
+        }
+    )
+    ocr = AppleVisionOcrBackend(frameworks={"Quartz": fake_quartz, "Vision": fake_vision})
+    large_roi = np.zeros((120, 200, 3), dtype=np.uint8)
+
+    lines = ocr.recognize(large_roi, frame_id="f19", roi_name="large_panel")
+
+    assert seen_sizes == [(200, 120)]
+    assert lines == []
+
+
 # ---------------------------------------------------------------------------
 # Slice 3: InputDriver, HumanActivityMonitor, OverlayBar, Notifier
 # ---------------------------------------------------------------------------

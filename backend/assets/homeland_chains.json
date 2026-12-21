@@ -326,6 +326,14 @@
     "4级家园币": {
       "chainId": "coin",
       "level": 4
+    },
+    "一枚家园币": {
+      "chainId": "coin",
+      "level": 1
+    },
+    "大量家园币": {
+      "chainId": "coin",
+      "level": 3
     }
   },
   "producerNames": [

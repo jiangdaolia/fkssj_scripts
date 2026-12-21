@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -70,6 +71,8 @@ from backend.engine.modules.island._homeland_vision import (
     read_coins,
     read_detail_bar,
     read_stamina,
+    recognize_board,
+    rematch_unknown_board_cells,
 )
 from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
 from backend.engine.modules.island._vision_helpers import (
@@ -105,6 +108,7 @@ class HomelandBatchTimings:
     merge_wave_settle_s: float = 0.28
     order_submit_settle_s: float = 1.25
     flying_coins_retry_s: float = 0.35
+    stamina_retry_delay_s: float = 0.25
     consumable_settle_s: float = 0.30
     learn_tap_settle_s: float = 0.20
     modal_close_settle_s: float = 0.40
@@ -233,6 +237,30 @@ class _BatchRunState:
         return f"工坊巡检收尾（{tail}）"
 
 
+def resolve_homeland_override_dir(ctx: TaskExecutionContext) -> Path | None:
+    """从运行端口的 `vision.template_store.override_dir` 解析工坊专属热覆盖目录。"""
+    ports = getattr(ctx, "ports", None)
+    vision = getattr(ports, "vision", None) if ports is not None else None
+    tpl_store = getattr(vision, "template_store", None) if vision is not None else None
+    base_override_dir = getattr(tpl_store, "override_dir", None) if tpl_store is not None else None
+    if base_override_dir is None:
+        return None
+    return Path(base_override_dir) / "homeland_items"
+
+
+def resolve_homeland_icon_store(
+    ctx: TaskExecutionContext,
+    provided: HomelandIconStore | None,
+) -> HomelandIconStore:
+    """解析工坊四变体图标库：显式注入优先，其次对齐 `template_store.override_dir / 'homeland_items'`。"""
+    if provided is not None:
+        return provided
+    override_dir = resolve_homeland_override_dir(ctx)
+    if override_dir is not None:
+        return HomelandIconStore(override_dir=override_dir)
+    return HomelandIconStore()
+
+
 def _resolve_cobweb_cache(
     ctx: TaskExecutionContext,
     provided: HomelandCobwebCache | None,
@@ -327,6 +355,7 @@ def _build_solver_state(
                 items=items,
                 reward=order.reward,
                 ready=(ready_tray_idx is not None and order.tray_index == ready_tray_idx),
+                unmatched_count=len(order.unmatched_slots),
             )
         )
     if ready_tray_idx is not None and ready_tray_idx not in seen_trays:
@@ -337,9 +366,42 @@ def _build_solver_state(
     return WorkshopBoardState(
         cells=solver_cells,
         orders=tuple(solver_orders),
-        stamina=snap.stamina,
+        stamina=snap.stamina if snap.stamina is not None else state.latest_stamina,
         failed_merges=frozenset(state.failed_merges),
     )
+
+
+def _retry_stamina_ocr_once(
+    ctx: TaskExecutionContext,
+    state: _BatchRunState,
+    *,
+    timings: HomelandBatchTimings,
+    also_read_coins: bool = False,
+) -> tuple[int | None, int | None, CapturedFrame | None, bool]:
+    """工坊体力 OCR 瞬时漏读时等待后重新截帧再 OCR 一遍。
+
+    返回 `(retry_stamina, retry_coins, retry_frame, preempted)`。
+    """
+    raise_if_interrupted(ctx)
+    if ctx.should_preempt():
+        return None, None, None, True
+    if sleep_preemptible(ctx, timings.stamina_retry_delay_s):
+        return None, None, None, True
+
+    retry_frame = capture_frame(ctx)
+    retry_ocr = make_ctx_ocr_fn(ctx, retry_frame)
+    retry_stamina = read_stamina(retry_frame.frame_bgr, ocr_roi_fn=retry_ocr)
+    retry_coins = (
+        read_coins(retry_frame.frame_bgr, ocr_roi_fn=retry_ocr)
+        if also_read_coins
+        else None
+    )
+    if retry_stamina is not None:
+        state.latest_stamina = retry_stamina
+        state.cur_frame = retry_frame
+    if retry_coins is not None:
+        state.latest_coins = retry_coins
+    return retry_stamina, retry_coins, retry_frame, False
 
 
 def _recover_unexpected_modal(
@@ -469,6 +531,55 @@ def _learn_single_unknown_cell(
     return "unparsed"
 
 
+def _unknown_learn_sort_key(
+    board_cells: dict[Coord, VisionBoardCell],
+    rc: Coord,
+) -> tuple[int, int, int]:
+    """待学习坐标排序键：非网状未知格优先于未知网状格，同类按行列顺序确定性排序。"""
+    cell = board_cells.get(rc)
+    is_cobweb = 1 if (cell is not None and cell.kind == "COBWEB") else 0
+    return (is_cobweb, rc[0], rc[1])
+
+
+def _is_coord_attempt_skipped(
+    rc: Coord,
+    cur_sig: np.ndarray | None,
+    state: _BatchRunState,
+) -> bool:
+    if rc not in state.learned_unknown_attempted:
+        return False
+    prev_sig = state.learned_unknown_attempted[rc]
+    if (
+        prev_sig is not None
+        and cur_sig is not None
+        and patch_diff_score(prev_sig, cur_sig) >= 12.0
+    ):
+        # 盘面该坐标视觉内容已发生变化：自动清除旧尝试记录允许重新学习
+        state.learned_unknown_attempted.pop(rc, None)
+        return False
+    return True
+
+
+def _has_learnable_non_cobweb_unknowns(
+    snap: WorkshopFrameSnapshot,
+    state: _BatchRunState,
+) -> bool:
+    """判定盘面是否仍有尚未学习且可继续单点识别的非网状未知棋子。"""
+    if snap.board is None:
+        return False
+    for rc in snap.board.unknown_coords:
+        if rc in state.bubble_coords:
+            continue
+        cell = snap.board.cells.get(rc)
+        if cell is None or cell.kind in ("COBWEB", "BUBBLE"):
+            continue
+        if cell.kind != "UNKNOWN" and cell.name:
+            continue
+        if not _is_coord_attempt_skipped(rc, cell.patch_sig, state):
+            return True
+    return False
+
+
 def _learn_unknown_cells_if_needed(
     ctx: TaskExecutionContext,
     snap: WorkshopFrameSnapshot,
@@ -477,33 +588,37 @@ def _learn_unknown_cells_if_needed(
     icon_store: HomelandIconStore,
     cobweb_cache: HomelandCobwebCache,
     timings: HomelandBatchTimings,
-) -> bool:
-    """对单帧未命中的未知网状格与库外图标执行防双击单点学习。返回是否遭遇软抢占。"""
+) -> tuple[bool, int]:
+    """对单帧未命中的非网状未知格（优先）与未知网状格执行防双击单点学习，并即时重匹配同款格。
+
+    返回 `(preempted, learned_this_round)`。
+    """
     if snap.board is None or not snap.board.unknown_coords:
-        return False
+        return False, 0
+
+    scan_frame_bgr = state.cur_frame.frame_bgr
+    ordered_unknowns = sorted(
+        snap.board.unknown_coords,
+        key=lambda rc: _unknown_learn_sort_key(snap.board.cells, rc),
+    )
 
     learned_this_round = 0
-    for rc in list(snap.board.unknown_coords):
+    for rc in ordered_unknowns:
         if learned_this_round >= timings.max_unknown_learns_per_round:
             break
         if rc in state.bubble_coords:
             continue
+        if rc not in snap.board.unknown_coords:
+            continue
         cur_cell = snap.board.cells.get(rc)
+        if cur_cell is not None and cur_cell.name and cur_cell.kind not in ("UNKNOWN",):
+            continue
         cur_sig = cur_cell.patch_sig if cur_cell is not None else None
-        if rc in state.learned_unknown_attempted:
-            prev_sig = state.learned_unknown_attempted[rc]
-            if (
-                prev_sig is not None
-                and cur_sig is not None
-                and patch_diff_score(prev_sig, cur_sig) >= 12.0
-            ):
-                # 盘面该坐标视觉内容已发生变化：自动清除旧尝试记录允许重新学习
-                state.learned_unknown_attempted.pop(rc, None)
-            else:
-                continue
+        if _is_coord_attempt_skipped(rc, cur_sig, state):
+            continue
         raise_if_interrupted(ctx)
         if ctx.should_preempt():
-            return True
+            return True, learned_this_round
 
         outcome = _learn_single_unknown_cell(
             ctx,
@@ -517,11 +632,27 @@ def _learn_unknown_cells_if_needed(
         if outcome == "learned":
             learned_this_round += 1
             state.learned_unknown_attempted.pop(rc, None)
+            if rc in snap.board.unknown_coords:
+                snap.board.unknown_coords.remove(rc)
+            learned_cell = snap.board.cells.get(rc)
+            if learned_cell is not None and learned_cell.kind != "COBWEB":
+                rematched = rematch_unknown_board_cells(
+                    scan_frame_bgr,
+                    snap.board,
+                    icon_store=icon_store,
+                )
+                for mrc in rematched:
+                    state.learned_unknown_attempted.pop(mrc, None)
+            snap.board.stats.unknown_count = len(snap.board.unknown_coords)
+        elif outcome == "bubble":
+            if rc in snap.board.unknown_coords:
+                snap.board.unknown_coords.remove(rc)
+                snap.board.stats.unknown_count = len(snap.board.unknown_coords)
         elif outcome == "unparsed":
             # 仅真实完成点击与截帧仍无法解析时按当前内容指纹暂记，不阻塞当圈跳过与内容变化后复检
             state.learned_unknown_attempted[rc] = cur_sig.copy() if cur_sig is not None else None
 
-    return False
+    return False, learned_this_round
 
 
 def _learn_single_order_slot(
@@ -738,12 +869,13 @@ def _execute_use_consumable(
     timings: HomelandBatchTimings,
 ) -> tuple[bool, bool]:
     """合规收集家园币或体力瓶（体力瓶严守当前工坊体力 < 200 逐瓶点击并复核）。"""
+    stamina_before = snap.stamina if snap.stamina is not None else state.latest_stamina
     if action.consumable_kind == "stamina_bottle":
         if (
             not solver_cfg.use_stamina_bottles
             or action.level < solver_cfg.bottle_level
-            or snap.stamina is None
-            or snap.stamina >= solver_cfg.stamina_use_threshold
+            or stamina_before is None
+            or stamina_before >= solver_cfg.stamina_use_threshold
         ):
             return False, False
     elif action.consumable_kind == "coin":
@@ -753,7 +885,6 @@ def _execute_use_consumable(
     r, c = action.coord
     cx, cy = cell_center(r, c)
     coins_before = snap.coins
-    stamina_before = snap.stamina
 
     # 兼容“单击即收集”与“未选中首点选中→二点收集”两种实机行为，绝不多点空位
     after_frame = state.cur_frame
@@ -985,10 +1116,20 @@ def _execute_burst_tap(
     timings: HomelandBatchTimings,
 ) -> tuple[bool, bool]:
     """按规划快速连点生成器 K 下，等待落位动画，并处理耗尽消失、意外弹窗与冷却避让。"""
+    prev_empty_cells = state.empty_cells
+    live_empty_cells = count_empty_board_cells(state.cur_frame.frame_bgr)
+    state.empty_cells = live_empty_cells
+    if prev_empty_cells <= 0 or live_empty_cells <= 0:
+        return False, False
+
+    effective_taps = min(int(action.taps), live_empty_cells)
+    if effective_taps <= 0:
+        return False, False
+
     pr, pc = action.producer_coord
     px, py = cell_center(pr, pc)
-    stamina_before = snap.stamina
-    empty_before = state.empty_cells
+    stamina_before = snap.stamina if snap.stamina is not None else state.latest_stamina
+    empty_before = live_empty_cells
     empty_coords_before = (
         {rc for rc, c in snap.board.cells.items() if c.kind == "EMPTY"}
         if snap.board is not None
@@ -996,7 +1137,7 @@ def _execute_burst_tap(
     )
 
     taps_sent = 0
-    for tap_idx in range(action.taps):
+    for tap_idx in range(effective_taps):
         raise_if_interrupted(ctx)
         if ctx.should_preempt():
             return False, True
@@ -1029,6 +1170,7 @@ def _execute_burst_tap(
 
     # 连点期间若弹出意外模态弹窗（工坊体力不足/系统提示等），先安全关窗再重读状态
     modal_interrupted = False
+    modal_recovered = False
     post_modal = detect_modal(
         after_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, after_frame)
     )
@@ -1054,11 +1196,23 @@ def _execute_burst_tap(
         )
         if preempted:
             return False, True
+        modal_recovered = recovered
         if recovered:
             after_frame = state.cur_frame
 
     after_ocr = make_ctx_ocr_fn(ctx, after_frame)
     stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
+    if stamina_after is None and (not modal_interrupted or modal_recovered):
+        retry_stamina, _, retry_frame, retry_preempted = _retry_stamina_ocr_once(
+            ctx,
+            state,
+            timings=timings,
+        )
+        if retry_preempted:
+            return False, True
+        if retry_stamina is not None and retry_frame is not None:
+            stamina_after = retry_stamina
+            after_frame = retry_frame
     empty_after = count_empty_board_cells(after_frame.frame_bgr)
     producer_emptied = is_empty_cell(after_frame.frame_bgr, pr, pc)
 
@@ -1185,7 +1339,7 @@ async def run_homeland_workshop_batch_phase(
     if ctx.should_preempt():
         return HomelandBatchResult(preempted=True, completed_cleanly=False, latest_frame=frame)
 
-    eff_store = icon_store if icon_store is not None else HomelandIconStore()
+    eff_store = resolve_homeland_icon_store(ctx, icon_store)
     eff_cache = _resolve_cobweb_cache(ctx, cobweb_cache)
     eff_catalog = catalog if catalog is not None else get_default_homeland_chains()
     eff_timings = timings if timings is not None else HomelandBatchTimings()
@@ -1263,7 +1417,24 @@ async def run_homeland_workshop_batch_phase(
         if not snap.flying_coins_active:
             state.consecutive_flying_coin_waits = 0
 
+        # 4.5 干净在场态下顶部工坊体力 OCR 瞬时漏读时，短等后重新截帧再 OCR 一遍（同步补读缺失家园币）
+        if snap.stamina is None:
+            retry_stamina, retry_coins, _, retry_preempted = _retry_stamina_ocr_once(
+                ctx,
+                state,
+                timings=eff_timings,
+                also_read_coins=(snap.coins is None),
+            )
+            if retry_preempted:
+                return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+            if retry_stamina is not None:
+                snap.stamina = retry_stamina
+            if snap.coins is None and retry_coins is not None:
+                snap.coins = retry_coins
+
         # 5. 更新空位计数与网状格解锁记录
+        learned_this_round = 0
+        board_frame = state.cur_frame
         if snap.board is not None:
             state.empty_cells = sum(
                 1 for cell in snap.board.cells.values() if cell.kind == "EMPTY"
@@ -1277,14 +1448,15 @@ async def run_homeland_workshop_batch_phase(
             if needs_board_interaction and not (
                 solver_cfg.submit_orders and snap.ready_order_button is not None
             ):
-                if _learn_unknown_cells_if_needed(
+                learn_preempted, learned_this_round = _learn_unknown_cells_if_needed(
                     ctx,
                     snap,
                     state,
                     icon_store=eff_store,
                     cobweb_cache=eff_cache,
                     timings=eff_timings,
-                ):
+                )
+                if learn_preempted:
                     return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
             state.prev_board = dict(snap.board.cells)
 
@@ -1301,6 +1473,26 @@ async def run_homeland_workshop_batch_phase(
             if preempted:
                 return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
             snap.orders = updated_orders
+
+        # 6.5 若学习阶段点击更新了实时帧，进入求解器前以最新帧重扫盘面与实测空地数，杜绝拿陈旧快照下发 burst_tap
+        if snap.board is not None and state.cur_frame is not board_frame:
+            refreshed_board = recognize_board(
+                state.cur_frame.frame_bgr,
+                icon_store=eff_store,
+                cobweb_cache=eff_cache,
+                prev_board=snap.board.cells,
+            )
+            if state.bubble_coords:
+                refreshed_board.unknown_coords = [
+                    rc for rc in refreshed_board.unknown_coords if rc not in state.bubble_coords
+                ]
+                refreshed_board.stats.unknown_count = len(refreshed_board.unknown_coords)
+            snap.board = refreshed_board
+            state.empty_cells = sum(
+                1 for cell in refreshed_board.cells.values() if cell.kind == "EMPTY"
+            )
+            state.cobwebs_unlocked += len(refreshed_board.unlocked_cobweb_coords)
+            state.prev_board = dict(refreshed_board.cells)
 
         # 7. 纯领域求解下一步动作
         board_state = _build_solver_state(snap, state)
@@ -1322,6 +1514,14 @@ async def run_homeland_workshop_batch_phase(
                 completed_cleanly=True,
                 stop_reason=(plan.noop.reason if plan.noop is not None else "noop"),
             )
+
+        # 当轮仍有未学完的新普通棋子且本轮已取得学习进展时，禁止拿残缺盘面继续盲目连点生成器
+        if (
+            plan.kind == "burst_tap"
+            and learned_this_round > 0
+            and _has_learnable_non_cobweb_unknowns(snap, state)
+        ):
+            continue
 
         progressed, preempted = _dispatch_plan(
             ctx,
@@ -1352,5 +1552,7 @@ async def run_homeland_workshop_batch_phase(
 __all__ = [
     "HomelandBatchResult",
     "HomelandBatchTimings",
+    "resolve_homeland_icon_store",
+    "resolve_homeland_override_dir",
     "run_homeland_workshop_batch_phase",
 ]

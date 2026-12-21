@@ -585,6 +585,165 @@ class TestPlanBurstTap:
         assert act_web.target_item == "木板"
         assert act_web.taps == 4
 
+    def test_whole_order_total_cost_priority_beats_cheap_single_item_in_expensive_order(
+        self,
+    ) -> None:
+        """整单总合成成本排序：优先完成整单成本最低的订单，绝不被高成本大单中的低成本单件误导。"""
+        cfg = WorkshopSolverConfig(auto_compose=True)
+
+        # 场景 1（核心回归）：订单 A（1 件已绿勾 + 1 件缺口 20，整单 20） vs 订单 B（缺口 8 + 缺口 64，整单 72）
+        # 即使订单 B 排在更靠前的托盘 0 且单件「隔热棉 Lv4」仅缺 8，仍必须优先规划整单 20 的订单 A！
+        state_20_vs_72 = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+                BoardCell(0, 1, "PRODUCER", "线团", 5, has_lightning=True),
+                BoardCell(0, 2, "PRODUCER", "海水过滤器", 5, has_lightning=True),
+                BoardCell(1, 0, "NORMAL", "衣服", 5, has_check=True),
+                # 盘面已有 鱼丸 Lv4 (8) + 鱼饼 Lv3 (4) = 12，故 烤鱼 Lv6 (32) 净缺口恰好为 20
+                BoardCell(1, 1, "NORMAL", "鱼丸", 4),
+                BoardCell(1, 2, "NORMAL", "鱼饼", 3),
+                empty_count=20,
+            ),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0,
+                    items=(
+                        OrderItem("隔热棉", 4, checked=False),  # 缺口 8
+                        OrderItem("海藻酒", 7, checked=False),  # 缺口 64 -> 整单 72
+                    ),
+                ),
+                WorkshopOrder(
+                    tray_index=1,
+                    items=(
+                        OrderItem("衣服", 5, checked=True),  # 已满足 (0)
+                        OrderItem("烤鱼", 6, checked=False),  # 缺口 20 -> 整单 20
+                    ),
+                ),
+            ),
+            stamina=100,
+        )
+        act1 = plan_burst_tap(state_20_vs_72, cfg)
+        assert act1 is not None
+        assert act1.producer_name == "咸鱼风干机"
+        assert act1.target_chain == "fish_main"
+        assert act1.target_item == "烤鱼"
+        assert act1.deficit == 20
+
+        # 场景 2（实机现场）：无滤水器时，订单 1（布匹已勾 + 净化水 4 + 重建过滤器 16 = 整单 20）
+        # 必须优先于订单 2（隔热棉 8 + 海藻酒 64 + 重建过滤器 16 = 整单 88）
+        state_live_orders = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "简易打捞网", 5, has_lightning=True),
+                BoardCell(0, 1, "PRODUCER", "线团", 5, has_lightning=True),
+                BoardCell(1, 0, "NORMAL", "布匹", 3, has_check=True),
+                empty_count=20,
+            ),
+            orders=(
+                WorkshopOrder(
+                    tray_index=1,
+                    items=(
+                        OrderItem("布匹", 3, checked=True),
+                        OrderItem("净化水", 3, checked=False),
+                    ),
+                ),
+                WorkshopOrder(
+                    tray_index=2,
+                    items=(
+                        OrderItem("隔热棉", 4, checked=False),
+                        OrderItem("海藻酒", 7, checked=False),
+                    ),
+                ),
+            ),
+            stamina=100,
+        )
+        act2 = plan_burst_tap(state_live_orders, cfg)
+        assert act2 is not None
+        assert act2.producer_name == "简易打捞网"
+        assert act2.target_chain == "filter"
+        assert act2.target_item == "海水过滤器"
+
+        # 场景 3（未打勾副产物净缺口计入整单成本）：
+        # 订单 0（隔热棉 8 + 未打勾副产 鱼油胶囊 64 = 整单 72）不得误排在订单 1（烤鱼丸 16 = 整单 16）之前
+        state_byproduct_cost = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+                BoardCell(0, 1, "PRODUCER", "线团", 5, has_lightning=True),
+                empty_count=20,
+            ),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0,
+                    items=(
+                        OrderItem("隔热棉", 4, checked=False),  # 8
+                        OrderItem("鱼油胶囊", 7, checked=False),  # 副产 64 -> 整单 72
+                    ),
+                ),
+                WorkshopOrder(
+                    tray_index=1,
+                    items=(OrderItem("烤鱼丸", 5, checked=False),),  # 整单 16
+                ),
+            ),
+            stamina=100,
+        )
+        act3 = plan_burst_tap(state_byproduct_cost, cfg)
+        assert act3 is not None
+        assert act3.producer_name == "咸鱼风干机"
+        assert act3.target_item == "烤鱼丸"
+
+        # 场景 4（未识别槽位 / 未知链惩罚）：
+        # 订单 0 含 1 个未识别槽位（unmatched_count=1）即使已识出 碎布(1)，也须让位于可完整算清的 鱼丸(8)
+        state_unmatched_penalty = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+                BoardCell(0, 1, "PRODUCER", "线团", 5, has_lightning=True),
+                empty_count=20,
+            ),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0,
+                    items=(OrderItem("碎布", 1, checked=False),),
+                    unmatched_count=1,
+                ),
+                WorkshopOrder(
+                    tray_index=1,
+                    items=(OrderItem("鱼丸", 4, checked=False),),
+                ),
+            ),
+            stamina=100,
+        )
+        act4 = plan_burst_tap(state_unmatched_penalty, cfg)
+        assert act4 is not None
+        assert act4.producer_name == "咸鱼风干机"
+        assert act4.target_item == "鱼丸"
+
+        # 场景 5（同单两件水系物品仅计一次滤水器重建成本）：
+        # 订单 0：净化水(4) + 苏打水(8) + 重建过滤器(16) = 28 < 订单 1：烤鱼(32)
+        state_once_rebuild = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "简易打捞网", 5, has_lightning=True),
+                BoardCell(0, 1, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+                empty_count=20,
+            ),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0,
+                    items=(
+                        OrderItem("净化水", 3, checked=False),
+                        OrderItem("苏打水", 4, checked=False),
+                    ),
+                ),
+                WorkshopOrder(
+                    tray_index=1,
+                    items=(OrderItem("烤鱼", 6, checked=False),),
+                ),
+            ),
+            stamina=100,
+        )
+        act5 = plan_burst_tap(state_once_rebuild, cfg)
+        assert act5 is not None
+        assert act5.producer_name == "简易打捞网"
+        assert act5.target_chain == "filter"
+
 
 class TestPlanNextActionAndConsumables:
     def test_submit_order_priority_and_independence_from_auto_compose_and_stamina_reserve(
