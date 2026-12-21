@@ -210,8 +210,8 @@ class MarchTimerTracker:
                 )
             return InMapWaitPlan(should_wait=False)
 
-        # 场景 2：可见图钉全在途（可能正待收割以从储存池补出新任务）且最早未领奖行军很短 -> 被动等绿勾
-        if (not ctx.has_pending_dispatch) and ctx.has_in_progress_pins:
+        # 场景 2：本波无可继续派发（全在途或剩余图钉暂不可派，如底卡未展开），但仍有短在途图钉待收割/补位 -> 被动等绿勾
+        if ctx.has_in_progress_pins:
             claim_eta = self.earliest_raw_done_ms(ctx.now_ms, exclude_claimed_fleets=True)
             if claim_eta is not None:
                 rem_s = max(0.0, (claim_eta - ctx.now_ms) / 1000.0)
