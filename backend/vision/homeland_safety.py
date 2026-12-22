@@ -418,7 +418,17 @@ class HomelandSafetyContextMixin:
             roi_name="homeland_shelter_anchor",
         )
         wh_hit = next((ln for ln in wh_lines if "仓库" in normalize_ocr_text(ln.text)), None)
-        sh_hit = next((ln for ln in sh_lines if "庇护所" in normalize_ocr_text(ln.text)), None)
+        # 实机 Apple Vision OCR 在卡通描边字体下常将「庇护所」识为「鹿护所」或繁体「庇護所」；
+        # 仅在右下角 HOMELAND_SHELTER_ANCHOR_ROI 内匹配，非工坊界面此处为「工坊 / 世界 / Xロ」绝不误命中。
+        shelter_keywords = ("庇护所", "庇护", "护所", "庇護所", "庇護", "護所")
+        sh_hit = next(
+            (
+                ln
+                for ln in sh_lines
+                if any(kw in normalize_ocr_text(ln.text) for kw in shelter_keywords)
+            ),
+            None,
+        )
         warehouse_ok = wh_hit is not None
         shelter_ok = sh_hit is not None
         if warehouse_ok and wh_hit is not None:
