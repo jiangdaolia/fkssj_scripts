@@ -644,10 +644,10 @@
         },
         {
           "id": "island.farm:replant",
-          "label": "农田补种",
+          "label": "农田收割与补种",
           "defaultTier": "P3",
           "defaultOrder": 100,
-          "description": "模块独立循环按模块需求表/自定义/自动模式补种农作物，缺作物种子时登记农田需求供选种厂按表制种"
+          "description": "模块独立循环单次完成农田收割与按模块需求表/自定义/自动模式补种，缺作物种子时登记农田需求供选种厂按表制种"
         },
         {
           "id": "island.factory:produce",
@@ -778,8 +778,7 @@
       ],
       "bootstrapTaskIds": [
         "island.basic:calibration",
-        "island.building:collector",
-        "island.farm:harvest"
+        "island.building:collector"
       ],
       "collapsedTaskAliases": {
         "island.cargo:berth_1": "island.cargo",
@@ -788,7 +787,7 @@
       },
       "rules": [
         "默认值 {} 代表全量采用各模块声明的默认档位与顺位；点击「一键恢复默认」可清空回 {}。",
-        "仅允许键 P0、P1、P2、P3（P0 最高 -> P3 最低），值为去重字符串数组；贸易订单 3 个泊位折叠为 island.cargo，3 项 bootstrap 前置建账任务绝不入表。",
+        "仅允许键 P0、P1、P2、P3（P0 最高 -> P3 最低），值为去重字符串数组；贸易订单 3 个泊位折叠为 island.cargo，2 项 bootstrap 前置建账任务绝不入表。",
         "未来新模块上线时，未出现在用户定制列表中的任务按其声明的默认档位与顺位自动补位，不覆盖既有定制。",
         "与 island.factory.demandPriority / island.farm.demandPriority 对共有活跃消费源（trade / guild / resident）执行双向槽位原地置换；移出 demandPriority 的消费源落入 P2 末尾；同次导入双边冲突以上层 basic.taskPriorities 为准静默对齐。"
       ],

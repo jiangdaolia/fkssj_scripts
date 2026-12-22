@@ -800,6 +800,26 @@ def _apply_companion_expansions_and_sync(
                     dict.fromkeys(str(s) for s in cur_speed if str(s) in priority_set)
                 )
 
+        # 农田「自动收割」与「开启种植」双向联动同步（绑定为单任务独立循环，分享码导入保持两开关一致）
+        farm_reconstructed = reconstructed.get("island", {}).get("farm")
+        if isinstance(farm_reconstructed, dict):
+            has_farm_harvest = _has_dot_path(sanitized_payload, "island.farm.harvest")
+            has_farm_planting = _has_dot_path(sanitized_payload, "island.farm.plantingEnabled")
+            if has_farm_harvest and not has_farm_planting:
+                linked_farm = bool(sanitized_payload["island"]["farm"]["harvest"])
+            elif has_farm_planting and not has_farm_harvest:
+                linked_farm = bool(sanitized_payload["island"]["farm"]["plantingEnabled"])
+            elif has_farm_harvest and has_farm_planting:
+                linked_farm = bool(sanitized_payload["island"]["farm"]["harvest"]) and bool(
+                    sanitized_payload["island"]["farm"]["plantingEnabled"]
+                )
+            else:
+                linked_farm = bool(farm_reconstructed.get("harvest", True)) and bool(
+                    farm_reconstructed.get("plantingEnabled", True)
+                )
+            farm_reconstructed["harvest"] = linked_farm
+            farm_reconstructed["plantingEnabled"] = linked_farm
+
         # 上层 basic.taskPriorities 与中层 demandPriority 双向同步（双边冲突以上层为准静默对齐，绝不 422）
         reconcile_task_priorities_and_demand_priority(
             reconstructed,
@@ -1042,6 +1062,10 @@ def _compute_expanded_companion_paths(
                 "island.farm.demandSpeedUpSources",
             ]
         )
+    if _has_dot_path(sanitized_payload, "island.farm.harvest"):
+        expanded.append("island.farm.plantingEnabled")
+    if _has_dot_path(sanitized_payload, "island.farm.plantingEnabled"):
+        expanded.append("island.farm.harvest")
     return list(dict.fromkeys(expanded))
 
 

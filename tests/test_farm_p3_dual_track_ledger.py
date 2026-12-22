@@ -30,7 +30,7 @@ def _farm_config(plant_mode: str) -> dict[str, Any]:
 
 
 def test_farm_replant_defaults_to_p3_tail_while_harvest_stays_bootstrap() -> None:
-    """island.farm:replant 默认档位下沉 P3 末尾，island.farm:harvest 保持 bootstrap 前置建账。"""
+    """island.farm:replant 作为农田唯一原子常态任务默认档位位于 P3 末尾，独立 island.farm:harvest 已合并退役。"""
     reg = build_default_module_registry()
 
     replant = reg.get_task("island.farm:replant")
@@ -39,9 +39,7 @@ def test_farm_replant_defaults_to_p3_tail_while_harvest_stays_bootstrap() -> Non
     assert replant.default_tier is PriorityTier.P3
     assert replant.default_order == 100
 
-    harvest = reg.get_task("island.farm:harvest")
-    assert harvest is not None
-    assert harvest.role is TaskRole.BOOTSTRAP
+    assert reg.get_task("island.farm:harvest") is None
 
     # 未自定义 basic.taskPriorities 时，默认档位视图将农田补种排在 P3 末尾（三大补采之后）
     from backend.schema.task_priorities import (

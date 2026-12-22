@@ -170,6 +170,21 @@ class _StubUnit(BaseAutonomousTask):
                     day_key=ctx.day_key,
                     epoch=ctx.epoch,
                 )
+        if self.descriptor.task_id == "island.farm:replant":
+            wave_state = ctx.get_output(FARM_WAVE_STATE_KEY)
+            raw_m = wave_state.get("next_mature_at_ms") if isinstance(wave_state, dict) else None
+            wake_ms, _ = compute_farm_independent_wake_at_ms(
+                now_ms=ctx.now_ms(),
+                earliest_farm_ms=int(raw_m) if raw_m is not None else None,
+            )
+            return TaskExecutionDraft.waiting_schedule(
+                wake_at_ms=wake_ms,
+                persistent=True,
+                wait_summary="stub_farm_wait",
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason="stub ok",
+            )
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
             claimed_made_progress=False,
@@ -194,18 +209,6 @@ def _build_single_loop_stub_registry(
     on_execute: Any = None,
     degrade_factory_produce: bool = False,
 ) -> ModuleRegistry:
-    farm_harvest = _StubUnit(
-        _StubSpec(
-            task_id="island.farm:harvest",
-            role=TaskRole.BOOTSTRAP,
-            default_tier=None,
-            default_order=30,
-            provides_facts=(FactProvision("island.farm:plots", scope=FactScope.WAVE),),
-        ),
-        log,
-        on_execute=on_execute,
-        enabled_fn=lambda cfg: bool(((cfg.get("island") or {}).get("farm") or {}).get("enabled", True)),
-    )
     farm_replant = _StubUnit(
         _StubSpec(
             task_id="island.farm:replant",
@@ -213,10 +216,8 @@ def _build_single_loop_stub_registry(
             default_tier=PriorityTier.P3,
             default_order=100,
             supplies_categories=("crop",),
-            requires_facts=(
-                FactRequirement("island.farm:plots", hard=True),
-                FactRequirement("island.factory:snapshot", hard=False),
-            ),
+            provides_facts=(FactProvision("island.farm:plots", scope=FactScope.WAVE),),
+            requires_facts=(FactRequirement("island.factory:snapshot", hard=False),),
         ),
         log,
         on_execute=on_execute,
@@ -230,7 +231,6 @@ def _build_single_loop_stub_registry(
             default_order=20,
             supplies_categories=("crafted",),
             provides_facts=(FactProvision("island.factory:snapshot", scope=FactScope.WAVE),),
-            requires_facts=(FactRequirement("island.farm:plots", hard=False),),
         ),
         log,
         on_execute=on_execute,
@@ -272,7 +272,7 @@ def _build_single_loop_stub_registry(
     )
     return ModuleRegistry(
         (
-            _StubMod("island.farm", (farm_harvest, farm_replant), card="农作物"),
+            _StubMod("island.farm", (farm_replant,), card="农作物"),
             _StubMod("island.factory", (factory_produce,), card="工厂"),
             _StubMod("island.gather.salvage", (salvage,), card="资源"),
             _StubMod("island.gather.fishing", (fishing,), card="资源"),
@@ -450,15 +450,14 @@ async def test_single_module_loop_decouples_farm_and_factory_and_never_runs_gath
     )
     await engine.start(aid, desired, config_revision=1)
 
-    # 第 1 轮（冷启动首轮）：农场 + 工厂 + 工厂后置采补全部建账；min(farm=300s, factory=900s) = 300s
+    # 第 1 轮（冷启动首轮）：工厂 + 工厂后置采补 + 农田独立循环全部建账；min(farm=300s, factory=900s) = 300s
     assert await engine.step_duty_cycle(aid) == "cycled"
     assert log == [
-        "island.farm:harvest",
-        "island.farm:replant",
         "island.factory:produce",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
         "island.gather.diving:collect",
+        "island.farm:replant",
     ]
     rt1 = store.get_real_engine_runtime_state(aid)
     assert rt1["nextWakeAt"] - rt1["updatedAt"] == 300_000
@@ -467,7 +466,7 @@ async def test_single_module_loop_decouples_farm_and_factory_and_never_runs_gath
     log.clear()
     bundle.clock.advance(300.0)
     assert await engine.step_duty_cycle(aid) == "cycled"
-    assert log == ["island.farm:harvest", "island.farm:replant"]
+    assert log == ["island.farm:replant"]
     rt2 = store.get_real_engine_runtime_state(aid)
     assert rt2["nextWakeAt"] - rt2["updatedAt"] == 600_000
 
@@ -555,9 +554,8 @@ async def test_single_module_loop_same_window_collision_wakes_farm_during_gather
     assert await engine.step_duty_cycle(aid) == "cycled"
     assert "island.factory:produce" in log
     assert "island.gather.salvage:collect" in log
-    assert "island.farm:harvest" in log
     assert "island.farm:replant" in log
-    assert log.index("island.gather.salvage:collect") < log.index("island.farm:harvest")
+    assert log.index("island.gather.salvage:collect") < log.index("island.farm:replant")
 
     await engine.stop(aid)
 
@@ -589,7 +587,7 @@ async def test_factory_disabled_paused_or_degraded_never_triggers_gather() -> No
     )
     await sched_a.hydrate(ctx_a)
     await sched_a.drain_until_quiescent(ctx_a)
-    assert log_a == ["island.farm:harvest", "island.farm:replant"]
+    assert log_a == ["island.farm:replant"]
 
     # 场景 B：工厂被手动暂停 -> 跑完农场后采补零执行
     log_b: list[str] = []
@@ -613,7 +611,7 @@ async def test_factory_disabled_paused_or_degraded_never_triggers_gather() -> No
     )
     await sched_b.hydrate(ctx_b, paused_targets=("island.factory:produce",))
     await sched_b.drain_until_quiescent(ctx_b)
-    assert log_b == ["island.farm:harvest", "island.farm:replant"]
+    assert log_b == ["island.farm:replant"]
 
     # 场景 C：工厂 produce 发生可恢复异常局部降级 -> 不触发采补
     log_c: list[str] = []
@@ -665,23 +663,21 @@ async def test_guard_recovery_resets_ephemeral_loops_without_pre_arming_gather()
     )
     await sched.hydrate(ctx)
     await sched.drain_until_quiescent(ctx)
-    assert len(log) == 6
+    assert len(log) == 5
 
-    # 模拟护栏恢复（clear_ephemeral_schedules=False 也应重置单模块非持久化定时以建账，且采补仍未武装）
+    # 模拟护栏恢复（clear_ephemeral_schedules=False 重置工厂非持久化定时，而农田持久化独立冷却保持 WAITING_SCHEDULE；采补仍未武装）
     log.clear()
     sched.on_guard_recovered(now_ms=now_ms + 30_000, clear_ephemeral_schedules=False, ctx=ctx)
     assert sched.would_have_ready_after_guard_recovery(
         now_ms=now_ms + 30_000, clear_ephemeral_schedules=False
     ) is True
-    # 恢复瞬间采补处于 FINISHED(cycle) 未就绪，仅农场与工厂就绪
+    # 恢复瞬间采补处于 FINISHED(cycle) 未就绪，农田持久化独立冷却保持 waiting，工厂重新就绪
     assert sched.get_task_view("island.gather.salvage:collect", now_ms=now_ms + 30_000).state.value == "finished"
-    assert sched.get_task_view("island.farm:replant", now_ms=now_ms + 30_000).state.value == "ready"
+    assert sched.get_task_view("island.farm:replant", now_ms=now_ms + 30_000).state.value == "waiting"
     assert sched.get_task_view("island.factory:produce", now_ms=now_ms + 30_000).state.value == "ready"
 
     await sched.drain_until_quiescent(ctx)
     assert log == [
-        "island.farm:harvest",
-        "island.farm:replant",
         "island.factory:produce",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",

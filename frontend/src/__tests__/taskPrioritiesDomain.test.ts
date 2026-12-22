@@ -42,7 +42,7 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(hits.some((h) => h.field.path === 'basic.taskPriorities')).toBe(true)
   })
 
-  it('默认 22 项可排档分组（含博物馆探宝、英雄/藏品纯免费与 5 项 P3 末尾激励广告任务、贸易 3 泊位折叠、P0 留空、3 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
+  it('默认 22 项可排档分组（含博物馆探宝、英雄/藏品纯免费与 5 项 P3 末尾激励广告任务、贸易 3 泊位折叠、P0 留空、2 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
     expect(TASK_PRIORITY_TIERS).toEqual(['P0', 'P1', 'P2', 'P3'])
     expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(22)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'island.museum:explore')).toBe(true)
@@ -52,7 +52,6 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
       new Set([
         'island.basic:calibration',
         'island.building:collector',
-        'island.farm:harvest',
       ])
     )
 
@@ -83,7 +82,7 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
 
     // 泊位别名自动折叠，bootstrap 任务绝不入表
     const cleaned = normalizeTaskPrioritiesObject({
-      P0: ['island.cargo:berth_2', 'island.farm:harvest', 'island.cargo:berth_1'],
+      P0: ['island.cargo:berth_2', 'island.building:collector', 'island.cargo:berth_1'],
       P1: ['island.basic:calibration', 'guild.order:recruit'],
     })
     expect(cleaned.P0).toEqual(['island.cargo'])

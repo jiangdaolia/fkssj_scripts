@@ -33,7 +33,7 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "island.farm:replant",
-        "label": "农田补种",
+        "label": "农田收割与补种",
         "defaultTier": "P3",
         "defaultOrder": 100,
     },
@@ -151,7 +151,6 @@ _FALLBACK_BOOTSTRAP_IDS: frozenset[str] = frozenset(
     {
         "island.basic:calibration",
         "island.building:collector",
-        "island.farm:harvest",
     }
 )
 

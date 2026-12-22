@@ -2,14 +2,15 @@
 
 核心契约：
 - 核心基地经济模块按「模块独立循环」运行，各单模块维护独立到期时刻、到点仅唤醒自身，撞车时按优先级依次执行：
-  1. 农作物独立循环（`island.farm`）：`island.farm:harvest` -> `island.farm:replant`，
-     下次唤醒 = 第 1 波作物最早成熟时间 + 2 分钟（无在田作物保底 5 分钟）；
+  1. 农作物持久化独立循环（`island.farm:replant`，「农田收割与补种」）：单任务原子完成收割建账与补种收敛，
+     自管理持久化 `WAITING_SCHEDULE`（第 1 波作物最早成熟时间 + 2 分钟，无在田作物保底 5 分钟），
+     脱离旧三模块阶段序与跨模块软依赖，同博物馆/家园/联盟情报/漂浮物一致按自身优先级独立唤醒；
   2. 生产建筑独立循环（`island.factory`）：`island.factory:produce`（单一原子任务：单次 HUD 进出完成收货建账与排产闭环），
      下次唤醒 = `max(全厂最早在产完工时间, 5 分钟最低循环底线)`（无在产队列保底 5 分钟）；
   3. 工厂后置低水位补采（`island.gather.salvage:collect` -> `island.gather.fishing:collect` ->
      `island.gather.diving:collect`）：仅在工厂循环正常结束后激活，强制重采工厂消耗后的 7 行基础原料实时水位，
      按子场景独立判定任一负责基础原料占比严格 `< 80%` 才进场补满。
-- 博物馆探宝（`island.museum`）与 5 个每日激励广告继续作为各自独立的定时/每日单模块保留在控制台默认白名单中。
+- 博物馆探宝（`island.museum`）、家园工坊（`island.homeland`）、联盟情报（`world.radar`）、外海漂浮物（`island.floater`）与 5 个每日激励广告继续作为各自独立的定时/每日单模块保留在控制台默认白名单中。
 """
 
 from __future__ import annotations
@@ -94,7 +95,6 @@ THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
 )
 
 THREE_MODULE_ORDERED_STAGES: tuple[tuple[str, ...], ...] = (
-    ("island.farm:harvest", "island.farm:replant"),
     ("island.factory:produce",),
     (
         "island.gather.salvage:collect",
@@ -106,8 +106,9 @@ THREE_MODULE_ORDERED_STAGES: tuple[tuple[str, ...], ...] = (
 FARM_LOOP_GROUP_ID: str = "island.farm"
 FACTORY_LOOP_GROUP_ID: str = "island.factory"
 
+# 农田已演进为单任务原子持久化独立循环（由 `island.farm:replant` 自管理 `WAITING_SCHEDULE(persistent=True)`），
+# 仅保留工厂内存独立循环组用于触发工厂后置 `< 80%` 低水位补采。
 SINGLE_MODULE_LOOP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (FARM_LOOP_GROUP_ID, ("island.farm:harvest", "island.farm:replant")),
     (FACTORY_LOOP_GROUP_ID, ("island.factory:produce",)),
 )
 
@@ -122,7 +123,7 @@ FACTORY_POST_COMPLETION_TRIGGERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
 )
 
-FACTORY_ANCHOR_STAGE_INDEX: int = 1
+FACTORY_ANCHOR_STAGE_INDEX: int = 0
 
 
 def build_single_module_loop_policy(
@@ -300,6 +301,78 @@ def resolve_earliest_farm_mature_ms(
         if pending_wake:
             return min(pending_wake)
     return min(candidates)
+
+
+def is_farm_linked_cycle_enabled(desired_config: Mapping[str, Any] | None) -> bool:
+    """判定农田模块总开关及「自动收割/开启种植」双向联动开关是否处于启用态。"""
+    if not isinstance(desired_config, Mapping):
+        return False
+    island_cfg = desired_config.get("island")
+    farm_cfg = island_cfg.get("farm") if isinstance(island_cfg, Mapping) else None
+    if not isinstance(farm_cfg, Mapping) or not bool(farm_cfg.get("enabled", False)):
+        return False
+    has_h = "harvest" in farm_cfg
+    has_p = "plantingEnabled" in farm_cfg
+    if has_h and has_p:
+        return bool(farm_cfg.get("harvest", True)) and bool(
+            farm_cfg.get("plantingEnabled", True)
+        )
+    if has_h:
+        return bool(farm_cfg.get("harvest", True))
+    if has_p:
+        return bool(farm_cfg.get("plantingEnabled", True))
+    return True
+
+
+def resolve_earliest_farm_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取农田持久化独立循环下次唤醒时间戳（与 `farm.resolve_stored_farm_wake_at_ms` 同源校验配置指纹，合并取严格未来最小值）。"""
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    if isinstance(cfg, Mapping) and not is_farm_linked_cycle_enabled(cfg):
+        return None
+
+    rt_map = runtime_state
+    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+        rt_map = ctx.runtime_state
+
+    farm_proj: Any = None
+    if ctx is not None and getattr(ctx, "projection", None) is not None:
+        farm_proj = getattr(ctx.projection, "farm", None)
+    elif isinstance(cfg, Mapping):
+        from backend.engine.scheduling_projector import project_scheduling_config
+
+        farm_proj = project_scheduling_config(cfg).farm
+
+    from backend.engine.modules.island.farm import resolve_stored_farm_wake_at_ms
+
+    now_i = int(now_ms) if now_ms is not None else 0
+    stored_wake, stored_tag = resolve_stored_farm_wake_at_ms(
+        rt_map,
+        now_ms=now_i,
+        farm_cfg=farm_proj,
+    )
+    if stored_tag == "cfg_changed":
+        return None
+
+    candidates: list[int] = []
+    if stored_wake is not None and (now_ms is None or stored_wake > now_i):
+        candidates.append(int(stored_wake))
+
+    mature_ms = resolve_earliest_farm_mature_ms(
+        ctx, runtime_state=rt_map, now_ms=now_ms
+    )
+    mature_wake = compute_farm_wakeup_at_ms(mature_ms)
+    if mature_wake is not None and (now_ms is None or mature_wake > now_i):
+        candidates.append(int(mature_wake))
+
+    return min(candidates) if candidates else None
 
 
 def _resolve_module_cooldown_due_ms(
@@ -972,6 +1045,7 @@ __all__ = [
     "resolve_default_independent_group_wake_ms",
     "resolve_earliest_arena_sweep_due_ms",
     "resolve_earliest_factory_claim_ms",
+    "resolve_earliest_farm_due_ms",
     "resolve_earliest_farm_mature_ms",
     "resolve_earliest_floater_due_ms",
     "resolve_earliest_free_recruit_due_ms",

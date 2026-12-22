@@ -163,6 +163,27 @@ class FunctionTaskUnit(BaseAutonomousTask):
                 await res
 
 
+async def run_task_unit_direct(
+    unit: AutonomousTaskUnit,
+    ctx: CycleContext | TaskExecutionContext,
+    *,
+    enforce_hud_gates: bool = False,
+    skip_preflight: bool = True,
+    module_card: str = "农田",
+) -> TaskExecutionOutcome:
+    """在测试中通过统一 `TaskPipelineExecutor` 直接执行单个 `AutonomousTaskUnit` 实例（如内部阶段单元）。"""
+    executor = TaskPipelineExecutor(
+        config=TaskPipelineConfig(enforce_hud_gates=enforce_hud_gates)
+    )
+    report = await executor.run_task_unit(
+        unit,
+        ctx,
+        skip_preflight=skip_preflight,
+        module_card=module_card,
+    )
+    return report.outcome
+
+
 async def run_module_task_unit(
     module: GameplayModule,
     task_id: str,

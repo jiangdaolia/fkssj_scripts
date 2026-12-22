@@ -1700,11 +1700,6 @@ _FACTORY_PRODUCE_DESCRIPTOR = TaskDescriptor(
             hard=False,
             description="每日固定减时校准事实（软依赖：缺失或降级时按默认配方耗时安全继续）",
         ),
-        FactRequirement(
-            fact_key="island.farm:plots",
-            hard=False,
-            description="农田收割建账快照（软依赖：农田开启时先收熟田建账，使选种厂三层分配精准感知农作物实时库存与红条满仓）",
-        ),
     ),
     leaves_clean_hud=True,
 )

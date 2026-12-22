@@ -201,11 +201,6 @@ def _make_cargo_berth_descriptor(berth_idx: int) -> TaskDescriptor:
                 description="软依赖工厂收货与库存快照（未开工厂或单跑不阻塞，由实机面板实时裁决）",
             ),
             FactRequirement(
-                fact_key="island.farm:plots",
-                hard=False,
-                description="软依赖农田收割（若开启则先收割作物入库，关闭/降级不阻塞）",
-            ),
-            FactRequirement(
                 fact_key="island.basic:fixed_reduction",
                 hard=False,
                 description="软依赖当日固定减时校准（用于秒产与长耗时缺口分账，已校准/未注册不阻塞）",

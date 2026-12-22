@@ -272,6 +272,50 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     expect(migratedDisabled.island.factory.disabledFactories).toEqual([])
   })
 
+  it('农田自动收割与开启种植双开关保持双向联动并声明联动说明文案（Issue #268）', () => {
+    const harvestField = FIELD_BY_PATH.get('island.farm.harvest')
+    const plantingField = FIELD_BY_PATH.get('island.farm.plantingEnabled')
+
+    expect(harvestField?.locked).toBeFalsy()
+    expect(plantingField?.locked).toBeFalsy()
+    expect(harvestField?.notice).toContain('双向联动')
+    expect(plantingField?.notice).toContain('双向联动')
+    expect(harvestField?.tooltip).toContain('开启种植')
+    expect(plantingField?.tooltip).toContain('自动收割')
+
+    const cfg = cloneDefaultDesiredConfig()
+    expect(cfg.island.farm.harvest).toBe(true)
+    expect(cfg.island.farm.plantingEnabled).toBe(true)
+
+    // 关闭自动收割 -> 同步关闭开启种植
+    setByPath(cfg, 'island.farm.harvest', false)
+    expect(cfg.island.farm.harvest).toBe(false)
+    expect(cfg.island.farm.plantingEnabled).toBe(false)
+
+    // 打开开启种植 -> 同步打开自动收割
+    setByPath(cfg, 'island.farm.plantingEnabled', true)
+    expect(cfg.island.farm.harvest).toBe(true)
+    expect(cfg.island.farm.plantingEnabled).toBe(true)
+
+    // 关闭开启种植 -> 同步关闭自动收割
+    setByPath(cfg, 'island.farm.plantingEnabled', false)
+    expect(cfg.island.farm.harvest).toBe(false)
+    expect(cfg.island.farm.plantingEnabled).toBe(false)
+
+    // 草稿归一化：单边传入跟随单边，双边不一致时取逻辑与
+    const onlyHarvestOff = migrateAndNormalizeDraftConfig({
+      island: { farm: { enabled: true, harvest: false } },
+    })
+    expect(onlyHarvestOff.island.farm.harvest).toBe(false)
+    expect(onlyHarvestOff.island.farm.plantingEnabled).toBe(false)
+
+    const legacyMismatch = migrateAndNormalizeDraftConfig({
+      island: { farm: { enabled: true, harvest: true, plantingEnabled: false } },
+    })
+    expect(legacyMismatch.island.farm.harvest).toBe(false)
+    expect(legacyMismatch.island.farm.plantingEnabled).toBe(false)
+  })
+
   it('严格派生「全量零隐藏 + 尚未实现」规范文案（覆盖 67 分组、12 需求源、联盟复合部分实现与保守空态回退）', () => {
     const mockCaps = buildFallbackAccountCapabilities('mock')
     const conservativeRealFallback = buildFallbackAccountCapabilities('wechat_vision')

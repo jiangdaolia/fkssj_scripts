@@ -58,7 +58,7 @@ from backend.engine.modules.island._farm_vision import (
     seed_tray_slot_position,
 )
 from backend.engine.modules.island.factory import IslandFactoryModule
-from backend.engine.modules.island.farm import IslandFarmModule
+from backend.engine.modules.island.farm import FACT_FARM_PLOTS, IslandFarmModule
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.recipe_dag import CANONICAL_CROP_ORDER, DEFAULT_RECIPE_CATALOG
 from backend.engine.scheduling_projector import project_scheduling_config
@@ -893,13 +893,14 @@ async def test_e2e_path_a_console_managed_idle_fill_to_dual_full_quiescence(
             assert "inheritedFrom" not in tasks0["island.farm:replant"]
             assert "unmetReasons" not in tasks0["island.farm:replant"]
 
-            # --- Wave 1：bootstrap 收割+扫厂（含 39.94万 绿洲原种）→ P2 选种厂三层喂田+满仓 → P3 农田复用前置事实混种 ---
+            # --- Wave 1：P2 选种厂三层喂田+满仓 → P3 农田单任务原子收割+复用前置事实混种 ---
             assert await real_engine.step_duty_cycle(aid) == "cycled"
             sess = real_engine._sessions[aid]
             assert sess.modular_ctx is not None
             exec_order = list(sess.modular_ctx.executed_tasks)
-            assert exec_order.index("island.farm:harvest") < exec_order.index("island.farm:replant")
             assert exec_order.index("island.factory:produce") < exec_order.index("island.farm:replant")
+            assert sess.modular_ctx.fact_store is not None
+            assert sess.modular_ctx.fact_store.get_value(FACT_FARM_PLOTS) is not None
 
             # 严格校验集成态零点击复用同波次 FACT_FACTORY_SNAPSHOT，绝不走单座选种厂原语重复进厂
             assert sim.seed_factory_direct_clicks == []
@@ -1090,6 +1091,11 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
             sim.crop_stock["番茄"] = 0
             sim.crop_stock["玉米"] = 240
             sim.seed_stock["番茄种子"] = 0
+            sess_b = real_engine._sessions[aid]
+            if sess_b.ledger is not None:
+                sess_b.ledger.observe_live_stock("番茄", 0)
+                sess_b.ledger.observe_live_stock("玉米", 240)
+                sess_b.ledger.observe_live_stock("番茄种子", 0)
             sim.trade_demand_crop = "番茄"
             sim.trade_demand_qty = 10
             sim.trade_loaded = False
@@ -1132,9 +1138,13 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
             sim.advance_growth_and_seed_queue(advance_ms=3_600_000)
             assert await real_engine.step_duty_cycle(aid) == "cycled"
 
-            # Wave 3：番茄成熟收割 (+10) -> 贸易泊位 1 冷却到期进港装满发船并清空模块需求表行
+            # Wave 3：农田在 P3 独立循环收割成熟番茄 (+10) 入库 -> 下一波贸易泊位 1 (P1) 发现库存满足即进港装满发船并清空模块需求表行
             sim.advance_growth_and_seed_queue(advance_ms=3_600_000)
             assert await real_engine.step_duty_cycle(aid) == "cycled"
+            if not sim.trade_loaded:
+                assert sim.crop_stock["番茄"] >= 10
+                sim.advance_growth_and_seed_queue(advance_ms=600_000)
+                assert await real_engine.step_duty_cycle(aid) == "cycled"
             assert sim.trade_loaded is True
             assert not dt_live.has_source("island.cargo:berth_1")
 
@@ -1328,7 +1338,8 @@ def test_e2e_path_c_standalone_runner_and_cli_self_contained_loop(
     assert rc_sb == 0, payload_sb
     assert payload_sb["ok"] is True
     assert payload_sb["sandboxed"] is True
-    assert "island.farm:harvest" in payload_sb["autoRanDependencies"]
+    # 农田已合并为单任务原子收割+补种：无需外部补跑 island.farm:harvest，任务内自动完成收割 +1 空地并补种 4 块
+    assert "island.farm:harvest" not in payload_sb["autoRanDependencies"]
     # 1) 农田与选种厂彻底解耦：绝不跨界进入或领取选种厂
     assert sim_sandbox.seed_claimed_history == []
     assert sim_sandbox.seed_queued_history == []
@@ -1639,13 +1650,13 @@ async def test_e2e_path_d_dual_state_fault_tolerance_preemption_and_global_safet
     h_harv.ctx.ports = sim_full_harv.bundle.ports
     h_harv.ctx.raw_input = sim_full_harv.bundle.raw_input  # type: ignore[attr-defined]
     rep_harv = await StandaloneTaskRunner(registry=reg_d2, executor=h_harv.executor).run_task(
-        "island.farm:harvest", h_harv.ctx
+        "island.farm:replant", h_harv.ctx
     )
     assert rep_harv.ok is True
     assert rep_harv.pipeline_report is not None
     assert rep_harv.pipeline_report.outcome.made_progress is False
     assert rep_harv.pipeline_report.outcome.event is None  # 严禁虚报收割成功假阳性事件
-    assert h_harv.ctx.degradation.is_task_degraded("island.farm:harvest") is False
+    assert h_harv.ctx.degradation.is_task_degraded("island.farm:replant") is False
     assert sim_full_harv.screen == "hud"
     _assert_global_safety_audit(sim_full_harv.bundle, tpl_store)
 

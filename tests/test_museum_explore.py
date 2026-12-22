@@ -978,20 +978,14 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
         def units(self) -> tuple[BaseAutonomousTask, ...]:
             return self._units
 
-    farm_harvest = _StubTask(
-        task_id="island.farm:harvest",
-        role=TaskRole.BOOTSTRAP,
-        default_tier=None,
-        default_order=10,
-        provides_facts=("island.farm:plots",),
-    )
     farm_replant = _StubTask(
         task_id="island.farm:replant",
         role=TaskRole.PRODUCER,
         default_tier=PriorityTier.P3,
         default_order=100,
         supplies_categories=("crop",),
-        requires_facts=(FactRequirement(fact_key="island.farm:plots", hard=True),),
+        provides_facts=("island.farm:plots",),
+        wake_after_ms=300_000,
     )
     factory_produce = _StubTask(
         task_id="island.factory:produce",
@@ -1000,7 +994,6 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
         default_order=20,
         supplies_categories=("crafted",),
         provides_facts=("island.factory:snapshot",),
-        requires_facts=(FactRequirement(fact_key="island.farm:plots", hard=False),),
     )
     museum_explore = _StubTask(
         task_id="island.museum:explore",
@@ -1018,7 +1011,7 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
 
     reg = ModuleRegistry(
         (
-            _StubMod("island.farm", (farm_harvest, farm_replant)),
+            _StubMod("island.farm", (farm_replant,)),
             _StubMod("island.factory", (factory_produce,)),
             _StubMod("island.museum", (museum_explore,)),
             _StubMod("welfare.adShop", (ad_shop,)),
@@ -1047,10 +1040,9 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
     await sched_default.hydrate(ctx_default)
     await sched_default.drain_until_quiescent(ctx_default)
     assert log == [
-        "island.farm:harvest",
-        "island.farm:replant",
         "island.factory:produce",
         "island.museum:explore",
+        "island.farm:replant",
         "welfare.adShop:claim",
     ]
     # 博物馆刚挂入 5 分钟 WAITING_SCHEDULE：2 分钟后常规唤醒时，博物馆零点击跳过不执行
@@ -1089,7 +1081,6 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
     assert log == [
         "island.museum:explore",
         "island.factory:produce",
-        "island.farm:harvest",
         "island.farm:replant",
         "welfare.adShop:claim",
     ]

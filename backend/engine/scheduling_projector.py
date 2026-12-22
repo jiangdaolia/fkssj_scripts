@@ -565,10 +565,26 @@ def project_scheduling_config(
     disabled_short_set = set(disabled_short_list)
 
     # 3. 农田三模式与 cropSettings 映射（先算农田模式，供选种厂双轨联动判定）
+    # 农田「自动收割（harvest）」与「开启种植（plantingEnabled）」已绑定为单任务独立循环并保持双开关联动：
+    # 控制台与归一化层已同步两开关；投影层同时兼容未归一裸 dict（任一显式为 False 即视为联动关闭）。
     farm_connected = str(resolved_caps.get("island.farm", "unimplemented")) == "connected"
     farm_enabled = farm_connected and bool(farm_cfg.get("enabled", False))
-    farm_harvest = farm_enabled and bool(farm_cfg.get("harvest", True))
-    farm_planting = farm_enabled and bool(farm_cfg.get("plantingEnabled", False))
+    has_farm_harvest_key = "harvest" in farm_cfg
+    has_farm_planting_key = "plantingEnabled" in farm_cfg
+    if has_farm_harvest_key and has_farm_planting_key:
+        farm_cycle_active = (
+            farm_enabled
+            and bool(farm_cfg.get("harvest", True))
+            and bool(farm_cfg.get("plantingEnabled", True))
+        )
+    elif has_farm_harvest_key:
+        farm_cycle_active = farm_enabled and bool(farm_cfg.get("harvest", True))
+    elif has_farm_planting_key:
+        farm_cycle_active = farm_enabled and bool(farm_cfg.get("plantingEnabled", True))
+    else:
+        farm_cycle_active = farm_enabled
+    farm_harvest = farm_cycle_active
+    farm_planting = farm_cycle_active
     raw_plant_mode = str(farm_cfg.get("plantMode", "automatic") or "automatic")
     plant_mode: Literal["demand", "custom", "automatic"] = (
         raw_plant_mode

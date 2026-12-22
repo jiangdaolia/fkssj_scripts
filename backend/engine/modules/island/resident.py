@@ -338,11 +338,6 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 description="软依赖工厂库存快照（开启工厂时先对齐库存，关闭/单跑不阻塞）",
             ),
             FactRequirement(
-                fact_key="island.farm:plots",
-                hard=False,
-                description="软依赖农田收割（若开启则先收割作物入库，关闭/降级不阻塞）",
-            ),
-            FactRequirement(
                 fact_key="island.basic:fixed_reduction",
                 hard=False,
                 description="软依赖当日固定减时校准（已校准/未注册不阻塞）",

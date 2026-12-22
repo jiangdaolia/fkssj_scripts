@@ -180,7 +180,7 @@
           "enabled": false,
           "targetScore": 0
         },
-        "plantingEnabled": false,
+        "plantingEnabled": true,
         "plantMode": "automatic",
         "demandPriority": [
           "trade",
@@ -1222,7 +1222,7 @@
               "kind": "taskPriorities",
               "when": [],
               "tooltip": "全局 P0（最高）至 P3（最低）任务调度优先级；默认空对象 {} 表示按各模块默认档位与顺位以模块独立循环调度，并与工厂/农田需求优先级（demandPriority）自动双向同步，共同决定模块需求表读表与按表礼让顺位。",
-              "hint": "P0 专留强时效定时事件；贸易订单 3 个泊位折叠为一项，3 项前置建账任务不入表；点击「一键恢复默认」可清空回 {}。",
+              "hint": "P0 专留强时效定时事件；贸易订单 3 个泊位折叠为一项，2 项前置建账任务不入表；点击「一键恢复默认」可清空回 {}。",
               "ordinal": 2,
               "storage": "desiredConfig",
               "visibility": {
@@ -2988,7 +2988,8 @@
               "section": "农田",
               "sectionNote": "Lv.11 解锁",
               "kind": "switch",
-              "tooltip": "",
+              "notice": "已与「开启种植」绑定为单次进出农田独立循环，两项开关双向联动：开启或关闭任一项将同步切换另一项。",
+              "tooltip": "与「开启种植」绑定联动：开启或关闭自动收割时同步切换「开启种植」，在单次农田独立循环中连续完成收割与补种。",
               "when": [
                 "island.farm.enabled"
               ],
@@ -3007,7 +3008,7 @@
               "search": {
                 "label": "自动收割",
                 "breadcrumb": "基地 › 农田",
-                "text": "自动收割 基地 › 农田 island.farm.harvest"
+                "text": "自动收割 基地 › 农田 与「开启种植」绑定联动:开启或关闭自动收割时同步切换「开启种植」,在单次农田独立循环中连续完成收割与补种。 island.farm.harvest"
               }
             },
             {
@@ -3019,7 +3020,8 @@
               "when": [
                 "island.farm.enabled"
               ],
-              "tooltip": "关闭时不新播种；自动收割仍按原开关执行。切换种植模式保留各模式已填内容。",
+              "notice": "已与「自动收割」绑定为单次进出农田独立循环，两项开关双向联动：开启或关闭任一项将同步切换另一项。",
+              "tooltip": "与「自动收割」绑定联动：开启或关闭「开启种植」时同步切换「自动收割」，在单次农田独立循环中连续完成收割与补种；切换种植模式保留各模式已填内容。",
               "ordinal": 51,
               "storage": "desiredConfig",
               "visibility": {
@@ -3030,11 +3032,11 @@
                   }
                 ]
               },
-              "default": false,
+              "default": true,
               "search": {
                 "label": "开启种植",
                 "breadcrumb": "基地 › 农田",
-                "text": "开启种植 基地 › 农田 关闭时不新播种;自动收割仍按原开关执行。切换种植模式保留各模式已填内容。 island.farm.plantingenabled"
+                "text": "开启种植 基地 › 农田 与「自动收割」绑定联动:开启或关闭「开启种植」时同步切换「自动收割」,在单次农田独立循环中连续完成收割与补种;切换种植模式保留各模式已填内容。 island.farm.plantingenabled"
               }
             },
             {

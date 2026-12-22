@@ -63,8 +63,8 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
       ],
       bootstrapTasks: [
         {
-          taskId: 'island.farm:harvest',
-          displayName: '农田收割',
+          taskId: 'island.basic:calibration',
+          displayName: '基础校准',
           state: 'finished',
           reason: 'cycle',
           canPause: true,
@@ -256,11 +256,11 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
       queueState: 'quiescent',
       bootstrapTasks: [
         {
-          taskId: 'island.farm:harvest',
-          displayName: '农田收割',
+          taskId: 'island.building:collector',
+          displayName: '资源收集器',
           state: 'suspended',
           reason: 'degraded',
-          waitSummary: '农田入口失败',
+          waitSummary: '收集器入口失败',
           canPause: false,
           canClearDegraded: true,
         },
@@ -302,7 +302,7 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
     const bootClear = resolveTaskClearDegradedControl(snap.bootstrapTasks[0])
     expect(bootClear).toEqual({
       visible: true,
-      taskId: 'island.farm:harvest',
+      taskId: 'island.building:collector',
       buttonLabel: '解除降级',
     })
 
@@ -348,8 +348,8 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
     expect(findDegradedTasksForModuleCard(snap, '贸易港口').map((t) => t.taskId)).toEqual([
       'island.cargo:berth_2',
     ])
-    expect(findDegradedTasksForModuleCard(snap, '农田').map((t) => t.taskId)).toEqual([
-      'island.farm:harvest',
+    expect(findDegradedTasksForModuleCard(snap, '建筑').map((t) => t.taskId)).toEqual([
+      'island.building:collector',
     ])
     expect(findDegradedTasksForModuleCard(snap, '资源')).toEqual([])
   })
@@ -461,8 +461,8 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
       nextWakeKind: null,
       bootstrapTasks: [
         {
-          taskId: 'island.farm:harvest',
-          displayName: '农田收割',
+          taskId: 'island.building:collector',
+          displayName: '资源收集器',
           state: 'suspended',
           reason: 'degraded',
           canPause: false,
