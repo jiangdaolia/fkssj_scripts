@@ -263,6 +263,33 @@ class TestPlanDisjointMergeWave:
         assert wave[0].dst == (0, 2)
         assert (wave[0].result_name, wave[0].result_level) == ("救生衣", 6)
 
+    def test_offscreen_green_checks_on_all_copies_only_reserve_one_and_merge_surplus(self) -> None:
+        """实机回归：屏幕外隐藏订单令盘面全部 4 件鱼丸(Lv4)都打绿勾时，仅保底留 1 件，放行富余合成烤鱼丸(Lv5)。"""
+        cfg = WorkshopSolverConfig(auto_compose=True)
+        orders = (
+            WorkshopOrder(
+                tray_index=0,
+                items=(OrderItem("烤鱼丸", 5, checked=False),),
+                reward=10,
+                has_bonus_reward=True,
+            ),
+        )
+        # 4 件全部带绿勾的鱼丸(Lv4)，但当前可见订单要烤鱼丸(Lv5)而非鱼丸(Lv4)
+        cells = _board(
+            BoardCell(1, 0, "NORMAL", "鱼丸", 4, has_check=True),
+            BoardCell(1, 1, "NORMAL", "鱼丸", 4, has_check=True),
+            BoardCell(2, 0, "NORMAL", "鱼丸", 4, has_check=True),
+            BoardCell(2, 1, "NORMAL", "鱼丸", 4, has_check=True),
+            empty_count=8,
+        )
+        # 保留 1 件后仍有 3 件富余（3*8=24 >= 16）-> 烤鱼丸(Lv5)净缺口为 0，绝不再盲目消耗体力产出
+        assert estimate_lv1_deficit("烤鱼丸", 5, cells) == 0
+        wave = plan_disjoint_merge_wave(WorkshopBoardState(cells=cells, orders=orders, stamina=50), cfg)
+        assert len(wave) == 1
+        assert (wave[0].result_name, wave[0].result_level) == ("烤鱼丸", 5)
+        # 必须至少保留最后 1 件绿勾鱼丸不被拆散
+        assert (2, 1) not in (wave[0].src, wave[0].dst)
+
     def test_ignores_fourth_offscreen_order_and_never_merges_above_target_level(self) -> None:
         cfg = WorkshopSolverConfig(auto_compose=True)
         # 前 3 条可见订单只要求布匹(Lv3)；第 4 条（tray_index=3）不可见订单才要救生衣(Lv6)

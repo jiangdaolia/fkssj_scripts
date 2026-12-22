@@ -279,7 +279,13 @@ def _filter_unprotected_cells(
         if len(ordered) <= demand:
             return []
         return ordered[: len(ordered) - demand]
-    return [c for c in ordered if not c.has_check]
+    # 游戏客户端会给匹配任意订单（含屏幕外隐藏订单）的同类棋子全部打上绿勾：
+    # 当该等级不在当前可见订单精确需求内时，最多保守预留 1 件，绝不将全部 N 件同类棋子锁死
+    if any(c.has_check for c in ordered):
+        if len(ordered) <= 1:
+            return []
+        return ordered[: len(ordered) - 1]
+    return ordered
 
 
 def _is_blacklisted(
@@ -349,8 +355,11 @@ def estimate_lv1_deficit(
         reserved = int((reserved_by_level or {}).get((target_chain, lv), 0))
         if reserved > 0:
             usable_count = max(0, len(lv_cells) - reserved)
+        elif any(c.has_check for c in lv_cells):
+            # 屏幕外隐藏订单或未识别槽位可能令盘面全部同类棋子带绿勾：最多保底预留 1 件，避免全部锁死
+            usable_count = max(0, len(lv_cells) - 1)
         else:
-            usable_count = sum(1 for c in lv_cells if not c.has_check)
+            usable_count = len(lv_cells)
         have_units += usable_count * (2 ** (lv - 1))
 
     # 网状格中若已有 target_level - 1 的同链棋子，可使单份目标所需基础单位折半
