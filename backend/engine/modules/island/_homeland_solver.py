@@ -60,6 +60,7 @@ class WorkshopOrder:
     reward: int = 0
     ready: bool = False
     unmatched_count: int = 0
+    has_bonus_reward: bool = False
 
 
 @dataclass(frozen=True)
@@ -671,7 +672,7 @@ def plan_disjoint_merge_wave(
 
 @dataclass(frozen=True)
 class _SpawnGoal:
-    priority_group: int  # 0 = 前 3 条可见订单未满足项, 1 = 已露出可解锁网状格
+    priority_group: int  # 0 = 多报酬可见订单, 1 = 普通单报酬可见订单, 2 = 已露出可解锁网状格
     sort_cost: int
     secondary_tie: tuple[int, ...]
     spawn_chain: str
@@ -816,6 +817,7 @@ def _collect_spawn_goals(
 
         order_total_cost += sum(needed_secondary_rebuilds.values())
 
+        order_priority_group = 0 if order.has_bonus_reward else 1
         for ch, canonical, lv, deficit, item_eff_cost in spawnable_items:
             _append_spawn_goal(
                 goals,
@@ -823,7 +825,7 @@ def _collect_spawn_goals(
                 catalog=catalog,
                 order_exact_demand=order_exact_demand,
                 lv5_filters=lv5_filters,
-                priority_group=0,
+                priority_group=order_priority_group,
                 secondary_tie=(item_eff_cost, order.tray_index, lv),
                 chain_id=ch,
                 canonical_name=canonical,
@@ -867,7 +869,7 @@ def _collect_spawn_goals(
             catalog=catalog,
             order_exact_demand=order_exact_demand,
             lv5_filters=lv5_filters,
-            priority_group=1,
+            priority_group=2,
             secondary_tie=(lv, cell.row, cell.col),
             chain_id=ch,
             canonical_name=canonical,
@@ -1038,9 +1040,12 @@ def plan_next_action(
     cat = catalog or get_default_homeland_chains()
     visible_orders = _visible_orders(state, config)
 
-    # 1. 就绪工坊订单优先交付（0 体力，独立于 autoCompose 与 staminaReserve）
+    # 1. 就绪工坊订单优先交付（0 体力，独立于 autoCompose 与 staminaReserve；多报酬订单优先）
     if config.submit_orders:
-        for order in visible_orders:
+        for order in sorted(
+            visible_orders,
+            key=lambda o: (0 if o.has_bonus_reward else 1, o.tray_index),
+        ):
             if order.ready:
                 return WorkshopPlan(
                     kind="submit_order",

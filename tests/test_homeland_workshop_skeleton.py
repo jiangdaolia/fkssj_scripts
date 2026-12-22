@@ -1708,6 +1708,286 @@ def test_compute_homeland_workshop_next_due_ms_targets_150_stamina(
     assert due_ms == base_ms + expected_wait_minutes * 60 * 1000
 
 
+def test_detect_order_bonus_reward_is_item_agnostic_and_zero_false_positive() -> None:
+    """物品无关多报酬胶囊检测：暖金棕胶囊零 OCR 命中、异色胶囊 OCR 兜底命中、单报酬零误报。"""
+    from backend.engine.modules.island._homeland_vision import (
+        ORDER_TRAY_SPECS,
+        detect_order_bonus_reward,
+    )
+
+    # 1. 冷蓝灰工坊背景（单报酬负样本）-> 零 OCR 且 False
+    bg = np.full((REF_WIN_H, REF_WIN_W, 3), (185, 145, 115), dtype=np.uint8)
+    # 轻微渐变避免触发纯色测试帧分支
+    bg[:, :, 0] = np.clip(bg[:, :, 0].astype(np.int16) + (np.arange(REF_WIN_W) % 25), 0, 255).astype(np.uint8)
+    ocr_calls = 0
+
+    def _ocr_none(_img: np.ndarray, _roi: tuple[int, int, int, int], _name: str) -> list[OcrLine]:
+        nonlocal ocr_calls
+        ocr_calls += 1
+        return []
+
+    spec0 = ORDER_TRAY_SPECS[0]
+    assert detect_order_bonus_reward(bg, spec0, ocr_roi_fn=_ocr_none) is False
+    assert ocr_calls == 0
+
+    # 2. 金币胶囊正上方绘暖金棕色第二行报酬胶囊（完全不限左侧是什么物品）-> 零 OCR 直接 True
+    warm_frame = bg.copy()
+    bx1, by1, bx2, by2 = spec0.bonus_reward_roi
+    # BGR=(35, 95, 160) -> HSV 约 H=16, S=199, V=160（暖金棕胶囊）
+    warm_frame[by1 + 4 : by2 - 4, bx1 + 2 : bx2 - 2] = (35, 95, 160)
+    assert detect_order_bonus_reward(warm_frame, spec0, ocr_roi_fn=_ocr_none) is True
+    assert ocr_calls == 0
+
+    # 3. 未来活动若使用紫色等非金棕色胶囊 + 白色 '+1' -> 触发局部 OCR 兜底并命中 True
+    purple_frame = bg.copy()
+    purple_frame[by1 + 4 : by2 - 4, bx1 + 2 : bx2 - 2] = (170, 40, 150)  # 高饱和紫底
+    purple_frame[by1 + 12 : by1 + 28, bx1 + 42 : bx1 + 56] = (250, 250, 250)  # 白色 '+1' 区域
+
+    def _ocr_plus(_img: np.ndarray, _roi: tuple[int, int, int, int], _name: str) -> list[OcrLine]:
+        nonlocal ocr_calls
+        ocr_calls += 1
+        return [OcrLine("+1", 0.96, (30, 8, 65, 30))]
+
+    assert detect_order_bonus_reward(purple_frame, spec0, ocr_roi_fn=_ocr_plus) is True
+    assert ocr_calls == 1
+
+
+def test_resolve_visible_order_tray_specs_tracks_scrolled_phase_and_falls_back_on_blank() -> None:
+    """订单栏自由滑动后基于 287.5px 蓝币周期动态对齐托盘坐标，纯色合成帧安全回退默认表。"""
+    from backend.engine.modules.island._homeland_vision import (
+        ORDER_BASE_COIN_X,
+        ORDER_TRAY_PITCH,
+        ORDER_TRAY_SPECS,
+        resolve_visible_order_tray_specs,
+    )
+
+    # 1. 纯色帧直接回退静态默认表
+    blank = np.full((REF_WIN_H, REF_WIN_W, 3), 120, dtype=np.uint8)
+    assert resolve_visible_order_tray_specs(blank) == ORDER_TRAY_SPECS
+
+    # 2. 合成向右滑动停靠在 +54px 相位的 3 枚亮蓝家园币 + 右侧深黑胶囊
+    scrolled = np.full((REF_WIN_H, REF_WIN_W, 3), (185, 145, 115), dtype=np.uint8)
+    offset = 54
+    expected_cxs = [int(round(ORDER_BASE_COIN_X + k * ORDER_TRAY_PITCH + offset)) for k in range(3)]
+    for cx in expected_cxs:
+        # 亮蓝色圆币 (BGR=(245, 140, 20) -> H≈104, S≈234, V≈245)
+        scrolled[276:308, cx - 16 : cx + 16] = (245, 140, 20)
+        # 右侧深黑胶囊背景 (V=45)
+        scrolled[276:308, cx + 18 : min(REF_WIN_W, cx + 88)] = (45, 45, 45)
+
+    specs = resolve_visible_order_tray_specs(scrolled)
+    assert len(specs) == 3
+    for spec, exp_cx in zip(specs, expected_cxs):
+        assert abs(spec.reward_roi[0] - (exp_cx - 1)) <= 2
+        assert abs(spec.x1 - (exp_cx - 156)) <= 2
+
+
+def test_solver_prioritizes_multi_reward_orders_above_cheaper_coin_only_orders() -> None:
+    """求解器优先级：多种报酬订单严格优先于低成本普通单报酬订单，冷却时顺延不卡死，就绪时优先交多报酬单。"""
+    from backend.engine.modules.island._homeland_solver import (
+        BoardCell,
+        OrderItem,
+        WorkshopBoardState,
+        WorkshopOrder,
+        WorkshopSolverConfig,
+        plan_next_action,
+    )
+
+    cells = {
+        (0, 0): BoardCell(0, 0, "PRODUCER", name="渔网", level=5, has_lightning=True),
+        (0, 1): BoardCell(0, 1, "PRODUCER", name="缝纫机", level=5, has_lightning=True),
+        (0, 2): BoardCell(0, 2, "EMPTY"),
+        (0, 3): BoardCell(0, 3, "EMPTY"),
+        (0, 4): BoardCell(0, 4, "EMPTY"),
+    }
+    cfg = WorkshopSolverConfig(auto_compose=True, submit_orders=True, stamina_reserve=10)
+
+    # 1. 槽位 0 是极便宜的单报酬订单(lv2 鱼片, 缺口2)；槽位 2 是高成本的多报酬订单(lv4 鱼类, 缺口8) -> 必须优先生产槽位 2！
+    #    槽位 0 用缝纫机(cloth)，槽位 2 用渔网(fish)，便于直接区分选了哪个生成器
+    state = WorkshopBoardState(
+        cells=cells,
+        orders=(
+            WorkshopOrder(
+                tray_index=0,
+                items=(OrderItem(name="碎布", level=2, checked=False),),
+                reward=66,
+                has_bonus_reward=False,
+            ),
+            WorkshopOrder(
+                tray_index=2,
+                items=(OrderItem(name="鱼丸", level=4, checked=False),),
+                reward=10,
+                has_bonus_reward=True,
+            ),
+        ),
+        stamina=60,
+    )
+    plan = plan_next_action(state, cfg)
+    assert plan.kind == "burst_tap" and plan.burst_tap is not None
+    assert plan.burst_tap.producer_name == "渔网"
+
+    # 2. 当多报酬订单的生成器（渔网）冷却时，自动顺延到普通订单（缝纫机）绝不卡死
+    cells_cd = dict(cells)
+    cells_cd[(0, 0)] = BoardCell(0, 0, "PRODUCER", name="渔网", level=5, has_lightning=True, on_cooldown=True)
+    plan_cd = plan_next_action(
+        WorkshopBoardState(cells=cells_cd, orders=state.orders, stamina=60),
+        cfg,
+    )
+    assert plan_cd.kind == "burst_tap" and plan_cd.burst_tap is not None
+    assert plan_cd.burst_tap.producer_name == "缝纫机"
+
+    # 3. 两个订单同时就绪时，优先提交多报酬订单（tray 2）
+    ready_state = WorkshopBoardState(
+        cells=cells,
+        orders=(
+            WorkshopOrder(tray_index=0, reward=66, ready=True, has_bonus_reward=False),
+            WorkshopOrder(tray_index=2, reward=10, ready=True, has_bonus_reward=True),
+        ),
+        stamina=60,
+    )
+    plan_ready = plan_next_action(ready_state, cfg)
+    assert plan_ready.kind == "submit_order" and plan_ready.submit_order is not None
+    assert plan_ready.submit_order.tray_index == 2
+
+
+def test_order_bar_scroll_discovers_hidden_bonus_order_and_stays_on_scrolled_view() -> None:
+    """订单栏右滑探测：左侧 3 单均为单报酬时安全沿 y=345 左拖发现右侧多报酬订单并留在右侧处理；无则滑回左侧。"""
+    from backend.engine.core.registry import ModuleRegistry
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        _BatchRunState,
+        _scan_right_orders_for_priority_if_needed,
+    )
+    from backend.engine.modules.island._homeland_solver import WorkshopSolverConfig
+    from backend.engine.modules.island._homeland_templates import HomelandIconStore
+    from backend.engine.modules.island._homeland_vision import (
+        ORDER_BAR_SCROLL_Y,
+        ORDER_TRAY_SPECS,
+        WorkshopFrameSnapshot,
+        WorkshopModalState,
+        WorkshopOrder,
+    )
+    from backend.vision.ports import CapturedFrame
+    from tests.helpers.task_contract_matrix import build_contract_offline_context
+
+    def _make_textured_ws_frame(seed_offset: int, *, bonus_slot: int | None) -> np.ndarray:
+        frame = _make_workshop_frame(modal_dim=False)
+        # 给订单条带注入确定性纹理（std >= 5.0）且两屏间 strip_diff >= 4.0
+        rng = np.random.default_rng(100 + seed_offset)
+        frame[220:395, 20:875] = rng.integers(90, 170, size=(175, 855, 3), dtype=np.uint8)
+        if bonus_slot is not None:
+            bx1, by1, bx2, by2 = ORDER_TRAY_SPECS[bonus_slot].bonus_reward_roi
+            frame[by1 + 4 : by2 - 4, bx1 + 2 : bx2 - 2] = (35, 95, 160)
+        return frame
+
+    left_frame = _make_textured_ws_frame(1, bonus_slot=None)
+    right_frame_with_bonus = _make_textured_ws_frame(2, bonus_slot=1)
+    right_frame_no_bonus = _make_textured_ws_frame(3, bonus_slot=None)
+
+    def _run_scroll_case(right_img: np.ndarray) -> tuple[bool, list[Any], tuple[WorkshopOrder, ...]]:
+        pos = {"idx": 0, "seq": 0}
+        harness = build_contract_offline_context(
+            frames=[("ws_left", left_frame)],
+            registry=ModuleRegistry([]),
+        )
+        harness.bundle.ports.input_driver.set_context_click_audit_sink(
+            type("_AuditSink", (), {"record_context_click": lambda *a, **kw: None})()
+        )
+
+        def _ocr_resolver(
+            _roi_bgr: np.ndarray,
+            _fid: str | None,
+            roi_name: str | None,
+            _bbox: tuple[int, int, int, int] | None,
+        ) -> list[OcrLine]:
+            if roi_name == "homeland_warehouse_anchor":
+                return [OcrLine("仓库", 0.99, (20, 20, 80, 60))]
+            if roi_name == "homeland_shelter_anchor":
+                return [OcrLine("庇护所", 0.99, (20, 20, 100, 60))]
+            return []
+
+        harness.bundle.ocr._resolver = _ocr_resolver
+        orig_cap = harness.bundle.window.capture_frame
+        orig_down = harness.bundle.raw_input.mouse_down
+        orig_up = harness.bundle.raw_input.mouse_up
+        start_pt: list[tuple[float, float]] = []
+        scroll_drags: list[tuple[float, float, float, float]] = []
+
+        def _down(x: float, y: float) -> None:
+            orig_down(x, y)
+            start_pt[:] = [(x, y)]
+
+        def _up(x: float, y: float) -> None:
+            orig_up(x, y)
+            if start_pt:
+                sx, sy = start_pt[0]
+                scroll_drags.append((sx, sy, x, y))
+                if sx - x > 200.0:
+                    pos["idx"] = min(1, pos["idx"] + 1)
+                elif x - sx > 200.0:
+                    pos["idx"] = max(0, pos["idx"] - 1)
+
+        def _cap() -> Any:
+            base = orig_cap()
+            pos["seq"] += 1
+            img = left_frame if pos["idx"] == 0 else right_img
+            return CapturedFrame(
+                frame_bgr=img.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id=f"scroll_f_{pos['seq']}",
+                geometry=base.geometry,
+            )
+
+        harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+        harness.bundle.raw_input.mouse_down = _down  # type: ignore[method-assign]
+        harness.bundle.raw_input.mouse_up = _up  # type: ignore[method-assign]
+
+        init_cap = _cap()
+        state = _BatchRunState(cur_frame=init_cap)
+        snap = WorkshopFrameSnapshot(
+            in_workshop=True,
+            has_warehouse_anchor=True,
+            has_shelter_anchor=True,
+            stamina=80,
+            coins=100,
+            ready_order_button=None,
+            flying_coins_active=False,
+            modal=WorkshopModalState(is_open=False, kind="none", top_v=180.0, bot_v=180.0),
+            board=None,
+            orders=(
+                WorkshopOrder(tray_index=0, reward=20, items=(), has_bonus_reward=False),
+                WorkshopOrder(tray_index=1, reward=30, items=(), has_bonus_reward=False),
+                WorkshopOrder(tray_index=2, reward=40, items=(), has_bonus_reward=False),
+            ),
+        )
+        preempted = _scan_right_orders_for_priority_if_needed(
+            harness.ctx,
+            snap,
+            state,
+            icon_store=HomelandIconStore(),
+            solver_cfg=WorkshopSolverConfig(auto_compose=True, submit_orders=True),
+            timings=HomelandBatchTimings(max_order_bar_scroll_steps=2, order_scroll_settle_s=0.01),
+        )
+        assert not preempted
+        assert state.order_bar_scanned_right is True
+        harness.bundle.raw_input.assert_no_forbidden_clicks()
+        return (pos["idx"] == 1), scroll_drags, snap.orders
+
+    # 场景 1：右侧存在多报酬订单 -> 左拖一次发现后直接停在右侧视野
+    stayed_right, drags1, orders1 = _run_scroll_case(right_frame_with_bonus)
+    assert stayed_right is True
+    assert len(drags1) == 1
+    assert abs(drags1[0][1] - ORDER_BAR_SCROLL_Y) < 10.0
+    assert any(o.has_bonus_reward for o in orders1)
+
+    # 场景 2：右侧无多报酬订单 -> 探测到底后自动滑回最左侧初始位
+    stayed_right2, drags2, orders2 = _run_scroll_case(right_frame_no_bonus)
+    assert stayed_right2 is False
+    assert len(drags2) >= 2  # 至少左拖探测 + 右拖滑回
+    assert not any(o.has_bonus_reward for o in orders2)
+
+
+
 
 
 
