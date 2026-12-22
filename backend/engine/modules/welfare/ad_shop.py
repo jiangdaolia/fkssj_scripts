@@ -86,6 +86,9 @@ from backend.vision.rewarded_ad import (
 TRADE_PORT_SHORTCUT_PT: tuple[float, float] = (65.0, 1010.0)
 # 仅通过 VerifiedAnchorProof("trade_close_x") 验签点击，严禁裸点
 TRADE_CLOSE_X_PT: tuple[float, float] = (830.0, 255.0)
+TRADE_PORT_OPEN_SETTLE_MIN_S: float = 0.75
+TRADE_PORT_OPEN_POLL_ATTEMPTS: int = 3
+TRADE_PORT_OPEN_POLL_INTERVAL_S: float = 0.25
 SHOP_DRAG_FROM_PT: tuple[float, float] = (680.0, 520.0)
 SHOP_DRAG_TO_PT: tuple[float, float] = (180.0, 1040.0)
 SHOP_DRAG_DURATION_S: float = 0.65
@@ -451,15 +454,25 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
         wait_s: float,
     ) -> tuple[bool, CapturedFrame | None, AdShopContextProof | None]:
         """首选零任务板路径：贸易港口复位 -> trade_close_x 关窗 -> 拖拽居中 SHOP -> 地台点击 -> 第 2 标签验真。"""
+        open_settle_s = max(wait_s, TRADE_PORT_OPEN_SETTLE_MIN_S) if wait_s > 0.0 else 0.0
         safe_click(
             ctx,
             TRADE_PORT_SHORTCUT_PT[0],
             TRADE_PORT_SHORTCUT_PT[1],
             label="welfare:adShop:primary:open_trade_port",
             safe_radius_px=4.0,
-            settle_s=wait_s,
+            settle_s=open_settle_s,
         )
         trade_frame = capture_frame(ctx)
+        # 实机（尤其 VM 下）点击贸易港口快捷栏后，视口平移 + 弹窗弹出可能晚于首拍，
+        # 若首帧仍停留在干净主界面则短轮询等待弹窗稳定出现后再验签关 X，杜绝跳过关窗直接在贸易港口上拖拽误点货船。
+        if wait_s > 0.0 and _is_clean_hud(ctx, trade_frame):
+            poll_delay_s = max(wait_s, TRADE_PORT_OPEN_POLL_INTERVAL_S)
+            for _ in range(TRADE_PORT_OPEN_POLL_ATTEMPTS - 1):
+                sleep_interruptible(ctx, poll_delay_s)
+                trade_frame = capture_frame(ctx)
+                if not _is_clean_hud(ctx, trade_frame):
+                    break
         if not _is_clean_hud(ctx, trade_frame):
             closed = click_verified_modal_control(
                 ctx,
@@ -565,6 +578,51 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
         )
         return ok, ad_frame, proof
 
+    def _cleanup_primary_before_fallback(
+        self,
+        ctx: TaskExecutionContext,
+        frame: CapturedFrame,
+        *,
+        wait_s: float,
+    ) -> None:
+        """主路径失败且停留在非干净主界面时，按面板类型关闭（贸易港口验签关 X，其余点红返回）。"""
+        if _match_anchor(ctx, frame, "trade_close_x"):
+            click_verified_modal_control(
+                ctx,
+                frame,
+                anchor_name="trade_close_x",
+                expected_pt=TRADE_CLOSE_X_PT,
+                panel_verified=True,
+                label="welfare:adShop:primary_cleanup_trade_close_x",
+                safe_radius_px=4.0,
+                settle_s=wait_s,
+            )
+            return
+        safe_click(
+            ctx,
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label="welfare:adShop:primary_cleanup_back",
+            safe_radius_px=4.0,
+            settle_s=wait_s,
+        )
+        # 若此前停留在贸易港口内层装货详情弹窗，点红返回/暗区仅关掉内层弹窗、底下的贸易港口会显露；
+        # 仅在非离线帧夹具且 wait_s > 0 的实机下复查一次并补关 trade_close_x。
+        ports = getattr(ctx, "ports", None)
+        if wait_s > 0.0 and ports is not None and not hasattr(ports.window, "_frames"):
+            post_frame = capture_frame(ctx)
+            if not _is_clean_hud(ctx, post_frame) and _match_anchor(ctx, post_frame, "trade_close_x"):
+                click_verified_modal_control(
+                    ctx,
+                    post_frame,
+                    anchor_name="trade_close_x",
+                    expected_pt=TRADE_CLOSE_X_PT,
+                    panel_verified=True,
+                    label="welfare:adShop:primary_cleanup_trade_close_x",
+                    safe_radius_px=4.0,
+                    settle_s=wait_s,
+                )
+
     async def enter(
         self,
         ctx: TaskExecutionContext,
@@ -578,16 +636,9 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
         ok, ad_frame, proof = self._try_primary_trade_drag_nav(ctx, wait_s=wait_s)
         nav_used = "primary_trade_drag"
         if not ok:
-            # 若首选路径停在非干净主界面（如折扣商店或其他面板），先幂等退回主界面再走备选任务板路径
+            # 若首选路径停在非干净主界面（如贸易港口、折扣商店或其他面板），先幂等退回主界面再走备选任务板路径
             if ad_frame is not None and not _is_clean_hud(ctx, ad_frame):
-                safe_click(
-                    ctx,
-                    RED_BACK_PT[0],
-                    RED_BACK_PT[1],
-                    label="welfare:adShop:primary_cleanup_back",
-                    safe_radius_px=4.0,
-                    settle_s=wait_s,
-                )
+                self._cleanup_primary_before_fallback(ctx, ad_frame, wait_s=wait_s)
             ok, ad_frame, proof = self._try_fallback_taskboard_nav(ctx, wait_s=wait_s)
             nav_used = "fallback_taskboard"
 

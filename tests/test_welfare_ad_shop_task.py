@@ -735,3 +735,69 @@ def test_ad_shop_primary_nav_waits_for_clean_hud_before_smooth_drag() -> None:
     assert drag_payload["to"] == SHOP_DRAG_TO_PT
     assert drag_payload["duration_s"] == pytest.approx(0.65)
     assert drag_payload["steps"] == 24
+
+
+def test_ad_shop_primary_polls_delayed_trade_port_open_before_dragging() -> None:
+    """回归：实机点贸易港口快捷栏后若首帧仍停在主界面（弹窗动画慢半拍），须短轮询等到贸易港口弹出并关 X 后再拖拽。"""
+    store = VisionTemplateStore()
+    clean = make_clean_hud_frame(store)
+    trade = _make_trade_port_frame(store)
+    ad_shop = _make_shop_frame(tab2_active=True)
+
+    frames = [
+        ("hud_before_trade_pop", clean),  # 首帧动画未完成，仍停在主界面
+        ("trade_open_delayed", trade),  # 二帧贸易港口正式弹出，必须验签关 X
+        ("clean_after_close", clean),
+        ("shop_opened", ad_shop),
+        ("ad_tab_verified", ad_shop),
+    ]
+    bundle = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+    _register_ad_shop_ocr(bundle.ocr, "ad_tab_verified")
+
+    ctx = TaskExecutionContext.standalone(ports=bundle.ports, desired_config=_make_ad_config())
+    entry = asyncio.run(WelfareAdShopClaimTask().enter(ctx))
+    assert entry.verified is True
+    assert entry.meta.get("navPath") == "primary_trade_drag"
+
+    click_labels = [c.label for c in bundle.raw_input.clicks]
+    open_idx = next(i for i, lbl in enumerate(click_labels) if "welfare:adShop:primary:open_trade_port" in lbl)
+    close_idx = next(i for i, lbl in enumerate(click_labels) if "welfare:adShop:primary:close_trade_port" in lbl)
+    shop_idx = next(i for i, lbl in enumerate(click_labels) if "welfare:adShop:primary:click_shop_platform" in lbl)
+    assert open_idx < close_idx < shop_idx
+
+
+def test_ad_shop_primary_cleanup_closes_trade_close_x_before_fallback() -> None:
+    """回归：主路径异常停留在含 trade_close_x 的贸易港口面板时，切备选路径前须验签关 X 而非盲点无效红返回。"""
+    store = VisionTemplateStore()
+    trade = _make_trade_port_frame(store)
+    taskboard = np.full((REF_WIN_H, REF_WIN_W, 3), 170, dtype=np.uint8)
+    ad_shop = _make_shop_frame(tab2_active=True)
+
+    frames = [
+        ("trade_open", trade),
+        ("still_trade_after_close", trade),  # close_trade_port 后 3 次检查均未回 clean_hud -> 主路径失败并携带 trade 帧
+        ("still_trade_2", trade),
+        ("still_trade_3", trade),
+        ("tb_open", taskboard),
+        ("shop_from_tb", ad_shop),
+        ("ad_tab_ok", ad_shop),
+    ]
+    bundle = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+    bundle.ocr.register(
+        "tb_open",
+        "taskboard_list",
+        [
+            OcrLine("在折扣商店中购买1次商品", 0.96, (40, 200, 420, 240)),
+            OcrLine("前往", 0.96, (600, 260, 680, 295)),
+        ],
+    )
+    _register_ad_shop_ocr(bundle.ocr, "ad_tab_ok")
+
+    ctx = TaskExecutionContext.standalone(ports=bundle.ports, desired_config=_make_ad_config())
+    entry = asyncio.run(WelfareAdShopClaimTask().enter(ctx))
+    assert entry.verified is True
+    assert entry.meta.get("navPath") == "fallback_taskboard"
+
+    click_labels = [c.label for c in bundle.raw_input.clicks]
+    assert any("welfare:adShop:primary_cleanup_trade_close_x" in lbl for lbl in click_labels)
+    assert not any("welfare:adShop:primary_cleanup_back" in lbl for lbl in click_labels)

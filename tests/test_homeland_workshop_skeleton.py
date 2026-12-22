@@ -1562,3 +1562,48 @@ def test_homeland_nav_reads_shelter_bubble_even_when_clean_hud_anchor_dips_witho
     assert state["screen"] == "workshop"
 
 
+@pytest.mark.parametrize(
+    ("shelter_ocr", "expected_ok"),
+    [
+        ("庇护所", True),
+        ("鹿护所", True),
+        ("庇護所", True),
+        ("护所", True),
+        ("庇护", True),
+        ("工坊", False),
+        ("世界", False),
+        ("Xロ", False),
+        ("", False),
+    ],
+)
+def test_verify_homeland_workshop_tolerates_shelter_ocr_variants_and_rejects_non_shelter(
+    shelter_ocr: str,
+    expected_ok: bool,
+) -> None:
+    """回归：实机 Apple Vision 常将「庇护所」识为「鹿护所」/繁体「庇護所」，须通过双锚点且严拒非庇护所词。"""
+    store = VisionTemplateStore()
+    ws_frame = np.full((REF_WIN_H, REF_WIN_W, 3), 210, dtype=np.uint8)
+    bundle = build_offline_platform_ports(
+        frames=[("ws_ocr_var", ws_frame)],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    bundle.ocr.register(
+        "ws_ocr_var",
+        "homeland_warehouse_anchor",
+        [OcrLine("仓库", 0.96, (26, 39, 82, 73))],
+    )
+    bundle.ocr.register(
+        "ws_ocr_var",
+        "homeland_shelter_anchor",
+        [OcrLine(shelter_ocr, 0.92, (28, 39, 108, 70))] if shelter_ocr else [],
+    )
+    ver = bundle.vision.verify_homeland_workshop(ws_frame, frame_id="ws_ocr_var")
+    assert ver.warehouse_anchor_ok is True
+    assert ver.shelter_anchor_ok is expected_ok
+    assert ver.verified is expected_ok
+    if not expected_ok:
+        assert "shelter_anchor_missing" in ver.reasons
+
+
+
