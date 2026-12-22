@@ -9,6 +9,8 @@ from typing import Any
 from backend.engine.core.executor import DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
 from backend.engine.factory_production_planner import (
     DEFAULT_QUEUE_CAPACITY,
+    compute_higher_priority_forbidden_items,
+    compute_restock_forbidden_items,
     is_non_instant_yielded_by_demand_table,
 )
 from backend.engine.factory_progress_ledger import (
@@ -17,9 +19,13 @@ from backend.engine.factory_progress_ledger import (
     DEFAULT_MIN_BATCH_DURATION_S,
     compute_queue_next_claim_at_ms,
     estimate_queue_known_remaining_s,
+    needs_daily_slot1_duration_refresh,
 )
 from backend.engine.modules.island._supply_helpers import ocr_roi
-from backend.engine.modules.island.factory_unified.click_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory_unified.click_ops import (
+    _FactoryRingNavigator,
+    _click_and_probe_slot1_unknown,
+)
 from backend.engine.pipeline_types import FactoryPass2BuildingResult
 from backend.engine.recipe_dag import (
     normalize_factory_to_short,
@@ -226,6 +232,7 @@ def service_special_building(
         sf_queued_seq: list[str] = []
         sf_queue_full_hit = False
         sf_last_selected: str | None = None
+        sf_slot1_rem_out_s: float | None = None
 
         # 空队列执行若动态观测晋升了新秒产（且队列仍全空），原地重算并补满该新秒产及续排长耗时（最多 3 轮有界防死循环）
         for _sf_pass in range(3):
@@ -359,6 +366,8 @@ def service_special_building(
                     sf_newly_obs.append(obs_it)
             runtime.newly_observed_instant.update(sf_exec.newly_observed_instant_items)
             sf_queued_seq.extend(sf_exec.queued_slot_sequence)
+            if sf_slot1_rem_out_s is None and sf_exec.slot1_remaining_s is not None:
+                sf_slot1_rem_out_s = sf_exec.slot1_remaining_s
 
             # 仅当本轮刚动态发现新秒产且队列仍全空时原地重算补满剩余缺口与续排长耗时
             if (
@@ -382,7 +391,9 @@ def service_special_building(
             runtime,
             official_name,
             final_queue_slots=final_sf_slots,
-            slot1_remaining_s=slot1_remaining_s if existing_queue_slots else None,
+            slot1_remaining_s=(
+                slot1_remaining_s if existing_queue_slots else sf_slot1_rem_out_s
+            ),
             preserved_next_claim_at_ms=preserved_next_claim_at_ms,
             level=level,
             mutated_queue=bool(sf_queued_seq or sf_queue_full_hit or claimed_freed),
@@ -409,8 +420,14 @@ def service_special_building(
     )
     queue_full_hit = free_slots <= 0
     arsenal_queued_seq: list[str] = []
+    arsenal_slot1_rem_out_s: float | None = None
     arsenal_is_empty = (not existing_queue_slots) and (
         free_slots >= DEFAULT_QUEUE_CAPACITY
+    )
+    can_probe_arsenal_slot1 = (
+        getattr(ctx, "ports", None) is not None
+        and getattr(fac._try_click_produce_once_fac, "__qualname__", "")
+        == "_try_click_produce_once_fac"
     )
 
     arsenal_candidates: list[tuple[str, int, bool, int | None]] = []
@@ -458,6 +475,18 @@ def service_special_building(
         ):
             continue
         already_sel = False
+        arsenal_forbidden_ings = (
+            compute_higher_priority_forbidden_items(
+                runtime.demand_rows,
+                target_rank,
+                recipes=ctx.recipes,
+            )
+            if (is_order and target_rank is not None)
+            else compute_restock_forbidden_items(
+                runtime.demand_rows,
+                recipes=ctx.recipes,
+            )
+        )
         for _ in range(need_qty):
             if (
                 (not is_inst and free_slots <= 0)
@@ -467,20 +496,56 @@ def service_special_building(
                 break
             if not fac._has_ingredients_fac(node, runtime.raw_inventory):
                 break
-            outcome, obs_flag, ev = fac._try_click_produce_once_fac(
-                ctx,
-                official_name=official_name,
-                node=node,
-                slot_fallback_idx=idx_item,
-                is_instant_mode=is_inst,
-                ordered_recipes=bldg_ordered,
-                scroll_state=bldg_scroll,
-                live_calibrated_items=runtime.live_calibrated_items,
-                working_stock=runtime.raw_inventory,
-                working_stock_is_raw=True,
-                already_selected=already_sel,
-                claim_bubble_on_instant=False,
+            use_arsenal_slot1_probe = (
+                arsenal_is_empty
+                and (not is_inst)
+                and can_probe_arsenal_slot1
+                and needs_daily_slot1_duration_refresh(runtime.state, item_name)
             )
+            probe_rem_s: float | None = None
+            if use_arsenal_slot1_probe:
+                slot_idx_arsenal = fac.resolve_recipe_slot_index(
+                    node, ordered_recipes=bldg_ordered, fallback_idx=idx_item
+                )
+                probe_outcome, _probe_unit_s, probe_rem_s, ev, probe_f = (
+                    _click_and_probe_slot1_unknown(
+                        ctx,
+                        runtime.state,
+                        official_name=official_name,
+                        node=node,
+                        slot_fallback_idx=slot_idx_arsenal,
+                        ordered_recipes=bldg_ordered,
+                        scroll_state=bldg_scroll,
+                        already_selected=already_sel,
+                        raw_inventory=runtime.raw_inventory,
+                        forbidden_ingredients=arsenal_forbidden_ings,
+                        live_calibrated_items=runtime.live_calibrated_items,
+                    )
+                )
+                navigator.frame = probe_f
+                obs_flag = probe_outcome == "crafted_instant"
+                if probe_outcome == "priority_yield":
+                    already_sel = True
+                    break
+                if probe_outcome == "shortage_modal":
+                    outcome = "shortage"
+                else:
+                    outcome = probe_outcome
+            else:
+                outcome, obs_flag, ev = fac._try_click_produce_once_fac(
+                    ctx,
+                    official_name=official_name,
+                    node=node,
+                    slot_fallback_idx=idx_item,
+                    is_instant_mode=is_inst,
+                    ordered_recipes=bldg_ordered,
+                    scroll_state=bldg_scroll,
+                    live_calibrated_items=runtime.live_calibrated_items,
+                    working_stock=runtime.raw_inventory,
+                    working_stock_is_raw=True,
+                    already_selected=already_sel,
+                    claim_bubble_on_instant=False,
+                )
             already_sel = True
             if outcome == "preempted":
                 runtime.preempted_now = True
@@ -513,14 +578,17 @@ def service_special_building(
                     runtime.raw_inventory.get(item_name, 0) + produced
                 )
                 runtime.record_instant_production(official_name, item_name, produced)
+                runtime.effective_instant_items.add(item_name)
+                is_inst = True
                 if obs_flag and item_name not in runtime.prior_observed:
-                    runtime.effective_instant_items.add(item_name)
                     runtime.newly_observed_instant.add(item_name)
             else:
                 runtime.in_progress_by_item[item_name] = (
                     runtime.in_progress_by_item.get(item_name, 0) + produced
                 )
                 free_slots = max(0, free_slots - 1)
+                if arsenal_is_empty and probe_rem_s is not None and probe_rem_s > 0:
+                    arsenal_slot1_rem_out_s = float(probe_rem_s)
                 arsenal_is_empty = False
                 arsenal_queued_seq.append(item_name)
                 runtime.record_long_queue(
@@ -542,7 +610,9 @@ def service_special_building(
         runtime,
         official_name,
         final_queue_slots=final_arsenal_slots,
-        slot1_remaining_s=slot1_remaining_s if existing_queue_slots else None,
+        slot1_remaining_s=(
+            slot1_remaining_s if existing_queue_slots else arsenal_slot1_rem_out_s
+        ),
         preserved_next_claim_at_ms=preserved_next_claim_at_ms,
         level=level,
         mutated_queue=bool(arsenal_queued_seq or queue_full_hit or claimed_freed),

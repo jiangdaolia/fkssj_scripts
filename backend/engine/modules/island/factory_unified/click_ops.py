@@ -724,11 +724,20 @@ def _click_and_probe_slot1_unknown(
         ActionEvidence,
         CapturedFrame,
     ]:
-        if short_rem > 0 and not has_claim and not post_stock_increased:
+        final_f = ev_frame
+        if short_rem > 0 and not post_stock_increased:
             sleep_interruptible(ctx, float(short_rem))  # type: ignore[arg-type]
+            # 倒计时 OCR 往往向下取整（如 1.4s 读成 1s）：补等至队列真正出队归零（最多 1.2s），
+            # 避免紧随其后的批量秒产补满读取到未出队旧库存而多点 1 件；不以残留「可领取」气泡跳过等待。
+            if getattr(ctx, "ports", None) is not None:
+                for _ in range(6):
+                    final_f = capture_frame(ctx)  # type: ignore[arg-type]
+                    if fac._observed_queue_occupied_fac(ctx, final_f) <= 0:
+                        break
+                    if sleep_preemptible(ctx, 0.2):
+                        break
         # 离厂单次收气泡铁律（ADR-0024）：第 1 槽探测确认秒产后绝不在途中点击「可领取」气泡，
         # 统一留待离开当前生产建筑前由单一离厂边界钩子收口。
-        final_f = ev_frame
         produced = max(1, node.yield_per_batch)
         fac._confirm_instant_permanent_fac(ctx, state, node.item)
         record_building_action_mutation(
@@ -769,13 +778,20 @@ def _click_and_probe_slot1_unknown(
     if not (attempt.has_long_cd or attempt.queue_increased or attempt.detail_changed):
         return "no_change", None, None, None, post_frame
 
-    # 第 1 槽未知耗时等待最多 5.0 秒探测（仅在开启探测/真机节奏时等待；离线无探测直接判非秒产）
+    # 第 1 槽未知耗时或每日首次实测刷新：等待最多 5.0 秒探测（仅在开启探测/真机节奏时等待；离线无探测按首帧判非秒产）
+    prev_obs_raw = state.daily.observed_effective_durations_s.get(node.item)
+    prev_obs_s = (
+        float(prev_obs_raw)
+        if prev_obs_raw is not None and float(prev_obs_raw) > 0.0
+        else None
+    )
+    probe_enabled = fac._is_instant_probe_enabled_fac(ctx)
     waited_s = 0.0
     latest_f = post_frame
     final_rem_secs = attempt.rem_secs
     final_q_cnt = max(attempt.post_q_cnt, 1 if attempt.rem_secs > 0 else 0)
 
-    if fac._is_instant_probe_enabled_fac(ctx):
+    if probe_enabled:
         timeout = max(0.0, float(probe_timeout_s))
         step_poll = max(0.1, float(poll_interval_s))
         start_mono = _read_monotonic_s(ctx)
@@ -834,18 +850,32 @@ def _click_and_probe_slot1_unknown(
             final_rem_secs = p_rem
             final_q_cnt = eff_p_q
 
-    # 5 秒后仍在队列（或离线无探测模式）-> 确认非秒产，算单件真实耗时写入当日表
+    # 5 秒后仍在队列（或离线无探测模式）-> 确认非秒产，算单件真实耗时写入当日表并标记今日已实测刷新
     if final_rem_secs > 0:
         unit_duration_s = float(final_rem_secs) + waited_s
         rem_out_s: float | None = float(final_rem_secs)
+        should_mark_refreshed = True
+    elif prev_obs_s is not None:
+        # 偶发未读出倒计时或离线无倒计时帧时保留既有实测耗时，绝不用配方原始耗时或 300s 覆盖
+        unit_duration_s = prev_obs_s
+        rem_out_s = prev_obs_s
+        should_mark_refreshed = probe_enabled
     elif node.duration_seconds is not None and node.duration_seconds > 0:
         unit_duration_s = float(node.duration_seconds)
         rem_out_s = unit_duration_s
+        should_mark_refreshed = probe_enabled
     else:
         unit_duration_s = float(DEFAULT_MISSING_COUNTDOWN_FALLBACK_S)
         rem_out_s = unit_duration_s
+        should_mark_refreshed = probe_enabled
 
-    fac._confirm_long_non_instant_fac(ctx, state, node.item, unit_duration_s)
+    fac._confirm_long_non_instant_fac(
+        ctx,
+        state,
+        node.item,
+        unit_duration_s,
+        mark_refreshed_today=should_mark_refreshed,
+    )
     produced = max(1, node.yield_per_batch)
     record_building_action_mutation(
         state,

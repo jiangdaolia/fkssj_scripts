@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date, timedelta
 from typing import Any
 
 import pytest
@@ -29,6 +30,8 @@ from backend.engine.factory_progress_bridge import (
 )
 from backend.engine.factory_progress_ledger import (
     BuildingQueueState,
+    mark_item_slot1_duration_refreshed,
+    rollover_if_new_day,
 )
 from backend.engine.modules.island.factory import (
     FACT_FACTORY_SNAPSHOT,
@@ -55,6 +58,7 @@ def _build_unified_produce_sim(
     demand_produce: bool = True,
     probe_enabled: bool = True,
     batch_enabled: bool = True,
+    factory_cfg_overrides: dict[str, Any] | None = None,
 ) -> tuple[Any, ModuleRegistry, Any, dict[str, Any]]:
     """构造可精确模拟时间推进、队列倒计时、5 秒探测、详情卡真值与定向切厂的统一执行测试夹具。"""
     tpl_store = VisionTemplateStore()
@@ -70,6 +74,8 @@ def _build_unified_produce_sim(
     cfg["island"]["factory"]["keepStock"] = keep_stock
     cfg["island"]["factory"]["freshWaterStock"] = fresh_water_stock
     cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+    if factory_cfg_overrides:
+        cfg["island"]["factory"].update(factory_cfg_overrides)
 
     mod = IslandFactoryModule()
     reg = ModuleRegistry([mod])
@@ -316,6 +322,8 @@ def test_unified_short_duration_dynamic_mix_to_over_5min_with_zero_probe_wait() 
     fp.daily.observed_effective_durations_s["长绳"] = 120.0
     fp.daily.observed_effective_durations_s["粗纸"] = 120.0
     fp.daily.daily_non_instant_items.update({"长绳", "粗纸"})
+    mark_item_slot1_duration_refreshed(fp, "长绳")
+    mark_item_slot1_duration_refreshed(fp, "粗纸")
 
     t0 = harness.bundle.clock.monotonic()
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
@@ -423,6 +431,7 @@ def test_unified_slot2_unknown_stops_immediately_and_keeps_next_claim_at_known_p
     fp.daily.observed_effective_durations_s["长绳"] = 120.0
     # 粗纸已知非秒产但当日未测出精确有效耗时 -> 第 1 槽不抢占探测，第 2 槽统一跳过未知耗时项
     fp.daily.daily_non_instant_items.update({"长绳", "粗纸"})
+    mark_item_slot1_duration_refreshed(fp, "长绳")
 
     t0 = harness.bundle.clock.monotonic()
     now_start_ms = harness.ctx.now_ms()
@@ -1455,3 +1464,243 @@ def test_unified_demand_table_multi_priority_deduction_yielding_instant_exemptio
     fp_s = resolve_factory_progress_state(harness_s.ctx)
     assert fp_s.dynamic.min_next_visit_at_ms is not None
     assert fp_s.dynamic.min_next_visit_at_ms >= t0_s + 300_000
+
+
+def test_regular_factory_empty_slot1_refreshes_known_non_instant_once_per_day_and_promotes_next_day() -> None:
+    """常规厂空厂第 1 槽排已知非秒产：每日首次等 5 秒刷新真实耗时并立即生效，同日第 2 次 0 等待，跨日后再探并支持变秒产晋升。"""
+    init_stock = {"碎布": 2000, "海藻": 2000, "布匹": 50, "长绳": 10}
+    durations = {"布匹": 0.0, "长绳": 120.0}
+    unit, reg, harness, sim = _build_unified_produce_sim(
+        ring=[("材料厂", 2)],
+        initial_stock=init_stock,
+        item_real_durations_s=durations,
+        keep_stock=50,
+        probe_enabled=True,
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+    # 模拟昨日遗留的旧耗时（600s），今日实际已加速至 120s
+    fp.daily.daily_non_instant_items.add("长绳")
+    fp.daily.observed_effective_durations_s["长绳"] = 600.0
+    fp.daily.duration_refreshed_day_by_item.clear()
+
+    # 第 1 次运行（当日首次）：必须等 5 秒探测，把 600s 刷新为 ~120s，且当次立即按新耗时续排第 2 件（240s <= 300s）
+    t0 = harness.bundle.clock.monotonic()
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep1 = asyncio.run(
+        runner.run_task_unit(unit, harness.ctx, no_deps=True, inject_stock=init_stock)
+    )
+    elapsed1 = harness.bundle.clock.monotonic() - t0
+    assert rep1.ok is True
+    assert 5.0 <= elapsed1 < 9.0
+    refreshed_s = fp.daily.observed_effective_durations_s.get("长绳")
+    assert refreshed_s is not None and 118.0 <= refreshed_s <= 122.0
+    assert fp.daily.duration_refreshed_day_by_item.get("长绳") == harness.ctx.day_key
+    assert [it for _, it, _ in sim["produce_events"]] == ["长绳", "长绳"]
+
+    # 第 2 次运行（同一自然日新波次、队列清空后再进空厂）：今日已刷新过 -> 0 等待直排，不再等 5 秒
+    sim["queues"]["材料厂"].clear()
+    sim["produce_events"].clear()
+    fp.dynamic.buildings.clear()
+    fp.dynamic.min_next_visit_at_ms = None
+    fp.dynamic.calibrated = False
+    harness.ctx.epoch = "wave-2"
+    harness.ctx.fact_store.invalidate_fact(FACT_FACTORY_SNAPSHOT)
+    if harness.ctx.ledger is not None:
+        harness.ctx.ledger.in_progress.clear()
+    t1 = harness.bundle.clock.monotonic()
+    rep2 = asyncio.run(
+        runner.run_task_unit(unit, harness.ctx, no_deps=True, inject_stock=sim["stock"])
+    )
+    elapsed2 = harness.bundle.clock.monotonic() - t1
+    assert rep2.ok is True
+    assert elapsed2 < 4.0
+    assert [it for _, it, _ in sim["produce_events"]] == ["长绳", "长绳"]
+
+    # 第 3 次运行（跨自然日 + 玩家升级使长绳变为 1.5s 秒产）：跨日后重新触发 5 秒探测 -> 自动晋升永久秒产并原地补满
+    sim["queues"]["材料厂"].clear()
+    sim["produce_events"].clear()
+    sim["stock"]["长绳"] = 47
+    durations["长绳"] = 1.5
+    next_day = (date.fromisoformat(harness.ctx.day_key) + timedelta(days=1)).isoformat()
+    harness.ctx.day_key = next_day
+    harness.ctx.epoch = "wave-3"
+    harness.ctx.fact_store.invalidate_fact(FACT_FACTORY_SNAPSHOT)
+    if harness.ctx.ledger is not None:
+        harness.ctx.ledger.in_progress.clear()
+    rollover_if_new_day(fp, next_day)
+    assert fp.daily.duration_refreshed_day_by_item == {}
+    assert fp.daily.observed_effective_durations_s.get("长绳") is not None
+
+    rep3 = asyncio.run(
+        runner.run_task_unit(unit, harness.ctx, no_deps=True, inject_stock=sim["stock"])
+    )
+    assert rep3.ok is True
+    assert "长绳" in fp.permanent.permanent_instant_items
+    assert "长绳" not in fp.daily.daily_non_instant_items
+    assert sim["stock"]["长绳"] == 50
+
+
+def test_seed_factory_and_arsenal_empty_slot1_daily_5s_probe_refresh() -> None:
+    """选种厂与兵工厂统一空厂第 1 槽非秒产 5 秒探测：每日刷新一次实测耗时，同日第 2 次不重复等待，变秒产自动晋升。"""
+    # --- (A) 选种厂：昨日记录小麦种子 600s，今日实测 120s -> 首次等 5s 刷新耗时并写 slot1_remaining_s，同日第 2 次 0 等待 ---
+    seed_stock = {"绿洲原种": 50000, "小麦种子": 0}
+    seed_durations = {"小麦种子": 120.0}
+    unit_sf, reg_sf, harness_sf, sim_sf = _build_unified_produce_sim(
+        ring=[("选种厂", 1)],
+        initial_stock=seed_stock,
+        item_real_durations_s=seed_durations,
+        keep_stock=10,
+        probe_enabled=True,
+        factory_cfg_overrides={
+            "disabledFactories": ["种子厂", "军工厂"],
+            "seedRestock": True,
+            "seedStock": {"小麦种子": 5},
+        },
+    )
+    fp_sf = resolve_factory_progress_state(harness_sf.ctx)
+    fp_sf.daily.unlocked_items_by_building["选种厂"] = ("小麦种子",)
+    fp_sf.daily.daily_non_instant_items.add("小麦种子")
+    fp_sf.daily.observed_effective_durations_s["小麦种子"] = 600.0
+    fp_sf.daily.duration_refreshed_day_by_item.clear()
+
+    runner_sf = StandaloneTaskRunner(registry=reg_sf, executor=harness_sf.executor)
+    t0_sf = harness_sf.bundle.clock.monotonic()
+    rep_sf1 = asyncio.run(
+        runner_sf.run_task_unit(
+            unit_sf, harness_sf.ctx, no_deps=True, inject_stock=seed_stock
+        )
+    )
+    elapsed_sf1 = harness_sf.bundle.clock.monotonic() - t0_sf
+    assert rep_sf1.ok is True
+    assert 5.0 <= elapsed_sf1 < 9.0
+    sf_learned = fp_sf.daily.observed_effective_durations_s.get("小麦种子")
+    assert sf_learned is not None and 118.0 <= sf_learned <= 122.0
+    assert fp_sf.daily.duration_refreshed_day_by_item.get("小麦种子") == harness_sf.ctx.day_key
+    sf_dyn = fp_sf.dynamic.buildings.get("选种厂")
+    assert sf_dyn is not None and sf_dyn.slot1_remaining_s is not None
+    assert 110.0 <= sf_dyn.slot1_remaining_s <= 120.0
+
+    # 同日第 2 次清空选种厂队列重跑 -> 今日已刷新，不再等 5 秒
+    sim_sf["queues"]["选种厂"].clear()
+    sim_sf["produce_events"].clear()
+    fp_sf.dynamic.buildings.clear()
+    fp_sf.dynamic.min_next_visit_at_ms = None
+    fp_sf.dynamic.calibrated = False
+    harness_sf.ctx.epoch = "wave-2"
+    harness_sf.ctx.fact_store.invalidate_fact(FACT_FACTORY_SNAPSHOT)
+    if harness_sf.ctx.ledger is not None:
+        harness_sf.ctx.ledger.in_progress.clear()
+    t1_sf = harness_sf.bundle.clock.monotonic()
+    rep_sf2 = asyncio.run(
+        runner_sf.run_task_unit(
+            unit_sf, harness_sf.ctx, no_deps=True, inject_stock=sim_sf["stock"]
+        )
+    )
+    elapsed_sf2 = harness_sf.bundle.clock.monotonic() - t1_sf
+    assert rep_sf2.ok is True
+    assert elapsed_sf2 < 4.0
+    assert any(it == "小麦种子" for _, it, _ in sim_sf["produce_events"])
+
+    # 选种厂跨日变秒产（1.5s）-> 重新探测后自动晋升永久秒产并原地补满至 seedStock=5
+    sim_sf["queues"]["选种厂"].clear()
+    sim_sf["produce_events"].clear()
+    sim_sf["stock"]["小麦种子"] = 2
+    seed_durations["小麦种子"] = 1.5
+    next_day_sf = (date.fromisoformat(harness_sf.ctx.day_key) + timedelta(days=1)).isoformat()
+    harness_sf.ctx.day_key = next_day_sf
+    harness_sf.ctx.epoch = "wave-3"
+    harness_sf.ctx.fact_store.invalidate_fact(FACT_FACTORY_SNAPSHOT)
+    if harness_sf.ctx.ledger is not None:
+        harness_sf.ctx.ledger.in_progress.clear()
+    rollover_if_new_day(fp_sf, next_day_sf)
+    rep_sf3 = asyncio.run(
+        runner_sf.run_task_unit(
+            unit_sf, harness_sf.ctx, no_deps=True, inject_stock=sim_sf["stock"]
+        )
+    )
+    assert rep_sf3.ok is True
+    assert "小麦种子" in fp_sf.permanent.permanent_instant_items
+    assert "小麦种子" not in fp_sf.daily.daily_non_instant_items
+    assert sim_sf["stock"]["小麦种子"] == 5
+
+    # --- (B) 兵工厂：昨日记录耐火砖 1800s，今日实测 420s -> 首次等 5s 刷新耗时与动态槽位，同日第 2 次 0 等待 ---
+    ars_stock = {"废金属": 5000, "粗铁": 200, "木材": 5000, "耐火砖": 0}
+    ars_durations = {"耐火砖": 420.0}
+    unit_ar, reg_ar, harness_ar, sim_ar = _build_unified_produce_sim(
+        ring=[("兵工厂", 1)],
+        initial_stock=ars_stock,
+        item_real_durations_s=ars_durations,
+        keep_stock=10,
+        probe_enabled=True,
+        factory_cfg_overrides={
+            "disabledFactories": ["种子厂", "军工厂"],
+            "arsenalStock": {"耐火砖": 2},
+        },
+    )
+    fp_ar = resolve_factory_progress_state(harness_ar.ctx)
+    fp_ar.daily.unlocked_items_by_building["兵工厂"] = ("耐火砖",)
+    fp_ar.daily.daily_non_instant_items.add("耐火砖")
+    fp_ar.daily.observed_effective_durations_s["耐火砖"] = 1800.0
+    fp_ar.daily.duration_refreshed_day_by_item.clear()
+
+    runner_ar = StandaloneTaskRunner(registry=reg_ar, executor=harness_ar.executor)
+    t0_ar = harness_ar.bundle.clock.monotonic()
+    rep_ar1 = asyncio.run(
+        runner_ar.run_task_unit(
+            unit_ar, harness_ar.ctx, no_deps=True, inject_stock=ars_stock
+        )
+    )
+    elapsed_ar1 = harness_ar.bundle.clock.monotonic() - t0_ar
+    assert rep_ar1.ok is True
+    assert 5.0 <= elapsed_ar1 < 9.0
+    ar_learned = fp_ar.daily.observed_effective_durations_s.get("耐火砖")
+    assert ar_learned is not None and 418.0 <= ar_learned <= 422.0
+    assert fp_ar.daily.duration_refreshed_day_by_item.get("耐火砖") == harness_ar.ctx.day_key
+    ar_dyn = fp_ar.dynamic.buildings.get("兵工厂")
+    assert ar_dyn is not None and ar_dyn.slot1_remaining_s is not None
+    assert 410.0 <= ar_dyn.slot1_remaining_s <= 420.0
+
+    # 同日第 2 次清空兵工厂重跑 -> 今日已刷新，不再等 5 秒
+    sim_ar["queues"]["兵工厂"].clear()
+    sim_ar["produce_events"].clear()
+    fp_ar.dynamic.buildings.clear()
+    fp_ar.dynamic.min_next_visit_at_ms = None
+    fp_ar.dynamic.calibrated = False
+    harness_ar.ctx.epoch = "wave-2"
+    harness_ar.ctx.fact_store.invalidate_fact(FACT_FACTORY_SNAPSHOT)
+    if harness_ar.ctx.ledger is not None:
+        harness_ar.ctx.ledger.in_progress.clear()
+    t1_ar = harness_ar.bundle.clock.monotonic()
+    rep_ar2 = asyncio.run(
+        runner_ar.run_task_unit(
+            unit_ar, harness_ar.ctx, no_deps=True, inject_stock=sim_ar["stock"]
+        )
+    )
+    elapsed_ar2 = harness_ar.bundle.clock.monotonic() - t1_ar
+    assert rep_ar2.ok is True
+    assert elapsed_ar2 < 4.0
+    assert [it for _, it, _ in sim_ar["produce_events"]] == ["耐火砖", "耐火砖"]
+
+    # --- (C) 兵工厂跨日变秒产（1.5s）-> 自动晋升永久秒产表并补满 ---
+    sim_ar["queues"]["兵工厂"].clear()
+    sim_ar["produce_events"].clear()
+    sim_ar["stock"]["耐火砖"] = 0
+    ars_durations["耐火砖"] = 1.5
+    next_day_ar = (date.fromisoformat(harness_ar.ctx.day_key) + timedelta(days=1)).isoformat()
+    harness_ar.ctx.day_key = next_day_ar
+    harness_ar.ctx.epoch = "wave-3"
+    harness_ar.ctx.fact_store.invalidate_fact(FACT_FACTORY_SNAPSHOT)
+    if harness_ar.ctx.ledger is not None:
+        harness_ar.ctx.ledger.in_progress.clear()
+    rollover_if_new_day(fp_ar, next_day_ar)
+    rep_ar3 = asyncio.run(
+        runner_ar.run_task_unit(
+            unit_ar, harness_ar.ctx, no_deps=True, inject_stock=sim_ar["stock"]
+        )
+    )
+    assert rep_ar3.ok is True
+    assert "耐火砖" in fp_ar.permanent.permanent_instant_items
+    assert "耐火砖" not in fp_ar.daily.daily_non_instant_items
+    assert sim_ar["stock"]["耐火砖"] == 2
+

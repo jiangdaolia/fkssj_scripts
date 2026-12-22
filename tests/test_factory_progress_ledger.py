@@ -29,6 +29,8 @@ from backend.engine.factory_progress_ledger import (
     is_item_instant_under_daily,
     mark_item_daily_non_instant,
     mark_item_permanent_instant,
+    mark_item_slot1_duration_refreshed,
+    needs_daily_slot1_duration_refresh,
     needs_instant_probe,
     project_all_factories,
     project_building_progress,
@@ -1736,6 +1738,90 @@ def test_classify_entry_queue_snapshot_empty_non_empty_and_fallback_probe():
     )
     assert res_zero_cd_with_long_tail.classification == "non_empty"
     assert res_zero_cd_with_long_tail.known_total_remaining_s == 120.0
+
+
+def test_daily_slot1_duration_refresh_once_per_day_and_persistence(tmp_path):
+    """空厂第 1 槽非秒产耗时每日仅实测刷新一次，跨日重置但保留 7 天内旧耗时参考，且支持向后兼容持久化。"""
+    store = FactoryProgressStore(tmp_path)
+    state = AccountFactoryProgressState(
+        account_id=21,
+        daily=FactoryDailyCalibration(
+            day_key="2026-12-01",
+            non_instant_calibrated_day_key="2026-12-01",
+            observed_effective_durations_s={"长绳": 600.0},
+            daily_non_instant_items={"长绳"},
+        ),
+        dynamic=FactoryDynamicProgress(calibrated=True),
+        permanent=FactoryPermanentCalibration({"布匹"}),
+    )
+
+    # 1) 永久秒产不走非秒产刷新；已知非秒产当日尚未实测刷新 -> 返回 True
+    assert needs_daily_slot1_duration_refresh(state, "布匹") is False
+    assert needs_daily_slot1_duration_refresh(state, "长绳") is True
+    assert needs_daily_slot1_duration_refresh(state, "粗纸") is True
+
+    # 2) 当日实测刷新「长绳」：仅记录长绳本身，绝不把传播出来的同厂/下游品误标为今日已刷新
+    mark_item_daily_non_instant(
+        state,
+        "长绳",
+        observed_duration_s=120.0,
+        mark_refreshed_today=True,
+    )
+    assert state.daily.observed_effective_durations_s["长绳"] == 120.0
+    assert state.daily.duration_refreshed_day_by_item == {"长绳": "2026-12-01"}
+    assert needs_daily_slot1_duration_refresh(state, "长绳") is False
+    assert needs_daily_slot1_duration_refresh(state, "粗纸") is True
+
+    # 3) 持久化落盘与同日重载完整保留刷新记录；人工退让亦保留当日刷新记录
+    store.save(state)
+    reloaded_same_day = store.load(21, current_day_key="2026-12-01")
+    assert reloaded_same_day.daily.duration_refreshed_day_by_item == {"长绳": "2026-12-01"}
+    assert needs_daily_slot1_duration_refresh(reloaded_same_day, "长绳") is False
+    invalidate_on_human_yield(reloaded_same_day)
+    assert needs_daily_slot1_duration_refresh(reloaded_same_day, "长绳") is False
+
+    # 4) 跨自然日（7 天内）：保留 7 天内旧耗时参考，但清空当日刷新标记 -> 次日首次空厂第 1 槽重新刷新一次
+    reloaded_next_day = store.load(21, current_day_key="2026-12-02")
+    assert reloaded_next_day.daily.observed_effective_durations_s == {"长绳": 120.0}
+    assert reloaded_next_day.daily.duration_refreshed_day_by_item == {}
+    assert needs_daily_slot1_duration_refresh(reloaded_next_day, "长绳") is True
+
+    # 5) 显式标记今日已刷新后当日不再重复；晋升永久秒产后自动清理刷新记录
+    mark_item_slot1_duration_refreshed(reloaded_next_day, "长绳")
+    assert needs_daily_slot1_duration_refresh(reloaded_next_day, "长绳") is False
+    mark_item_permanent_instant(reloaded_next_day, "长绳")
+    assert "长绳" not in reloaded_next_day.daily.duration_refreshed_day_by_item
+    assert needs_daily_slot1_duration_refresh(reloaded_next_day, "长绳") is False
+
+    # 6) 手动刷新非秒产校准时清空当日刷新标记
+    mark_item_slot1_duration_refreshed(state, "长绳")
+    invalidate_non_instant_calibration(state)
+    assert state.daily.duration_refreshed_day_by_item == {}
+    assert needs_daily_slot1_duration_refresh(state, "长绳") is True
+
+    # 7) 旧 JSON 缺失 duration_refreshed_day_by_item 时安全向后兼容（默认空字典 -> 当日触发一次刷新）
+    legacy_path = tmp_path / "factory_progress_account_22.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "account_id": 22,
+                "daily": {
+                    "day_key": "2026-12-01",
+                    "observed_effective_durations_s": {"食盐": 420.0},
+                    "daily_non_instant_items": ["食盐"],
+                },
+                "permanent": {"permanent_instant_items": ["淡水"]},
+                "dynamic": {"calibrated": True, "stock": {}, "buildings": {}},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded_legacy = store.load(22, current_day_key="2026-12-01")
+    assert loaded_legacy.daily.duration_refreshed_day_by_item == {}
+    assert needs_daily_slot1_duration_refresh(loaded_legacy, "食盐") is True
+
 
 
 
