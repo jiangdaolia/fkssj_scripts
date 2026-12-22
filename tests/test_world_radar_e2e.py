@@ -57,6 +57,10 @@ from backend.engine.modules.world.radar_vision import (
     RadarPinState,
     RadarQuality,
 )
+from backend.engine.modules.world.radar_wait import (
+    RADAR_REFRESH_JITTER_MAX_MS,
+    RADAR_REFRESH_JITTER_MIN_MS,
+)
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import CircuitBreakerTrippedError, SafetyRuntime
 from backend.engine.scheduling_projector import project_scheduling_config
@@ -824,7 +828,7 @@ async def test_e2e_claim_loop_enforces_3_rounds_20_cap_and_same_coord_no_change_
 async def test_e2e_three_waiting_schedules_and_two_zero_hardcode_early_wakeups(tmp_path: Path) -> None:
     start_ms = 1_765_872_000_000
 
-    # 分流 A：0 图钉清空态 -> persistent=True, wake_at_ms = nextRefreshAt；0 变更不发流水事件
+    # 分流 A：0 图钉清空态 -> persistent=True, wake_at_ms = nextRefreshAt + 正向随机抖动（绝不早于刷新时间）；0 变更不发流水事件
     sim_empty = _RadarWorldSimulator(pins=[], fleets=[], refresh_text="下次刷新时间 00:05:58")
     _, runner_e, ctx_e, _, _ = _mount_sim(tmp_path / "empty", sim_empty, start_wall_ms=start_ms)
     rep_e = await runner_e.run_task(WORLD_RADAR_TASK_ID, ctx_e)
@@ -833,7 +837,9 @@ async def test_e2e_three_waiting_schedules_and_two_zero_hardcode_early_wakeups(t
     assert out_e.status is TaskOutcomeStatus.WAITING_SCHEDULE
     assert out_e.persistent_schedule is True
     assert out_e.wake_at_ms is not None
-    assert abs(out_e.wake_at_ms - (start_ms + (5 * 60 + 58) * 1000)) <= 1_000
+    base_refresh_ms = start_ms + (5 * 60 + 58) * 1000
+    assert base_refresh_ms + RADAR_REFRESH_JITTER_MIN_MS - 1_000 <= out_e.wake_at_ms <= base_refresh_ms + RADAR_REFRESH_JITTER_MAX_MS + 1_000
+    assert out_e.wake_at_ms >= base_refresh_ms
     assert out_e.event is None  # 0 变更不刷流水
 
     # 分流 B：汽油 < 500 中止派兵 -> persistent=False, wake_at_ms = min(now + 30min, nextRefreshAt)
@@ -871,14 +877,26 @@ async def test_e2e_three_waiting_schedules_and_two_zero_hardcode_early_wakeups(t
     # 调度器零硬编码提前唤醒：① 配置热更 ② 干净 HUD 绿勾探针
     mod = WorldRadarModule()
     reg = ModuleRegistry([mod])
-    cfg = load_static_asset_bundle().clone_default_desired_config()
+    assets = load_static_asset_bundle()
+    cfg = assets.clone_default_desired_config()
     cfg["world"]["radar"]["enabled"] = True
     state_store = StateStore(tmp_path / "sched.db")
+    acc = state_store.create_account(
+        nickname="联盟情报唤醒测试号",
+        channel="wechat_mini",
+        server_name="测试区",
+        server_no="S1",
+        account_code="RADAR-WAKE-1",
+        sort_order=1,
+        engine_binding={"type": "wechat_vision", "windowTitle": "test"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
     sink = EngineSink(state_store)
     sim_empty2 = _RadarWorldSimulator(pins=[], fleets=[], refresh_text="下次刷新时间 01:00:00")
     _, _, task_ctx, bundle_s, _ = _mount_sim(tmp_path / "sched_sim", sim_empty2, start_wall_ms=start_ms, module=mod)
     cyc = CycleContext.for_snapshot(
-        account_id=1,
+        account_id=int(acc["id"]),
         epoch="ep-radar-wake",
         desired_config=cfg,
         projection=project_scheduling_config(cfg, module_registry=reg),

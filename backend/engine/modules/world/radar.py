@@ -53,7 +53,10 @@ from backend.engine.modules.world.layout import (
     RADAR_SHORTCUT_PT,
 )
 from backend.engine.modules.world.navigator import RadarEntry, WorldNavigator
-from backend.engine.modules.world._radar_wait_io import wait_for_fleet_on_popup
+from backend.engine.modules.world._radar_wait_io import (
+    persist_radar_refresh_cooldown,
+    wait_for_fleet_on_popup,
+)
 from backend.engine.modules.world.radar_vision import (
     LevelProgress,
     RadarEventType,
@@ -74,6 +77,10 @@ from backend.engine.modules.world.radar_wait import (
     InMapWaitContext,
     MarchTimerTracker,
     classify_dispatch_skip,
+    compute_radar_config_sig,
+    read_radar_next_refresh_cfg_sig,
+    read_radar_next_refresh_due_ms,
+    sample_refresh_wake_at_ms,
 )
 from backend.engine.safety_runtime import CircuitBreakerReport, CircuitBreakerTrippedError, FaultCode
 from backend.vision.ports import CapturedFrame
@@ -115,6 +122,7 @@ class WorldRadarOutput:
     level: int | None = None
     level_progress: LevelProgress | None = None
     next_refresh_at_ms: int | None = None
+    next_due_at_ms: int | None = None
     claimable_count: int = 0
     radar_items: list[dict[str, Any]] = field(default_factory=list)
     fleet_items: list[dict[str, Any]] = field(default_factory=list)
@@ -170,6 +178,14 @@ class _RadarSessionState:
         until = int(now_ms) + REFUGEE_COOLDOWN_MS
         self._refugee_cooldowns[(cycle_key, slot_key, title)] = until
         return until
+
+    def earliest_refugee_cooldown_ms(self, cycle_key: str, *, now_ms: int) -> int | None:
+        active = [
+            until
+            for (ck, _slot, _title), until in self._refugee_cooldowns.items()
+            if ck == cycle_key and until > now_ms
+        ]
+        return min(active) if active else None
 
     def is_unknown_skipped(self, cycle_key: str, slot_key: str) -> bool:
         return (cycle_key, slot_key) in self._unknown_skipped
@@ -273,6 +289,21 @@ class WorldRadarTask(BaseAutonomousTask):
         cfg = _read_radar_config(view)
         if not bool(cfg.get("enabled", False)):
             return TaskEligibility.disabled("网页配置未开启联盟情报")
+        stored_due = read_radar_next_refresh_due_ms(
+            view.runtime_state,
+            module_id=WORLD_RADAR_MODULE_ID,
+        )
+        if stored_due is not None and view.now_ms < stored_due:
+            stored_sig = read_radar_next_refresh_cfg_sig(
+                view.runtime_state,
+                module_id=WORLD_RADAR_MODULE_ID,
+            )
+            if stored_sig is None or stored_sig == compute_radar_config_sig(view):
+                return TaskEligibility.waiting_schedule(
+                    stored_due,
+                    reason="refresh_cooldown_active",
+                    persistent=True,
+                )
         # 兼容 30 级 + 月卡六子开关全关的纯自动领奖模式：仍返回 RUNNABLE，进图仅领全奖 0 派兵
         return TaskEligibility.runnable()
 
@@ -541,6 +572,11 @@ class WorldRadarTask(BaseAutonomousTask):
     ) -> TaskExecutionDraft:
         _ = session
         _io.raise_if_interrupted(ctx)
+        await persist_radar_refresh_cooldown(
+            ctx,
+            module_id=WORLD_RADAR_MODULE_ID,
+            next_due_at_ms=None,
+        )
         cfg = _read_radar_config(ctx)
         sub_enabled = _resolve_subswitches(cfg)
         pure_claim_mode = not any(sub_enabled.values())
@@ -583,14 +619,20 @@ class WorldRadarTask(BaseAutonomousTask):
         waited_last_wave = False
         pending_idle_skip_warning: str | None = None
         last_has_pending_dispatch = False
+        transient_pin_skip = False
 
-        def _publish_output(cur_scan: RadarMapScan) -> None:
+        def _publish_output(
+            cur_scan: RadarMapScan,
+            *,
+            next_due_at_ms: int | None = None,
+        ) -> None:
             fleet_items = self._fleet.build_snapshot_items(ctx, latest_world_status)
             out = WorldRadarOutput(
                 observed_at_ms=ctx.now_ms(),
                 level=cur_scan.level,
                 level_progress=cur_scan.level_progress,
                 next_refresh_at_ms=cur_scan.next_refresh_at_ms,
+                next_due_at_ms=next_due_at_ms,
                 claimable_count=cur_scan.claimable_count,
                 radar_items=self._build_radar_snapshot_items(
                     cur_scan,
@@ -923,6 +965,7 @@ class WorldRadarTask(BaseAutonomousTask):
                 _io.raise_if_interrupted(ctx)
                 sel = self._navigator.select_pin(ctx, (pin.x, pin.y), frame=map_frame)
                 if not sel.selected or sel.frame is None:
+                    transient_pin_skip = True
                     continue
                 if not sel.bottom_card_open:
                     map_frame, scan, sel_claimed = _handle_unopened_pin_selection(
@@ -930,6 +973,8 @@ class WorldRadarTask(BaseAutonomousTask):
                     )
                     if sel_claimed:
                         wave_select_claimed += 1
+                    else:
+                        transient_pin_skip = True
                     continue
                 card = parse_bottom_card(ctx, sel.frame, near=(pin.x, pin.y))
                 if card.in_progress:
@@ -988,12 +1033,15 @@ class WorldRadarTask(BaseAutonomousTask):
                 _io.raise_if_interrupted(ctx)
                 sel = self._navigator.select_pin(ctx, (live_pin.x, live_pin.y), frame=map_frame)
                 if not sel.selected or sel.frame is None:
+                    transient_pin_skip = True
                     warnings.append(f"选中图钉 {eff_title}（{cand.slot_key}）失败，跳过")
                     continue
                 if not sel.bottom_card_open:
                     map_frame, scan, sel_claimed = _handle_unopened_pin_selection(live_pin, sel.frame, eff_title)
                     if sel_claimed:
                         wave_select_claimed += 1
+                    else:
+                        transient_pin_skip = True
                     continue
 
                 card = parse_bottom_card(ctx, sel.frame, near=(live_pin.x, live_pin.y))
@@ -1023,6 +1071,7 @@ class WorldRadarTask(BaseAutonomousTask):
                     continue
 
                 if card.go_pt is None:
+                    transient_pin_skip = True
                     warnings.append(f"图钉 {eff_title} 未定位到「前往」圆钮，跳过")
                     map_frame = self._collapse_bottom_card(ctx)
                     scan = scan_radar_map(ctx, map_frame)
@@ -1032,6 +1081,7 @@ class WorldRadarTask(BaseAutonomousTask):
                 if not self._click_radar_with_proof(
                     ctx, sel.frame, card.go_pt, label=f"world_radar:go:{cand.slot_key}"
                 ):
+                    transient_pin_skip = True
                     warnings.append(f"图钉 {eff_title} 点击「前往」未能签发强上下文证明，跳过")
                     map_frame = self._collapse_bottom_card(ctx)
                     scan = scan_radar_map(ctx, map_frame)
@@ -1480,7 +1530,6 @@ class WorldRadarTask(BaseAutonomousTask):
         # --------------------------------------------------------------
         # Step 4: 诚实运行快照、单条汇总事件与三类不破休眠 WAITING_SCHEDULE 分流
         # --------------------------------------------------------------
-        _publish_output(scan)
         summary_event = self._build_summary_event(
             claimed=claimed_total,
             dispatched=dispatched_total,
@@ -1489,6 +1538,11 @@ class WorldRadarTask(BaseAutonomousTask):
         )
         now_ms = ctx.now_ms()
         next_refresh = scan.next_refresh_at_ms
+        refresh_wake_at = (
+            sample_refresh_wake_at_ms(next_refresh, ctx.rng)
+            if (next_refresh is not None and next_refresh > now_ms)
+            else None
+        )
         earliest_march_done_ms = timer_tracker.earliest_wake_ms(
             now_ms,
             exclude_claimed_fleets=(not last_has_pending_dispatch),
@@ -1496,6 +1550,7 @@ class WorldRadarTask(BaseAutonomousTask):
 
         # 若本轮有待领奖点击连续未消且零净产出，诚实回报 unmet_goal_without_progress（防假阳性）
         if no_change_attempts > 0 and not evidences:
+            _publish_output(scan)
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
                 claimed_made_progress=False,
@@ -1524,8 +1579,9 @@ class WorldRadarTask(BaseAutonomousTask):
                 wake_at = min(wake_at, earliest_march_done_ms)
             elif has_in_progress:
                 wake_at = min(wake_at, now_ms + (DEFAULT_IN_PROGRESS_ESTIMATE_S + MARCH_WAKE_BUFFER_S) * 1000)
-            if next_refresh is not None and next_refresh > now_ms:
-                wake_at = min(wake_at, next_refresh)
+            if refresh_wake_at is not None:
+                wake_at = min(wake_at, refresh_wake_at)
+            _publish_output(scan, next_due_at_ms=wake_at)
             return TaskExecutionDraft.waiting_schedule(
                 wake_at_ms=wake_at,
                 persistent=False,
@@ -1535,15 +1591,16 @@ class WorldRadarTask(BaseAutonomousTask):
                 event=summary_event,
             )
 
-        # 分流 2：仍有在途行军/进行中图钉（含本轮新派）-> min(最早完成 + 15s, nextRefreshAt), persistent=False
+        # 分流 2：仍有在途行军/进行中图钉（含本轮新派）-> min(最早完成 + 10s, nextRefreshAt + 正向抖动), persistent=False
         if has_in_progress:
             wake_at = (
                 earliest_march_done_ms
                 if earliest_march_done_ms is not None and earliest_march_done_ms > now_ms
                 else now_ms + (DEFAULT_IN_PROGRESS_ESTIMATE_S + MARCH_WAKE_BUFFER_S) * 1000
             )
-            if next_refresh is not None and next_refresh > now_ms:
-                wake_at = min(wake_at, next_refresh)
+            if refresh_wake_at is not None:
+                wake_at = min(wake_at, refresh_wake_at)
+            _publish_output(scan, next_due_at_ms=wake_at)
             return TaskExecutionDraft.waiting_schedule(
                 wake_at_ms=wake_at,
                 persistent=False,
@@ -1553,10 +1610,46 @@ class WorldRadarTask(BaseAutonomousTask):
                 event=summary_event,
             )
 
-        # 分流 3：无在途且全清/全跳过 -> nextRefreshAt (persistent=True)；无有效刷新时间时诚实 verified_noop
-        if next_refresh is not None and next_refresh > now_ms:
+        # 若存在已启用但因物资不足进入 30 分钟冷却的救援难民，按 30 分钟复检（严禁写入 8 小时持久化冷却）
+        earliest_refugee_due = (
+            self._session_state.earliest_refugee_cooldown_ms(cycle_key, now_ms=now_ms)
+            if sub_enabled.get(RadarEventType.REFUGEE, False)
+            else None
+        )
+        if earliest_refugee_due is not None:
+            wake_at = (
+                min(earliest_refugee_due, refresh_wake_at)
+                if refresh_wake_at is not None
+                else earliest_refugee_due
+            )
+            _publish_output(scan, next_due_at_ms=wake_at)
             return TaskExecutionDraft.waiting_schedule(
-                wake_at_ms=next_refresh,
+                wake_at_ms=wake_at,
+                persistent=False,
+                wait_summary="救援难民物资不足，待 30 分钟冷却后复检",
+                claimed_made_progress=bool(evidences),
+                action_evidences=evidences,
+                event=summary_event,
+            )
+
+        # 分流 3：无在途且全清/全跳过 -> nextRefreshAt + 正向随机抖动；仅干净收尾时持久化跨重启（防瞬时卡顿锁死 8h）
+        if refresh_wake_at is not None:
+            can_persist_refresh = not (
+                transient_pin_skip
+                or bool(skipped_claim_slots)
+                or claim_cap_hit
+                or dispatched_total >= MAX_DISPATCHES_PER_RUN
+            )
+            if can_persist_refresh:
+                await persist_radar_refresh_cooldown(
+                    ctx,
+                    module_id=WORLD_RADAR_MODULE_ID,
+                    next_due_at_ms=refresh_wake_at,
+                    cfg_sig=compute_radar_config_sig(ctx),
+                )
+            _publish_output(scan, next_due_at_ms=refresh_wake_at)
+            return TaskExecutionDraft.waiting_schedule(
+                wake_at_ms=refresh_wake_at,
                 persistent=True,
                 wait_summary="联盟情报已清空或无可执行项，等待下次周期刷新",
                 claimed_made_progress=bool(evidences),
@@ -1564,6 +1657,7 @@ class WorldRadarTask(BaseAutonomousTask):
                 event=summary_event,
             )
 
+        _publish_output(scan)
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
             claimed_made_progress=bool(evidences),

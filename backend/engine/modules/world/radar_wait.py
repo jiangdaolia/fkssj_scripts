@@ -9,11 +9,27 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+import random
+from typing import Any
 
 from backend.engine.modules.world.fleet_state import FleetState, WorldFleetStatus
 from backend.engine.modules.world.radar_vision import RadarEventType
+
+RADAR_NEXT_REFRESH_COOLDOWN_KEY: str = "next_refresh_due_at"
+RADAR_NEXT_REFRESH_CFG_SIG_KEY: str = "next_refresh_cfg_sig"
+RADAR_REFRESH_JITTER_MIN_MS: int = 60_000  # 正向刷新抖动下界：+1 分钟（严禁早于游戏刷新时间）
+RADAR_REFRESH_JITTER_MAX_MS: int = 600_000  # 正向刷新抖动上界：+10 分钟
+
+_RADAR_SIG_SUBSWITCH_DEFAULTS: tuple[tuple[str, bool], ...] = (
+    ("pirate", True),
+    ("collectRes", True),
+    ("citySpy", True),
+    ("other", True),
+    ("fixed", True),
+    ("refugee", False),
+)
 
 MARCH_WAKE_BUFFER_S: int = 10
 DEFAULT_IN_PROGRESS_ESTIMATE_S: int = 20
@@ -26,6 +42,114 @@ POPUP_COUNTDOWN_BUFFER_S: float = 1.5
 POPUP_FALLBACK_POLL_S: float = 3.0
 POPUP_MAX_WAIT_ROUNDS: int = 4
 POPUP_NO_TIMER_SAME_SIG_LIMIT: int = 2
+
+
+def sample_refresh_wake_at_ms(
+    next_refresh_at_ms: int,
+    rng: Any = None,
+    *,
+    min_jitter_ms: int = RADAR_REFRESH_JITTER_MIN_MS,
+    max_jitter_ms: int = RADAR_REFRESH_JITTER_MAX_MS,
+) -> int:
+    """为联盟情报周期刷新计算严格正向的随机唤醒时刻（绝不早于 `next_refresh_at_ms`）。"""
+    base_ms = int(next_refresh_at_ms)
+    lo = max(0, int(min_jitter_ms))
+    hi = max(lo, int(max_jitter_ms))
+    if hi == lo:
+        jitter_ms = lo
+    else:
+        rand_src = rng if (rng is not None and callable(getattr(rng, "uniform", None))) else random
+        raw = float(rand_src.uniform(float(lo), float(hi)))
+        jitter_ms = max(lo, min(hi, int(round(raw))))
+    return base_ms + jitter_ms
+
+
+def _extract_world_sub_mapping(source: Any, sub_key: str) -> Mapping[str, Any]:
+    if hasattr(source, "get_config_slice") and callable(source.get_config_slice):
+        sliced = source.get_config_slice("world", sub_key)
+        return sliced if isinstance(sliced, Mapping) else {}
+    if isinstance(source, Mapping):
+        world_cfg = source.get("world")
+        if isinstance(world_cfg, Mapping):
+            sub = world_cfg.get(sub_key)
+            return sub if isinstance(sub, Mapping) else {}
+    return {}
+
+
+def compute_radar_config_sig(source: Any) -> int:
+    """将联盟情报子开关与战力倍率编码为确定性非负整数指纹，用于配置热更时即时穿透持久化冷却。"""
+    radar_cfg = _extract_world_sub_mapping(source, "radar")
+    fleet_cfg = _extract_world_sub_mapping(source, "fleet")
+    bits = 0
+    for idx, (key, default_val) in enumerate(_RADAR_SIG_SUBSWITCH_DEFAULTS):
+        if bool(radar_cfg.get(key, default_val)):
+            bits |= 1 << idx
+    raw_margin = fleet_cfg.get("powerMarginPct", 100)
+    try:
+        margin_int = 100 if isinstance(raw_margin, bool) else max(0, int(round(float(raw_margin))))
+    except (TypeError, ValueError):
+        margin_int = 100
+    return (margin_int << 8) | bits
+
+
+def _read_radar_cooldown_int(
+    runtime_state: Mapping[str, Any] | None,
+    *,
+    module_id: str,
+    key: str,
+    allow_zero: bool = False,
+) -> int | None:
+    if not isinstance(runtime_state, Mapping):
+        return None
+    clean_mod = str(module_id or "world.radar").strip()
+    namespaced = f"{clean_mod}:{key}"
+    candidates: list[Any] = []
+    cooldowns = runtime_state.get("cooldowns")
+    if isinstance(cooldowns, Mapping) and namespaced in cooldowns:
+        candidates.append(cooldowns.get(namespaced))
+    mod_cds = runtime_state.get("moduleCooldowns")
+    if isinstance(mod_cds, Mapping):
+        mod_map = mod_cds.get(clean_mod)
+        if isinstance(mod_map, Mapping) and key in mod_map:
+            candidates.append(mod_map.get(key))
+    for raw in candidates:
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if val > 0 or (allow_zero and val >= 0):
+            return val
+    return None
+
+
+def read_radar_next_refresh_due_ms(
+    runtime_state: Mapping[str, Any] | None,
+    *,
+    module_id: str = "world.radar",
+) -> int | None:
+    """读取持久化保存的联盟情报下次周期刷新唤醒时间戳（毫秒）。"""
+    return _read_radar_cooldown_int(
+        runtime_state,
+        module_id=module_id,
+        key=RADAR_NEXT_REFRESH_COOLDOWN_KEY,
+        allow_zero=False,
+    )
+
+
+def read_radar_next_refresh_cfg_sig(
+    runtime_state: Mapping[str, Any] | None,
+    *,
+    module_id: str = "world.radar",
+) -> int | None:
+    """读取写入持久化刷新冷却时对应的联盟情报配置指纹。"""
+    return _read_radar_cooldown_int(
+        runtime_state,
+        module_id=module_id,
+        key=RADAR_NEXT_REFRESH_CFG_SIG_KEY,
+        allow_zero=True,
+    )
 
 
 @dataclass(frozen=True)
@@ -353,8 +477,16 @@ __all__ = [
     "POPUP_FALLBACK_POLL_S",
     "POPUP_MAX_WAIT_ROUNDS",
     "POPUP_NO_TIMER_SAME_SIG_LIMIT",
+    "RADAR_NEXT_REFRESH_CFG_SIG_KEY",
+    "RADAR_NEXT_REFRESH_COOLDOWN_KEY",
+    "RADAR_REFRESH_JITTER_MAX_MS",
+    "RADAR_REFRESH_JITTER_MIN_MS",
     "WorldPopupWaitPlan",
     "classify_dispatch_skip",
+    "compute_radar_config_sig",
     "fleet_bar_signature",
     "plan_world_popup_wait",
+    "read_radar_next_refresh_cfg_sig",
+    "read_radar_next_refresh_due_ms",
+    "sample_refresh_wake_at_ms",
 ]
