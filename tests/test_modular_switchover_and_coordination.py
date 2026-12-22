@@ -97,6 +97,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "battle.trial.adSweep",
         "battle.stage.adAfk",
         "world.radar",
+        "cityWar.core",
     }
     assert set(reg.module_ids) == expected_module_ids
     assert "island.gather" not in reg
@@ -129,6 +130,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "battle.trial.adSweep",
         "battle.stage.adAfk",
         "world.radar",
+        "cityWar.core",
     }
     assert {k for k, v in caps.items() if v == "connected"} == expected_connected
     assert {k for k, v in caps.items() if v == "partial"} == {

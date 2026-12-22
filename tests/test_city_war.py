@@ -1,0 +1,630 @@
+"""城战（`cityWar.core`）单测与端到端合成回放：
+1. 三舰队倒计时 / 5 秒轮询 / 空闲即动 / 多等待源取 min / 20:00–21:00 时间窗；
+2. 左上多条攻防快捷入口仅取第一条、城市弹窗进攻/防守圆环定位；
+3. `选择舰队` 耐久不足免费 `维修` 强上下文证明（放行真实免费维修、严拒 `>>` 加速与付费弹窗）；
+4. 城战在线奖励 7 宝箱严格跳过第 7 个（右侧无 `>` 箭头），其余可领则领；
+5. `CityWarTask` 完整端到端闭环（切世界 → 领宝箱 → 盯三舰队 → 修耐久 → 出征 → 规范撤退）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import cv2
+import numpy as np
+
+from backend.engine.core.context import ExecutionTuningConfig, TaskExecutionContext
+from backend.engine.core.contracts import EligibilityView, TaskEligibilityStatus
+from backend.engine.core.registry import build_default_module_registry
+from backend.engine.scheduling_projector import project_scheduling_config
+from backend.engine.modules.city_war.layout import (
+    CITY_WAR_BUTTON_PT,
+    CITY_WAR_CHEST_CIRCLE_Y,
+    CITY_WAR_MODAL_SAFE_CLOSE_PT,
+)
+from backend.engine.modules.city_war.loop_logic import (
+    CITY_WAR_POLL_INTERVAL_S,
+    compute_fleet_wait_s,
+    compute_next_step_wait_s,
+    is_within_city_war_window,
+    next_city_war_window_start_ms,
+    resolve_enabled_fleet_indices,
+)
+from backend.engine.modules.city_war.task import (
+    CITY_WAR_MODULE_ID,
+    CITY_WAR_TASK_ID,
+    CityWarModule,
+    CityWarTask,
+)
+from backend.engine.modules.city_war.vision import (
+    ChestState,
+    CityWarFleetSlot,
+    CityWarFleetState,
+    find_city_popup_action,
+    find_first_city_war_shortcut,
+    parse_city_war_chest_modal,
+    parse_city_war_fleet_bar,
+)
+from backend.engine.modules.world._io import WorldOcrLine
+from backend.engine.modules.world.layout import (
+    FLEET_SELECT_DEPART_PT,
+    FLEET_SELECT_SAFE_CLOSE_PT,
+    WORLD_RETURN_TO_BASE_PT,
+)
+from backend.vision.calibration import (
+    REF_WIN_H,
+    REF_WIN_W,
+    LayerAHazardBoard,
+    StrongContextProof,
+)
+from backend.vision.pipeline import OpenCVVisionPipeline
+from backend.vision.ports import CapturedFrame, OcrLine, PlatformPorts
+from backend.vision.templates import VisionTemplateStore
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _shanghai_ms(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> int:
+    return int(datetime(year, month, day, hour, minute, second, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+
+
+def _line(text: str, x1: int, y1: int, x2: int, y2: int, conf: float = 0.99) -> WorldOcrLine:
+    return WorldOcrLine(text=text, confidence=conf, bbox=(x1, y1, x2, y2))
+
+
+def _make_chest_track_frame(
+    chests: list[tuple[int, str, bool]],
+) -> np.ndarray:
+    """构造 894×1674 合成 `城市争夺战` 宝箱轨道帧。
+
+    chests: [(center_x, kind, has_right_chevron), ...]
+    kind in {"claimed", "claimable", "countdown", "locked"}
+    """
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), 25, dtype=np.uint8)
+    # 宝箱轨道深青背景（BGR: H≈93, S≈150, V≈120）
+    bg_hsv = np.uint8([[[93, 150, 120]]])
+    bg_bgr = tuple(int(c) for c in cv2.cvtColor(bg_hsv, cv2.COLOR_HSV2BGR)[0, 0])
+    cv2.rectangle(frame, (105, 970), (790, 1120), bg_bgr, -1)
+
+    for cx, kind, has_chev in chests:
+        cy = CITY_WAR_CHEST_CIRCLE_Y
+        if kind == "locked":
+            cv2.circle(frame, (cx, cy), 46, (85, 85, 85), -1)
+            cv2.circle(frame, (cx, cy), 46, (40, 40, 40), 5)
+        elif kind == "countdown":
+            cv2.circle(frame, (cx, cy), 46, (70, 110, 180), -1)
+            cv2.circle(frame, (cx, cy), 46, (0, 210, 255), 5)
+        elif kind == "claimable":
+            # 亮金外环 + 彩色宝箱主体，无绿色对勾
+            cv2.circle(frame, (cx, cy), 46, (60, 150, 220), -1)
+            cv2.circle(frame, (cx, cy), 46, (0, 215, 255), 8)
+        elif kind == "claimed":
+            # 亮金外环 + 绿色大对勾
+            cv2.circle(frame, (cx, cy), 46, (60, 150, 220), -1)
+            cv2.circle(frame, (cx, cy), 46, (0, 215, 255), 8)
+            cv2.line(frame, (cx - 22, cy + 2), (cx - 4, cy + 20), (60, 230, 80), 10)
+            cv2.line(frame, (cx - 4, cy + 20), (cx + 24, cy - 18), (60, 230, 80), 10)
+        if has_chev:
+            # 右侧白色 `>` 箭头
+            pts = np.array(
+                [[cx + 62, cy - 16], [cx + 80, cy], [cx + 62, cy + 16]],
+                dtype=np.int32,
+            )
+            cv2.polylines(frame, [pts], False, (255, 255, 255), 5)
+    return frame
+
+
+# ---------------------------------------------------------------------------
+# 1. 纯调度与视觉解析单测
+# ---------------------------------------------------------------------------
+
+
+def test_city_war_time_window_and_next_wake() -> None:
+    assert is_within_city_war_window(_shanghai_ms(2026, 12, 22, 20, 15))
+    assert not is_within_city_war_window(_shanghai_ms(2026, 12, 22, 19, 30))
+    assert not is_within_city_war_window(_shanghai_ms(2026, 12, 22, 21, 10))
+
+    wake_before = next_city_war_window_start_ms(_shanghai_ms(2026, 12, 22, 15, 0))
+    assert wake_before == _shanghai_ms(2026, 12, 22, 19, 59, 30)
+
+    wake_after = next_city_war_window_start_ms(_shanghai_ms(2026, 12, 22, 21, 10))
+    assert wake_after == _shanghai_ms(2026, 12, 23, 19, 59, 30)
+
+
+def test_fleet_wait_logic_matches_spec() -> None:
+    # 1. 任一启用舰队空闲 -> 0.0 立即操作
+    slots_idle = (
+        CityWarFleetSlot(0, CityWarFleetState.COUNTDOWN, 42),
+        CityWarFleetSlot(1, CityWarFleetState.IDLE, None),
+        CityWarFleetSlot(2, CityWarFleetState.ACTIVE_BUSY, None),
+    )
+    assert compute_fleet_wait_s(slots_idle, (0, 1, 2)) == 0.0
+
+    # 2. 无空闲且存在非倒计时非空闲（备战中 / 交战中） -> 固定 5 秒轮询
+    slots_busy = (
+        CityWarFleetSlot(0, CityWarFleetState.ACTIVE_BUSY, None),
+        CityWarFleetSlot(1, CityWarFleetState.COUNTDOWN, 44),
+        CityWarFleetSlot(2, CityWarFleetState.COUNTDOWN, 30),
+    )
+    assert compute_fleet_wait_s(slots_busy, (0, 1, 2)) == CITY_WAR_POLL_INTERVAL_S
+
+    # 3. 全部启用舰队均在倒计时 -> 等最早倒计时清零 (+1s)
+    slots_cd = (
+        CityWarFleetSlot(0, CityWarFleetState.COUNTDOWN, 45),
+        CityWarFleetSlot(1, CityWarFleetState.COUNTDOWN, 18),
+        CityWarFleetSlot(2, CityWarFleetState.COUNTDOWN, 60),
+    )
+    assert compute_fleet_wait_s(slots_cd, (0, 1, 2)) == 19.0
+
+    # 4. 多等待源取最小值（CODING_STANDARDS #5）
+    assert compute_next_step_wait_s(fleet_wait_s=45.0, chest_wait_s=12.0) == 12.0
+    assert compute_next_step_wait_s(fleet_wait_s=5.0, chest_wait_s=120.0) == 5.0
+
+
+def test_parse_fleet_bar_handles_ocr_noise_and_active_states() -> None:
+    lines = [
+        _line("我的", 370, 1345, 415, 1372),
+        _line("舰队", 365, 1377, 415, 1406),
+        _line("备战中", 73, 1392, 126, 1414),
+        _line("空用中", 185, 1392, 238, 1414),
+        _line("00:44", 299, 1394, 347, 1414),
+    ]
+    slots = parse_city_war_fleet_bar(lines)
+    assert slots is not None
+    assert len(slots) == 3
+    assert slots[0].state is CityWarFleetState.ACTIVE_BUSY
+    assert slots[1].state is CityWarFleetState.IDLE
+    assert slots[2].state is CityWarFleetState.COUNTDOWN
+    assert slots[2].countdown_s == 44
+
+
+def test_find_first_shortcut_picks_only_first_of_many() -> None:
+    lines = [
+        _line("防守堡垒H5", 44, 620, 151, 648),
+        _line("进攻要塞G3", 44, 513, 151, 540),
+        _line("进攻城市A1", 44, 710, 151, 738),
+    ]
+    first = find_first_city_war_shortcut(lines)
+    assert first is not None
+    assert first.label == "进攻要塞G3"
+    assert first.action == "attack"
+    assert first.click_pt[1] < 513  # 点击上方号角图标
+
+
+def test_find_city_popup_action_supports_attack_and_defend() -> None:
+    title = [_line("城市:要塞G3", 338, 338, 554, 383)]
+    ring = [
+        _line("集结", 228, 1068, 294, 1107),
+        _line("守军", 476, 1071, 539, 1107),
+        _line("进攻", 598, 1068, 661, 1107),
+    ]
+    act = find_city_popup_action(title, ring, preferred_action="attack")
+    assert act is not None
+    assert act.action == "attack"
+    assert act.click_pt == (629.5, 1026.0)
+
+    ring_def = [_line("守军", 476, 1071, 539, 1107), _line("防守", 598, 1068, 661, 1107)]
+    act_def = find_city_popup_action(title, ring_def, preferred_action="defend")
+    assert act_def is not None
+    assert act_def.action == "defend"
+
+
+def test_chest_modal_parser_skips_7th_last_chest_strictly() -> None:
+    # 模拟宝箱 4(已领) -> 5(可领, 有>) -> 6(倒计时 00:02:16, 有>) -> 7(可领, 无> 严禁领!)
+    frame = _make_chest_track_frame(
+        [
+            (273, "claimed", True),
+            (420, "claimable", True),
+            (566, "countdown", True),
+            (703, "claimable", False),
+        ]
+    )
+    scan = parse_city_war_chest_modal(
+        frame,
+        [_line("城市争夺战", 119, 284, 299, 327)],
+        [_line("城战进行中", 355, 440, 537, 487)],
+        [_line("城战在线奖励", 372, 934, 518, 964)],
+        [_line("00:02:16", 520, 1080, 612, 1107)],
+    )
+    assert scan.modal_open
+    assert scan.war_active
+    assert len(scan.slots) == 4
+    assert scan.slots[0].state is ChestState.CLAIMED
+    assert scan.slots[1].state is ChestState.CLAIMABLE and scan.slots[1].safe_to_claim
+    assert scan.slots[2].state is ChestState.COUNTDOWN and scan.slots[2].countdown_s == 136
+    # 第 7 个宝箱即便处于可领态，也必须被判定为 is_last_chest 且 safe_to_claim=False！
+    assert scan.slots[3].is_last_chest
+    assert not scan.slots[3].safe_to_claim
+    assert [s.center_x for s in scan.claimable_non_last] == [420]
+    assert scan.next_claimable_countdown_s == 136
+
+
+def test_chest_modal_ignores_countdown_on_7th_last_chest() -> None:
+    frame = _make_chest_track_frame(
+        [
+            (273, "claimed", True),
+            (420, "claimed", True),
+            (566, "claimed", True),
+            (703, "countdown", False),
+        ]
+    )
+    scan = parse_city_war_chest_modal(
+        frame,
+        [_line("城市争夺战", 119, 284, 299, 327)],
+        [_line("城战进行中", 355, 440, 537, 487)],
+        [_line("城战在线奖励", 372, 934, 518, 964)],
+        [_line("00:05:00", 655, 1080, 745, 1107)],
+    )
+    assert scan.slots[3].is_last_chest
+    assert scan.next_claimable_countdown_s is None
+
+
+# ---------------------------------------------------------------------------
+# 2. 安全强上下文证明：`issue_fleet_free_repair_proof`
+# ---------------------------------------------------------------------------
+
+
+def _make_fleet_select_frame_with_blue_repair(row_index: int) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), 30, dtype=np.uint8)
+    # 浅紫弹窗背景
+    cv2.rectangle(frame, (100, 320), (800, 1380), (245, 225, 225), -1)
+    top = 425 + 260 * row_index
+    # 蓝色 `维修` 按钮（HSV≈(113, 180, 240) -> BGR）
+    blue_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[113, 180, 240]]]), cv2.COLOR_HSV2BGR)[0, 0])
+    cv2.rectangle(frame, (730, top + 28), (820, top + 82), blue_bgr, -1)
+    return frame
+
+
+def test_free_repair_proof_allows_verified_idle_low_durability_and_blocks_speedup() -> None:
+    store = VisionTemplateStore()
+    board = LayerAHazardBoard()
+    pipeline = OpenCVVisionPipeline(template_store=store, hazard_board=board)
+    frame = _make_fleet_select_frame_with_blue_repair(1)
+
+    ocr_data = [
+        OcrLine("选择舰队", 0.99, (269, 155, 445, 208)),
+        OcrLine("舰队一", 0.99, (175, 275, 279, 311)),
+        OcrLine("00:07", 0.99, (551, 285, 615, 309)),
+        OcrLine("耐久不足", 0.99, (24, 455, 114, 482)),
+        OcrLine("舰队二", 0.99, (172, 535, 274, 574)),
+        OcrLine("220.86万◎空脚中", 0.99, (400, 540, 620, 575)),
+        OcrLine("维修", 0.99, (651, 540, 710, 577)),
+        OcrLine("耐久不足", 0.99, (24, 712, 114, 743)),
+        OcrLine("舰队详情", 0.99, (116, 1111, 292, 1164)),
+        OcrLine("出征", 0.99, (474, 1112, 566, 1163)),
+    ]
+    pipeline.ocr_roi = lambda img, roi, **kw: (  # type: ignore[method-assign]
+        ocr_data if kw.get("roi_name") == "world_popup_scan" else []
+    )
+    pipeline.detect_shortage_modal = lambda img, **kw: (False, "")  # type: ignore[method-assign]
+
+    # Row 1 (空闲 + 耐久不足 + 蓝色维修钮) -> 签发成功，且其余行（如 Row 0 的 >> 加速位）保留 Layer A 硬阻断
+    proof = pipeline.issue_fleet_free_repair_proof(frame, frame_id="f-rep-1", row_index=1)
+    assert isinstance(proof, StrongContextProof)
+    assert proof.context_kind == "world_fleet_free_repair"
+    assert proof.action_word == "维修"
+    assert board.check(775.0, 480.0) is not None  # Row 0 仍硬阻断
+    assert board.check(proof.x, proof.y) is None  # Row 1 仅本次验证通过放行
+
+    # Row 0 (倒计时 00:07，绝非免费维修) -> 严拒签发
+    assert pipeline.issue_fleet_free_repair_proof(frame, frame_id="f-rep-2", row_index=0) is None
+
+    # 若界面混入 `加速` 或 `💎` -> 严拒签发
+    ocr_data.append(OcrLine("加速", 0.99, (500, 500, 560, 530)))
+    assert pipeline.issue_fleet_free_repair_proof(frame, frame_id="f-rep-3", row_index=1) is None
+
+
+# ---------------------------------------------------------------------------
+# 3. 注册表与资格评估契约
+# ---------------------------------------------------------------------------
+
+
+def test_city_war_module_registered_in_default_registry_and_eligibility() -> None:
+    reg = build_default_module_registry()
+    assert CITY_WAR_MODULE_ID in reg
+    assert reg.get_task(CITY_WAR_TASK_ID) is not None
+
+    task = CityWarTask()
+    now_in = _shanghai_ms(2026, 12, 22, 20, 20)
+    now_out = _shanghai_ms(2026, 12, 22, 18, 0)
+
+    # 总开关关闭 -> DISABLED
+    e_off = task.evaluate_eligibility(
+        EligibilityView(
+            account_id=1,
+            day_key="2026-12-22",
+            now_ms=now_in,
+            desired_config={"world": {"cityWar": {"enabled": False}}},
+        )
+    )
+    assert e_off.status is TaskEligibilityStatus.DISABLED
+
+    # 开启总开关但未开宝箱也未开任何舰队 -> DISABLED
+    e_empty = task.evaluate_eligibility(
+        EligibilityView(
+            account_id=1,
+            day_key="2026-12-22",
+            now_ms=now_in,
+            desired_config={"world": {"cityWar": {"enabled": True, "online": False, "fleets": []}}},
+        )
+    )
+    assert e_empty.status is TaskEligibilityStatus.DISABLED
+
+    # 合法配置但在 20:00 之前 -> WAITING_SCHEDULE 至 19:59:30
+    cfg_on = {
+        "world": {
+            "cityWar": {
+                "enabled": True,
+                "online": True,
+                "fleets": [{"enabled": True}, {"enabled": True}, {"enabled": True}],
+            }
+        }
+    }
+    e_wait = task.evaluate_eligibility(
+        EligibilityView(account_id=1, day_key="2026-12-22", now_ms=now_out, desired_config=cfg_on)
+    )
+    assert e_wait.status is TaskEligibilityStatus.WAITING_SCHEDULE
+    assert e_wait.wake_at_ms == _shanghai_ms(2026, 12, 22, 19, 59, 30)
+
+    # 20:20 活跃时间窗 -> RUNNABLE
+    e_run = task.evaluate_eligibility(
+        EligibilityView(account_id=1, day_key="2026-12-22", now_ms=now_in, desired_config=cfg_on)
+    )
+    assert e_run.status is TaskEligibilityStatus.RUNNABLE
+    assert resolve_enabled_fleet_indices(cfg_on["world"]["cityWar"]) == (0, 1, 2)
+
+
+# ---------------------------------------------------------------------------
+# 4. 端到端流程测试：切世界 -> 领宝箱（跳过第 7 个） -> 盯舰队 -> 修耐久 + 出征 -> 撤退
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _FakeClock:
+    now_ms: int
+
+    def advance_s(self, sec: float) -> None:
+        self.now_ms += int(round(sec * 1000.0))
+
+
+@dataclass
+class _StubCityWarHarness:
+    clock: _FakeClock
+    screen: str = "world"
+    chest_claimed_5: bool = False
+    fleet2_repaired: bool = False
+    fleet3_checked: bool = False
+    fleet3_dispatched: bool = False
+    clicks: list[tuple[str, tuple[float, float]]] = field(default_factory=list)
+    proof_clicks: list[str] = field(default_factory=list)
+    sleeps: list[float] = field(default_factory=list)
+    frame_seq: int = 0
+
+    def capture_frame(self) -> CapturedFrame:
+        self.frame_seq += 1
+        fid = f"f-{self.frame_seq}"
+        if self.screen == "chest_modal":
+            c5_state = "claimed" if self.chest_claimed_5 else "claimable"
+            img = _make_chest_track_frame(
+                [
+                    (273, "claimed", True),
+                    (420, c5_state, True),
+                    (566, "countdown", True),
+                    (703, "claimable", False),  # 第 7 个：可领但绝不领
+                ]
+            )
+        elif self.screen == "fleet_select":
+            img = _make_fleet_select_frame_with_blue_repair(1)
+            # 第 2 行修完后无勾选框；第 3 行初始未勾选，点击切换后变绿色勾选框
+            if not self.fleet2_repaired:
+                cv2.rectangle(img, (36, 425 + 260 * 1 + 10), (92, 425 + 260 * 1 + 64), (50, 230, 60), -1)
+            f3_color = (50, 230, 60) if self.fleet3_checked else (20, 20, 20)
+            cv2.rectangle(img, (36, 425 + 260 * 2 + 10), (92, 425 + 260 * 2 + 64), f3_color, -1)
+            if self.fleet3_dispatched:
+                img = np.full((REF_WIN_H, REF_WIN_W, 3), 20, dtype=np.uint8)
+        else:
+            img = np.full((REF_WIN_H, REF_WIN_W, 3), 20, dtype=np.uint8)
+        return CapturedFrame(frame_id=fid, frame_bgr=img, timestamp_s=self.clock.now_ms / 1000.0)
+
+    def check_clean_hud(self, frame_bgr: np.ndarray) -> Any:
+        _ = frame_bgr
+        return type("H", (), {"is_clean_hud": self.screen == "base"})()
+
+    def match_ui_anchor(self, frame_bgr: np.ndarray, name: str, **kw: Any) -> Any:
+        _ = (frame_bgr, kw)
+        matched = name == "hud_return_to_base" and self.screen == "world"
+        return type("M", (), {"matched": matched, "score": 0.99 if matched else 0.0})()
+
+    def classify_world_overlay(self, frame_bgr: np.ndarray, *, frame_id: str) -> Any:
+        _ = (frame_bgr, frame_id)
+        if self.screen == "chest_modal":
+            return type("O", (), {"kind": "city_war_modal", "dismiss_pt": CITY_WAR_MODAL_SAFE_CLOSE_PT, "detail": ""})()
+        return None
+
+    def ocr_roi(self, frame_bgr: np.ndarray, roi: tuple[int, int, int, int], *, roi_name: str = "", **kw: Any) -> list[OcrLine]:
+        _ = (frame_bgr, kw)
+        rx1, ry1 = roi[0], roi[1]
+
+        def _rel(text: str, x1: int, y1: int, x2: int, y2: int) -> OcrLine:
+            return OcrLine(text, 0.99, (x1 - rx1, y1 - ry1, x2 - rx1, y2 - ry1))
+
+        if self.screen == "chest_modal":
+            if roi_name == "city_war_modal_title":
+                return [_rel("城市争夺战", 119, 284, 299, 327)]
+            if roi_name == "city_war_modal_status":
+                return [_rel("城战进行中", 355, 440, 537, 487)]
+            if roi_name == "city_war_modal_header":
+                return [_rel("城战在线奖励", 372, 934, 518, 964)]
+            if roi_name == "city_war_chest_track":
+                return [_rel("00:03:00", 520, 1080, 612, 1107)]
+            return []
+
+        if self.screen == "world":
+            if roi_name == "city_war_status":
+                return [_rel("城战进行中", 90, 400, 220, 432)]
+            if roi_name == "city_war_shortcut":
+                return [
+                    _rel("进攻要塞G3", 44, 513, 151, 540),
+                    _rel("防守堡垒H5", 44, 620, 151, 648),
+                ]
+            if roi_name == "world_fleet_bar":
+                if not self.fleet2_repaired:
+                    return [
+                        _rel("我的", 370, 1345, 415, 1372),
+                        _rel("舰队", 365, 1377, 415, 1406),
+                        _rel("00:15", 73, 1394, 126, 1414),
+                        _rel("空闲中", 185, 1392, 238, 1414),
+                        _rel("空闲中", 299, 1392, 347, 1414),
+                    ]
+                # 维修 + 出征后：全部处于倒计时，下轮按 min(countdown)+1 等待
+                return [
+                    _rel("我的", 370, 1345, 415, 1372),
+                    _rel("舰队", 365, 1377, 415, 1406),
+                    _rel("00:12", 73, 1394, 126, 1414),
+                    _rel("01:50", 185, 1394, 238, 1414),
+                    _rel("00:45", 299, 1394, 347, 1414),
+                ]
+            return []
+
+        if self.screen == "city_popup":
+            if roi_name == "city_popup_title":
+                return [_rel("城市:要塞G3", 338, 338, 554, 383)]
+            if roi_name == "city_popup_ring":
+                return [_rel("守军", 476, 1071, 539, 1107), _rel("进攻", 598, 1068, 661, 1107)]
+            return []
+
+        if self.screen == "fleet_select":
+            if roi_name == "world_popup_scan":
+                lines = [
+                    _rel("选择舰队", 359, 335, 535, 388),
+                    _rel("舰队一", 265, 455, 369, 491),
+                    _rel("00:15", 641, 465, 705, 489),
+                    _rel("耐久不足", 114, 635, 204, 662),
+                    _rel("舰队二", 262, 715, 364, 754),
+                    _rel("舰队三", 262, 976, 364, 1015),
+                    _rel("空闲中", 635, 978, 715, 1012),
+                    _rel("943917/6110", 560, 1235, 700, 1270),
+                    _rel("舰队详情", 206, 1291, 382, 1344),
+                    _rel("出征", 564, 1292, 656, 1343),
+                ]
+                if not self.fleet2_repaired:
+                    lines.extend(
+                        [
+                            _rel("空闲中", 635, 718, 715, 753),
+                            _rel("维修", 741, 720, 799, 757),
+                            _rel("耐久不足", 114, 892, 204, 923),
+                        ]
+                    )
+                else:
+                    lines.append(_rel("01:52", 641, 720, 705, 750))
+                return lines
+            if roi_name == "fleet_select_gasoline":
+                return [_rel("943917/6110", 560, 1235, 700, 1270)]
+        return []
+
+    def issue_fleet_free_repair_proof(self, frame_bgr: np.ndarray, *, frame_id: str, row_index: int) -> Any:
+        _ = (frame_bgr, frame_id)
+        if self.screen == "fleet_select" and row_index == 1 and not self.fleet2_repaired:
+            return {"kind": "world_fleet_free_repair", "row": row_index}
+        return None
+
+    def click(self, x: float, y: float, *, label: str = "", **kw: Any) -> None:
+        _ = kw
+        self.clicks.append((label, (float(x), float(y))))
+        if label == "world_nav:enter_world_map":
+            self.screen = "world"
+        elif label == "city_war:open_chest_modal":
+            self.screen = "chest_modal"
+        elif label.startswith("city_war:claim_chest_"):
+            assert abs(x - 420.0) <= 5.0, f"绝不能点击第 7 个宝箱（实际点击 x={x}）"
+            self.chest_claimed_5 = True
+        elif label == "city_war:close_chest_modal":
+            self.screen = "world"
+        elif label.startswith("city_war:click_first_shortcut:"):
+            self.screen = "city_popup"
+        elif label.startswith("city_war:click_city_"):
+            self.screen = "fleet_select"
+        elif label == "city_war:toggle_fleet_2":
+            pass
+        elif label == "city_war:toggle_fleet_3":
+            self.fleet3_checked = not self.fleet3_checked
+        elif label == "city_war:depart":
+            self.fleet3_dispatched = True
+            self.screen = "world"
+        elif label == "city_war:close_fleet_select":
+            self.screen = "world"
+        elif label == "world_nav:withdraw:world_to_base":
+            self.screen = "base"
+
+    def sleep_interruptible(self, seconds: float, *, interrupt_check: Any = None, slice_s: float = 0.05) -> None:
+        _ = (interrupt_check, slice_s)
+        self.sleeps.append(float(seconds))
+        self.clock.advance_s(float(seconds))
+
+    def click_with_context_proof(self, proof: Any, *, label: str = "") -> None:
+        assert proof["kind"] == "world_fleet_free_repair"
+        self.proof_clicks.append(label)
+        self.fleet2_repaired = True
+
+
+def test_city_war_task_e2e_chest_repair_dispatch_and_countdown() -> None:
+    clock = _FakeClock(now_ms=_shanghai_ms(2026, 12, 22, 20, 10, 0))
+    harness = _StubCityWarHarness(clock=clock, screen="base")
+
+    ports = PlatformPorts(
+        window=harness,  # type: ignore[arg-type]
+        input_driver=harness,  # type: ignore[arg-type]
+        activity_monitor=harness,  # type: ignore[arg-type]
+        overlay_bar=harness,  # type: ignore[arg-type]
+        vision=harness,  # type: ignore[arg-type]
+        clock=harness,  # type: ignore[arg-type]
+        notifier=harness,  # type: ignore[arg-type]
+    )
+    desired = {
+        "world": {
+            "cityWar": {
+                "enabled": True,
+                "online": True,
+                "fleets": [{"enabled": True}, {"enabled": True}, {"enabled": True}],
+            }
+        }
+    }
+    ctx = TaskExecutionContext(
+        account_id=1,
+        epoch="ep-1",
+        day_key="2026-12-22",
+        desired_config=desired,
+        projection=project_scheduling_config(desired),
+        ports=ports,
+        clock_fn=lambda: clock.now_ms,
+        tuning=ExecutionTuningConfig(post_click_settle_s=0.0),
+        current_task_id=CITY_WAR_TASK_ID,
+    )
+    # 最多运行 2 轮：第 1 轮领宝箱 #5（跳过 #7）+ 修舰队2 + 派舰队3；第 2 轮观测全倒计时并按 min+1=13s 休眠
+    mod = CityWarModule(max_iterations=2)
+    task = mod.units[0]
+    assert isinstance(task, CityWarTask)
+
+    entry = task.enter(ctx)
+    assert entry.verified
+    assert harness.screen == "world"
+
+    draft = task.execute(ctx, entry=entry)
+    assert harness.chest_claimed_5 is True
+    assert harness.fleet2_repaired is True
+    assert harness.fleet3_dispatched is True
+    assert harness.proof_clicks == ["city_war:free_repair_fleet_2"]
+    # 第 2 轮观测到 00:12 / 01:50 / 00:45 全倒计时，休眠 min(12+1=13s, chest_wait=182s) = 13.0s
+    assert 13.0 in harness.sleeps
+    assert draft.wake_at_ms == _shanghai_ms(2026, 12, 23, 19, 59, 30)
+
+    # 验证规范撤退回干净基地
+    task.withdraw(ctx, reason="completed")  # type: ignore[arg-type]
+    assert harness.screen == "base"
+    assert any(pt == WORLD_RETURN_TO_BASE_PT for _, pt in harness.clicks)
+    assert any(pt == CITY_WAR_BUTTON_PT for _, pt in harness.clicks)
+    assert any(pt == CITY_WAR_MODAL_SAFE_CLOSE_PT for _, pt in harness.clicks)
+    assert FLEET_SELECT_SAFE_CLOSE_PT or FLEET_SELECT_DEPART_PT

@@ -101,6 +101,7 @@ def create_app(
             include_homeland=True,
             include_radar=True,
             include_floater=True,
+            include_city_war=True,
         )
     )
     default_real_engine = RealExecutionEngine(

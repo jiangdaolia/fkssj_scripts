@@ -46,6 +46,7 @@ from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.three_module_loop import (
     ARENA_ALLOWED_MODULE_IDS,
+    CITY_WAR_ALLOWED_MODULE_IDS,
     FLOATER_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
     HOMELAND_ALLOWED_MODULE_IDS,
@@ -150,6 +151,7 @@ def test_app_default_single_module_policy_includes_world_radar(tmp_path: Path) -
         *HOMELAND_ALLOWED_MODULE_IDS,
         *RADAR_ALLOWED_MODULE_IDS,
         *FLOATER_ALLOWED_MODULE_IDS,
+        *CITY_WAR_ALLOWED_MODULE_IDS,
     )
     assert policy.allowed_task_ids == STAGE_AFK_ALLOWED_TASK_IDS
     assert policy.is_task_allowed(WORLD_RADAR_MODULE_ID, WORLD_RADAR_TASK_ID) is True

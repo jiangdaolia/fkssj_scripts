@@ -92,6 +92,7 @@ from backend.engine.scheduling_projector import (
 )
 from backend.engine.three_module_loop import (
     ARENA_ALLOWED_MODULE_IDS,
+    CITY_WAR_ALLOWED_MODULE_IDS,
     DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
     DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     FACTORY_LOOP_GROUP_ID,
@@ -194,6 +195,7 @@ class RealSchedulerConfig:
         include_homeland: bool = False,
         include_radar: bool = False,
         include_floater: bool = False,
+        include_city_war: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -227,6 +229,8 @@ class RealSchedulerConfig:
             extra_allowed.extend(RADAR_ALLOWED_MODULE_IDS)
         if include_floater:
             extra_allowed.extend(FLOATER_ALLOWED_MODULE_IDS)
+        if include_city_war:
+            extra_allowed.extend(CITY_WAR_ALLOWED_MODULE_IDS)
         extra_tasks: list[str] = []
         if include_stage_afk:
             extra_tasks.extend(STAGE_AFK_ALLOWED_TASK_IDS)
@@ -257,6 +261,7 @@ class RealSchedulerConfig:
         include_homeland: bool = False,
         include_radar: bool = False,
         include_floater: bool = False,
+        include_city_war: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -274,6 +279,7 @@ class RealSchedulerConfig:
             include_homeland=include_homeland,
             include_radar=include_radar,
             include_floater=include_floater,
+            include_city_war=include_city_war,
             gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
             independent_module_loops=independent_module_loops,
             **kwargs,

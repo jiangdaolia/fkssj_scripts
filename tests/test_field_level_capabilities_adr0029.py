@@ -159,6 +159,11 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "welfare.rewardedAd.antiqueRecruit.enabled",
         "welfare.rewardedAd.trialSweep.enabled",
         "welfare.rewardedAd.stageAfkBonus.enabled",
+        "world.cityWar.enabled",
+        "world.cityWar.online",
+        "world.cityWar.fleets.0.enabled",
+        "world.cityWar.fleets.1.enabled",
+        "world.cityWar.fleets.2.enabled",
     }
 )
 
@@ -178,7 +183,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
                     visible_regular_fields[fpath] = fld
 
     reg = build_default_module_registry()
-    assert len(reg) == 25
+    assert len(reg) == 26
 
     for mod in reg:
         mod_id = mod.descriptor.module_id
@@ -192,11 +197,11 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     derived = reg.derive_implemented_config_paths()
     assert derived == EXPECTED_IMPLEMENTED_CONFIG_PATHS
 
-    # 精确校验开关数量（61 个真实生效开关，含 battle.arena 2 项 + battle.league.challenge 1 项 + resident.orderReward 1 项 + homeland 7 项）
+    # 精确校验开关数量（66 个真实生效开关，含 battle.arena 2 项 + battle.league.challenge 1 项 + resident.orderReward 1 项 + homeland 7 项 + cityWar 5 项）
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 61
+    assert len(implemented_switches) == 66
 
     # 契约反例校验：禁止元组前缀、虚拟开关与非法空白/点分路径
     with pytest.raises(TypeError):
@@ -391,7 +396,7 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
     assert tabs["world"]["label"] == "部分实现 2/14"
     assert tabs["battle"]["label"] == "部分实现 4/9"
     assert tabs["activity"]["status"] == "unimplemented"
-    assert tabs["cityWar"]["status"] == "unimplemented"
+    assert tabs["cityWar"]["status"] == "partial"
 
 
 @pytest.mark.asyncio

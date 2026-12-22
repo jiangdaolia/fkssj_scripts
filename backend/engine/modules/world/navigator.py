@@ -33,6 +33,7 @@ from backend.vision.ports import CapturedFrame
 from backend.vision.world_safety import RADAR_TITLE_ROI, RadarMapVerification
 
 RADAR_TARGET_NAME = "联盟情报海图"
+WORLD_MAP_TARGET_NAME = "世界大地图"
 RadarOrigin = Literal["base", "world", "radar"]
 
 # 绿勾角标像素判别（实测：亮绿勾≈ 517 px；无角标基地 / 世界入口≈ 5 px）
@@ -58,6 +59,15 @@ class RadarEntry:
     @property
     def level(self) -> int | None:
         return self.verification.level if self.verification is not None else None
+
+
+@dataclass(frozen=True)
+class WorldMapEntry:
+    """进入世界大地图结果：`result` 可直接作为任务 `enter()` 返回值。"""
+
+    result: EntryVerificationResult
+    frame: CapturedFrame | None = None
+    already_in_world: bool = False
 
 
 @dataclass(frozen=True)
@@ -201,6 +211,65 @@ class WorldNavigator:
             verification=last_verification,
         )
 
+    def enter_world_map(self, ctx: TaskExecutionContext) -> WorldMapEntry:
+        """从基地干净主界面点击右下安全区（`y >= 1630`）切至世界大地图并正交验真。"""
+        first = _io.capture(ctx)
+        if self.is_world_map(ctx, first):
+            return WorldMapEntry(
+                result=EntryVerificationResult.ok(
+                    WORLD_MAP_TARGET_NAME,
+                    matched_anchors=("hud_return_to_base",),
+                    frame_id=first.frame_id,
+                    meta={"alreadyInWorld": True},
+                ),
+                frame=first,
+                already_in_world=True,
+            )
+        if not _io.is_clean_hud(ctx, first):
+            return WorldMapEntry(
+                result=EntryVerificationResult.failed(
+                    "未处于基地干净主界面或世界大地图，拒绝盲点世界切换入口",
+                    target_name=WORLD_MAP_TARGET_NAME,
+                    frame_id=first.frame_id,
+                ),
+                frame=first,
+            )
+        last: CapturedFrame = first
+        attempts = 0
+        for attempt in range(_ENTRY_MAX_ATTEMPTS):
+            if attempt > 0:
+                if not _io.is_clean_hud(ctx, last):
+                    break
+                _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+            attempts += 1
+            base_settle = _io.settle_s(ctx)
+            open_settle = max(base_settle, 0.85) if base_settle > 0.0 else 0.0
+            _io.click(ctx, WORLD_RETURN_TO_BASE_PT, label="world_nav:enter_world_map", settle=open_settle)
+            for poll in range(max(_ENTRY_POLLS, 4)):
+                if poll:
+                    _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.4) if base_settle > 0.0 else 0.0)
+                last = _io.capture(ctx)
+                if self.is_world_map(ctx, last):
+                    return WorldMapEntry(
+                        result=EntryVerificationResult.ok(
+                            WORLD_MAP_TARGET_NAME,
+                            matched_anchors=("hud_return_to_base",),
+                            frame_id=last.frame_id,
+                            meta={"attempts": attempts, "alreadyInWorld": False},
+                        ),
+                        frame=last,
+                        already_in_world=False,
+                    )
+        return WorldMapEntry(
+            result=EntryVerificationResult.failed(
+                "点击世界切换入口后未验明世界大地图",
+                target_name=WORLD_MAP_TARGET_NAME,
+                frame_id=last.frame_id,
+                meta={"attempts": attempts},
+            ),
+            frame=last,
+        )
+
     # ------------------------------------------------------------------
     # 海图图钉选中（强上下文证明）
     # ------------------------------------------------------------------
@@ -304,4 +373,11 @@ class WorldNavigator:
         )
 
 
-__all__ = ["PinSelection", "RadarEntry", "RadarOrigin", "WithdrawReport", "WorldNavigator"]
+__all__ = [
+    "PinSelection",
+    "RadarEntry",
+    "RadarOrigin",
+    "WithdrawReport",
+    "WorldMapEntry",
+    "WorldNavigator",
+]

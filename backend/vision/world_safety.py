@@ -119,8 +119,17 @@ _PAID_SUBCARD_EXCLUSION_KEYWORDS: tuple[str, ...] = (
 )
 _PRICE_DIGITS_RE = re.compile(r"^\d{1,5}$")
 _SCOUT_RING_SIBLINGS: tuple[str, ...] = ("宣战", "守军")
-# HudGate 世界目标弹窗清场识别动作词（含野生海盗红色 `进攻`，仅用于关闭弹窗，绝不签发 CTA 证明）
-WORLD_POPUP_DISMISS_ACTION_WORDS: tuple[str, ...] = (*WORLD_CTA_ACTION_WORDS, "进攻")
+_CITY_WAR_RING_SIBLINGS: tuple[str, ...] = ("守军", "集结", "宣战", "取消宣战")
+_CITY_WAR_MODAL_TITLE_ROI: tuple[int, int, int, int] = (100, 265, 380, 345)
+_CITY_WAR_MODAL_HEADER_ROI: tuple[int, int, int, int] = (320, 920, 570, 975)
+CITY_WAR_MODAL_SAFE_OUTSIDE_PT: tuple[float, float] = (60.0, 800.0)
+_FLEET_FREE_REPAIR_ROW0_TOP: int = 425
+_FLEET_FREE_REPAIR_ROW_PITCH: int = 260
+_FLEET_FREE_REPAIR_ROW_HEIGHT: int = 240
+_FLEET_FREE_REPAIR_MMSS_RE = re.compile(r"(?<!\d)\d{1,2}[:：]\d{2}(?!\d)")
+_FLEET_FREE_REPAIR_IDLE_RE = re.compile(r"空.{0,2}中|空闲")
+# HudGate 世界目标弹窗清场识别动作词（含野生海盗红色 `进攻` 与城战 `防守`，仅用于关闭弹窗，绝不签发 CTA 证明）
+WORLD_POPUP_DISMISS_ACTION_WORDS: tuple[str, ...] = (*WORLD_CTA_ACTION_WORDS, "进攻", "防守")
 
 # HudGate 世界/海图零付费浮层已实证确定性关闭点
 # 海图展开底卡收起点（正中上方空白海图区，同时避开世界大地图左上角小地图 x<=260,y<=410 与全部付费禁区）
@@ -137,6 +146,7 @@ WorldOverlayKind = Literal[
     "world_target_popup",
     "fleet_select",
     "fleet_detail",
+    "city_war_modal",
     "paid_hazard_subcard",
 ]
 
@@ -664,13 +674,14 @@ class WorldSafetyContextMixin:
                         "paid_feature_absent": 1.0,
                     },
                 )
-            # 城市卡底部三圆环（守军 / 宣战 / 探查）：同排兄弟圆环标签正向佐证后点击标签上方圆环中心
-            if word == "探查":
+            # 城市卡底部圆环（守军 / 宣战 / 探查 / 进攻 / 防守）：同排兄弟圆环标签正向佐证后点击标签上方圆环中心
+            if word == "探查" or (allow_red_button and word in ("进攻", "防守")):
                 lx, ly = line.center
+                sibling_words = _SCOUT_RING_SIBLINGS if word == "探查" else _CITY_WAR_RING_SIBLINGS
                 siblings = [
                     other
                     for other in lines
-                    if other is not line and other.norm in _SCOUT_RING_SIBLINGS and abs(other.center[1] - ly) <= 30
+                    if other is not line and other.norm in sibling_words and abs(other.center[1] - ly) <= 35
                 ]
                 ring_y = float(line.bbox[1]) - 35.0
                 if siblings and cy2 - 20 <= ring_y <= cy2 + 300:
@@ -762,6 +773,114 @@ class WorldSafetyContextMixin:
             anchor_scores=verification.anchor_scores,
             exempted_zones=exempted,
             action_word=verification.action_word,
+        )
+
+    def issue_fleet_free_repair_proof(
+        self,
+        frame_ref: np.ndarray,
+        *,
+        frame_id: str,
+        row_index: int,
+    ) -> StrongContextProof | None:
+        """为 `选择舰队` 弹窗内已正向验明「空闲中 + 耐久不足 + 蓝色 `维修` 钮」的单行签发免费维修强上下文证明。
+
+        安全红线：
+        - 严禁放行 `>>` 加速按钮或任何含 `购买` / `💎` / `钻石` / `加速` 字样的界面；
+        - 仅对目标行解除右侧列阻断，其余舰队行右侧仍保持 Layer A 硬阻断。
+        """
+        fid = str(frame_id or "").strip()
+        idx = int(row_index)
+        if not fid or idx < 0 or idx >= 3:
+            return None
+        if self.check_clean_hud(frame_ref).is_clean_hud:
+            return None
+        try:
+            shortage, _ = self.detect_shortage_modal(frame_ref, frame_id=fid)
+            if shortage:
+                return None
+            lines = self._ocr_abs_lines(frame_ref, WORLD_POPUP_SCAN_ROI, frame_id=fid, roi_name="world_popup_scan")
+        except RuntimeError:
+            return None
+        if not self._fleet_select_title_present(frame_ref, fid, lines):
+            return None
+        if any(
+            kw in ln.text or kw in ln.norm
+            for ln in lines
+            for kw in (*_DIAMOND_BUY_KEYWORDS, "加速")
+        ):
+            return None
+
+        top = _FLEET_FREE_REPAIR_ROW0_TOP + _FLEET_FREE_REPAIR_ROW_PITCH * idx
+        bottom = top + _FLEET_FREE_REPAIR_ROW_HEIGHT
+        row_lines = [ln for ln in lines if top <= ln.center[1] < bottom]
+        if not row_lines:
+            return None
+
+        has_idle = any(_FLEET_FREE_REPAIR_IDLE_RE.search(ln.norm) for ln in row_lines)
+        has_countdown = any(_FLEET_FREE_REPAIR_MMSS_RE.search(ln.text) for ln in row_lines)
+        has_low_dur = any("耐久不足" in ln.norm or "耐久" in ln.norm for ln in row_lines)
+        repair_line = next(
+            (ln for ln in row_lines if ln.norm == "维修" and 710.0 <= ln.center[0] <= 855.0),
+            None,
+        )
+        if not (has_idle and not has_countdown and has_low_dur and repair_line is not None):
+            return None
+
+        cx, cy = repair_line.center
+        comp = _best_component(
+            frame_ref,
+            (cx - 75, cy - 45, cx + 75, cy + 45),
+            _BLUE_BUTTON_HSV_LO,
+            _BLUE_BUTTON_HSV_HI,
+            near=(cx, cy),
+        )
+        if comp is None:
+            return None
+        (bx1, by1, bx2, by2), area = comp
+        w, h = bx2 - bx1, by2 - by1
+        if not (45 <= w <= 160 and 35 <= h <= 110):
+            return None
+        fill = float(area) / float(max(1, w * h))
+        if fill < 0.45:
+            return None
+        tx, ty = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+        exempted = self._exempted_zones_for_target(tx, ty)
+        if exempted is None:
+            return None
+
+        # 其余舰队行右侧列继续保留 Layer A 硬阻断（绝不放行任何 `>>` 加速按钮）
+        if self._hazard_board is not None:
+            other_hazards: list[LiveLayerAHazard] = []
+            for other_idx in range(3):
+                if other_idx == idx:
+                    continue
+                otop = _FLEET_FREE_REPAIR_ROW0_TOP + _FLEET_FREE_REPAIR_ROW_PITCH * other_idx
+                other_hazards.append(
+                    LiveLayerAHazard(
+                        "fleet_select_repair_speedup",
+                        735,
+                        max(415, otop - 10),
+                        865,
+                        min(1180, otop + _FLEET_FREE_REPAIR_ROW_HEIGHT),
+                        frame_id=fid,
+                        detail=f"选择舰队第 {other_idx + 1} 行右侧 >> / 加速列",
+                    )
+                )
+            self._hazard_board.publish(fid, other_hazards)
+
+        return _issue_strong_context_proof(
+            context_kind="world_fleet_free_repair",
+            frame_id=fid,
+            x=tx,
+            y=ty,
+            anchor_scores={
+                "fleet_select_modal": 1.0,
+                "row_idle_low_durability": 1.0,
+                "repair_btn_blue": _score(fill),
+                "repair_ocr": _score(repair_line.confidence),
+            },
+            exempted_zones=exempted,
+            action_word="维修",
         )
 
     # ------------------------------------------------------------------
@@ -898,6 +1017,27 @@ class WorldSafetyContextMixin:
 
         card = self._world_card_bbox(frame_ref)
         if card is None:
+            try:
+                title_lines = self._ocr_abs_lines(
+                    frame_ref, _CITY_WAR_MODAL_TITLE_ROI, frame_id=fid, roi_name="city_war_modal_title"
+                )
+                header_lines = self._ocr_abs_lines(
+                    frame_ref, _CITY_WAR_MODAL_HEADER_ROI, frame_id=fid, roi_name="city_war_modal_header"
+                )
+            except RuntimeError:
+                return None
+            combined = [*title_lines, *header_lines]
+            if any(kw in ln.text or kw in ln.norm for ln in combined for kw in _DIAMOND_BUY_KEYWORDS):
+                return None
+            title_hit = any("城市争" in ln.norm or "争夺战" in ln.norm for ln in title_lines)
+            header_hit = any("城战在线奖励" in ln.norm or "在线奖励" in ln.norm for ln in header_lines)
+            if title_hit or header_hit:
+                return WorldOverlayClassification(
+                    kind="city_war_modal",
+                    frame_id=fid,
+                    dismiss_pt=CITY_WAR_MODAL_SAFE_OUTSIDE_PT,
+                    detail="城市争夺战在线奖励弹窗（点左侧安全暗区关闭）",
+                )
             return None
 
         try:

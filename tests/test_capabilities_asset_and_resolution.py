@@ -119,13 +119,25 @@ def test_world_composite_card_aggregates_radar_and_world_submodules_across_engin
             "cityWar.core",
         )
     }
-    full_resolved = resolve_account_capabilities(bundle, all_world, "wechat_vision")
+    all_world_field_paths = frozenset(
+        str(fld["path"])
+        for tab in bundle.schema["tabs"]
+        if tab["key"] in ("world", "cityWar")
+        for grp in tab["groups"]
+        for fld in grp["fields"]
+        if not fld.get("hidden") and not str(fld["path"]).startswith("@")
+    )
+    full_resolved = resolve_account_capabilities(
+        bundle, all_world, "wechat_vision", implemented_config_paths=all_world_field_paths
+    )
     assert full_resolved["logCards"]["世界"] == "connected"
 
     # 缺任意一个世界子模块仍诚实为 partial
     missing_city_war = {k: v for k, v in all_world.items() if k != "cityWar.core"}
     assert (
-        resolve_account_capabilities(bundle, missing_city_war, "wechat_vision")["logCards"]["世界"]
+        resolve_account_capabilities(
+            bundle, missing_city_war, "wechat_vision", implemented_config_paths=all_world_field_paths
+        )["logCards"]["世界"]
         == "partial"
     )
 
