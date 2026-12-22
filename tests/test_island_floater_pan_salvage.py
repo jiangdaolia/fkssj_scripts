@@ -765,3 +765,83 @@ async def test_paid_hazard_popup_aborts_safely_and_zero_frames_never_reports_noo
     assert draft0.unmet_goal_without_progress is True
     res0 = ctx0.get_module_output("island.floater")
     assert res0 is not None and res0.skipped_reason == "no_frames_captured"
+
+
+def test_console_default_single_module_loop_allows_floater_and_resolves_wakeup(
+    tmp_path: Path,
+) -> None:
+    """控制台默认单模块独立循环放行 `island.floater` 并按 `gather.floater` 与 15m 冷却汇聚最短唤醒。"""
+    from backend.app import create_app
+    from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
+    from backend.engine.three_module_loop import (
+        FLOATER_ALLOWED_MODULE_IDS,
+        THREE_MODULE_ALLOWED_MODULE_IDS,
+        compute_shortest_production_wake_at_ms,
+        resolve_earliest_floater_due_ms,
+    )
+
+    assert FLOATER_ALLOWED_MODULE_IDS == ("island.floater",)
+
+    # 1. 纯净三模块默认策略不夹带 island.floater；显式 include_floater=True 才放行
+    pure_cfg = RealSchedulerConfig.for_single_module_loop()
+    assert pure_cfg.cycle_loop_policy is not None
+    assert pure_cfg.cycle_loop_policy.allowed_module_ids == THREE_MODULE_ALLOWED_MODULE_IDS
+    assert "island.floater" not in pure_cfg.cycle_loop_policy.allowed_module_ids
+
+    with_floater_cfg = RealSchedulerConfig.for_single_module_loop(include_floater=True)
+    assert with_floater_cfg.cycle_loop_policy is not None
+    assert "island.floater" in with_floater_cfg.cycle_loop_policy.allowed_module_ids
+    assert with_floater_cfg.cycle_loop_policy.is_task_allowed(
+        "island.floater", "island.floater:scan"
+    )
+
+    # 2. create_app() 控制台默认主引擎放行 island.floater
+    app = create_app(db_path=tmp_path / "floater_console.db", enable_mock_background_loop=False)
+    real_eng = app.state.engines["wechat_vision"]
+    assert isinstance(real_eng, RealExecutionEngine)
+    policy = real_eng._scheduler_config.cycle_loop_policy
+    assert policy is not None
+    assert "island.floater" in policy.allowed_module_ids
+    assert policy.is_task_allowed("island.floater", "island.floater:scan") is True
+
+    # 3. 唤醒解析遵循 gather.floater 开关门控，并支持 floaterNextDueAt 与 floaterLastScannedAt+15m 兜底
+    now_ms = 1_781_600_000_000
+    floater_due = now_ms + 5 * 60_000
+    cfg_on = {"gather": {"floater": True}}
+    cfg_off = {"gather": {"floater": False}}
+
+    assert (
+        resolve_earliest_floater_due_ms(
+            None,
+            runtime_state={"floaterNextDueAt": floater_due},
+            desired_config=cfg_on,
+            now_ms=now_ms,
+        )
+        == floater_due
+    )
+    assert (
+        resolve_earliest_floater_due_ms(
+            None,
+            runtime_state={"floaterLastScannedAt": now_ms - 5 * 60_000},
+            desired_config=cfg_on,
+            now_ms=now_ms,
+        )
+        == now_ms - 5 * 60_000 + FLOATER_COOLDOWN_MS
+    )
+    assert (
+        resolve_earliest_floater_due_ms(
+            None,
+            runtime_state={"floaterNextDueAt": floater_due},
+            desired_config=cfg_off,
+            now_ms=now_ms,
+        )
+        is None
+    )
+
+    wake_ms, source = compute_shortest_production_wake_at_ms(
+        now_ms=now_ms,
+        earliest_production_ms=now_ms + 30 * 60_000,
+        earliest_floater_ms=floater_due,
+    )
+    assert wake_ms == floater_due
+    assert source == "floater_due"

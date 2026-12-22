@@ -96,6 +96,7 @@ from backend.engine.three_module_loop import (
     DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     FACTORY_LOOP_GROUP_ID,
     FARM_LOOP_GROUP_ID,
+    FLOATER_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
     HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
@@ -112,6 +113,7 @@ from backend.engine.three_module_loop import (
     resolve_earliest_arena_sweep_due_ms,
     resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
     resolve_earliest_farm_mature_ms,
+    resolve_earliest_floater_due_ms,
     resolve_earliest_free_recruit_due_ms,
     resolve_earliest_homeland_workshop_due_ms,
     resolve_earliest_idle_chest_due_ms,
@@ -190,6 +192,7 @@ class RealSchedulerConfig:
         include_arena: bool = False,
         include_homeland: bool = False,
         include_radar: bool = False,
+        include_floater: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -203,7 +206,8 @@ class RealSchedulerConfig:
         当 `include_stage_afk=True` 时，按任务级白名单精准放行 `welfare.daily:idle_chest`（主线闯关 5h±20% 免费挂机奖励，
         绝不连带放开晚间任务或兑换码）；
         当 `include_league=True` 时，额外放行跨服积分赛 5h±20% 挂机奖励模块（受 `battle.league.enabled && hangupReward` 门控）；
-        当 `include_arena=True` 时，额外放行竞技场每 9 小时定时扫荡模块（受 `battle.arena.enabled && sweep` 门控）。
+        当 `include_arena=True` 时，额外放行竞技场每 9 小时定时扫荡模块（受 `battle.arena.enabled && sweep` 门控）；
+        当 `include_floater=True` 时，额外放行基地外海漂浮物 15 分钟巡海打捞模块（受 `gather.floater` 与 15m 持久化冷却门控）。
         """
         extra_allowed: list[str] = []
         if include_rewarded_ad:
@@ -220,6 +224,8 @@ class RealSchedulerConfig:
             extra_allowed.extend(HOMELAND_ALLOWED_MODULE_IDS)
         if include_radar:
             extra_allowed.extend(RADAR_ALLOWED_MODULE_IDS)
+        if include_floater:
+            extra_allowed.extend(FLOATER_ALLOWED_MODULE_IDS)
         extra_tasks: list[str] = []
         if include_stage_afk:
             extra_tasks.extend(STAGE_AFK_ALLOWED_TASK_IDS)
@@ -249,6 +255,7 @@ class RealSchedulerConfig:
         include_arena: bool = False,
         include_homeland: bool = False,
         include_radar: bool = False,
+        include_floater: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -265,6 +272,7 @@ class RealSchedulerConfig:
             include_arena=include_arena,
             include_homeland=include_homeland,
             include_radar=include_radar,
+            include_floater=include_floater,
             gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
             independent_module_loops=independent_module_loops,
             **kwargs,
@@ -1155,6 +1163,23 @@ class RealExecutionEngine:
             now_ms=now_ms,
         )
 
+    def _resolve_floater_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="island.floater",
+            task_id="island.floater:scan",
+        )
+        if not allowed:
+            return None
+        return resolve_earliest_floater_due_ms(
+            session.modular_ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
     def _resolve_independent_group_wake_ms(
         self,
         session: _RealAccountSession,
@@ -1288,6 +1313,11 @@ class RealExecutionEngine:
             )
             if earliest_radar_ms is not None and int(earliest_radar_ms) > now_ms:
                 candidates.append(int(earliest_radar_ms))
+            earliest_floater_ms = self._resolve_floater_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if earliest_floater_ms is not None and int(earliest_floater_ms) > now_ms:
+                candidates.append(int(earliest_floater_ms))
             if candidates:
                 t_regular = min(candidates)
             else:
@@ -1376,6 +1406,9 @@ class RealExecutionEngine:
             earliest_radar_ms = self._resolve_radar_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_floater_ms = self._resolve_floater_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             next_wake_at, _source = compute_shortest_production_wake_at_ms(
                 now_ms=now_ms,
                 earliest_production_ms=earliest_factory_ms,
@@ -1392,6 +1425,7 @@ class RealExecutionEngine:
                 earliest_arena_sweep_ms=earliest_arena_sweep_ms,
                 earliest_homeland_workshop_ms=earliest_homeland_ms,
                 earliest_radar_ms=earliest_radar_ms,
+                earliest_floater_ms=earliest_floater_ms,
             )
             t_regular = next_wake_at
             wake_kind = "regular"
