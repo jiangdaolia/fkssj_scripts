@@ -36,11 +36,35 @@ _MARQUEE_BAND_X1 = 140
 _MARQUEE_BAND_X2 = 750
 _MARQUEE_DARK_ROW_THRESHOLD = 0.55
 
+# 屏幕中央奖励提示条（如「塑料 x1」「铆钉高跟鞋碎片 x1」）探测与遮蔽带
+_CENTER_TOAST_BAND_Y1 = 670
+_CENTER_TOAST_BAND_Y2 = 785
+_CENTER_TOAST_BAND_X1 = 185
+_CENTER_TOAST_BAND_X2 = 710
+_CENTER_TOAST_MASK_X1 = 165
+_CENTER_TOAST_MASK_X2 = 730
+_CENTER_TOAST_DARK_V_MAX = 112
+
 # 基地建筑/浮桥/待扩建地块/海兽池大块连通域隔离门槛
 _STRUCTURE_CLOSE_KSIZE = 11
 _STRUCTURE_MIN_SOLID_PX = 24000
 _STRUCTURE_MIN_SPAN_PX = 340
 _STRUCTURE_DILATE_KSIZE = 29
+
+# 开放式海兽/远征舰队泊位（黄黑斜条纹浮动警戒绳 + 天蓝色 `⤴` 升级水滴气泡）隔离门槛
+_BERTH_ROPE_PAIR_KSIZE = 17
+_BERTH_ROPE_CLOSE_KSIZE = 23
+_BERTH_ROPE_MIN_AREA = 650
+_BERTH_ROPE_MIN_SPAN_PX = 60
+_BERTH_ROPE_MIN_YELLOW_PX = 160
+_BERTH_ROPE_MIN_NAVY_PX = 140
+_BERTH_HULL_DILATE_KSIZE = 141
+_BERTH_SINGLE_ROPE_DILATE_KSIZE = 121
+_UPGRADE_PIN_MIN_AREA = 1200
+_UPGRADE_PIN_MAX_AREA = 7500
+_UPGRADE_PIN_MIN_WHITE_PX = 220
+_UPGRADE_PIN_BODY_OFFSET_Y = 75
+_UPGRADE_PIN_BODY_RADIUS = 170
 
 
 @dataclass(frozen=True)
@@ -105,19 +129,144 @@ def _exclude_system_marquee(
     h_ch: np.ndarray,
     v_ch: np.ndarray,
 ) -> np.ndarray:
-    """动态遮蔽顶部飘过的深蓝灰系统跑马灯横幅，防止横幅文字被误检为漂浮物。"""
+    """动态遮蔽顶部深蓝灰系统跑马灯横幅与屏幕中央深灰奖励提示条，防止图标/文字被误检为漂浮物。"""
+    out: np.ndarray | None = None
+
     band_h = h_ch[_MARQUEE_BAND_Y1:_MARQUEE_BAND_Y2, _MARQUEE_BAND_X1:_MARQUEE_BAND_X2]
     band_v = v_ch[_MARQUEE_BAND_Y1:_MARQUEE_BAND_Y2, _MARQUEE_BAND_X1:_MARQUEE_BAND_X2]
     dark_band = (band_h >= 96) & (band_h <= 128) & (band_v <= 110)
     row_ratio = dark_band.mean(axis=1)
-    if not bool(np.any(row_ratio > _MARQUEE_DARK_ROW_THRESHOLD)):
-        return play_mask
-    out = play_mask.copy()
-    ys = np.where(row_ratio > _MARQUEE_DARK_ROW_THRESHOLD)[0]
-    y_top = max(0, _MARQUEE_BAND_Y1 + int(ys[0]) - 8)
-    y_bot = min(REF_WIN_H, _MARQUEE_BAND_Y1 + int(ys[-1]) + 10)
-    out[y_top:y_bot, :] = 0
-    return out
+    if bool(np.any(row_ratio > _MARQUEE_DARK_ROW_THRESHOLD)):
+        out = play_mask.copy()
+        ys = np.where(row_ratio > _MARQUEE_DARK_ROW_THRESHOLD)[0]
+        y_top = max(0, _MARQUEE_BAND_Y1 + int(ys[0]) - 8)
+        y_bot = min(REF_WIN_H, _MARQUEE_BAND_Y1 + int(ys[-1]) + 10)
+        out[y_top:y_bot, :] = 0
+
+    toast_h = h_ch[_CENTER_TOAST_BAND_Y1:_CENTER_TOAST_BAND_Y2, _CENTER_TOAST_BAND_X1:_CENTER_TOAST_BAND_X2]
+    toast_v = v_ch[_CENTER_TOAST_BAND_Y1:_CENTER_TOAST_BAND_Y2, _CENTER_TOAST_BAND_X1:_CENTER_TOAST_BAND_X2]
+    dark_toast = (toast_h >= 96) & (toast_h <= 128) & (toast_v <= _CENTER_TOAST_DARK_V_MAX)
+    toast_row_ratio = dark_toast.mean(axis=1)
+    if bool(np.any(toast_row_ratio > _MARQUEE_DARK_ROW_THRESHOLD)):
+        if out is None:
+            out = play_mask.copy()
+        tys = np.where(toast_row_ratio > _MARQUEE_DARK_ROW_THRESHOLD)[0]
+        ty_top = max(0, _CENTER_TOAST_BAND_Y1 + int(tys[0]) - 8)
+        ty_bot = min(REF_WIN_H, _CENTER_TOAST_BAND_Y1 + int(tys[-1]) + 10)
+        out[ty_top:ty_bot, _CENTER_TOAST_MASK_X1:_CENTER_TOAST_MASK_X2] = 0
+
+    return play_mask if out is None else out
+
+
+def _build_seabeast_berth_exclusion_mask(
+    h_ch: np.ndarray,
+    s_ch: np.ndarray,
+    v_ch: np.ndarray,
+    sea_mask: np.ndarray,
+    play_mask: np.ndarray,
+    struct_mask: np.ndarray,
+) -> np.ndarray:
+    """隔离开放式黄黑斜条纹浮动警戒绳海兽/远征舰队泊位走廊，以及天蓝色 `⤴` 升级水滴气泡下方的海兽本体。"""
+    berth_mask = np.zeros((REF_WIN_H, REF_WIN_W), dtype=np.uint8)
+    open_play = (play_mask > 0) & (struct_mask == 0)
+
+    # 1. 开阔海域中的黄黑斜条纹浮动警戒绳（仅在非建筑掩码区检测，杜绝常规建筑配色误触发）
+    yel = ((h_ch >= 20) & (h_ch <= 34) & (s_ch >= 145) & (v_ch >= 170) & open_play).astype(np.uint8)
+    navy = (
+        (h_ch >= 110) & (h_ch <= 136) & (s_ch >= 50) & (v_ch <= 145) & (~sea_mask) & open_play
+    ).astype(np.uint8)
+    if bool(np.any(yel)) and bool(np.any(navy)):
+        k_pair = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (_BERTH_ROPE_PAIR_KSIZE, _BERTH_ROPE_PAIR_KSIZE)
+        )
+        yb_raw = ((cv2.dilate(yel, k_pair) & navy) | (cv2.dilate(navy, k_pair) & yel)) * 255
+        yb_seg = cv2.morphologyEx(
+            yb_raw,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (_BERTH_ROPE_CLOSE_KSIZE, _BERTH_ROPE_CLOSE_KSIZE)
+            ),
+        )
+        num_r, labels_r, stats_r, _ = cv2.connectedComponentsWithStats(yb_seg, connectivity=8)
+        valid_ropes = np.zeros_like(yb_seg)
+        rope_count = 0
+        for idx in range(1, num_r):
+            area = int(stats_r[idx, cv2.CC_STAT_AREA])
+            w = int(stats_r[idx, cv2.CC_STAT_WIDTH])
+            hh = int(stats_r[idx, cv2.CC_STAT_HEIGHT])
+            if area < _BERTH_ROPE_MIN_AREA or max(w, hh) < _BERTH_ROPE_MIN_SPAN_PX:
+                continue
+            comp = labels_r == idx
+            if (
+                int(np.sum(comp & (yel > 0))) >= _BERTH_ROPE_MIN_YELLOW_PX
+                and int(np.sum(comp & (navy > 0))) >= _BERTH_ROPE_MIN_NAVY_PX
+            ):
+                valid_ropes[comp] = 255
+                rope_count += 1
+        if rope_count >= 2:
+            pts = cv2.findNonZero(valid_ropes)
+            if pts is not None:
+                hull = cv2.convexHull(pts)
+                cv2.drawContours(berth_mask, [hull], -1, 255, thickness=cv2.FILLED)
+                berth_mask = cv2.dilate(
+                    berth_mask,
+                    cv2.getStructuringElement(
+                        cv2.MORPH_ELLIPSE, (_BERTH_HULL_DILATE_KSIZE, _BERTH_HULL_DILATE_KSIZE)
+                    ),
+                )
+        elif rope_count == 1:
+            berth_mask = cv2.dilate(
+                valid_ropes,
+                cv2.getStructuringElement(
+                    cv2.MORPH_ELLIPSE,
+                    (_BERTH_SINGLE_ROPE_DILATE_KSIZE, _BERTH_SINGLE_ROPE_DILATE_KSIZE),
+                ),
+            )
+
+    # 2. 海兽/建筑上方的天蓝色 `⤴` 升级水滴气泡（内部含高亮度白色箭头）
+    bpin = (
+        (h_ch >= 98) & (h_ch <= 110) & (s_ch >= 155) & (v_ch >= 215) & (play_mask > 0)
+    ).astype(np.uint8) * 255
+    if bool(np.any(bpin)):
+        bpin = cv2.morphologyEx(
+            bpin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        )
+        num_b, _, stats_b, _ = cv2.connectedComponentsWithStats(bpin, connectivity=8)
+        for idx in range(1, num_b):
+            area = int(stats_b[idx, cv2.CC_STAT_AREA])
+            w = int(stats_b[idx, cv2.CC_STAT_WIDTH])
+            hh = int(stats_b[idx, cv2.CC_STAT_HEIGHT])
+            x = int(stats_b[idx, cv2.CC_STAT_LEFT])
+            y = int(stats_b[idx, cv2.CC_STAT_TOP])
+            if not (_UPGRADE_PIN_MIN_AREA <= area <= _UPGRADE_PIN_MAX_AREA):
+                continue
+            if not (40 <= w <= 115 and 50 <= hh <= 125):
+                continue
+            white_px = int(
+                np.sum((s_ch[y : y + hh, x : x + w] <= 45) & (v_ch[y : y + hh, x : x + w] >= 230))
+            )
+            if white_px >= _UPGRADE_PIN_MIN_WHITE_PX:
+                cx = x + w // 2
+                cy_body = min(REF_WIN_H - 1, y + hh + _UPGRADE_PIN_BODY_OFFSET_Y)
+                cv2.ellipse(
+                    berth_mask,
+                    (cx, cy_body),
+                    (_UPGRADE_PIN_BODY_RADIUS, _UPGRADE_PIN_BODY_RADIUS),
+                    0,
+                    0,
+                    360,
+                    255,
+                    -1,
+                )
+                cv2.rectangle(
+                    berth_mask,
+                    (max(0, x - 12), max(0, y - 12)),
+                    (min(REF_WIN_W - 1, x + w + 12), min(REF_WIN_H - 1, y + hh + 12)),
+                    255,
+                    -1,
+                )
+
+    return berth_mask
 
 
 def _build_island_structure_exclusion_mask(
@@ -233,6 +382,10 @@ def detect_full_sea_floaters(
         play_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41))
     )
     struct_mask = _build_island_structure_exclusion_mask(sea, play_mask=play_mask)
+    berth_mask = _build_seabeast_berth_exclusion_mask(
+        h_ch, s_ch, v_ch, sea, play_mask, struct_mask
+    )
+    struct_mask = struct_mask | berth_mask
     green_px = _compute_green_check_mask(h_ch, s_ch, v_ch) & (play_mask > 0)
 
     fg_play = ((~sea) & (play_mask > 0)).astype(np.uint8) * 255

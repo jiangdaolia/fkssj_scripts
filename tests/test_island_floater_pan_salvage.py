@@ -845,3 +845,136 @@ def test_console_default_single_module_loop_allows_floater_and_resolves_wakeup(
     )
     assert wake_ms == floater_due
     assert source == "floater_due"
+
+
+def test_open_seabeast_berth_ropes_upgrade_pin_and_center_toast_excluded() -> None:
+    """实机事故回归：开放式黄黑斜条纹海兽/舰队泊位、海兽蓝色升级气泡及中屏奖励提示条均零误检，且保留外海真漂浮物。"""
+    from backend.vision.floater_vision import detect_full_sea_floaters
+
+    tpl_store = VisionTemplateStore()
+
+    # 1. 开放式双黄黑斜条纹警戒绳泊位（东南端向开阔海面开口，无法靠闭合空洞填充）+ 泊位内海兽 + 远海真漂浮物
+    img_berth = _make_clean_sea_hud(tpl_store)
+
+    def _draw_yb_rope(im: np.ndarray, p1: tuple[int, int], p2: tuple[int, int]) -> None:
+        # 交替绘制亮黄 (BGR: 35, 225, 245) 与实机深靛蓝 (BGR: 126, 70, 78) 警戒绳段 + 亮黄圆柱浮标桩
+        steps = 10
+        for i in range(steps):
+            t0 = i / steps
+            t1 = (i + 1) / steps
+            q0 = (int(p1[0] + (p2[0] - p1[0]) * t0), int(p1[1] + (p2[1] - p1[1]) * t0))
+            q1 = (int(p1[0] + (p2[0] - p1[0]) * t1), int(p1[1] + (p2[1] - p1[1]) * t1))
+            color = (35, 225, 245) if i % 2 == 0 else (126, 70, 78)
+            cv2.line(im, q0, q1, color, 16)
+        cv2.circle(im, p1, 14, (35, 225, 245), -1)
+        cv2.circle(im, p2, 14, (35, 225, 245), -1)
+
+    _draw_yb_rope(img_berth, (220, 420), (500, 560))
+    _draw_yb_rope(img_berth, (180, 660), (460, 800))
+    # 泊位内的海兽锚/触手本体与舰队木筏（不应被检出）
+    _draw_floater(img_berth, 340, 580, body_bgr=(90, 120, 210))
+    # 远离泊位走廊的东南外海真实漂浮物（必须保持 100% 检出）
+    _draw_floater(img_berth, 540, 1220, body_bgr=(40, 215, 240))
+
+    dets_berth, _ = detect_full_sea_floaters(img_berth, include_forbidden_candidates=True)
+    assert len(dets_berth) == 1
+    assert abs(dets_berth[0].cx - 540) <= 25 and abs(dets_berth[0].cy - 1220) <= 25
+
+    # 2. 海兽上方天蓝色升级水滴气泡（含白色曲箭头）-> 屏蔽其正下方海兽本体，保留远处真漂浮物
+    img_pin = _make_clean_sea_hud(tpl_store)
+    cv2.circle(img_pin, (260, 620), 34, (245, 175, 45), -1)
+    cv2.rectangle(img_pin, (246, 602), (274, 636), (250, 250, 250), -1)
+    _draw_floater(img_pin, 270, 725, body_bgr=(110, 130, 210))  # 气泡正下方海兽本体
+    _draw_floater(img_pin, 560, 1180, body_bgr=(40, 215, 240))  # 远处真漂浮物
+
+    dets_pin, _ = detect_full_sea_floaters(img_pin, include_forbidden_candidates=True)
+    assert len(dets_pin) == 1
+    assert abs(dets_pin[0].cx - 560) <= 25 and abs(dets_pin[0].cy - 1180) <= 25
+
+    # 3. 屏幕中央深蓝灰半透明奖励提示条（如「塑料 x1」，y=695..750）-> 零误检提示条内图标/文字，保留提示条外漂浮物
+    img_toast = _make_clean_sea_hud(tpl_store)
+    cv2.rectangle(img_toast, (175, 696), (719, 750), (92, 65, 38), -1)
+    cv2.rectangle(img_toast, (366, 704), (398, 742), (235, 195, 65), -1)
+    cv2.putText(img_toast, "PLASTIC x1", (410, 735), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (245, 245, 245), 2)
+    _draw_floater(img_toast, 510, 1120, body_bgr=(40, 215, 240))
+
+    dets_toast, _ = detect_full_sea_floaters(img_toast, include_forbidden_candidates=True)
+    assert len(dets_toast) == 1
+    assert abs(dets_toast[0].cx - 510) <= 25 and abs(dets_toast[0].cy - 1120) <= 25
+
+
+def test_floater_retreat_closes_trade_close_x_and_dedups_drifted_seabeast_or_fleet(
+    tmp_path: Path,
+) -> None:
+    """实机事故回归：撤退必须验签关闭 `trade_close_x`；远征舰队面板按大半径去重，跨行 450px 漂移模板仍能命中海兽。"""
+    from backend.engine.modules.island._floater_patrol import (
+        _RejectedNonFloaterMemory,
+        _handle_non_hud_overlay_after_click,
+        _safe_retreat_to_clean_hud,
+    )
+    from backend.vision.ports import FloaterDetection
+
+    tpl_store = VisionTemplateStore()
+    world = _VirtualPanSeaWorld(tpl_store, world_objects=[])
+    ctx, bundle, _store = _build_ctx_with_world(tmp_path, world)
+
+    # 1. 误触弹出带 trade_close_x (831, 255) 的非 HUD 面板 -> _safe_retreat_to_clean_hud 必须 1 步验签关闭回干净 HUD
+    trade_modal = synthesize_non_hud_frame(tpl_store, with_red_back=False, bg_color_bgr=(50, 56, 70))
+    tpl_trade_x = tpl_store.get_ui_anchor("trade_close_x")
+    assert tpl_trade_x is not None
+    tx1, ty1 = 831 - tpl_trade_x.image_bgr.shape[1] // 2, 255 - tpl_trade_x.image_bgr.shape[0] // 2
+    th, tw = tpl_trade_x.image_bgr.shape[:2]
+    trade_modal[ty1 : ty1 + th, tx1 : tx1 + tw] = tpl_trade_x.image_bgr
+    clean_after = _make_clean_sea_hud(tpl_store)
+
+    closed_flag = [False]
+    orig_click = world.handle_click
+
+    def _handle_trade_click(x: float, y: float, label: str = "") -> None:
+        orig_click(x, y, label)
+        if abs(x - 831.0) <= 30.0 and abs(y - 255.0) <= 30.0:
+            closed_flag[0] = True
+
+    world.handle_click = _handle_trade_click  # type: ignore[method-assign]
+    bundle.window.capture_frame = lambda: CapturedFrame(  # type: ignore[method-assign]
+        frame_bgr=clean_after if closed_flag[0] else trade_modal,
+        timestamp_s=1.0,
+        frame_id="trade_after" if closed_flag[0] else "trade_modal",
+    )
+
+    ok_retreat, final_f = _safe_retreat_to_clean_hud(
+        ctx,
+        CapturedFrame(frame_bgr=trade_modal, timestamp_s=0.0, frame_id="trade_modal_0"),
+        settle_s=0.0,
+    )
+    assert ok_retreat is True
+    assert closed_flag[0] is True
+    assert final_f.frame_id == "trade_after"
+
+    # 2. 误触远征舰队面板 -> 识别为 dismissed_seabeast（享有大半径去重记忆）
+    bundle.ocr._resolver = lambda _bgr, _fid, roi_name, _roi: (
+        [OcrLine("远征舰队一", 0.99, (450, 120, 620, 160)), OcrLine("编组", 0.99, (380, 420, 480, 470))]
+        if roi_name == "floater_overlay_body"
+        else []
+    )
+    kind_fleet, ev_fleet, _ = _handle_non_hud_overlay_after_click(
+        ctx,
+        CapturedFrame(frame_bgr=trade_modal, timestamp_s=0.0, frame_id="fleet_modal"),
+        click_pt=(246.0, 1147.0),
+        settle_s=0.0,
+    )
+    assert kind_fleet == "dismissed_seabeast" and ev_fleet is None
+
+    # 3. 跨 S 行累计漂移 450px 时，外观模板双校验仍能命中并拦截同一海兽复点
+    mem = _RejectedNonFloaterMemory(drag_gain=1.0)
+    f_mem = _make_clean_sea_hud(tpl_store)
+    _draw_floater(f_mem, 240, 560, body_bgr=(65, 95, 235))
+    _draw_floater(f_mem, 690, 560, body_bgr=(65, 95, 235))  # 跨行累计漂移 450px 的同一海兽外观
+    det_orig = FloaterDetection(
+        cx=240, cy=560, bbox=(210, 535, 270, 585), area=1500, score=0.9, ripple_ratio=0.1, sat_p90=160.0
+    )
+    det_drifted_450 = FloaterDetection(
+        cx=690, cy=560, bbox=(660, 535, 720, 585), area=1500, score=0.9, ripple_ratio=0.1, sat_p90=160.0
+    )
+    mem.record_rejected(f_mem, det_orig, radius_px=180.0)
+    assert mem.matches(f_mem, det_drifted_450) is True

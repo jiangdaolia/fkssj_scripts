@@ -106,14 +106,26 @@ PATROL_EDGE_CONFIRM_STEPS = 2
 _PLAYFIELD_BLUR_KSIZE = 21
 _PLAYFIELD_CORR_MIN_STD = 4.0
 
-# 跨视口非漂浮物（海兽/建筑面板）去重记忆常量
-_SEABEAST_PANEL_KEYWORDS: tuple[str, ...] = ("海兽", "巨兽", "培育", "喂养", "进化", "海域霸主")
+# 跨视口非漂浮物（海兽/舰队/建筑面板）去重记忆常量
+_SEABEAST_PANEL_KEYWORDS: tuple[str, ...] = (
+    "海兽",
+    "巨兽",
+    "培育",
+    "喂养",
+    "进化",
+    "海域霸主",
+    "机械章鱼",
+    "铁炮鲨鱼",
+    "远征舰队",
+    "编组",
+    "耐久度",
+)
 _REJECT_WORLD_RADIUS_DEFAULT_PX = 95.0
 _REJECT_WORLD_RADIUS_PANEL_PX = 140.0
 _REJECT_WORLD_RADIUS_SEABEAST_PX = 180.0
 _REJECT_TEMPLATE_MATCH_THRESHOLD = 0.88
 _REJECT_TEMPLATE_MAX_BGR_MAD = 14.0
-_REJECT_TEMPLATE_MAX_WORLD_DIST_PX = 360.0
+_REJECT_TEMPLATE_MAX_WORLD_DIST_PX = 640.0
 _MAX_REJECTED_TEMPLATES = 16
 _MAX_REJECTED_WORLD_ZONES = 24
 _EST_LIVE_DRAG_GAIN = 0.72
@@ -462,16 +474,20 @@ def _safe_retreat_to_clean_hud(
                 settle_s=settle_s,
             )
         else:
-            # 仅允许实时帧模板正向命中 `modal_close_x` 时才验签点击（panel_verified=False 严禁盲点右侧商城列）
-            closed = click_verified_modal_control(
-                ctx,
-                cur,
-                anchor_name="modal_close_x",
-                expected_pt=None,
-                panel_verified=False,
-                label=f"floater:retreat_modal_x_{step_idx}",
-                settle_s=settle_s,
-            )
+            # 仅允许实时帧模板正向命中白名单关闭锚点时才验签点击（panel_verified=False 严禁盲点右侧商城列）
+            closed = False
+            for close_anchor in ("trade_close_x", "modal_close_x", "shortage_modal_close_x"):
+                if click_verified_modal_control(
+                    ctx,
+                    cur,
+                    anchor_name=close_anchor,
+                    expected_pt=None,
+                    panel_verified=False,
+                    label=f"floater:retreat_{close_anchor}_{step_idx}",
+                    settle_s=settle_s,
+                ):
+                    closed = True
+                    break
             if not closed:
                 # 若仅遮挡局部 HUD（例如误触拾荒船/建筑弹出的世界内选择气泡，其余锚点仍可见），
                 # 优先点击纯海水最大空白中心消隐气泡，避免点击底部聊天栏无效或误点其他建筑
