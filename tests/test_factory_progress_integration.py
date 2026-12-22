@@ -367,6 +367,7 @@ def _build_progress_ledger_factory_harness(
     cfg["island"]["factory"]["gain"] = True
     cfg["island"]["factory"]["produce"] = True
     cfg["island"]["factory"]["keepStock"] = keep_stock
+    cfg["island"]["factory"]["cycleMinutes"] = 5
     cfg["island"]["factory"]["freshWaterStock"] = 0
     cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
 

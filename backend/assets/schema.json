@@ -14,7 +14,7 @@
       "sha256": "b0a91b5ab56fa0ad6aae0ef2da48c63a05a9e14963fe823362ecd78a21060bc1"
     }
   },
-  "fieldCount": 681,
+  "fieldCount": 682,
   "sourceSymbols": {
     "fields": "e_e / U_e",
     "defaults": "hbe / X_e",
@@ -51,6 +51,7 @@
         "speedUp": false,
         "speedUpItems": [],
         "keepStock": 80,
+        "cycleMinutes": 15,
         "disabledFactories": [
           "种子厂",
           "军工厂"
@@ -1705,6 +1706,44 @@
                 "label": "备货水位",
                 "breadcrumb": "基地 › 工厂",
                 "text": "备货水位 基地 › 工厂 默认80件,执行目标不超过角色仓库上限;已保存的50、0等值保留。每种产品的备货库存数量,可填0–80,受账号库存上限限制;0表示不做日常备货。自选模式下,除金属厂外,秒产材料低于本水位50%时临时补货到本水位,触发线与目标均不超过实际仓库容量;0不触发通用水位补货。实际生产耗时小于60秒的产品缺原料时,跳过快速补货并继续检查可生产的任务产品。若全部不足产品的剩余原料缺口仅来自农作物(包括加工原料的作物缺口),且这些产品没有所选优先来源的未满足任务需求,则视为达到备货水位,暂停该工厂自动生产;原料、需求或库存变化后重新判断并恢复,不修改自动生产开关或备货目标。 开启种子逐种备货后,种子改用各自水位。 island.factory.keepstock"
+              }
+            },
+            {
+              "path": "island.factory.cycleMinutes",
+              "label": "循环周期",
+              "tab": "island",
+              "section": "工厂",
+              "sectionNote": "",
+              "kind": "number",
+              "tooltip": "默认15分钟，可填5–60分钟。同时控制工厂两轮常规巡检的最低循环底线，以及常规工厂与选种厂批量排产的时长封顶（保持封顶与循环底线一致，确保下次唤醒时短耗时队列自然清空、不阻塞秒产原地补满）。存在订单刚性缺口或农田缺种时仍允许及时响应。",
+              "when": [
+                "island.factory.enabled",
+                "island.factory.produce"
+              ],
+              "min": 5,
+              "max": 60,
+              "step": 1,
+              "precision": 0,
+              "addonAfter": "分钟",
+              "ordinal": 16,
+              "storage": "desiredConfig",
+              "visibility": {
+                "all": [
+                  {
+                    "path": "island.factory.enabled",
+                    "invert": false
+                  },
+                  {
+                    "path": "island.factory.produce",
+                    "invert": false
+                  }
+                ]
+              },
+              "default": 15,
+              "search": {
+                "label": "循环周期",
+                "breadcrumb": "基地 › 工厂",
+                "text": "循环周期 基地 › 工厂 默认15分钟,可填5-60分钟。同时控制工厂两轮常规巡检的最低循环底线,以及常规工厂与选种厂批量排产的时长封顶,确保下次唤醒时短耗时队列自然清空、不阻塞秒产原地补满。 island.factory.cycleminutes"
               }
             },
             {
@@ -6658,7 +6697,7 @@
           ]
         }
       ],
-      "fieldCount": 169,
+      "fieldCount": 170,
       "hiddenCount": 16
     },
     {

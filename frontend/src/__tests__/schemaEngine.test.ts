@@ -32,7 +32,7 @@ import {
 } from '../engine/capabilities'
 
 describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小前置解锁', () => {
-  it('完整加载 9 大页签、68 个分组与 681 项期望配置（633 可见 + 48 隐藏）及 12 命名空间默认树', () => {
+  it('完整加载 9 大页签、68 个分组与 682 项期望配置（634 可见 + 48 隐藏）及 12 命名空间默认树', () => {
     expect(SCHEMA_TABS.map((t) => t.key)).toEqual([
       'island',
       'hero',
@@ -46,8 +46,8 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     ])
     const totalGroups = SCHEMA_TABS.reduce((acc, tab) => acc + tab.groups.length, 0)
     expect(totalGroups).toBe(68)
-    expect(ALL_SCHEMA_FIELDS).toHaveLength(681)
-    expect(VISIBLE_SCHEMA_FIELDS).toHaveLength(633)
+    expect(ALL_SCHEMA_FIELDS).toHaveLength(682)
+    expect(VISIBLE_SCHEMA_FIELDS).toHaveLength(634)
     expect(HIDDEN_SCHEMA_FIELDS).toHaveLength(48)
 
     const defaults = cloneDefaultDesiredConfig()

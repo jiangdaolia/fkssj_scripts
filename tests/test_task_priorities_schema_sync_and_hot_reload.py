@@ -42,12 +42,12 @@ async def test_schema_673_health_search_diff_and_legacy_share_compatibility(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client:
-            # 1. /api/health 报告 fieldCount == 681, visibleFieldCount == 633, editorCount == 6
+            # 1. /api/health 报告 fieldCount == 682, visibleFieldCount == 634, editorCount == 6
             health_resp = await client.get("/api/health")
             assert health_resp.status_code == 200
             health_assets = health_resp.json()["data"]["assets"]
-            assert health_assets["schema"]["fieldCount"] == 681
-            assert health_assets["schema"]["visibleFieldCount"] == 633
+            assert health_assets["schema"]["fieldCount"] == 682
+            assert health_assets["schema"]["visibleFieldCount"] == 634
             assert health_assets["schema"]["hiddenFieldCount"] == 48
             assert health_assets["editors"]["editorCount"] == 6
 
@@ -55,13 +55,13 @@ async def test_schema_673_health_search_diff_and_legacy_share_compatibility(
             schema_resp = await client.get("/api/game-config/schema")
             assert schema_resp.status_code == 200
             schema_data = schema_resp.json()["data"]
-            assert schema_data["fieldCount"] == 681
+            assert schema_data["fieldCount"] == 682
             assert schema_data["defaults"]["basic"]["taskPriorities"] == {}
 
             island_tab = next(t for t in schema_data["tabs"] if t["key"] == "island")
-            assert island_tab["fieldCount"] == 169
+            assert island_tab["fieldCount"] == 170
             all_fields = [f for t in schema_data["tabs"] for g in t["groups"] for f in g["fields"]]
-            assert len(all_fields) == 681
+            assert len(all_fields) == 682
             tp_field = next(f for f in all_fields if f["path"] == "basic.taskPriorities")
             assert tp_field["kind"] == "taskPriorities"
             assert tp_field["tab"] == "island"

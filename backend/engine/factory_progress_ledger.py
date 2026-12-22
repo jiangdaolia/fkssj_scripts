@@ -23,10 +23,28 @@ from backend.engine.recipe_dag import (
 )
 
 
-DEFAULT_MIN_BATCH_DURATION_S: float = 300.0
+DEFAULT_FACTORY_CYCLE_MINUTES: int = 15
+MIN_FACTORY_CYCLE_MINUTES: int = 5
+MAX_FACTORY_CYCLE_MINUTES: int = 60
+DEFAULT_MIN_BATCH_DURATION_S: float = float(DEFAULT_FACTORY_CYCLE_MINUTES * 60)
 DEFAULT_ENTRY_EMPTY_THRESHOLD_S: float = 5.0
 DEFAULT_MISSING_COUNTDOWN_FALLBACK_S: float = 300.0
 DEFAULT_NON_INSTANT_REFRESH_DAYS: int = 7
+
+
+def clamp_factory_cycle_minutes(
+    raw: Any,
+    *,
+    default: int = DEFAULT_FACTORY_CYCLE_MINUTES,
+) -> int:
+    """将工厂循环周期（分钟）安全解析并钳位至 `[5, 60]`，非法值回退默认 15 分钟。"""
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_FACTORY_CYCLE_MINUTES, min(MAX_FACTORY_CYCLE_MINUTES, val))
 
 EntryQueueStatus = Literal["empty", "non_empty", "fallback_probe_5s"]
 
@@ -818,6 +836,7 @@ def should_skip_factory_visit(
     demand_rows: Sequence[OrderedDemandRow] | None = None,
     demand_produce_enabled: bool = True,
     respect_min_next_visit: bool = True,
+    min_batch_seconds: float = DEFAULT_MIN_BATCH_DURATION_S,
 ) -> FactoryVisitSkipDecision:
     if not state.dynamic.calibrated or state.dynamic.dirty_reason:
         return FactoryVisitSkipDecision(
@@ -1081,11 +1100,12 @@ def should_skip_factory_visit(
                         | set(observed_instant_items or ()),
                         recipes=recipes,
                     )
+                    batch_cap_s = max(1.0, float(min_batch_seconds))
                     if (
                         not has_unknown_slot
-                        and rem_known_s < DEFAULT_MIN_BATCH_DURATION_S - 1e-9
+                        and rem_known_s < batch_cap_s - 1e-9
                     ):
-                        remaining_budget_s = DEFAULT_MIN_BATCH_DURATION_S - rem_known_s
+                        remaining_budget_s = batch_cap_s - rem_known_s
                         can_fit_under_budget = any(
                             (
                                 (dur := state.daily.observed_effective_durations_s.get(cand))

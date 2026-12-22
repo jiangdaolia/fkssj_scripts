@@ -112,14 +112,14 @@ describe('启动缓冲与人工退让状态', () => {
 })
 
 describe('前端角色档案纯状态领域接缝 (roleProfileDomain)', () => {
-  it('直接从只读静态 schema.json 加载 9 页签 68 分组 681 字段并克隆隔离的默认配置树', () => {
+  it('直接从只读静态 schema.json 加载 9 页签 68 分组 682 字段并克隆隔离的默认配置树', () => {
     const overview = getStaticSchemaOverview()
     expect(overview).toEqual({
       version: 1,
       tabCount: 9,
       groupCount: 68,
-      fieldCount: 681,
-      visibleFieldCount: 633,
+      fieldCount: 682,
+      visibleFieldCount: 634,
       hiddenFieldCount: 48,
       skinAttribute: 'html[data-skin=sea-salt]',
     })

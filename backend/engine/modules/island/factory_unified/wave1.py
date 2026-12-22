@@ -19,6 +19,7 @@ from backend.engine.factory_progress_ledger import (
     project_building_progress,
 )
 from backend.engine.modules.island._supply_helpers import (
+    capture_frame,
     ocr_roi,
     parse_duration_seconds_optional,
     raise_if_interrupted,
@@ -28,6 +29,10 @@ from backend.engine.modules.island.factory_unified.click_ops import (
     _expand_queue_slots,
     _observe_building_panel_queue,
     resolve_entry_queue_under_5s,
+)
+from backend.engine.modules.island.factory_unified.collect_instant_ops import (
+    read_detail_card_snapshot,
+    sync_detail_card_truth,
 )
 from backend.engine.modules.island.factory_unified.instant_ops import (
     drain_consumed_empty_instant_refills,
@@ -49,6 +54,136 @@ def _fac_module() -> Any:
     from backend.engine.modules.island import factory as fac
 
     return fac
+
+
+def calibrate_missing_crop_ingredients_for_empty_building(
+    runtime: UnifiedProduceRuntime,
+    official_name: str,
+    bldg_ordered: Sequence[RecipeNode],
+    navigator: _FactoryRingNavigator,
+) -> set[str]:
+    """空厂存在未满生效目标水位的配方且依赖从未观测过的农作物库存时，原地顺手点详情卡校真农作物库存。
+
+    典型场景：玩家关闭农田（`island.farm.enabled = false`）但仓库中存有小麦/玉米/土豆时，
+    避免 Wave 2 离线规划把缺失 key 的农作物误判为 `0` 导致整座农作物厨房被永久跳过。
+    """
+    if getattr(runtime.ctx, "ports", None) is None:
+        return set()
+    if runtime.preempted_now or runtime.no_change_limit_hit:
+        return set()
+
+    fac = _fac_module()
+    regular_targets = runtime.current_regular_targets()
+    unlocked_map = runtime.current_unlocked_map()
+    unlocked_for_bldg = unlocked_map.get(official_name)
+    order_demands = (
+        runtime.current_order_demands()
+        if (runtime.fac_proj.demand_produce_enabled and runtime.demand_rows)
+        else {}
+    )
+
+    candidate_recipes: list[tuple[RecipeNode, list[str]]] = []
+    for node in bldg_ordered:
+        if unlocked_for_bldg is not None and node.item not in unlocked_for_bldg:
+            continue
+        cap = (
+            min(node.stock_cap, runtime.proj.native_stock_cap)
+            if node.stock_cap > 0
+            else runtime.proj.native_stock_cap
+        )
+        cur_raw = runtime.raw_inventory.get(node.item, 0)
+        cur_total = cur_raw + runtime.in_progress_by_item.get(node.item, 0)
+        base_target = min(max(0, int(regular_targets.get(node.item, 0))), cap)
+        ord_need = max(0, int(order_demands.get(node.item, 0)))
+        ord_target = min(cap, cur_raw + ord_need) if ord_need > 0 else 0
+        eff_target = max(base_target, ord_target)
+        if eff_target <= 0 or cur_total >= eff_target:
+            continue
+
+        missing_crops: list[str] = []
+        for ing_name, req_qty in node.ingredients:
+            if req_qty <= 0 or ing_name in runtime.raw_inventory:
+                continue
+            ing_node = runtime.ctx.recipes.get(ing_name)
+            if ing_node is not None and ing_node.category == "crop":
+                missing_crops.append(ing_name)
+        if missing_crops:
+            candidate_recipes.append((node, missing_crops))
+
+    if not candidate_recipes:
+        return set()
+
+    local_scroll: dict[str, bool] = {"scrolled_to_bottom": False}
+    cur_selected: str | None = None
+    checked_crops: set[str] = set()
+    synced_crops: set[str] = set()
+
+    for node, missing_crops in candidate_recipes:
+        raise_if_interrupted(runtime.ctx)  # type: ignore[arg-type]
+        if (
+            runtime.preempted_now
+            or runtime.no_change_limit_hit
+            or runtime.ctx.should_preempt()
+        ):
+            if runtime.ctx.should_preempt():
+                runtime.preempted_now = True
+            break
+        still_missing = [
+            crop
+            for crop in missing_crops
+            if crop not in runtime.raw_inventory and crop not in checked_crops
+        ]
+        if not still_missing:
+            continue
+
+        slot_idx = fac.resolve_recipe_slot_index(
+            node, ordered_recipes=bldg_ordered, fallback_idx=0
+        )
+        fac._select_recipe_slot_fac(
+            runtime.ctx,
+            official_name=official_name,
+            node=node,
+            slot_fallback_idx=slot_idx,
+            is_instant_mode=False,
+            ordered_recipes=bldg_ordered,
+            scroll_state=local_scroll,
+            already_selected=(cur_selected == node.item),
+        )
+        cur_selected = node.item
+        checked_crops.update(still_missing)
+
+        cand_frame = capture_frame(runtime.ctx)  # type: ignore[arg-type]
+        navigator.frame = cand_frame
+        cand_stock_obs, cand_ings_obs, cand_cap_obs = read_detail_card_snapshot(
+            runtime.ctx, cand_frame, node
+        )
+        prev_cand_stock = runtime.raw_inventory.get(node.item)
+        safe_cand_stock = (
+            cand_stock_obs
+            if (
+                cand_stock_obs is not None
+                and (
+                    prev_cand_stock is None
+                    or int(cand_stock_obs) >= int(prev_cand_stock)
+                )
+            )
+            else None
+        )
+        sync_detail_card_truth(
+            runtime.ctx,
+            runtime.state,
+            node,
+            obs_stock=safe_cand_stock,
+            obs_ings=cand_ings_obs,
+            raw_inventory=runtime.raw_inventory,
+        )
+        if cand_cap_obs is not None:
+            runtime.record_building_stock_snapshot(official_name, None, cand_cap_obs)
+        for crop in still_missing:
+            if crop in runtime.raw_inventory:
+                synced_crops.add(crop)
+
+    return synced_crops
 
 
 def _merge_unlocked_building_items(
@@ -673,6 +808,9 @@ async def run_wave1_ring_and_instant_convergence(
             )
             runtime.enqueue_unlocked_downstream_empty_instants(
                 step_produced, current_building=official_name
+            )
+            calibrate_missing_crop_ingredients_for_empty_building(
+                runtime, official_name, bldg_ordered, navigator
             )
 
         _snapshot_regular_building_stock(

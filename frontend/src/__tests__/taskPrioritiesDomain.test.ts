@@ -23,10 +23,10 @@ import {
 } from '../engine/subEditors/taskPrioritiesDomain'
 
 describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联动', () => {
-  it('解析 681 字段 Schema、注册 basic.taskPriorities 子编辑器字段并支持关键词搜索', () => {
-    expect(SCHEMA_FIELD_COUNT).toBe(681)
-    expect(ALL_SCHEMA_FIELDS).toHaveLength(681)
-    expect(VISIBLE_SCHEMA_FIELDS).toHaveLength(633)
+  it('解析 682 字段 Schema、注册 basic.taskPriorities 子编辑器字段并支持关键词搜索', () => {
+    expect(SCHEMA_FIELD_COUNT).toBe(682)
+    expect(ALL_SCHEMA_FIELDS).toHaveLength(682)
+    expect(VISIBLE_SCHEMA_FIELDS).toHaveLength(634)
 
     const field = FIELD_BY_PATH.get('basic.taskPriorities')
     expect(field).toBeDefined()

@@ -48,6 +48,7 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "island.factory.disabledFactories",
         "island.factory.seedStockMin",
         "island.factory.keepStock",
+        "island.factory.cycleMinutes",
         "island.factory.arsenalStock.耐火砖",
         "island.factory.arsenalStock.高温合金",
         "island.factory.arsenalStock.炮弹",
@@ -313,9 +314,9 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
     }
     assert section_progress["island:工厂"] == {
         "status": "partial",
-        "implementedCount": 29,
-        "totalCount": 33,
-        "label": "部分实现 29/33",
+        "implementedCount": 30,
+        "totalCount": 34,
+        "label": "部分实现 30/34",
     }
     assert section_progress["island:农田"] == {
         "status": "partial",

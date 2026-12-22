@@ -30,7 +30,6 @@ from backend.engine.factory_progress_bridge import persist_factory_progress_stat
 from backend.engine.factory_progress_ledger import (
     BuildingQueueState,
     DEFAULT_ENTRY_EMPTY_THRESHOLD_S,
-    DEFAULT_MIN_BATCH_DURATION_S,
     DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
     compute_queue_next_claim_at_ms,
     estimate_queue_known_remaining_s,
@@ -165,7 +164,7 @@ def _collect_short_non_empty_buildings(
             or len(snap.remaining_slots) >= DEFAULT_QUEUE_CAPACITY
         ):
             continue
-        if snap.has_unknown_slot or snap.known_remaining_s >= DEFAULT_MIN_BATCH_DURATION_S:
+        if snap.has_unknown_slot or snap.known_remaining_s >= runtime.cycle_seconds:
             continue
         out.append(bldg)
     return out
@@ -476,7 +475,7 @@ def _execute_single_wave2_building(
         if (
             has_unknown_live
             or len(obs_tuple_live) >= DEFAULT_QUEUE_CAPACITY
-            or rem_live_s >= DEFAULT_MIN_BATCH_DURATION_S - _DURATION_EPSILON_S
+            or rem_live_s >= runtime.cycle_seconds - _DURATION_EPSILON_S
         ):
             # 现场不可续排：同步最新队列状态即可
             runtime.empty_buildings.discard(bldg)
@@ -551,7 +550,7 @@ def _execute_single_wave2_building(
             occupied_slots >= DEFAULT_QUEUE_CAPACITY
             or (
                 occupied_slots > 0
-                and live_accumulated_s >= DEFAULT_MIN_BATCH_DURATION_S - _DURATION_EPSILON_S
+                and live_accumulated_s >= runtime.cycle_seconds - _DURATION_EPSILON_S
             )
             or stopped_on_unknown_slot
         ):
@@ -569,9 +568,9 @@ def _execute_single_wave2_building(
             for k, v in runtime.state.daily.observed_effective_durations_s.items()
             if v is not None and float(v) > 0.0
         }
-        # 空厂第 1 槽无预算上限（保障非空与单件 >5m 排 1 件）；第 2~6 槽与短剩余非空厂空槽统一 <= 5 分钟
+        # 空厂第 1 槽无预算上限（保障非空与单件超循环周期排 1 件）；第 2~6 槽与短剩余非空厂空槽统一 <= 循环周期
         slot_budget_s = (
-            max(0.0, DEFAULT_MIN_BATCH_DURATION_S - live_accumulated_s)
+            max(0.0, runtime.cycle_seconds - live_accumulated_s)
             if occupied_slots > 0
             else None
         )
@@ -676,8 +675,8 @@ def _execute_single_wave2_building(
                 produced,
                 is_order=decision.is_order_demand,
             )
-            # 单件实测耗时 > 5 分钟 -> 排这 1 件即停
-            if eff_dur > DEFAULT_MIN_BATCH_DURATION_S + _DURATION_EPSILON_S:
+            # 单件实测耗时 > 循环周期 -> 排这 1 件即停
+            if eff_dur > runtime.cycle_seconds + _DURATION_EPSILON_S:
                 break
             continue
 
@@ -739,8 +738,8 @@ def _execute_single_wave2_building(
                 )
                 slot1_anchor_ms = runtime.ctx.now_ms()
                 accumulated_s = float(slot1_rem_this_bldg)
-                # 单件已知耗时 > 5 分钟 -> 排这 1 件即停
-                if unit_known_s > DEFAULT_MIN_BATCH_DURATION_S + _DURATION_EPSILON_S:
+                # 单件已知耗时 > 循环周期 -> 排这 1 件即停
+                if unit_known_s > runtime.cycle_seconds + _DURATION_EPSILON_S:
                     break
             else:
                 accumulated_s += unit_known_s
@@ -863,7 +862,7 @@ def run_wave2_offline_plan_and_execute(
                 daily_calibration=runtime.state.daily,
                 ring_order=runtime.visited_order,
                 current_building=navigator.building,
-                max_batch_seconds=DEFAULT_MIN_BATCH_DURATION_S,
+                max_batch_seconds=runtime.cycle_seconds,
                 queue_capacity=DEFAULT_QUEUE_CAPACITY,
             )
         )

@@ -60,7 +60,7 @@ def test_schema_welfare_rewarded_ad_group_defaults_validation_and_legacy_tooltip
     bundle = load_static_asset_bundle()
     schema = bundle.schema
 
-    assert schema["fieldCount"] == 681
+    assert schema["fieldCount"] == 682
     welfare_tab = next(t for t in schema["tabs"] if t["key"] == "welfare")
     assert welfare_tab["fieldCount"] == 26
     group_labels = [g["label"] for g in welfare_tab["groups"]]

@@ -19,3 +19,4 @@
   - [ADR-0020](./0020-unified-factory-production-algorithm-and-duration-guided-queuing.md)：复用并演进其 `order_empty_buildings_for_production` 的下游先于上游依赖安全序思想，融合进 Wave 2 的统一 `<= 5 分钟` 封顶离线规划框架。
 - **领域词典同步**：仓库根目录 [GLOSSARY.md](../../GLOSSARY.md) 已同步更新**秒产**定义，**队首阻塞**与**库存上限**保持一致无需变动。
 - **后续实现落地范围**：待按本 ADR 拆单在独立 worktree 落地时，需覆盖：(1) `parse_basic_material_bar` 与 `_merge_hud_basic_materials_into_inventory_fac` 对主界面「已满仓」无纯数字基础原料的完整入账；(2) `top_up_empty_building_instants` 对本厂未满生效目标水位已知**秒产**的详情卡实测校真与同轮缺料去重；(3) `plan_wave2_buildings` 的外层潜在依赖安全序 + 同层从短到长破平，以及 `run_wave2_offline_plan_and_execute` 波尾对被消耗 `0` 非秒产空厂的顺路补满；(4) `select_next_item_for_empty_building` 空厂第 1 槽未探测新品优先于第 3 档**闲时补库**（不插队第 1、2 档）。
+- **后续演进修订（空厂未观测农作物详情卡校真与可配置循环周期）**：将详情卡实测校真从空厂已知**秒产**进一步补齐至「Wave 1 空厂未满目标水位配方依赖从未观测过的**农作物**原料」场景（关闭农田时避免缺键农作物被误判为 `0` 导致农作物厨房被离线跳过）；同时将 `<= 5 分钟` 封顶与 `5 分钟` 最低循环底线升级为**托管控制台**可配置项 `island.factory.cycleMinutes`（默认 `15 分钟`，范围 `5~60 分钟`）。

@@ -438,7 +438,16 @@ async def test_seed_factory_scan_uses_single_screen_badge_ocr_zero_slot_clicks(
 def test_collect_short_non_empty_buildings_strictly_under_300s_and_supports_exclusions() -> None:
     """整队总生产时间严格 < 5 分钟（不含正好 300s 与 > 300s）的非空厂才纳入补产，且可排除已穷尽厂防死循环。"""
     now_ms = 1_766_000_000_000
-    desired = {"island": {"factory": {"enabled": True, "gain": True, "produce": True}}}
+    desired = {
+        "island": {
+            "factory": {
+                "enabled": True,
+                "gain": True,
+                "produce": True,
+                "cycleMinutes": 5,
+            }
+        }
+    }
     proj = project_scheduling_config(desired)
     ctx = CycleContext.for_snapshot(
         account_id=1,
