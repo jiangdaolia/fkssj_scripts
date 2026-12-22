@@ -64,6 +64,7 @@ from backend.engine.factory_progress_ledger import (
     is_item_instant_under_daily,
     mark_item_daily_non_instant,
     mark_item_permanent_instant,
+    needs_daily_slot1_duration_refresh,
     needs_instant_probe,
     record_building_action_mutation,
     reconcile_building_visit_queue_delta,
@@ -1020,6 +1021,8 @@ def _confirm_long_non_instant_fac(
     state: Any,
     item: str,
     duration_s: float | None = None,
+    *,
+    mark_refreshed_today: bool = False,
 ) -> tuple[str, ...]:
     """实机确认非秒产后按永久秒产防呆降级 + 当日非秒产标记（含向下/同厂向长对称双传播）并原子落盘。"""
     if state is None:
@@ -1030,7 +1033,11 @@ def _confirm_long_non_instant_fac(
             state, item, observed_duration_s=clean_dur
         )
     newly = mark_item_daily_non_instant(
-        state, item, observed_duration_s=clean_dur, recipes=ctx.recipes
+        state,
+        item,
+        observed_duration_s=clean_dur,
+        recipes=ctx.recipes,
+        mark_refreshed_today=mark_refreshed_today,
     )
     persist_factory_progress_state(ctx, state)
     return newly
@@ -2526,6 +2533,7 @@ class SeedFactoryQueueExecutionResult:
     preempted: bool = False
     last_selected_item: str | None = None
     queued_slot_sequence: tuple[str, ...] = ()
+    slot1_remaining_s: float | None = None
 
 
 def execute_seed_factory_three_tier_plan(
@@ -2564,6 +2572,9 @@ def execute_seed_factory_three_tier_plan(
     3. 统一启用 `no_change_limit_hit` 防空转保护，并统一采用物理总库存与按模块需求表品名级礼让口径；
     4. 同步扣减 `remaining_instant_gaps` / `remaining_long_gaps` 使 `pending_unmet_gaps` 准确无失真。
     """
+    from backend.engine.modules.island.factory_unified.click_ops import (
+        _click_and_probe_slot1_unknown,
+    )
     from backend.engine.modules.island.factory_unified.collect_instant_ops import (
         read_detail_card_snapshot,
     )
@@ -2658,6 +2669,10 @@ def execute_seed_factory_three_tier_plan(
 
     last_selected_item: str | None = initial_selected_item
     instant_queue_blocked = False
+    slot1_remaining_s_out: float | None = None
+    probed_accumulated_s: float | None = None
+    long_batch_cap_reached = False
+    promoted_slot1_instant = False
     can_try_batch_instant = (
         getattr(ctx, "ports", None) is not None
         and getattr(_try_click_produce_once_fac, "__qualname__", "")
@@ -2665,7 +2680,7 @@ def execute_seed_factory_three_tier_plan(
     )
 
     for entry in ordered_entries:
-        if preempted or no_change_limit_hit or queue_full_hit:
+        if preempted or no_change_limit_hit or queue_full_hit or promoted_slot1_instant:
             break
         if (not allow_idle) and entry.tier != "rigid":
             continue
@@ -2834,13 +2849,34 @@ def execute_seed_factory_three_tier_plan(
         # 单次点击路径：长耗时排产 & 无详情卡时的离线秒产安全回退
         oasis_unit_cost = _oasis_cost(entry.seed, 1)
         completed_for_entry = 0
+        state_for_probe = (
+            progress_state
+            if progress_state is not None
+            else resolve_factory_progress_state(ctx)
+        )
         while completed_for_entry < entry.quantity:
             if is_now_instant and instant_queue_blocked:
                 break
-            if (not is_now_instant) and rem_slots <= 0:
+            if (not is_now_instant) and (rem_slots <= 0 or long_batch_cap_reached):
                 break
             if queue_full_hit or no_change_limit_hit or preempted:
                 break
+            if (
+                (not is_now_instant)
+                and probed_accumulated_s is not None
+                and rem_slots < DEFAULT_FACTORY_QUEUE_CAPACITY
+            ):
+                next_obs_s = state_for_probe.daily.observed_effective_durations_s.get(
+                    entry.seed
+                )
+                if (
+                    next_obs_s is not None
+                    and float(next_obs_s) > 0.0
+                    and probed_accumulated_s + float(next_obs_s)
+                    > DEFAULT_MIN_BATCH_DURATION_S + 1e-9
+                ):
+                    long_batch_cap_reached = True
+                    break
             if (
                 is_now_instant
                 and entry.tier != "rigid"
@@ -2851,30 +2887,74 @@ def execute_seed_factory_three_tier_plan(
                 break
             if not _has_ingredients_fac(node, working_stock):
                 break
-            before_click_free = dict(working_stock) if raw_inventory is not None else None
-            before_click_cal = set(local_cal_set) if raw_inventory is not None else None
-            outcome, obs_flag, ev = _try_click_produce_once_fac(
-                ctx,
-                official_name="选种厂",
-                node=node,
-                slot_fallback_idx=0,
-                is_instant_mode=is_now_instant,
-                ordered_recipes=bldg_ordered,
-                scroll_state=bldg_scroll,
-                live_calibrated_items=local_cal_set,
-                working_stock=working_stock,
-                already_selected=(last_selected_item == entry.seed),
-                claim_bubble_on_instant=claim_bubble_on_instant,
+
+            use_slot1_probe = (
+                (not is_now_instant)
+                and rem_slots >= DEFAULT_FACTORY_QUEUE_CAPACITY
+                and can_try_batch_instant
+                and needs_daily_slot1_duration_refresh(state_for_probe, entry.seed)
             )
-            if raw_inventory is not None and before_click_free is not None:
-                assert before_click_cal is not None
-                sync_free_stock_delta_to_raw(
-                    before_click_free,
-                    working_stock,
-                    raw_inventory,
-                    newly_calibrated_items=(local_cal_set - before_click_cal),
-                    ledger_stock=(ctx.ledger.stock if ctx.ledger is not None else None),
+            probe_unit_dur_s: float | None = None
+            probe_rem_s: float | None = None
+            if use_slot1_probe:
+                slot_idx_probe = resolve_recipe_slot_index(
+                    node, ordered_recipes=bldg_ordered, fallback_idx=0
                 )
+                probe_outcome, probe_unit_dur_s, probe_rem_s, ev, probe_frame = (
+                    _click_and_probe_slot1_unknown(
+                        ctx,  # type: ignore[arg-type]
+                        state_for_probe,
+                        official_name="选种厂",
+                        node=node,
+                        slot_fallback_idx=slot_idx_probe,
+                        ordered_recipes=bldg_ordered,
+                        scroll_state=bldg_scroll,
+                        already_selected=(last_selected_item == entry.seed),
+                        raw_inventory=batch_inv,
+                        forbidden_ingredients=(),
+                        live_calibrated_items=local_cal_set,
+                    )
+                )
+                if navigator is not None:
+                    navigator.frame = probe_frame
+                _sync_free_from_raw(
+                    {node.item, *(ing_name for ing_name, _ in node.ingredients)}
+                )
+                obs_flag = probe_outcome == "crafted_instant"
+                outcome = (
+                    "shortage"
+                    if probe_outcome == "shortage_modal"
+                    else (
+                        "already_satisfied"
+                        if probe_outcome == "priority_yield"
+                        else probe_outcome
+                    )
+                )
+            else:
+                before_click_free = dict(working_stock) if raw_inventory is not None else None
+                before_click_cal = set(local_cal_set) if raw_inventory is not None else None
+                outcome, obs_flag, ev = _try_click_produce_once_fac(
+                    ctx,
+                    official_name="选种厂",
+                    node=node,
+                    slot_fallback_idx=0,
+                    is_instant_mode=is_now_instant,
+                    ordered_recipes=bldg_ordered,
+                    scroll_state=bldg_scroll,
+                    live_calibrated_items=local_cal_set,
+                    working_stock=working_stock,
+                    already_selected=(last_selected_item == entry.seed),
+                    claim_bubble_on_instant=claim_bubble_on_instant,
+                )
+                if raw_inventory is not None and before_click_free is not None:
+                    assert before_click_cal is not None
+                    sync_free_stock_delta_to_raw(
+                        before_click_free,
+                        working_stock,
+                        raw_inventory,
+                        newly_calibrated_items=(local_cal_set - before_click_cal),
+                        ledger_stock=(ctx.ledger.stock if ctx.ledger is not None else None),
+                    )
             if outcome == "shortage":
                 last_selected_item = None
             elif outcome != "preempted":
@@ -2925,6 +3005,10 @@ def execute_seed_factory_three_tier_plan(
                     is_now_instant = True
                     if entry.seed not in prior_obs_set and entry.seed not in newly_obs:
                         newly_obs.append(entry.seed)
+                if use_slot1_probe:
+                    # 第 1 槽探测晋升秒产后立刻结束本趟，交由外层重算并走统一批量秒产复核补满（防未出队残影多补）
+                    promoted_slot1_instant = True
+                    break
             else:
                 working_in_progress[entry.seed] = (
                     working_in_progress.get(entry.seed, 0) + produced
@@ -2937,6 +3021,27 @@ def execute_seed_factory_three_tier_plan(
                 queued_total[entry.seed] = queued_total.get(entry.seed, 0) + produced
                 queued_slot_seq.append(entry.seed)
                 long_queued_items.add(entry.seed)
+                if use_slot1_probe:
+                    eff_unit_s = (
+                        float(probe_unit_dur_s)
+                        if (probe_unit_dur_s is not None and probe_unit_dur_s > 0)
+                        else float(DEFAULT_MIN_BATCH_DURATION_S)
+                    )
+                    slot1_remaining_s_out = (
+                        float(probe_rem_s)
+                        if (probe_rem_s is not None and probe_rem_s > 0)
+                        else eff_unit_s
+                    )
+                    probed_accumulated_s = slot1_remaining_s_out
+                    if eff_unit_s > DEFAULT_MIN_BATCH_DURATION_S + 1e-9:
+                        long_batch_cap_reached = True
+                        break
+                elif probed_accumulated_s is not None:
+                    add_obs_s = state_for_probe.daily.observed_effective_durations_s.get(
+                        entry.seed
+                    )
+                    if add_obs_s is not None and float(add_obs_s) > 0.0:
+                        probed_accumulated_s += float(add_obs_s)
                 if is_now_instant:
                     instant_queue_blocked = True
                     break
@@ -2963,6 +3068,7 @@ def execute_seed_factory_three_tier_plan(
         preempted=preempted,
         last_selected_item=last_selected_item,
         queued_slot_sequence=tuple(queued_slot_seq),
+        slot1_remaining_s=slot1_remaining_s_out,
     )
 
 
@@ -3306,8 +3412,15 @@ def _try_click_produce_once_fac(
     # 2. 严格防串槽：仅当点击前队列为空（pre_queue_count == 0）时才允许即时判秒产或触发 3.0s 探测；
     #    点击前队列非空（pre_queue_count > 0）时绝不判 crafted_instant、绝不晋升永久秒产表，只按 queued_long 入队返回。
     if pre_queue_count == 0 and (post_stock_increased or is_short_countdown):
-        if is_short_countdown and not post_stock_increased and not has_claimable_ui:
+        if is_short_countdown and not post_stock_increased:
             sleep_interruptible(ctx, float(rem_secs))  # type: ignore[arg-type]
+            if getattr(ctx, "ports", None) is not None:
+                for _ in range(6):
+                    drain_f = capture_frame(ctx)  # type: ignore[arg-type]
+                    if _observed_queue_occupied_fac(ctx, drain_f) <= 0:
+                        break
+                    if sleep_preemptible(ctx, 0.2):
+                        break
         if claim_bubble_on_instant and has_claimable_ui:
             _click_verified_fac(
                 ctx,

@@ -58,6 +58,9 @@ class FactoryDailyCalibration:
     daily_non_instant_items: set[str] = field(default_factory=set)
     # 非秒产与实测耗时校准锚点日（YYYY-MM-DD）；缺失或为空时默认回填为 day_key
     non_instant_calibrated_day_key: str = ""
+    # 每日空厂第 1 槽非秒产耗时实测刷新记录（item -> YYYY-MM-DD）；
+    # 仅记录被实际探测过的单品，跨自然日自动清空，保证每品每天最多实测刷新一次。
+    duration_refreshed_day_by_item: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         anchor = str(self.non_instant_calibrated_day_key or "").strip()
@@ -234,6 +237,7 @@ def mark_item_permanent_instant(
         state.permanent.permanent_instant_items.add(cur)
         state.daily.daily_non_instant_items.discard(cur)
         state.daily.observed_effective_durations_s[cur] = 0.0
+        state.daily.duration_refreshed_day_by_item.pop(cur, None)
 
         base_cur = _base_duration_of(cur, state.daily, catalog)
         if base_cur is not None:
@@ -285,12 +289,14 @@ def mark_item_daily_non_instant(
     *,
     observed_duration_s: float | None = None,
     recipes: Mapping[str, RecipeNode] | None = None,
+    mark_refreshed_today: bool = False,
 ) -> tuple[str, ...]:
     """将 `item` 标记为当日非秒产，并执行对称向下/向长递归传播（严格排除 `crop` 农作物）。
 
     自动递归收录（跳过已在永久秒产表中的项）：
     1. 同厂内所有「原始耗时 ≥ base(cur)」的 `crafted` 制作材料；
     2. 下游所有以 `cur` 为原料的 `crafted` 制作材料（既不从 `crop` 发起，也不纳入 `crop`）。
+    当 `mark_refreshed_today=True` 时，仅记录被实测单品 `item` 本身已完成今日第 1 槽耗时刷新。
     """
     catalog = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
     root_node = catalog.get(item)
@@ -300,6 +306,8 @@ def mark_item_daily_non_instant(
     before = set(state.daily.daily_non_instant_items)
     if observed_duration_s is not None and observed_duration_s > 0:
         state.daily.observed_effective_durations_s[item] = float(observed_duration_s)
+    if mark_refreshed_today:
+        state.daily.duration_refreshed_day_by_item[item] = state.daily.day_key
 
     downstream_crafted: dict[str, list[str]] = {}
     for cand_name, cand_node in catalog.items():
@@ -354,6 +362,35 @@ def needs_instant_probe(state: AccountFactoryProgressState, item: str) -> bool:
         item not in state.permanent.permanent_instant_items
         and item not in state.daily.daily_non_instant_items
     )
+
+
+def mark_item_slot1_duration_refreshed(
+    state: AccountFactoryProgressState,
+    item: str,
+) -> None:
+    """标记单品今日已在空厂第 1 槽完成实测耗时刷新（同一自然日内不再重复 5 秒探测）。"""
+    clean = str(item or "").strip()
+    if clean:
+        state.daily.duration_refreshed_day_by_item[clean] = state.daily.day_key
+
+
+def needs_daily_slot1_duration_refresh(
+    state: AccountFactoryProgressState,
+    item: str,
+) -> bool:
+    """判断单品在空厂第 1 槽排非秒产时是否需要 5 秒实测探测并刷新耗时/非秒产表。
+
+    - 已知永久秒产不走非秒产探测（返回 False）；
+    - 无实测正耗时或今日尚未通过空厂第 1 槽实测刷新过（含跨自然日首次），返回 True；
+    - 当日已完成一次第 1 槽实测刷新且存在正耗时，当日内返回 False（每天每品只刷新一次）。
+    """
+    clean = str(item or "").strip()
+    if not clean or clean in state.permanent.permanent_instant_items:
+        return False
+    obs = state.daily.observed_effective_durations_s.get(clean)
+    if obs is None or float(obs) <= 0.0:
+        return True
+    return state.daily.duration_refreshed_day_by_item.get(clean) != state.daily.day_key
 
 
 def _same_building_monotonic_instant(
@@ -1343,6 +1380,9 @@ def rollover_if_new_day(
     ):
         state.daily.day_key = current_day_key
         state.daily.non_instant_calibrated_day_key = anchor_day
+        # 跨自然日后清空「今日已探测」标记：7 天内仍保留旧实测耗时供离线规划参考，
+        # 但新的一天首次在空厂第 1 槽排到各非秒产时会实测刷新一次。
+        state.daily.duration_refreshed_day_by_item.clear()
         return
 
     state.daily = FactoryDailyCalibration(
@@ -1374,9 +1414,17 @@ class FactoryProgressStore:
             raw_daily = dict(raw["daily"])
             daily_non_instant = raw_daily.pop("daily_non_instant_items", None) or []
             raw_anchor = raw_daily.pop("non_instant_calibrated_day_key", None)
+            raw_refreshed_days = raw_daily.pop("duration_refreshed_day_by_item", None) or {}
             d = FactoryDailyCalibration(
                 **raw_daily,
                 non_instant_calibrated_day_key=str(raw_anchor or "").strip(),
+                duration_refreshed_day_by_item={
+                    str(k).strip(): str(v).strip()
+                    for k, v in raw_refreshed_days.items()
+                    if str(k).strip() and str(v).strip()
+                }
+                if isinstance(raw_refreshed_days, Mapping)
+                else {},
             )
             d.daily_non_instant_items = {
                 str(x).strip() for x in daily_non_instant if str(x).strip()
@@ -1442,6 +1490,10 @@ class FactoryProgressStore:
         payload["daily"]["daily_non_instant_items"] = sorted(
             payload["daily"].get("daily_non_instant_items") or ()
         )
+        raw_ref_map = payload["daily"].get("duration_refreshed_day_by_item") or {}
+        payload["daily"]["duration_refreshed_day_by_item"] = {
+            str(k): str(v) for k, v in sorted(raw_ref_map.items())
+        }
         payload["permanent"]["permanent_instant_items"] = sorted(
             payload["permanent"].get("permanent_instant_items") or ()
         )

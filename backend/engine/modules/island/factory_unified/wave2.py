@@ -34,6 +34,7 @@ from backend.engine.factory_progress_ledger import (
     DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
     compute_queue_next_claim_at_ms,
     estimate_queue_known_remaining_s,
+    needs_daily_slot1_duration_refresh,
     project_building_progress,
 )
 from backend.engine.factory_wave2_planner import (
@@ -614,8 +615,12 @@ def _execute_single_wave2_building(
                 recipes=runtime.ctx.recipes,
             )
 
-        # 分支 A：空厂第 1 槽且耗时未知 -> 点 1 件等 5 秒实机探测（0 气泡点击）
-        if occupied_slots == 0 and not decision.is_known_duration:
+        # 分支 A：空厂第 1 槽且耗时未知或今日尚未实测刷新 -> 点 1 件等 5 秒实机探测（0 气泡点击，每天每品最多刷新一次）
+        needs_slot1_probe = occupied_slots == 0 and (
+            (not decision.is_known_duration)
+            or needs_daily_slot1_duration_refresh(runtime.state, decision.item)
+        )
+        if needs_slot1_probe:
             outcome, unit_dur_s, rem_s, ev, post_f = _click_and_probe_slot1_unknown(
                 runtime.ctx,
                 runtime.state,
