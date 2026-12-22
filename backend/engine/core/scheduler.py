@@ -1508,8 +1508,13 @@ class TaskScheduler:
         cleared: list[str] = []
         for tdesc in targets:
             was_deg = False
-            if ctx is not None and ctx.degradation.clear_task_degraded(tdesc.task_id) is not None:
-                was_deg = True
+            mod = self._registry.module_for_task(tdesc.task_id)
+            target_card = mod.descriptor.target_card if mod is not None else ""
+            if ctx is not None:
+                if ctx.degradation.clear_task_degraded(tdesc.task_id) is not None:
+                    was_deg = True
+                if target_card and ctx.degradation.clear_buildings_for_card(target_card):
+                    was_deg = True
             slot = self._slots.get(tdesc.task_id)
             if slot is not None and slot.degraded:
                 slot.degraded = False
