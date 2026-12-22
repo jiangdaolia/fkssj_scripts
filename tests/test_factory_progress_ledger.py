@@ -758,7 +758,7 @@ def test_reconcile_and_mutation_passthrough_and_update_next_claim_at_ms():
 
 def test_compute_queue_next_claim_at_ms_all_cases():
     """覆盖空队列、整队全槽累加（不截断）、含未知槽时跳过未知槽累加其余已知槽、队尾/中间秒产与 OCR 缺失兜底。"""
-    assert DEFAULT_MIN_BATCH_DURATION_S == 300.0
+    assert DEFAULT_MIN_BATCH_DURATION_S == 900.0
     assert DEFAULT_MISSING_COUNTDOWN_FALLBACK_S == 300.0
 
     now_ms = 1_000_000
@@ -1167,6 +1167,7 @@ def test_estimate_queue_known_remaining_s_and_top_up_short_non_empty_skip_gate()
         recipes=recipes,
         fill_non_empty_instant_slots=True,
         top_up_short_non_empty=True,
+        min_batch_seconds=300.0,
     )
     assert dec_eq.should_skip is True
 
@@ -1209,6 +1210,7 @@ def test_estimate_queue_known_remaining_s_and_top_up_short_non_empty_skip_gate()
         recipes=recipes,
         fill_non_empty_instant_slots=True,
         top_up_short_non_empty=True,
+        min_batch_seconds=300.0,
     )
     assert dec_advanced.should_skip is True
 
@@ -1253,6 +1255,7 @@ def test_estimate_queue_known_remaining_s_and_top_up_short_non_empty_skip_gate()
         recipes=recipes,
         fill_non_empty_instant_slots=False,
         top_up_short_non_empty=True,
+        min_batch_seconds=300.0,
     )
     assert dec_no_fit.should_skip is True
 

@@ -146,4 +146,4 @@ def test_automatic_mode_no_longer_suppresses_seed_factory_and_schema_zero_new_fi
 
     # 静态 Schema 当前基线为 681 字段（农田本身零新增字段）
     assets = load_static_asset_bundle()
-    assert assets.schema.get("fieldCount") == 681
+    assert assets.schema.get("fieldCount") == 682

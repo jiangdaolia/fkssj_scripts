@@ -347,6 +347,9 @@
               },
               "keepStock": {
                 "type": "number"
+              },
+              "cycleMinutes": {
+                "type": "number"
               }
             }
           },
@@ -3000,6 +3003,9 @@
                 }
               },
               "keepStock": {
+                "type": "number"
+              },
+              "cycleMinutes": {
                 "type": "number"
               },
               "keepBusy": {

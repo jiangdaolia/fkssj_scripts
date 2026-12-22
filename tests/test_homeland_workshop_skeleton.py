@@ -1248,7 +1248,7 @@ def test_homeland_registry_capability_projection_app_whitelist_and_wakeup_min(
     resolved = resolve_account_capabilities(assets, caps, "wechat_vision")
     assert resolved["sections"]["island:家园"] == "partial"
     # 严守 25 卡与 681 字段硬约束
-    assert assets.health_summary["schema"]["fieldCount"] == 681
+    assert assets.health_summary["schema"]["fieldCount"] == 682
     assert len(resolved["logCards"]) == 25
 
     # 单模块独立循环策略与 create_app 默认装配放行 island.homeland

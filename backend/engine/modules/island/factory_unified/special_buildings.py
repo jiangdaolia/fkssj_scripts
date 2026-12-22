@@ -16,7 +16,6 @@ from backend.engine.factory_production_planner import (
 from backend.engine.factory_progress_ledger import (
     BuildingQueueState,
     DEFAULT_ENTRY_EMPTY_THRESHOLD_S,
-    DEFAULT_MIN_BATCH_DURATION_S,
     compute_queue_next_claim_at_ms,
     estimate_queue_known_remaining_s,
     needs_daily_slot1_duration_refresh,
@@ -338,7 +337,7 @@ def service_special_building(
                 instant_seeds=runtime.effective_instant_items,
                 is_queue_empty=q_state.is_queue_empty,
                 available_oasis=working_stock.get("绿洲原种"),
-                max_batch_seconds=DEFAULT_MIN_BATCH_DURATION_S,
+                max_batch_seconds=runtime.cycle_seconds,
                 initial_occupied_slots=q_state.occupied_slots,
                 initial_accumulated_s=q_state.remaining_s,
                 initial_has_unknown_slot=q_state.has_unknown_slot,
@@ -389,6 +388,7 @@ def service_special_building(
                 free_slots_by_building=runtime.free_slots_by_building,
                 slot1_blocked_buildings=runtime.slot1_blocked_buildings,
                 navigator=navigator,
+                max_batch_seconds=runtime.cycle_seconds,
             )
             sf_last_selected = sf_exec.last_selected_item
             free_slots = sf_exec.free_slots_after
@@ -461,14 +461,14 @@ def service_special_building(
                 not promoted_instant_replan
                 and sf_exec.slot1_probed_unit_duration_s is not None
                 and sf_exec.slot1_probed_unit_duration_s
-                <= DEFAULT_MIN_BATCH_DURATION_S + 1e-9
+                <= runtime.cycle_seconds + 1e-9
                 and free_slots > 0
                 and bool(sf_exec.queued_slot_sequence)
             ):
                 after_q = _assess_current_sf_queue()
                 probed_short_non_instant = (
                     not after_q.has_unknown_slot
-                    and after_q.remaining_s < DEFAULT_MIN_BATCH_DURATION_S - 1e-9
+                    and after_q.remaining_s < runtime.cycle_seconds - 1e-9
                 )
                 if probed_short_non_instant:
                     next_q_state = after_q

@@ -1919,7 +1919,7 @@ async def test_e2e_scenario6_hot_reload_priorities_persistent_pause_subtask_clea
             # 1) 健康检查确认 681 字段契约
             health = (await client.get("/api/health")).json()
             assert health["data"]["status"] == "ok"
-            assert health["data"]["assets"]["schema"]["fieldCount"] == 681
+            assert health["data"]["assets"]["schema"]["fieldCount"] == 682
 
             acc = (
                 await client.post(

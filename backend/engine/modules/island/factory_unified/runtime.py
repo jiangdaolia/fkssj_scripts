@@ -57,6 +57,7 @@ class UnifiedProduceRuntime:
         self.ctx = ctx
         self.proj = proj
         self.fac_proj = proj.factory
+        self.cycle_seconds: float = float(proj.factory.cycle_seconds)
         self.state = state
         self.task_id = task_id
 

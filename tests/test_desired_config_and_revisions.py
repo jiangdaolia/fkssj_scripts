@@ -39,8 +39,8 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             ]
             assert sum(len(t["groups"]) for t in tabs) == 68
             all_fields = [f for t in tabs for g in t["groups"] for f in g["fields"]]
-            assert len(all_fields) == 681
-            assert sum(1 for f in all_fields if not f.get("hidden")) == 633
+            assert len(all_fields) == 682
+            assert sum(1 for f in all_fields if not f.get("hidden")) == 634
             assert sum(1 for f in all_fields if f.get("hidden")) == 48
 
             # 2. 离线候选词典接口：82 组零空置 options + 6 组子编辑器动态目录

@@ -75,7 +75,7 @@ def _abundant_external_inventory(amount: int = 100_000) -> dict[str, int]:
 def test_constants_and_pure_domain_import_boundaries() -> None:
     assert EXCLUDED_REGULAR_FACTORY_BUILDINGS == frozenset({"选种厂", "兵工厂"})
     assert DEFAULT_QUEUE_CAPACITY == 6
-    assert DEFAULT_MIN_BATCH_DURATION_S == 300.0
+    assert DEFAULT_MIN_BATCH_DURATION_S == 900.0
     assert DEFAULT_ENTRY_EMPTY_THRESHOLD_S == 5.0
     assert FRESH_WATER_ITEM == "淡水"
     assert EntryQueueClassification is not None
@@ -599,6 +599,7 @@ def test_cycle_order_single_item_over_5min_stops_after_one_item() -> None:
         raw_inventory=inv,
         demand_rows=(_demand_row("island.cargo:berth_1", {"长绳": 3}, rank=0),),
         daily_known_durations_s={"布匹": 120.0, "长绳": 420.0},
+        min_batch_seconds=300.0,
     )
     assert [s.item for s in plan.steps] == ["长绳"]
     assert plan.steps[0].is_order_demand is True
@@ -623,6 +624,7 @@ def test_cycle_short_durations_recompute_each_step_mixed_and_same_item() -> None
         keep_stock=10,
         raw_inventory=inv,
         daily_known_durations_s={"布匹": 120.0, "长绳": 180.0},
+        min_batch_seconds=300.0,
     )
     assert [s.item for s in mixed_plan.steps] == ["布匹", "长绳"]
     assert [s.slot_index for s in mixed_plan.steps] == [1, 2]
@@ -641,6 +643,7 @@ def test_cycle_short_durations_recompute_each_step_mixed_and_same_item() -> None
         raw_inventory=inv,
         demand_rows=(_demand_row("island.cargo:berth_1", {"布匹": 5}, rank=0),),
         daily_known_durations_s={"布匹": 120.0, "长绳": 180.0},
+        min_batch_seconds=300.0,
     )
     assert [s.item for s in same_plan.steps] == ["布匹", "布匹"]
     assert all(s.is_order_demand for s in same_plan.steps)
@@ -705,6 +708,7 @@ def test_cycle_unknown_duration_at_slot1_returns_probe_and_slot2_skips_unknown_o
         daily_known_durations_s={"布匹": 180.0, "粗纸": 200.0, "隔热棉": 100.0},
         initial_occupied_slots=1,
         initial_accumulated_s=180.0,
+        min_batch_seconds=300.0,
     )
     assert [s.item for s in slot2_pack_plan.steps] == ["隔热棉"]
     assert slot2_pack_plan.steps[0].is_known_duration is True
@@ -722,6 +726,7 @@ def test_cycle_unknown_duration_at_slot1_returns_probe_and_slot2_skips_unknown_o
         keep_stock=10,
         raw_inventory=inv,
         daily_known_durations_s={"布匹": 120.0, "粗纸": 120.0, "隔热棉": 60.0},
+        min_batch_seconds=300.0,
     )
     assert [s.item for s in full_pack.steps] == ["布匹", "粗纸", "隔热棉"]
     assert full_pack.estimated_claim_duration_s == 300.0
@@ -749,6 +754,7 @@ def test_cycle_end_fills_same_building_instants_and_triggers_exact_other_empty_r
         permanent_instant_items={"木板", "防水漆", "淡水"},
         daily_known_durations_s={"防水地板": 400.0},
         empty_buildings=["建材厂", "材料厂", "海水提取厂"],
+        min_batch_seconds=300.0,
     )
 
     assert [s.item for s in plan.steps] == ["防水地板"]
@@ -784,6 +790,7 @@ def test_non_empty_under_5min_cycle_caps_at_or_under_5min_and_blocks_unknown_or_
         daily_known_durations_s={"长绳": 600.0, "隔热棉": 90.0},
         initial_occupied_slots=1,
         initial_accumulated_s=120.0,
+        min_batch_seconds=300.0,
     )
     assert [s.item for s in plan.steps] == ["隔热棉", "隔热棉"]
     assert plan.estimated_claim_duration_s == 300.0
@@ -802,6 +809,7 @@ def test_non_empty_under_5min_cycle_caps_at_or_under_5min_and_blocks_unknown_or_
         daily_known_durations_s={"隔热棉": 60.0},
         initial_occupied_slots=1,
         initial_accumulated_s=300.0,
+        min_batch_seconds=300.0,
     )
     assert plan_ge_5m.steps == ()
     assert plan_ge_5m.stop_reason == "duration_threshold_reached"
@@ -936,6 +944,7 @@ def test_cycle_resumes_after_slot1_probe_and_handles_same_building_order_cascade
         daily_known_durations_s={"布匹": 120.0, "长绳": 180.0},
         initial_occupied_slots=1,
         initial_accumulated_s=120.0,
+        min_batch_seconds=300.0,
     )
     # 第 2 槽切去排长绳(180s -> 300s <= 300s 恰好封顶停手，不再排会超 5 分钟的第 3 槽)
     assert [(s.slot_index, s.item) for s in resumed.steps] == [(2, "长绳")]
@@ -1155,6 +1164,7 @@ def test_plan_wave2_buildings_sorts_shortest_to_longest_with_unknown_buckets_and
         daily_calibration=daily_cal,
         ring_order=ring_order,
         current_building="海水提取厂",
+        max_batch_seconds=300.0,
     )
 
     assert all(isinstance(p, Wave2BuildingPlan) for p in plans)
@@ -1271,6 +1281,7 @@ def test_plan_wave2_separates_fixed_raw_from_regenerable_empty_instants_and_neve
         },
         ring_order=["材料厂", "建材厂", "海水提取厂"],
         current_building="材料厂",
+        max_batch_seconds=300.0,
     )
 
     # 输入字典未被修改
@@ -1405,6 +1416,7 @@ def test_plan_wave2_edge_cases_daily_calibration_dedup_and_non_empty_skip() -> N
         keep_stock=10,
         raw_inventory={"木材": 100},
         daily_calibration=daily_cal,
+        max_batch_seconds=300.0,
     )
     # 顺序：材料厂(未知第 1 槽估算 150s) -> 海水提取厂(3*100s = 300s) -> 金属厂(单件 1800s)
     # 建材厂(120 + 220 > 300) 自动跳过
@@ -1471,6 +1483,7 @@ def test_wave2_sort_bucket_enum_and_no_noop_cap_param() -> None:
         keep_stock=10,
         raw_inventory={"原木": 100},
         daily_known_durations_s={"短件": 120.0, "长件": 600.0},
+        max_batch_seconds=300.0,
     )
     by_bldg = {p.building: p for p in plans}
     assert by_bldg["材料厂"].sort_bucket is Wave2SortBucket.KNOWN_WITHIN_CAP
@@ -1595,6 +1608,7 @@ def test_restock_relative_level_low_stock_tilt_and_tiebreak_at_equal_ratio() -> 
         keep_stock=50,
         raw_inventory=dict(inv, 酒精=5),
         daily_known_durations_s={"酒精": 60.0, "面包": 60.0},
+        min_batch_seconds=300.0,
     )
     assert [s.item for s in cycle.steps] == ["酒精", "酒精", "酒精", "酒精", "面包"]
 

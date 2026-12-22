@@ -72,6 +72,7 @@ def _build_unified_produce_sim(
     cfg["island"]["factory"]["produce"] = True
     cfg["island"]["factory"]["demandProduce"] = demand_produce
     cfg["island"]["factory"]["keepStock"] = keep_stock
+    cfg["island"]["factory"]["cycleMinutes"] = 5
     cfg["island"]["factory"]["freshWaterStock"] = fresh_water_stock
     cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
     if factory_cfg_overrides:

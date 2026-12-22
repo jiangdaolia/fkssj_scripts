@@ -16,7 +16,6 @@ from backend.engine.factory_production_planner import DEFAULT_QUEUE_CAPACITY
 from backend.engine.factory_progress_bridge import persist_factory_progress_state
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
-    DEFAULT_MIN_BATCH_DURATION_S,
 )
 from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island.factory_unified.click_ops import _FactoryRingNavigator
@@ -338,9 +337,9 @@ async def finalize_step4(
             runtime.state.dynamic.calibrated = True
             runtime.state.dynamic.dirty_reason = None
             runtime.state.dynamic.last_full_calibration_ms = now_fin_ms
-        # 工厂完整结束一轮后写入最低 5 分钟循环下界，确保期间补到 <= 5 分钟的队列在下次醒来时已自然清空
+        # 工厂完整结束一轮后写入最低循环底线（与排产封顶一致），确保期间补入的短耗时队列在下次醒来时已自然清空
         runtime.state.dynamic.min_next_visit_at_ms = now_fin_ms + int(
-            round(DEFAULT_MIN_BATCH_DURATION_S * 1000.0)
+            round(runtime.cycle_seconds * 1000.0)
         )
     elif runtime.preempted_now:
         runtime.state.dynamic.min_next_visit_at_ms = None

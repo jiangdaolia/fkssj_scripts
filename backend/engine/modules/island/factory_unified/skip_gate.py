@@ -22,7 +22,6 @@ from backend.engine.factory_production_planner import (
 )
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
-    DEFAULT_MIN_BATCH_DURATION_S,
     decay_slot1_remaining_s,
     should_skip_factory_visit,
 )
@@ -323,7 +322,7 @@ def _has_special_building_pending_work(
                 instant_seeds=eff_inst_sf,
                 is_queue_empty=sf_q.is_queue_empty,
                 available_oasis=raw_inventory.get("绿洲原种"),
-                max_batch_seconds=DEFAULT_MIN_BATCH_DURATION_S,
+                max_batch_seconds=float(proj.factory.cycle_seconds),
                 initial_occupied_slots=sf_q.occupied_slots,
                 initial_accumulated_s=sf_q.remaining_s,
                 initial_has_unknown_slot=sf_q.has_unknown_slot,
@@ -519,6 +518,7 @@ def evaluate_produce_skip_decision(
             demand_rows=demand_rows,
             demand_produce_enabled=proj.factory.demand_produce_enabled,
             respect_min_next_visit=not has_rigid_demands,
+            min_batch_seconds=float(proj.factory.cycle_seconds),
         )
         if decision.should_skip and (
             (decision.reason == "min_visit_cooldown" and not has_rigid_demands)

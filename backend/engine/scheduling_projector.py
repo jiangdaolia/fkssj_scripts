@@ -20,6 +20,10 @@ from backend.engine.capabilities import (
     CapabilityStatus,
     build_default_capabilities,
 )
+from backend.engine.factory_progress_ledger import (
+    DEFAULT_FACTORY_CYCLE_MINUTES,
+    clamp_factory_cycle_minutes,
+)
 from backend.engine.recipe_dag import (
     CANONICAL_ARSENAL_ITEMS,
     CANONICAL_CROP_ORDER,
@@ -143,6 +147,11 @@ class FactoryProjection:
     seed_factory: SeedFactoryProjection
     arsenal_factory: ArsenalFactoryProjection
     fresh_water: FreshWaterProjection
+    cycle_minutes: int = DEFAULT_FACTORY_CYCLE_MINUTES
+
+    @property
+    def cycle_seconds(self) -> float:
+        return float(max(1, int(self.cycle_minutes)) * 60)
 
     def get_building(self, name: str) -> BuildingSchedulePolicy | None:
         official = normalize_factory_to_official(name)
@@ -549,6 +558,9 @@ def project_scheduling_config(
     factory_demand_produce = factory_produce and bool(factory_cfg.get("demandProduce", False))
     configured_keep_stock = max(0, _safe_int(factory_cfg.get("keepStock", 80), 80))
     effective_keep_stock = min(configured_keep_stock, cap_ceiling)
+    cycle_minutes = clamp_factory_cycle_minutes(
+        factory_cfg.get("cycleMinutes", DEFAULT_FACTORY_CYCLE_MINUTES)
+    )
 
     raw_disabled = factory_cfg.get("disabledFactories", [])
     disabled_short_list: list[str] = []
@@ -810,6 +822,7 @@ def project_scheduling_config(
         seed_factory=seed_factory_proj,
         arsenal_factory=arsenal_factory_proj,
         fresh_water=fresh_water_proj,
+        cycle_minutes=cycle_minutes,
     )
 
     # 8. 贸易订单与居民订单投影（同时校验该需求源是否在有效 demand_map 中已注册）

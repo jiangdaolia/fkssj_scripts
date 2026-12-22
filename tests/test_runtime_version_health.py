@@ -266,7 +266,7 @@ def test_api_health_endpoint_preserves_existing_fields_and_returns_fresh_runtime
     assert data["frontendHosted"] is True
     assert data["database"]["journalMode"] == "wal"
     assert data["database"]["foreignKeys"] is True
-    assert data["assets"]["schema"]["fieldCount"] == 681
+    assert data["assets"]["schema"]["fieldCount"] == 682
 
     runtime = data["runtime"]
     assert runtime["pid"] == os.getpid()

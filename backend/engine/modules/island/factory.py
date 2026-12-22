@@ -1649,6 +1649,7 @@ _FACTORY_PRODUCE_DESCRIPTOR = TaskDescriptor(
         ("island", "factory", "demandProduce"),
         ("island", "factory", "demandPriority"),
         ("island", "factory", "keepStock"),
+        ("island", "factory", "cycleMinutes"),
         ("island", "factory", "freshWaterStock"),
         ("island", "factory", "disabledFactories"),
         ("island", "factory", "seedRestock"),
@@ -1663,6 +1664,7 @@ _FACTORY_PRODUCE_DESCRIPTOR = TaskDescriptor(
         "island.factory.disabledFactories",
         "island.factory.seedStockMin",
         "island.factory.keepStock",
+        "island.factory.cycleMinutes",
         "island.factory.arsenalStock.耐火砖",
         "island.factory.arsenalStock.高温合金",
         "island.factory.arsenalStock.炮弹",
@@ -2558,6 +2560,7 @@ def execute_seed_factory_three_tier_plan(
     free_slots_by_building: dict[str, int] | None = None,
     slot1_blocked_buildings: set[str] | None = None,
     navigator: Any = None,
+    max_batch_seconds: float | None = None,
 ) -> SeedFactoryQueueExecutionResult:
     """公共单源选种厂三层入队执行核心。
 
@@ -2578,6 +2581,11 @@ def execute_seed_factory_three_tier_plan(
         sync_free_stock_delta_to_raw,
     )
 
+    eff_batch_cap_s = (
+        max(1.0, float(max_batch_seconds))
+        if max_batch_seconds is not None
+        else float(_resolve_projection_fac(ctx).factory.cycle_seconds)
+    )
     eff_instant = (
         effective_instant_items
         if effective_instant_items is not None
@@ -2870,7 +2878,7 @@ def execute_seed_factory_three_tier_plan(
                     next_obs_s is not None
                     and float(next_obs_s) > 0.0
                     and probed_accumulated_s + float(next_obs_s)
-                    > DEFAULT_MIN_BATCH_DURATION_S + 1e-9
+                    > eff_batch_cap_s + 1e-9
                 ):
                     long_batch_cap_reached = True
                     break
@@ -3022,7 +3030,7 @@ def execute_seed_factory_three_tier_plan(
                     eff_unit_s = (
                         float(probe_unit_dur_s)
                         if (probe_unit_dur_s is not None and probe_unit_dur_s > 0)
-                        else float(DEFAULT_MIN_BATCH_DURATION_S)
+                        else float(eff_batch_cap_s)
                     )
                     slot1_probed_unit_duration_s_out = eff_unit_s
                     slot1_remaining_s_out = (
@@ -3031,7 +3039,7 @@ def execute_seed_factory_three_tier_plan(
                         else eff_unit_s
                     )
                     probed_accumulated_s = slot1_remaining_s_out
-                    if eff_unit_s > DEFAULT_MIN_BATCH_DURATION_S + 1e-9:
+                    if eff_unit_s > eff_batch_cap_s + 1e-9:
                         long_batch_cap_reached = True
                         break
                 elif probed_accumulated_s is not None:
