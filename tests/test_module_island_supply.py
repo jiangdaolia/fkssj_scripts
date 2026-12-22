@@ -789,11 +789,11 @@ async def test_island_farm_harvest_three_replant_modes_cold_start_plot_ledger_an
     assert outcome.status == "completed"
     ctx, steps = outcome.result
 
-    # 验证单块 5 份且冷启动未知云朵（2 号空 crop）保守按 0 计：仅 0 号小麦(5) + 1 号土豆(5) 计入收获后在田产额
-    assert cp2_in_progress == {"小麦": 5, "土豆": 5}
+    # 验证单块 5 份且冷启动未知云朵（2 号空 crop）保守按 0 计：收割建账快照记录 0 号小麦(5) + 1 号土豆(5) 在田产额
     farm_harvest_out = ctx.get_module_output("island.farm:harvest")
     farm_replant_out = ctx.get_module_output("island.farm:replant")
     assert farm_harvest_out is not None
+    assert farm_harvest_out.growing_crop_yield_from_ledger == {"小麦": 5, "土豆": 5}
     assert farm_harvest_out.harvested_plots == 1
     assert farm_harvest_out.empty_plots == 2
 
@@ -836,7 +836,7 @@ async def test_island_farm_harvest_three_replant_modes_cold_start_plot_ledger_an
         if st.emitted_event is not None and st.emitted_event.get("module") == "农田"
     )
     assert "农田收割 1 块" in farm_ev_descs
-    assert "农田补种" in farm_ev_descs
+    assert "补种" in farm_ev_descs
 
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -2222,7 +2222,6 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
                         finish_scope=FinishScope.CYCLE,
                         requires_facts=(
                             FactRequirement(FACT_FACTORY_SNAPSHOT, hard=True),
-                            FactRequirement("island.farm:plots", hard=False),
                             FactRequirement("island.basic:fixed_reduction", hard=False),
                             FactRequirement("island.building:collector", hard=False),
                         ),
@@ -2348,8 +2347,13 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     assert cp_final["modules"]["登录与连接"]["layout"]["headerStats"][3]["value"] == "已停用（实测驱动）"
     assert cp_final["modules"]["建筑"]["layout"]["headerStats"][0]["value"] == "已收取"
     assert cp_final["modules"]["建筑"]["layout"]["headerStats"][1]["value"] == "已收取"
-    assert cp_final["modules"]["农田"]["layout"]["headerStats"][1]["value"] == "1 块"
-    assert cp_final["modules"]["农田"]["layout"]["headerStats"][2]["value"] == "2 块"
+    # 拾荒耗时 300.25s 跨过小麦 3m+2m 农田独立循环窗口后会触发一次无熟块二次巡检，
+    # 故校验推送快照序列中首趟原子农田执行已完整记录收割 "1 块" 且补种 "2 块"。
+    assert any(
+        snap["modules"]["农田"]["layout"]["headerStats"][1]["value"] == "1 块"
+        and snap["modules"]["农田"]["layout"]["headerStats"][2]["value"] == "2 块"
+        for snap in pushed_snapshots
+    )
     assert "拾荒" in cp_final["modules"]["资源"]["latest"]["title"]
     assert "碎布+" in cp_final["modules"]["资源"]["latest"]["desc"]
     assert "工厂排产完成" in cp_final["modules"]["工厂"]["latest"]["title"]
@@ -2442,12 +2446,11 @@ async def test_island_farm_empty_panel_degradation_and_gather_disabled_switch_sk
     assert safety.run_status != "error"
     farm_harvest_edge = ctx.get_module_output("island.farm:harvest")
     assert farm_harvest_edge is not None and farm_harvest_edge.degraded is True
-    # ADR-0014 硬前置契约：农田空面板降级后未产出 island.farm:plots 事实，farm:replant 被调度器硬前置阻塞而不盲目进场
+    # 农田已收口为单原子任务：进场面板空识别直接将 island.farm:replant 局部降级并挂卡片 alert，不盲目补种
     assert ctx.get_module_output("island.farm:replant") is None
     replant_view = sched_edge.get_task_view("island.farm:replant", now_ms=bundle.clock.now_ms())
-    assert replant_view.state is TaskState.WAITING
-    assert replant_view.reason == "waiting_fact"
-    assert replant_view.fact_block_reasons.get("island.farm:plots") == "fact_provider_degraded"
+    assert replant_view.state is TaskState.SUSPENDED
+    assert replant_view.reason == "degraded"
     assert tuple(ctx.get_output("island.gather:_scenes_entered") or ()) == ()
     assert not any(
         t["taskId"] == "island.gather.salvage:collect"

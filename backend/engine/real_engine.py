@@ -112,6 +112,7 @@ from backend.engine.three_module_loop import (
     resolve_default_independent_group_wake_ms,
     resolve_earliest_arena_sweep_due_ms,
     resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
+    resolve_earliest_farm_due_ms,
     resolve_earliest_farm_mature_ms,
     resolve_earliest_floater_due_ms,
     resolve_earliest_free_recruit_due_ms,
@@ -145,7 +146,6 @@ def default_platform_ports_factory() -> PlatformPorts:
 
 
 _FACTORY_PRODUCE_TASK_ID = "island.factory:produce"
-_FARM_HARVEST_TASK_ID = "island.farm:harvest"
 _FARM_REPLANT_TASK_ID = "island.farm:replant"
 
 
@@ -953,25 +953,40 @@ class RealExecutionEngine:
         farm_cfg = island_cfg.get("farm") if isinstance(island_cfg, Mapping) else None
         if not isinstance(farm_cfg, Mapping) or not bool(farm_cfg.get("enabled", False)):
             return None
+        has_h = "harvest" in farm_cfg
+        has_p = "plantingEnabled" in farm_cfg
+        if has_h and has_p:
+            linked_on = bool(farm_cfg.get("harvest", True)) and bool(
+                farm_cfg.get("plantingEnabled", True)
+            )
+        elif has_h:
+            linked_on = bool(farm_cfg.get("harvest", True))
+        elif has_p:
+            linked_on = bool(farm_cfg.get("plantingEnabled", True))
+        else:
+            linked_on = True
+        if not linked_on:
+            return None
 
-        if session.scheduler is not None:
+        if session.scheduler is not None and hasattr(session.scheduler, "get_task_view"):
             try:
-                harvest_view = session.scheduler.get_task_view(
-                    _FARM_HARVEST_TASK_ID, now_ms=now_ms
+                farm_view = session.scheduler.get_task_view(
+                    _FARM_REPLANT_TASK_ID, now_ms=now_ms
                 )
             except KeyError:
-                harvest_view = None
-            if harvest_view is not None and harvest_view.state is TaskState.SUSPENDED:
+                farm_view = None
+            if farm_view is not None and farm_view.state is TaskState.SUSPENDED:
                 return None
             if (
-                harvest_view is None
-                and _FARM_HARVEST_TASK_ID in session.scheduler.paused_target_ids()
+                farm_view is None
+                and hasattr(session.scheduler, "paused_target_ids")
+                and _FARM_REPLANT_TASK_ID in session.scheduler.paused_target_ids()
             ):
                 return None
 
         degradation = getattr(ctx, "degradation", None)
         if degradation is not None:
-            if degradation.is_task_degraded(_FARM_HARVEST_TASK_ID):
+            if degradation.is_task_degraded(_FARM_REPLANT_TASK_ID):
                 return None
             if degradation.is_building_degraded("农田"):
                 return None
@@ -980,6 +995,50 @@ class RealExecutionEngine:
         return resolve_earliest_farm_mature_ms(
             ctx,
             runtime_state=rt_state,
+            now_ms=now_ms,
+        )
+
+    def _resolve_farm_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        """校验农田启用、联动开关与暂停/降级门禁后，读取农田持久化独立循环下次唤醒时刻。"""
+        policy = self._scheduler_config.cycle_loop_policy
+        if policy is not None and not policy.is_module_allowed("island.farm"):
+            return None
+        ctx = session.modular_ctx
+        if ctx is None:
+            return None
+        if session.scheduler is not None and hasattr(session.scheduler, "get_task_view"):
+            try:
+                farm_view = session.scheduler.get_task_view(
+                    _FARM_REPLANT_TASK_ID, now_ms=now_ms
+                )
+            except KeyError:
+                farm_view = None
+            if farm_view is not None and farm_view.state is TaskState.SUSPENDED:
+                return None
+            if (
+                farm_view is None
+                and hasattr(session.scheduler, "paused_target_ids")
+                and _FARM_REPLANT_TASK_ID in session.scheduler.paused_target_ids()
+            ):
+                return None
+        degradation = getattr(ctx, "degradation", None)
+        if degradation is not None:
+            if degradation.is_task_degraded(_FARM_REPLANT_TASK_ID):
+                return None
+            if degradation.is_building_degraded("农田"):
+                return None
+        rt_state = ctx.runtime_state if isinstance(ctx.runtime_state, Mapping) else None
+        desired_cfg = (
+            session.desired_config
+            if isinstance(session.desired_config, Mapping) and session.desired_config
+            else getattr(ctx, "desired_config", None)
+        )
+        return resolve_earliest_farm_due_ms(
+            ctx,
+            runtime_state=rt_state,
+            desired_config=desired_cfg,
             now_ms=now_ms,
         )
 
@@ -1258,6 +1317,11 @@ class RealExecutionEngine:
             )
             if sched_wake is not None:
                 candidates.append(int(sched_wake))
+            earliest_farm_due_ms = self._resolve_farm_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if earliest_farm_due_ms is not None and int(earliest_farm_due_ms) > now_ms:
+                candidates.append(int(earliest_farm_due_ms))
             earliest_museum_ms = self._resolve_museum_earliest_due_ms(
                 session, now_ms=now_ms
             )
@@ -3728,7 +3792,7 @@ class RealExecutionEngine:
                     step_end_ms = self._now_ms()
                     if anchor_task_ids and rec.task_id in anchor_task_ids:
                         session.anchor_stage_completed_at_ms = step_end_ms
-                    if rec.task_id in (_FARM_HARVEST_TASK_ID, _FARM_REPLANT_TASK_ID):
+                    if rec.task_id == _FARM_REPLANT_TASK_ID:
                         session.farm_stage_completed_at_ms = step_end_ms
                     if rec.task_id == active_manual_tid:
                         state_box["manual_target_executed"] = True
@@ -3778,7 +3842,7 @@ class RealExecutionEngine:
                     step_end_ms = self._now_ms()
                     if anchor_task_ids and rec.task_id in anchor_task_ids:
                         session.anchor_stage_completed_at_ms = step_end_ms
-                    if rec.task_id in (_FARM_HARVEST_TASK_ID, _FARM_REPLANT_TASK_ID):
+                    if rec.task_id == _FARM_REPLANT_TASK_ID:
                         session.farm_stage_completed_at_ms = step_end_ms
                     if state_box["drain_mode"] == "p0_lightweight":
                         state_box["executed_lightweight"].add(rec.task_id)

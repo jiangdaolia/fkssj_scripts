@@ -52,11 +52,13 @@ def _make_farm_panel_frame(store: VisionTemplateStore, color: tuple[int, int, in
 
 
 def test_farm_harvest_unit_contract_metadata_and_readonly_eligibility() -> None:
-    """Slice 1a: island.farm:harvest 声明一等自治任务单元、关注配置路径、WAVE 事实产出与纯只读资格评估。"""
+    """Slice 1a: 独立 island.farm:harvest 已合并入 island.farm:replant，内部 FarmHarvestTask 仍保留阶段契约元数据。"""
+    from backend.engine.modules.island.farm import FarmHarvestTask
+
     mod = IslandFarmModule()
     reg = ModuleRegistry([mod])
-    unit = reg.get_task_unit("island.farm:harvest")
-    assert unit is not None
+    assert reg.get_task_unit("island.farm:harvest") is None
+    unit = FarmHarvestTask()
     assert not getattr(unit, "is_legacy_adapter", False)
     assert isinstance(unit, AutonomousTaskUnit)
 
@@ -108,10 +110,11 @@ def _build_farm_harvest_scenario() -> TaskContractScenario:
         return cfg
 
     def _normal_flow() -> ContractCaseSetup:
+        from backend.engine.modules.island.farm import FarmHarvestTask
+
         mod = IslandFarmModule()
         reg = ModuleRegistry([mod])
-        unit = reg.get_task_unit("island.farm:harvest")
-        assert unit is not None
+        unit = FarmHarvestTask()
 
         ui = {"screen": "hud", "sweeps": 0}
         harness = build_contract_offline_context(
@@ -183,10 +186,11 @@ def _build_farm_harvest_scenario() -> TaskContractScenario:
         )
 
     def _verified_noop() -> ContractCaseSetup:
+        from backend.engine.modules.island.farm import FarmHarvestTask
+
         mod = IslandFarmModule()
         reg = ModuleRegistry([mod])
-        unit = reg.get_task_unit("island.farm:harvest")
-        assert unit is not None
+        unit = FarmHarvestTask()
 
         ui = {"screen": "hud"}
         harness = build_contract_offline_context(
@@ -238,10 +242,11 @@ def _build_farm_harvest_scenario() -> TaskContractScenario:
 
     def _false_positive() -> ContractCaseSetup:
         """镰刀拖拽前后作物库存与收割提示均无任何变化：严禁按默认 4 块虚报 made_progress=True！"""
+        from backend.engine.modules.island.farm import FarmHarvestTask
+
         mod = IslandFarmModule()
         reg = ModuleRegistry([mod])
-        unit = reg.get_task_unit("island.farm:harvest")
-        assert unit is not None
+        unit = FarmHarvestTask()
 
         ui = {"screen": "hud"}
         harness = build_contract_offline_context(
@@ -292,10 +297,11 @@ def _build_farm_harvest_scenario() -> TaskContractScenario:
         )
 
     def _soft_preempt() -> ContractCaseSetup:
+        from backend.engine.modules.island.farm import FarmHarvestTask
+
         mod = IslandFarmModule()
         reg = ModuleRegistry([mod])
-        unit = reg.get_task_unit("island.farm:harvest")
-        assert unit is not None
+        unit = FarmHarvestTask()
 
         ui = {"screen": "hud", "sweeps": 0, "preempt": False}
         harness = build_contract_offline_context(
@@ -356,10 +362,11 @@ def _build_farm_harvest_scenario() -> TaskContractScenario:
         )
 
     def _dirty_exit_degraded() -> ContractCaseSetup:
+        from backend.engine.modules.island.farm import FarmHarvestTask
+
         mod = IslandFarmModule()
         reg = ModuleRegistry([mod])
-        unit = reg.get_task_unit("island.farm:harvest")
-        assert unit is not None
+        unit = FarmHarvestTask()
 
         ui = {"screen": "hud"}
         harness = build_contract_offline_context(
@@ -408,10 +415,11 @@ def _build_farm_harvest_scenario() -> TaskContractScenario:
         return ContractCaseSetup(unit=unit, harness=harness, registry=reg)
 
     def _dirty_exit_breaker() -> ContractCaseSetup:
+        from backend.engine.modules.island.farm import FarmHarvestTask
+
         mod = IslandFarmModule()
         reg = ModuleRegistry([mod])
-        unit = reg.get_task_unit("island.farm:harvest")
-        assert unit is not None
+        unit = FarmHarvestTask()
 
         ui = {"screen": "hud"}
         harness = build_contract_offline_context(
@@ -495,7 +503,7 @@ def test_farm_harvest_contract_matrix(case_id: str) -> None:
 
 
 def test_farm_replant_unit_contract_metadata_and_readonly_eligibility() -> None:
-    """Slice 2a: island.farm:replant 声明一等自治任务单元、硬依赖 island.farm:plots、关注配置路径与纯只读资格评估。"""
+    """Slice 2a: island.farm:replant 声明农田唯一原子独立循环任务单元、产出 island.farm:plots、关注联动双开关与持久化冷却评估。"""
     mod = IslandFarmModule()
     reg = ModuleRegistry([mod])
     unit = reg.get_task_unit("island.farm:replant")
@@ -508,12 +516,14 @@ def test_farm_replant_unit_contract_metadata_and_readonly_eligibility() -> None:
     assert desc.leaves_clean_hud is True
     assert desc.preemptible is True
     assert ("island", "farm", "enabled") in desc.watched_config_paths
+    assert ("island", "farm", "harvest") in desc.watched_config_paths
     assert ("island", "farm", "plantingEnabled") in desc.watched_config_paths
     assert ("island", "farm", "plantMode") in desc.watched_config_paths
     assert any(
-        r.fact_key == FACT_FARM_PLOTS and r.hard is True
-        for r in desc.requires_facts
+        p.fact_key == FACT_FARM_PLOTS and p.scope is FactScope.WAVE
+        for p in desc.provides_facts
     )
+    assert not any(r.fact_key == FACT_FARM_PLOTS for r in desc.requires_facts)
 
     cfg = _default_cfg()
     cfg["island"]["farm"]["enabled"] = True
@@ -628,8 +638,7 @@ def _build_farm_replant_scenario() -> TaskContractScenario:
             registry=reg,
             inject_stock={"玉米": 0, "玉米种子": 2},
             inject_facts={FACT_FARM_PLOTS: fact_snap},
-            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-            expected_finish_scope=FinishScope.CYCLE,
+            expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
             expect_made_progress=True,
             expected_post_withdraw_check=lambda h, _r: (
                 h.ledger.stock.get("玉米种子") == 0
@@ -663,7 +672,7 @@ def _build_farm_replant_scenario() -> TaskContractScenario:
             registry=reg,
             inject_stock={"玉米": 20, "玉米种子": 2},
             inject_facts={FACT_FARM_PLOTS: fact_snap},
-            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
+            expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
             expect_made_progress=False,
         )
 
@@ -946,7 +955,7 @@ def _build_farm_replant_scenario() -> TaskContractScenario:
         false_positive=_false_positive,
         soft_preempt_and_recovery=_soft_preempt,
         hard_interrupt=_hard_interrupt,
-        missing_facts=_missing_facts,
+        missing_facts=None,
         dirty_exit_escalation_degraded=_dirty_exit_degraded,
         dirty_exit_escalation_breaker=_dirty_exit_breaker,
     )
@@ -1014,8 +1023,8 @@ def test_farm_replant_missing_seed_writes_farm_demand_row_without_blocking() -> 
         )
     )
     assert rep.pipeline_report is not None
-    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert rep.pipeline_report.outcome.finish_scope is FinishScope.CYCLE
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.pipeline_report.outcome.persistent_schedule is True
     assert rep.pipeline_report.outcome.made_progress is False
     # 彻底去阻塞化：旧 ledger 已彻底退役资源请求与声明接口
     assert not hasattr(harness.ledger, "has_active_declaration")
@@ -1038,7 +1047,8 @@ def test_farm_replant_missing_seed_writes_farm_demand_row_without_blocking() -> 
     rank_by_ds = {row.demand_source: row.priority_rank for row in ordered}
     assert rank_by_ds["trade"] < rank_by_ds[FARM_DEMAND_SOURCE] < rank_by_ds[FACTORY_DEMAND_SOURCE]
 
-    # 空地清零（已种满或不再缺种）再次执行 -> 自动清空 farm 行
+    # 越过本轮 5 分钟持久化独立冷却后，空地清零（已种满或不再缺种）再次执行 -> 自动清空 farm 行
+    harness.bundle.clock.advance(301.0)
     full_snap = FarmHarvestSnapshot(
         enabled=True,
         harvested_plots=0,
@@ -1054,7 +1064,8 @@ def test_farm_replant_missing_seed_writes_farm_demand_row_without_blocking() -> 
         )
     )
     assert rep2.pipeline_report is not None
-    assert rep2.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep2.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep2.pipeline_report.outcome.persistent_schedule is True
     assert harness.demand_table.has_source("island.farm:replant") is False
 
 
@@ -1729,8 +1740,8 @@ async def test_farm_seed_shortage_writes_farm_row_and_completes_on_next_independ
     # （不进入 waiting_resource、不提交旧资源请求、也不跨模块强行重激活工厂）。
     assert ids.count("island.farm:replant") == 1
     first_replant = next(s for s in steps if s.task_id == "island.farm:replant")
-    assert first_replant.state_after is TaskState.FINISHED
-    assert first_replant.reason_after != "waiting_resource"
+    assert first_replant.state_after is TaskState.WAITING
+    assert first_replant.reason_after == "waiting_schedule"
     assert not hasattr(ledger, "has_active_declaration")
     farm_entry = demand_table.get_entry("island.farm:replant")
     assert farm_entry is not None
@@ -1738,8 +1749,9 @@ async def test_farm_seed_shortage_writes_farm_row_and_completes_on_next_independ
     assert farm_entry.demands == {"玉米种子": 2}
     assert sched.is_quiescent is True
 
-    # 第 2 轮：独立循环再次唤醒后，选种厂按模块需求表（含独立 farm 行）产下 2 颗玉米种子，
+    # 第 2 轮：推进 5 分钟独立冷却唤醒后，选种厂按模块需求表（含独立 farm 行）产下 2 颗玉米种子，
     # 农田随即消费这 2 颗玉米种子完成 2 块玉米播种并自动清空 farm 行。
+    bundle.clock.advance(300.0)
     sched.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=True, ctx=ctx)
     steps_round2 = await sched.drain_until_quiescent(ctx, max_steps=20)
     assert any(s.task_id == "island.factory:produce" for s in steps_round2)

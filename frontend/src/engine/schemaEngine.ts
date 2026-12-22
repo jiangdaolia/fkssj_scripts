@@ -225,6 +225,15 @@ export function setByPath(root: Record<string, any>, path: string, value: any): 
 
   setByPathDirect(root, path, value)
 
+  // 基地「农田」自动收割（island.farm.harvest）与开启种植（island.farm.plantingEnabled）已绑定为单次进出独立循环，
+  // 控制台保留两个开关并保持严格双向联动：开启或关闭任一项同步切换另一项。
+  if (path === 'island.farm.harvest' || path === 'island.farm.plantingEnabled') {
+    const linked = Boolean(value)
+    setByPathDirect(root, 'island.farm.harvest', linked)
+    setByPathDirect(root, 'island.farm.plantingEnabled', linked)
+    return
+  }
+
   // 基地「工厂」与「农田」12 类需求优先级顺序双向同步，并同步上层 basic.taskPriorities（含跨档换序与移出落 P2 末尾）
   if (path === 'island.factory.demandPriority' || path === 'island.farm.demandPriority') {
     const list = Array.isArray(value) ? Array.from(new Set(value.map(String))) : []
@@ -768,6 +777,9 @@ export function migrateAndNormalizeDraftConfig(
     delete data.island.farm.speedUpThreshold
     if (data.island.farm.plantingEnabled === undefined && (ap === true || mp === true)) {
       data.island.farm.plantingEnabled = true
+      if (data.island.farm.harvest === undefined) {
+        data.island.farm.harvest = true
+      }
     }
     if (data.island.farm.plantMode === undefined) {
       if (ap === true) data.island.farm.plantMode = 'automatic'
@@ -902,6 +914,27 @@ export function migrateAndNormalizeDraftConfig(
     if (field.locked && field.lockedValue !== undefined && !field.path.startsWith('@')) {
       setByPathDirect(merged, field.path, field.lockedValue)
     }
+  }
+
+  // 基地「农田」自动收割与开启种植已绑定为原子独立循环，草稿归一化时保持双开关严格联动：
+  // 仅提供其一时以提供项为准；双边同时提供且不一致时取两者逻辑与（兼容历史 harvest=true, plantingEnabled=false 默认未开种植的配置）。
+  if (merged.island?.farm) {
+    const rawFarm = data.island?.farm
+    const hasHarvest = rawFarm !== undefined && rawFarm !== null && 'harvest' in rawFarm
+    const hasPlanting = rawFarm !== undefined && rawFarm !== null && 'plantingEnabled' in rawFarm
+    let linkedFarmSwitch: boolean
+    if (hasHarvest && !hasPlanting) {
+      linkedFarmSwitch = Boolean(rawFarm.harvest)
+    } else if (hasPlanting && !hasHarvest) {
+      linkedFarmSwitch = Boolean(rawFarm.plantingEnabled)
+    } else if (hasHarvest && hasPlanting) {
+      linkedFarmSwitch = Boolean(rawFarm.harvest) && Boolean(rawFarm.plantingEnabled)
+    } else {
+      linkedFarmSwitch =
+        Boolean(merged.island.farm.harvest) && Boolean(merged.island.farm.plantingEnabled)
+    }
+    merged.island.farm.harvest = linkedFarmSwitch
+    merged.island.farm.plantingEnabled = linkedFarmSwitch
   }
 
   // 同步工厂与农田需求优先级（空数组 [] 显式保留，不回填默认 12 项）

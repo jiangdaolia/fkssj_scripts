@@ -995,8 +995,8 @@ async def test_full_scheduler_downstream_hard_consumers_pull_single_atomic_produ
     assert len(card.overview["factories"]) == 2
     assert card.latest is not None and "工厂排产完成" in card.latest["title"]
 
-    # 4. 三模块循环工厂阶段收口为单一任务，工厂 5m 底线与农田独立 +2m 唤醒完全正确
-    assert THREE_MODULE_ORDERED_STAGES[1] == ("island.factory:produce",)
+    # 4. 工厂阶段收口为单一任务（农田已脱离旧阶段序成为独立持久化循环模块），工厂 5m 底线与农田独立 +2m 唤醒完全正确
+    assert THREE_MODULE_ORDERED_STAGES[0] == ("island.factory:produce",)
     base_ms = 1_766_000_000_000
     wake_fac, src_fac = compute_shortest_production_wake_at_ms(
         now_ms=base_ms,

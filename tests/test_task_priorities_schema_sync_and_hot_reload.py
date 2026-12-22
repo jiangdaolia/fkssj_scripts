@@ -215,7 +215,7 @@ async def test_task_priorities_bidirectional_slot_swap_demotion_and_conflict_res
             cfg1["guild"]["order"] = True
             cfg1["island"]["resident"]["enabled"] = True
             cfg1["basic"]["taskPriorities"] = {
-                "P0": ["guild.order:recruit", "island.farm:harvest", "cityWar.core:battle"],
+                "P0": ["guild.order:recruit", "island.building:collector", "cityWar.core:battle"],
                 "P1": ["island.resident:deliver", "island.cargo:berth_2", "island.cargo:berth_1"],
                 "P2": ["island.farm:replant", "island.factory:produce", "island.basic:calibration"],
                 "P3": ["battle.trial:sweep"],
@@ -236,7 +236,7 @@ async def test_task_priorities_bidirectional_slot_swap_demotion_and_conflict_res
                 "island.resident:deliver",
                 "island.cargo",
             ]
-            assert "island.farm:harvest" not in saved1["basic"]["taskPriorities"]["P0"]
+            assert "island.building:collector" not in saved1["basic"]["taskPriorities"]["P0"]
             assert "island.basic:calibration" not in saved1["basic"]["taskPriorities"]["P2"]
 
             # 校验 demandPriority 仅对共有消费源槽位 [0, 4, 5] 原地置换为 [guild, resident, trade]，未实现源与 factory 索引纹丝不动

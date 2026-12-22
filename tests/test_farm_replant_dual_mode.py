@@ -30,7 +30,6 @@ import pytest
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
-    FinishScope,
     TaskOutcomeStatus,
 )
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
@@ -698,7 +697,7 @@ def test_standalone_farm_replant_decoupled_from_seed_factory_and_never_touches_a
     unit = harness.registry.get_task_unit("island.farm:replant")
     assert unit is not None
 
-    # 故意不注入 FACT_FARM_PLOTS（验证自动补跑 island.farm:harvest）且不注入 FACT_FACTORY_SNAPSHOT
+    # 不注入 FACT_FARM_PLOTS（单任务原子内部先收割建账再补种）且不注入 FACT_FACTORY_SNAPSHOT
     rep = asyncio.run(
         harness.runner.run_task_unit(
             unit,
@@ -708,7 +707,7 @@ def test_standalone_farm_replant_decoupled_from_seed_factory_and_never_touches_a
         )
     )
     assert rep.ok is True
-    assert "island.farm:harvest" in rep.auto_ran_dependencies
+    assert harness.fact_store.get_value(FACT_FARM_PLOTS) is not None
     # 农田彻底与选种厂解耦：零进入、零领取、零排产选种厂或任何工厂
     assert state["sf_visited_titles"] == []
     assert state["sf_claimable"] is True
@@ -942,8 +941,9 @@ def test_farm_harvest_full_warehouse_zero_delta_silently_skips_without_degradati
         farm_crop_stock={"小麦": 250, "玉米": 100},
         farm_red_full_slots=(0,),  # 第 0 行小麦红条满仓！
     )
-    unit = harness.registry.get_task_unit("island.farm:harvest")
-    assert unit is not None
+    from backend.engine.modules.island.farm import FarmHarvestTask
+
+    unit = FarmHarvestTask()
 
     rep = asyncio.run(harness.runner.run_task_unit(unit, harness.ctx))
     assert rep.ok is True
@@ -1013,7 +1013,8 @@ def test_seed_factory_blocked_still_plants_available_seeds_and_converges_silentl
     )
     assert rep.ok is True
     assert rep.pipeline_report is not None
-    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.pipeline_report.outcome.persistent_schedule is True
     res = harness.ctx.get_module_output("island.farm:replant")
     assert isinstance(res, FarmReplantResult)
     assert res.planted_by_crop == {"小麦": 1}
@@ -1038,7 +1039,8 @@ def test_seed_factory_blocked_still_plants_available_seeds_and_converges_silentl
     )
     assert rep_b.ok is True
     assert rep_b.pipeline_report is not None
-    assert rep_b.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep_b.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep_b.pipeline_report.outcome.persistent_schedule is True
     assert rep_b.pipeline_report.outcome.made_progress is False
     assert rep_b.pipeline_report.evidence.verified_noop is True
     harness_b.bundle.raw_input.assert_no_forbidden_clicks(
@@ -1154,8 +1156,7 @@ def _build_replant_dual_mode_contract_scenario() -> TaskContractScenario:
             registry=reg,
             inject_stock={"番茄": 0, "小麦": 0, "番茄种子": 2, "小麦种子": 2},
             inject_facts={FACT_FARM_PLOTS: fact_snap, FACT_FACTORY_SNAPSHOT: fresh_fac},
-            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-            expected_finish_scope=FinishScope.CYCLE,
+            expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
             expect_made_progress=True,
             expected_post_withdraw_check=lambda h, _r: (
                 h.ledger.stock.get("番茄种子") == 1
@@ -1187,7 +1188,7 @@ def _build_replant_dual_mode_contract_scenario() -> TaskContractScenario:
             registry=reg,
             inject_stock={"番茄": 250, "小麦": 100, "番茄种子": 5, "小麦种子": 5},
             inject_facts={FACT_FARM_PLOTS: fact_snap, FACT_FACTORY_SNAPSHOT: fresh_fac},
-            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
+            expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
             expect_made_progress=False,
         )
 
@@ -1368,7 +1369,7 @@ def _build_replant_dual_mode_contract_scenario() -> TaskContractScenario:
         false_positive=_false_positive,
         soft_preempt_and_recovery=_soft_preempt,
         hard_interrupt=_hard_interrupt,
-        missing_facts=_missing_facts,
+        missing_facts=None,
         dirty_exit_escalation_degraded=_dirty_degraded,
         dirty_exit_escalation_breaker=_dirty_breaker,
     )

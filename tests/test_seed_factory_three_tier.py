@@ -633,7 +633,8 @@ def test_farm_seed_factory_flag_requires_factory_enabled_and_never_deadlocks_wai
         )
     )
     assert rep.pipeline_report is not None
-    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.pipeline_report.outcome.persistent_schedule is True
     assert not harness.bundle.raw_input.clicks
 
 

@@ -270,7 +270,10 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         clock_fn=bundle.clock.now_ms,
     )
     await ctx.hydrate_persisted_state()
-    await run_module_task_unit(farm_mod, "island.farm:harvest", ctx)
+    from backend.engine.modules.island.farm import FarmHarvestTask
+    from tests.helpers.autonomous_stubs import run_task_unit_direct
+
+    await run_task_unit_direct(FarmHarvestTask(), ctx)
     await run_module_task_unit(factory_mod, "island.factory:produce", ctx)
     await run_module_task_unit(
         bldg_mod, "island.building:collector", ctx, enforce_hud_gates=True
@@ -400,7 +403,10 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
         clock_fn=bundle.clock.now_ms,
     )
     await ctx.hydrate_persisted_state()
-    await run_module_task_unit(farm_mod, "island.farm:harvest", ctx)
+    from backend.engine.modules.island.farm import FarmHarvestTask
+    from tests.helpers.autonomous_stubs import run_task_unit_direct
+
+    await run_task_unit_direct(FarmHarvestTask(), ctx)
     await run_module_task_unit(factory_mod, "island.factory:produce", ctx)
     await run_module_task_unit(
         bldg_mod, "island.building:collector", ctx, enforce_hud_gates=True

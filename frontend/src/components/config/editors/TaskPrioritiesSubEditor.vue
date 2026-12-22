@@ -49,7 +49,7 @@ const TIER_META: Record<
   },
   P3: {
     title: 'P3 · 农田、周期外围与低水位补采（最低）',
-    subtitle: '农田补种、低频领奖、扫荡、漂浮物与工厂后置低水位补采（各模块独立循环，同窗撞车按此序执行）',
+    subtitle: '农田收割与补种、低频领奖、扫荡、漂浮物与工厂后置低水位补采（各模块独立循环，同窗撞车按此序执行）',
     emptyHint: '当前无 P3 任务',
     badgeClass: 'tier-p3',
   },
@@ -137,7 +137,7 @@ function onDropOnItem(targetTier: PriorityTierKey, targetIdx: number, event: Dra
           {{ view.isDefault ? '默认调度顺序' : '已自定义调度顺序' }}
         </span>
         <span class="tp-sync-note">
-          与「工厂 / 农田需求优先级」实时双向同步，共同决定模块需求表读表与按表礼让顺位 · 贸易 3 泊位折叠为一项 · 3 项前置建账任务不入表
+          与「工厂 / 农田需求优先级」实时双向同步，共同决定模块需求表读表与按表礼让顺位 · 贸易 3 泊位折叠为一项 · 2 项前置建账任务不入表
         </span>
       </div>
       <a-button

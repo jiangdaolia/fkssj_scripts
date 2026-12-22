@@ -609,16 +609,16 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
         registered_module_ids=frozenset(reg.module_ids),
     )
     from backend.engine.core import FactScope, FactStore, SharedResourceLedger
-    from backend.engine.modules.island.farm import FACT_FARM_PLOTS
-    from tests.helpers.autonomous_stubs import run_module_task_unit
+    from backend.engine.modules.island.farm import FACT_FARM_PLOTS, FarmHarvestTask
+    from tests.helpers.autonomous_stubs import run_module_task_unit, run_task_unit_direct
 
     ledger = SharedResourceLedger()
     ctx.ledger = ledger
     ctx.fact_store = FactStore()
     await ctx.hydrate_persisted_state()
 
-    # --- 农田收割：双轮镰刀 Z 字全覆盖收割 + 左上角作物库存 + 已自动回主界面零额外点击退出 ---
-    await run_module_task_unit(farm_mod, "island.farm:harvest", ctx)
+    # --- Phase 1 农田收割：双轮镰刀 Z 字全覆盖收割 + 左上角作物库存 + 已自动回主界面零额外点击退出 ---
+    await run_task_unit_direct(FarmHarvestTask(), ctx)
     assert state["sickle_sweeps"] == 2
     farm_harvest = ctx.fact_store.get_value(FACT_FARM_PLOTS)
     assert farm_harvest is not None and farm_harvest.degraded is False

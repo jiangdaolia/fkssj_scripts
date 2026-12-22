@@ -96,9 +96,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
         ]
     )
 
-    assert [t.task_id for t in reg.bootstrap_tasks()] == [
-        "island.farm:harvest",
-    ]
+    assert [t.task_id for t in reg.bootstrap_tasks()] == []
     assert [t.task_id for t in reg.schedulable_tasks()] == [
         "island.farm:replant",
         "island.factory:produce",
@@ -148,7 +146,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
     assert replant_t.default_tier is PriorityTier.P3
     assert replant_t.finish_scope is FinishScope.CYCLE
     assert replant_t.supplies_categories == ("crop",)
-    assert any(r.fact_key == "island.farm:plots" for r in replant_t.requires_facts)
+    assert any(p.fact_key == "island.farm:plots" for p in replant_t.provides_facts)
     assert replant_t.preemptible is True
 
     prod_t = reg.get_task("island.factory:produce")
@@ -197,7 +195,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
 
     assert "island.cargo:berth_1" not in active_ids
     assert "island.farm:replant" not in active_ids
-    assert boot_ids == {"island.farm:harvest"}
+    assert boot_ids == set()
 
     guild_view = scheduler.get_task_view("guild.order:recruit")
     assert guild_view.state is TaskState.FINISHED
@@ -1313,10 +1311,10 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
     steps = await scheduler.drain_until_quiescent(ctx, max_steps=30)
     executed_ids = [s.task_id for s in steps]
 
-    # 1. 按需前置建账与单原子工厂闭环在消费需求之前产出快照
-    assert "island.farm:harvest" in executed_ids
+    # 1. 原子工厂闭环在消费需求之前产出快照，农田作为独立原子任务完成收割与补种
     assert "island.factory:produce" in executed_ids
     assert executed_ids.index("island.factory:produce") < executed_ids.index("guild.order:recruit")
+    assert scheduler.fact_store.get_fact("island.farm:plots") is not None
     fac_fact = scheduler.fact_store.get_fact(FACT_FACTORY_SNAPSHOT)
     assert fac_fact is not None and "玉米种子" in set(
         (fac_fact.value or {}).get("observed_instant_items") or ()
@@ -1912,16 +1910,8 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
     sched_farm = TaskScheduler(registry=reg_farm, ledger=ledger_farm, clock_fn=bundle_farm.clock.now_ms)
     await sched_farm.hydrate(ctx_farm)
 
-    # 1a. 单趟成熟=1 收割期间 P0 到期：因单趟已扫完无剩余收割动作，收割应直接 COMPLETED(cycle) 而非误置 preempted，紧接着下一步立即跑 P0
-    rec_h1 = await sched_farm.step_once(ctx_farm)
-    assert rec_h1 is not None and rec_h1.task_id == "island.farm:harvest"
-    assert rec_h1.state_after is TaskState.FINISHED and rec_h1.reason_after == "cycle"
-    rec_p0_1 = await sched_farm.step_once(ctx_farm)
-    assert rec_p0_1 is not None and rec_p0_1.task_id == "p0.sentinel:urgent"
-
-    # 1b. 重新挂载 P0 到期点测试农田补种：共需种 2 块玉米，种完 plot_0 落盘后立刻软抢占退回干净 HUD -> 跑 P0 -> 恢复补完 plot_1！
-    p0_mod.wake_at_ms = bundle_farm.clock.now_ms() + 50_000
-    await sched_farm.refresh_eligibility(ctx_farm, reactivate_cycle_ids=("p0.sentinel:urgent",))
+    # 1a. 单任务原子农田（单趟成熟=1 收割 + 补种 2 块玉米）：收割阶段扫完不误判抢占，进入补种阶段播完 plot_0 落盘后
+    #     触发 P0 软抢占退回干净 HUD -> 跑 P0 -> 恢复补完 plot_1 并挂入持久化 WAITING_SCHEDULE！
     rec_rep1 = await sched_farm.step_once(ctx_farm)
     assert rec_rep1 is not None and rec_rep1.task_id == "island.farm:replant"
     assert rec_rep1.state_after is TaskState.READY and rec_rep1.reason_after == "preempted"
@@ -1930,25 +1920,26 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
     assert len(mid_plots) == 1 and "0" in mid_plots  # plot_0 已持久化，plot_1 尚未种
     assert ledger_farm.stock["玉米种子"] == 1
 
-    rec_p0_2 = await sched_farm.step_once(ctx_farm)
-    assert rec_p0_2 is not None and rec_p0_2.task_id == "p0.sentinel:urgent"
+    rec_p0_1 = await sched_farm.step_once(ctx_farm)
+    assert rec_p0_1 is not None and rec_p0_1.task_id == "p0.sentinel:urgent"
 
     rec_rep2 = await sched_farm.step_once(ctx_farm)
     assert rec_rep2 is not None and rec_rep2.task_id == "island.farm:replant"
-    assert rec_rep2.state_after is TaskState.FINISHED and rec_rep2.reason_after == "cycle"
+    assert rec_rep2.state_after is TaskState.WAITING and rec_rep2.reason_after == "waiting_schedule"
     final_plots = store.get_real_engine_runtime_state(account_id)["farmPlots"]
     assert len(final_plots) == 2 and "0" in final_plots and "1" in final_plots
     assert ledger_farm.stock["玉米种子"] == 0
     bundle_farm.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
-    # 1c. 实机多趟镰刀模式（z1 后仍有镰刀提示）：z1 后命中软抢占立即跳过 z2 退回 HUD -> P0 -> 恢复完成！
+    # 1c. 实机多趟镰刀模式（z1 后仍有镰刀提示）：推进 5 分钟越过独立冷却后 z1 命中软抢占立即跳过 z2 退回 HUD -> P0！
     ui_farm["single_sweep_mode"] = False
     ui_farm["z_sweeps"] = 0
+    bundle_farm.clock.advance(300.0)
     p0_mod.wake_at_ms = bundle_farm.clock.now_ms() + 50_000
     sched_farm.on_wake_tick(now_ms=bundle_farm.clock.now_ms(), is_regular_wake=True, ctx=ctx_farm)
     await sched_farm.refresh_eligibility(ctx_farm, reactivate_cycle_ids=("p0.sentinel:urgent",))
     rec_lh1 = await sched_farm.step_once(ctx_farm)
-    assert rec_lh1 is not None and rec_lh1.task_id == "island.farm:harvest"
+    assert rec_lh1 is not None and rec_lh1.task_id == "island.farm:replant"
     assert rec_lh1.state_after is TaskState.READY and rec_lh1.reason_after == "preempted"
     assert ui_farm["z_sweeps"] == 1 and ui_farm["screen"] == "hud"
     rec_p0_3 = await sched_farm.step_once(ctx_farm)

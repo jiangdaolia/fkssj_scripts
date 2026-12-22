@@ -125,6 +125,15 @@ class _StubTaskUnit(BaseAutonomousTask):
                     day_key=ctx.day_key,
                     epoch=ctx.epoch,
                 )
+        if self.descriptor.task_id == "island.farm:replant":
+            return TaskExecutionDraft.waiting_schedule(
+                wake_at_ms=ctx.now_ms() + 300_000,
+                persistent=True,
+                wait_summary="stub_farm_5m",
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason="stub ok",
+            )
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
             claimed_made_progress=False,
@@ -163,17 +172,6 @@ def _build_stub_registry(
     *,
     on_execute: Any = None,
 ) -> tuple[ModuleRegistry, list[_StubTaskUnit]]:
-    farm_harvest = _StubTaskUnit(
-        _StubTaskSpec(
-            task_id="island.farm:harvest",
-            role=TaskRole.BOOTSTRAP,
-            default_tier=None,
-            default_order=30,
-            provides_facts=(FactProvision("island.farm:plots", scope=FactScope.WAVE),),
-        ),
-        log,
-        on_execute=on_execute,
-    )
     farm_replant = _StubTaskUnit(
         _StubTaskSpec(
             task_id="island.farm:replant",
@@ -181,11 +179,8 @@ def _build_stub_registry(
             default_tier=PriorityTier.P3,
             default_order=100,
             supplies_categories=("crop",),
-            requires_facts=(
-                FactRequirement("island.farm:plots", hard=True),
-                # 与真实 farm.py 一致：对工厂快照存在软依赖，三模块严格阶段序下不得提前拉起工厂
-                FactRequirement("island.factory:snapshot", hard=False),
-            ),
+            provides_facts=(FactProvision("island.farm:plots", scope=FactScope.WAVE),),
+            requires_facts=(FactRequirement("island.factory:snapshot", hard=False),),
         ),
         log,
         on_execute=on_execute,
@@ -200,9 +195,6 @@ def _build_stub_registry(
             supplies_categories=("crafted",),
             provides_facts=(
                 FactProvision("island.factory:snapshot", scope=FactScope.WAVE),
-            ),
-            requires_facts=(
-                FactRequirement("island.farm:plots", hard=False),
             ),
         ),
         log,
@@ -295,7 +287,7 @@ def _build_stub_registry(
             _StubModule("island.cargo", (cargo,)),
             _StubModule("island.floater", (floater,)),
             _StubModule("island.building", (collector,)),
-            _StubModule("island.farm", (farm_harvest, farm_replant)),
+            _StubModule("island.farm", (farm_replant,)),
             _StubModule("island.factory", (factory_produce,)),
             _StubModule("island.gather.salvage", (salvage,)),
             _StubModule("island.gather.fishing", (fishing,)),
@@ -333,12 +325,11 @@ async def test_three_module_policy_runs_only_three_modules_in_strict_stage_order
     await scheduler.drain_until_quiescent(ctx)
 
     expected_order = [
-        "island.farm:harvest",
-        "island.farm:replant",
         "island.factory:produce",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
         "island.gather.diving:collect",
+        "island.farm:replant",
     ]
     assert log == expected_order
 
@@ -349,12 +340,12 @@ async def test_three_module_policy_runs_only_three_modules_in_strict_stage_order
     assert rechecked == []
     assert all(u.idle_check_calls == 0 for u in gather_units)
 
-    # 模拟阶段 0 农作物运行期间，阶段 1 工厂（默认 P2）不得抢占阶段 0（默认 P3）
-    scheduler.on_wake_tick(now_ms=now_ms + 60_000, is_regular_wake=True, ctx=ctx)
-    farm_slot = scheduler._slots["island.farm:replant"]
-    farm_slot.is_running = True
-    assert scheduler.should_preempt_running(now_ms=now_ms + 60_000) is False
-    farm_slot.is_running = False
+    # 模拟阶段 0 工厂运行期间，阶段 1 采补（P3）不得抢占工厂（P2）
+    scheduler.on_wake_tick(now_ms=now_ms + 360_000, is_regular_wake=True, ctx=ctx)
+    fac_slot = scheduler._slots["island.factory:produce"]
+    fac_slot.is_running = True
+    assert scheduler.should_preempt_running(now_ms=now_ms + 360_000) is False
+    fac_slot.is_running = False
 
 
 def test_compute_shortest_production_wake_at_ms_covers_all_boundaries() -> None:
@@ -504,15 +495,14 @@ async def test_real_engine_three_module_loop_tracks_factory_shortest_and_fallbac
     assert sleep_guard.is_active is True
     assert sleep_guard.acquire_count == 1
 
-    # 第 1 轮（首轮建账）：农场（无在田 -> 保底 300s）+ 工厂（最短 90s）+ 后置采补，取 min(300s, 90s) = 90s
+    # 第 1 轮（首轮建账）：工厂（最短 90s）+ 后置采补 + 农场（无在田 -> 保底 300s），取 min(300s, 90s) = 90s
     assert await engine.step_duty_cycle(aid) == "cycled"
     expected_first_round = [
-        "island.farm:harvest",
-        "island.farm:replant",
         "island.factory:produce",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
         "island.gather.diving:collect",
+        "island.farm:replant",
     ]
     expected_factory_round = [
         "island.factory:produce",
@@ -521,7 +511,6 @@ async def test_real_engine_three_module_loop_tracks_factory_shortest_and_fallbac
         "island.gather.diving:collect",
     ]
     expected_farm_round = [
-        "island.farm:harvest",
         "island.farm:replant",
     ]
     assert log == expected_first_round
@@ -889,12 +878,11 @@ async def test_three_module_with_rewarded_ad_runs_after_three_modules_and_skips_
     await scheduler.hydrate(ctx_off)
     await scheduler.drain_until_quiescent(ctx_off)
     three_module_order = [
-        "island.farm:harvest",
-        "island.farm:replant",
         "island.factory:produce",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
         "island.gather.diving:collect",
+        "island.farm:replant",
     ]
     assert log == three_module_order
 
@@ -987,15 +975,14 @@ async def test_three_module_with_rewarded_ad_supports_max_per_wake_fair_rotation
             scheduler.on_wake_tick(now_ms=now_box[0], is_regular_wake=True, ctx=ctx)
             await scheduler.refresh_eligibility(ctx)
         await scheduler.drain_until_quiescent(ctx)
-        assert log[:6] == [
-            "island.farm:harvest",
-            "island.farm:replant",
+        assert log[:4] == [
             "island.factory:produce",
             "island.gather.salvage:collect",
             "island.gather.fishing:collect",
             "island.gather.diving:collect",
         ]
-        ad_runs_by_wave.append(log[6:])
+        assert "island.farm:replant" in log[4:]
+        ad_runs_by_wave.append([tid for tid in log[4:] if tid != "island.farm:replant"])
 
     assert ad_runs_by_wave == [
         ["welfare.adShop:claim"],

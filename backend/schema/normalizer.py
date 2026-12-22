@@ -437,6 +437,8 @@ def apply_legacy_migrations(
             auto_plant is True or manual_plant is True
         ):
             farm_obj["plantingEnabled"] = True
+            if "harvest" not in farm_obj:
+                farm_obj["harvest"] = True
         if "plantMode" not in farm_obj:
             if auto_plant is True:
                 farm_obj["plantMode"] = "automatic"
@@ -834,6 +836,56 @@ def _sync_demand_priority(
     write_synced_demand_priority(merged, normalized_priority)
 
 
+def _sync_farm_harvest_and_planting(
+    migrated_raw: dict[str, Any],
+    merged: dict[str, Any],
+    *,
+    previous_config: dict[str, Any] | None = None,
+) -> None:
+    """农田「自动收割」与「开启种植」已绑定为单次进出独立循环，后端归一化保持双开关严格双向联动。
+
+    - 仅单边传入时，同步另一项与传入值保持一致；
+    - 双边同时传入且值不一致时：若有 `previous_config` 且仅单边相对旧值变化，则以变化侧为准；
+      否则取两者逻辑与（兼容历史默认 `harvest=True, plantingEnabled=False` 配置不意外开启种植）。
+    """
+    island_merged = merged.get("island")
+    if not isinstance(island_merged, dict) or not isinstance(island_merged.get("farm"), dict):
+        return
+    farm_merged = island_merged["farm"]
+    harvest_path = ["island", "farm", "harvest"]
+    planting_path = ["island", "farm", "plantingEnabled"]
+    has_harvest = _has_exact_path(migrated_raw, harvest_path)
+    has_planting = _has_exact_path(migrated_raw, planting_path)
+
+    if has_harvest and not has_planting:
+        linked = bool(_get_exact_path(migrated_raw, harvest_path))
+    elif has_planting and not has_harvest:
+        linked = bool(_get_exact_path(migrated_raw, planting_path))
+    elif has_harvest and has_planting:
+        h_val = bool(_get_exact_path(migrated_raw, harvest_path))
+        p_val = bool(_get_exact_path(migrated_raw, planting_path))
+        if h_val != p_val and previous_config is not None:
+            prev_h = _get_exact_path(previous_config, harvest_path)
+            prev_p = _get_exact_path(previous_config, planting_path)
+            h_changed = prev_h is not None and h_val != bool(prev_h)
+            p_changed = prev_p is not None and p_val != bool(prev_p)
+            if h_changed and not p_changed:
+                linked = h_val
+            elif p_changed and not h_changed:
+                linked = p_val
+            else:
+                linked = h_val and p_val
+        else:
+            linked = h_val and p_val
+    else:
+        linked = bool(farm_merged.get("harvest", True)) and bool(
+            farm_merged.get("plantingEnabled", True)
+        )
+
+    farm_merged["harvest"] = linked
+    farm_merged["plantingEnabled"] = linked
+
+
 def enforce_locked_schema_fields(
     config: dict[str, Any],
     assets: StaticAssetBundle,
@@ -909,6 +961,9 @@ def normalize_desired_config(
         assets.editors,
         previous_config=previous_config,
     )
+
+    # 农田「自动收割」与「开启种植」绑定联动（收割与补种合并为单任务独立循环，控制台双开关保持同步）
+    _sync_farm_harvest_and_planting(migrated, merged, previous_config=previous_config)
 
     # 声明式锁定字段强兜底（如原子工厂闭环下永久锁定开启的 gain / produce）
     enforce_locked_schema_fields(merged, assets)

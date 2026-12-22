@@ -15,7 +15,6 @@ from backend.engine.core.contracts import (
     EligibilityView,
     FactRecord,
     FactScope,
-    FinishScope,
     TaskEligibilityStatus,
     TaskOutcomeStatus,
 )
@@ -248,7 +247,8 @@ def test_farm_replant_executes_priority_planting_from_demand_table_ignoring_lega
     )
     assert rep.ok is True
     assert rep.pipeline_report is not None
-    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.pipeline_report.outcome.persistent_schedule is True
     res = harness.ctx.get_module_output("island.farm:replant")
     assert isinstance(res, FarmReplantResult)
     assert res.planted_by_crop == {"小麦": 1}
@@ -303,8 +303,8 @@ def test_farm_seed_shortage_writes_independent_farm_row_and_clears_when_seed_fac
     )
     assert rep.ok is True
     assert rep.pipeline_report is not None
-    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert rep.pipeline_report.outcome.finish_scope is FinishScope.CYCLE
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.pipeline_report.outcome.persistent_schedule is True
     assert not hasattr(harness.ledger, "has_active_declaration")
 
     entry = harness.demand_table.get_entry("island.farm:replant")
@@ -341,7 +341,8 @@ def test_farm_seed_shortage_writes_independent_farm_row_and_clears_when_seed_fac
     )
     assert rep_no_sf.ok is True
     assert rep_no_sf.pipeline_report is not None
-    assert rep_no_sf.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep_no_sf.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep_no_sf.pipeline_report.outcome.persistent_schedule is True
     assert harness.demand_table.has_source("island.farm:replant") is False
 
 
