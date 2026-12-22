@@ -52,6 +52,11 @@ from backend.engine.modules.island._homeland_solver import (
 from backend.engine.modules.island._homeland_templates import HomelandIconStore
 from backend.engine.modules.island._homeland_vision import (
     COLS,
+    ORDER_BAR_SCROLL_LEFT_END_X,
+    ORDER_BAR_SCROLL_LEFT_START_X,
+    ORDER_BAR_SCROLL_RIGHT_END_X,
+    ORDER_BAR_SCROLL_RIGHT_START_X,
+    ORDER_BAR_SCROLL_Y,
     ORDER_TRAY_SPECS,
     ROWS,
     BoardCell as VisionBoardCell,
@@ -72,6 +77,7 @@ from backend.engine.modules.island._homeland_vision import (
     read_detail_bar,
     read_stamina,
     recognize_board,
+    recognize_orders,
     rematch_unknown_board_cells,
 )
 from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
@@ -116,6 +122,9 @@ class HomelandBatchTimings:
     max_no_progress_rounds: int = 3
     max_unknown_learns_per_round: int = 8
     max_flying_coin_waits: int = 4
+    enable_order_bar_scroll: bool = True
+    max_order_bar_scroll_steps: int = 2
+    order_scroll_settle_s: float = 0.55
 
 
 HomelandBatchResult = HomelandPhaseOutcome
@@ -136,6 +145,8 @@ class _BatchRunState:
     learned_order_attempted: set[tuple[int, int, int]] = field(default_factory=set)
     cached_orders: tuple[VisionWorkshopOrder, ...] | None = None
     cached_orders_strip: np.ndarray | None = None
+    order_bar_scanned_right: bool = False
+    order_bar_scroll_steps: int = 0
     evidences: list[ActionEvidence] = field(default_factory=list)
     no_progress_rounds: int = 0
     consecutive_flying_coin_waits: int = 0
@@ -178,6 +189,7 @@ class _BatchRunState:
         self.learned_order_attempted.clear()
         self.cached_orders = None
         self.cached_orders_strip = None
+        self.order_bar_scanned_right = False
         self.failed_merges.clear()
         self.learned_cells.clear()
         self.learned_unknown_attempted.clear()
@@ -291,10 +303,22 @@ def _resolve_cobweb_cache(
     return HomelandCobwebCache()
 
 
-def _ready_tray_index_from_button(ready_btn: tuple[float, float] | None) -> int | None:
+def _ready_tray_index_from_button(
+    ready_btn: tuple[float, float] | None,
+    orders: tuple[VisionWorkshopOrder, ...] = (),
+) -> int | None:
     if ready_btn is None:
         return None
     bx = ready_btn[0]
+    dynamic_bounds = [
+        (o.tray_index, o.tray_x1, o.tray_x2) for o in orders if o.tray_x2 > o.tray_x1
+    ]
+    if dynamic_bounds:
+        for tidx, x1, x2 in dynamic_bounds:
+            if x1 - 15 <= bx <= x2 + 15:
+                return tidx
+        best_dyn = min(dynamic_bounds, key=lambda b: abs(bx - (b[1] + b[2]) / 2.0))
+        return best_dyn[0]
     for spec in ORDER_TRAY_SPECS:
         if spec.x1 - 15 <= bx <= spec.x2 + 15:
             return spec.tray_index
@@ -352,7 +376,7 @@ def _build_solver_state(
                     on_cooldown=(rc in state.cooldown_generators),
                 )
 
-    ready_tray_idx = _ready_tray_index_from_button(snap.ready_order_button)
+    ready_tray_idx = _ready_tray_index_from_button(snap.ready_order_button, snap.orders)
     solver_orders: list[SolverWorkshopOrder] = []
     seen_trays: set[int] = set()
     for order in snap.orders:
@@ -368,6 +392,7 @@ def _build_solver_state(
                 reward=order.reward,
                 ready=(ready_tray_idx is not None and order.tray_index == ready_tray_idx),
                 unmatched_count=len(order.unmatched_slots),
+                has_bonus_reward=order.has_bonus_reward,
             )
         )
     if ready_tray_idx is not None and ready_tray_idx not in seen_trays:
@@ -847,9 +872,149 @@ def _learn_unmatched_orders_if_needed(
                 reward=order.reward,
                 items=tuple(new_items),
                 unmatched_slots=tuple(rem_unmatched),
+                has_bonus_reward=order.has_bonus_reward,
+                tray_x1=order.tray_x1,
+                tray_x2=order.tray_x2,
             )
         )
     return tuple(updated_orders), False
+
+
+def _order_strip_crop(frame_bgr: np.ndarray) -> np.ndarray | None:
+    if frame_bgr.ndim == 3 and frame_bgr.shape[0] >= 395 and frame_bgr.shape[1] >= 875:
+        return frame_bgr[220:395, 20:875]
+    return None
+
+
+def _order_strip_diff(a: np.ndarray | None, b: np.ndarray | None) -> float:
+    if a is None or b is None or a.shape != b.shape:
+        return 0.0
+    return float(np.abs(a.astype(np.int16) - b.astype(np.int16)).mean())
+
+
+def _scan_right_orders_for_priority_if_needed(
+    ctx: TaskExecutionContext,
+    snap: WorkshopFrameSnapshot,
+    state: _BatchRunState,
+    *,
+    icon_store: HomelandIconStore,
+    solver_cfg: WorkshopSolverConfig,
+    timings: HomelandBatchTimings,
+) -> bool:
+    """当前视野无就绪可交订单且无多报酬订单时，安全右滑订单栏探测隐藏的高优多报酬/可交订单。
+
+    - 仅走 `homeland_context_drag` 沿安全托盘带（y=345）水平滑动，完全避开顶栏钻石与右上角购物车；
+    - 一旦在右侧视野发现就绪可交订单或多报酬订单，即停留在当前滑动视野供求解器直接处理；
+    - 若滑到底仍无高优订单，则自动滚回最左侧初始位，并标记本轮已巡检避免反复空滑。
+    返回 `preempted`。
+    """
+    if (
+        not timings.enable_order_bar_scroll
+        or timings.max_order_bar_scroll_steps <= 0
+        or state.order_bar_scanned_right
+        or not (solver_cfg.auto_compose or solver_cfg.submit_orders)
+        or snap.ready_order_button is not None
+        or any(o.has_bonus_reward for o in snap.orders)
+        or len(snap.orders) < 3
+    ):
+        return False
+
+    init_strip = _order_strip_crop(state.cur_frame.frame_bgr)
+    if init_strip is None or float(np.std(init_strip)) < 5.0:
+        state.order_bar_scanned_right = True
+        return False
+
+    moved_steps = 0
+    found_priority = False
+    prev_strip = init_strip
+
+    for step_idx in range(timings.max_order_bar_scroll_steps):
+        raise_if_interrupted(ctx)
+        if ctx.should_preempt():
+            return True
+        dragged = homeland_context_drag(
+            ctx,
+            state.cur_frame,
+            ORDER_BAR_SCROLL_LEFT_START_X,
+            ORDER_BAR_SCROLL_Y,
+            ORDER_BAR_SCROLL_LEFT_END_X,
+            ORDER_BAR_SCROLL_Y,
+            label=f"homeland:batch:scroll_orders_right_{step_idx}",
+            duration_s=max(0.24, timings.drag_duration_s),
+            steps=max(10, timings.drag_steps),
+            settle_s=timings.order_scroll_settle_s,
+            action_word="滑动查看右侧订单",
+        )
+        if not dragged:
+            break
+        nxt_frame = capture_frame(ctx)
+        state.cur_frame = nxt_frame
+        nxt_strip = _order_strip_crop(nxt_frame.frame_bgr)
+        if _order_strip_diff(prev_strip, nxt_strip) < 4.0:
+            break
+
+        moved_steps += 1
+        prev_strip = nxt_strip
+        ocr_fn = make_ctx_ocr_fn(ctx, nxt_frame)
+        nxt_ready = detect_ready_order_button(nxt_frame.frame_bgr, ocr_roi_fn=ocr_fn)
+        nxt_orders = tuple(
+            recognize_orders(nxt_frame.frame_bgr, icon_store=icon_store, ocr_roi_fn=ocr_fn)
+        )
+        has_ready = bool(solver_cfg.submit_orders and nxt_ready is not None)
+        has_bonus = any(o.has_bonus_reward for o in nxt_orders)
+        if has_ready or has_bonus:
+            snap.ready_order_button = nxt_ready
+            snap.orders = nxt_orders
+            state.learned_order_slots.clear()
+            state.learned_order_empty_clicks.clear()
+            state.learned_order_attempted.clear()
+            state.cached_orders = nxt_orders
+            state.cached_orders_strip = nxt_strip.copy() if nxt_strip is not None else None
+            state.order_bar_scroll_steps += moved_steps
+            found_priority = True
+            break
+
+    if not found_priority and moved_steps > 0:
+        back_prev = prev_strip
+        for back_idx in range(moved_steps):
+            raise_if_interrupted(ctx)
+            if ctx.should_preempt():
+                return True
+            back_ok = homeland_context_drag(
+                ctx,
+                state.cur_frame,
+                ORDER_BAR_SCROLL_RIGHT_START_X,
+                ORDER_BAR_SCROLL_Y,
+                ORDER_BAR_SCROLL_RIGHT_END_X,
+                ORDER_BAR_SCROLL_Y,
+                label=f"homeland:batch:scroll_orders_back_{back_idx}",
+                duration_s=max(0.24, timings.drag_duration_s),
+                steps=max(10, timings.drag_steps),
+                settle_s=timings.order_scroll_settle_s,
+                action_word="滑回左侧订单",
+            )
+            if not back_ok:
+                break
+            back_frame = capture_frame(ctx)
+            state.cur_frame = back_frame
+            back_strip = _order_strip_crop(back_frame.frame_bgr)
+            if _order_strip_diff(back_prev, back_strip) < 4.0:
+                break
+            back_prev = back_strip
+        back_ocr = make_ctx_ocr_fn(ctx, state.cur_frame)
+        snap.ready_order_button = detect_ready_order_button(
+            state.cur_frame.frame_bgr, ocr_roi_fn=back_ocr
+        )
+        snap.orders = tuple(
+            recognize_orders(state.cur_frame.frame_bgr, icon_store=icon_store, ocr_roi_fn=back_ocr)
+        )
+        cur_strip = _order_strip_crop(state.cur_frame.frame_bgr)
+        state.cached_orders = snap.orders
+        state.cached_orders_strip = cur_strip.copy() if cur_strip is not None else None
+        state.order_bar_scroll_steps = 0
+
+    state.order_bar_scanned_right = True
+    return False
 
 
 def _execute_submit_order(
@@ -1565,12 +1730,11 @@ async def run_homeland_workshop_batch_phase(
         )
         _mark_diamond_bubble_cells(ver.hazards, state)
 
-        # 未交单且顶部订单托盘条带像素几乎未变（含奖励数字与绿勾无变化）且无未学槽位时，复用上轮订单识别，免 3 次奖励 OCR
-        cur_order_strip: np.ndarray | None = None
-        reuse_cached_orders = False
+        # 未交单且顶部订单托盘条带像素几乎未变（含额外报酬胶囊、奖励数字与绿勾无变化）且无未学槽位时，复用上轮订单识别，免 3 次奖励 OCR
         cur_bgr = state.cur_frame.frame_bgr
-        if cur_bgr.ndim == 3 and cur_bgr.shape[0] >= 395 and cur_bgr.shape[1] >= 875:
-            cur_order_strip = cur_bgr[245:395, 20:875]
+        cur_order_strip = _order_strip_crop(cur_bgr)
+        reuse_cached_orders = False
+        if cur_order_strip is not None:
             if (
                 not ver.modal_open
                 and state.cached_orders is not None
@@ -1578,11 +1742,7 @@ async def run_homeland_workshop_batch_phase(
                 and state.cached_orders_strip.shape == cur_order_strip.shape
                 and not any(o.unmatched_slots for o in state.cached_orders)
             ):
-                strip_diff = float(
-                    np.abs(
-                        cur_order_strip.astype(np.int16) - state.cached_orders_strip.astype(np.int16)
-                    ).mean()
-                )
+                strip_diff = _order_strip_diff(cur_order_strip, state.cached_orders_strip)
                 # 纯色合成测试帧（方差极低）不走像素差分复用，确保离线测试可编程 OCR 每次生效
                 if strip_diff < 1.5 and float(np.std(cur_order_strip)) >= 5.0:
                     reuse_cached_orders = True
@@ -1695,6 +1855,17 @@ async def run_homeland_workshop_batch_phase(
                 if learn_preempted:
                     return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
             state.prev_board = dict(snap.board.cells)
+
+        # 5.5 当前视野无就绪可交订单且无多报酬订单时，安全右滑订单栏探测隐藏的高优多报酬/可交订单
+        if _scan_right_orders_for_priority_if_needed(
+            ctx,
+            snap,
+            state,
+            icon_store=eff_store,
+            solver_cfg=solver_cfg,
+            timings=eff_timings,
+        ):
+            return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
 
         # 6. 按需学习未命中订单槽位
         if solver_cfg.auto_compose and any(o.unmatched_slots for o in snap.orders):

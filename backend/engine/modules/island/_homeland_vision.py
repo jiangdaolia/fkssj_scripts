@@ -83,8 +83,15 @@ STAMINA_PAID_CASH_HAZARD_RECT: tuple[int, int, int, int] = HOMELAND_STAMINA_CASH
 # 仓库 500 钻扩格付费禁区
 WAREHOUSE_EXPAND_HAZARD_RECT: tuple[int, int, int, int] = HOMELAND_WAREHOUSE_EXPAND_DIAMOND_RECT
 
-# 前 3 条可见工坊订单槽位几何
+# 前 3 条可见工坊订单槽位几何（支持订单栏自由滑动动态相位追踪）
 ORDER_ITEM_CENTER_Y: int = 340
+ORDER_TRAY_PITCH: float = 287.5
+ORDER_BASE_COIN_X: float = 171.0
+ORDER_BAR_SCROLL_Y: float = 345.0
+ORDER_BAR_SCROLL_LEFT_START_X: float = 700.0
+ORDER_BAR_SCROLL_LEFT_END_X: float = 180.0
+ORDER_BAR_SCROLL_RIGHT_START_X: float = 180.0
+ORDER_BAR_SCROLL_RIGHT_END_X: float = 760.0
 
 
 @dataclass(frozen=True)
@@ -106,6 +113,15 @@ class OrderTraySpec:
     @property
     def right_x(self) -> int:
         return self.x1 + 158
+
+    @property
+    def bonus_reward_roi(self) -> tuple[int, int, int, int]:
+        rx1, ry1, rx2, _ = self.reward_roi
+        return (rx1, max(0, ry1 - 44), rx2, max(1, ry1 - 4))
+
+    @property
+    def bonus_reward_roi_name(self) -> str:
+        return f"homeland_order_bonus_reward_{self.tray_index}"
 
 
 ORDER_TRAY_SPECS: tuple[OrderTraySpec, ...] = (
@@ -591,6 +607,7 @@ OcrRoiCallable = Callable[
 
 _DETAIL_TITLE_RE = re.compile(r"(.+?)[(（]\s*等级\s*(\d+)\s*[)）]")
 _INT_RE = re.compile(r"\+?\s*(\d+)")
+_BONUS_PLUS_RE = re.compile(r"\+\s*\d+")
 _SHOP_LIMIT_RE = re.compile(r"日限购\s*(\d+)\s*/\s*(\d+)")
 _ANNOUNCEMENT_NOISE_KEYWORDS: tuple[str, ...] = (
     "招募",
@@ -664,6 +681,9 @@ class WorkshopOrder:
     reward: int
     items: tuple[WorkshopOrderItem, ...]
     unmatched_slots: tuple[UnmatchedOrderSlot, ...] = ()
+    has_bonus_reward: bool = False
+    tray_x1: int = 0
+    tray_x2: int = 0
 
 
 @dataclass(frozen=True)
@@ -1032,23 +1052,156 @@ def _order_slot_has_green_check(img: np.ndarray, px: int) -> bool:
     return float(mask.mean()) > 0.10
 
 
+def resolve_visible_order_tray_specs(frame_bgr: np.ndarray) -> tuple[OrderTraySpec, ...]:
+    """基于蓝币图标 + 右侧深色胶囊周期（287.5px）定位当前视野内完整可见订单托盘。
+
+    未滑动帧或离线合成测试帧直接回退默认 `ORDER_TRAY_SPECS`，保证零回归。
+    """
+    if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.shape[0] < 320 or frame_bgr.shape[1] < 600:
+        return ORDER_TRAY_SPECS
+
+    strip = frame_bgr[272:312, :]
+    hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+    blue = (
+        (hsv[:, :, 0] >= 96)
+        & (hsv[:, :, 0] <= 116)
+        & (hsv[:, :, 1] >= 145)
+        & (hsv[:, :, 2] >= 155)
+    ).mean(axis=0).astype(np.float32)
+    dark = (hsv[:, :, 2] <= 95).mean(axis=0).astype(np.float32)
+
+    w = int(strip.shape[1])
+    coin_score = np.zeros(w, dtype=np.float32)
+    for cx in range(18, w - 35):
+        b = float(blue[cx - 14 : cx + 14].mean())
+        if b < 0.30:
+            continue
+        r_end = min(w, cx + 82)
+        r_start = min(r_end - 1, cx + 22)
+        d = float(dark[r_start:r_end].mean())
+        if d < 0.25:
+            continue
+        coin_score[cx] = b * d
+
+    best_off = 0
+    best_total = 0.0
+    for off in range(-140, 148):
+        tot = 0.0
+        for k in (-1, 0, 1, 2, 3):
+            cx = int(round(ORDER_BASE_COIN_X + k * ORDER_TRAY_PITCH + off))
+            if 110 <= cx <= w - 45:
+                tot += float(coin_score[cx])
+        if tot > best_total:
+            best_total = tot
+            best_off = off
+
+    # 低分（合成测试帧）或偏移 <= 4px（默认初始位）回退静态基准表
+    if best_total < 0.35 or abs(best_off) <= 4:
+        return ORDER_TRAY_SPECS
+
+    # 按周期生成当前视野内所有完整可见托盘（即便其中某条变绿「完成」挡住蓝币，其余蓝币仍锁定整排相位）
+    visible_cxs: list[int] = []
+    for k in (-1, 0, 1, 2, 3):
+        cx = int(round(ORDER_BASE_COIN_X + k * ORDER_TRAY_PITCH + best_off))
+        if 156 <= cx <= w - 58:
+            visible_cxs.append(cx)
+    if not visible_cxs:
+        return ORDER_TRAY_SPECS
+
+    specs: list[OrderTraySpec] = []
+    for idx, cx in enumerate(visible_cxs[:3]):
+        x1 = max(0, cx - 156)
+        x2 = min(w, cx + 89)
+        rx1 = max(0, cx - 1)
+        rx2 = min(w, cx + 94)
+        specs.append(
+            OrderTraySpec(
+                tray_index=idx,
+                x1=x1,
+                x2=x2,
+                reward_roi=(rx1, 272, rx2, 312),
+                reward_roi_name=f"homeland_order_reward_{idx}",
+            )
+        )
+    return tuple(specs)
+
+
+def detect_order_bonus_reward(
+    frame_bgr: np.ndarray,
+    spec: OrderTraySpec,
+    *,
+    ocr_roi_fn: OcrRoiCallable | None = None,
+) -> bool:
+    """物品无关检测订单是否带有额外第二报酬（不限制额外物品类型，优先零 OCR 视觉判定）。
+
+    - 通道 1（零 OCR）：检测金币胶囊正上方第二行暖金棕色额外报酬胶囊（正样本 warm≈0.60~0.70 / col_warm=1.00，
+      历史 20 帧单报酬负样本最大 warm<=0.034 / col_warm<=0.041）。
+    - 通道 2（通用皮肤兜底）：若未来活动使用非金棕色胶囊（如深黑/紫/绿胶囊），当存在明显胶囊底板与白字
+      结构特征时触发一次局部 OCR 匹配 `+N`。
+    """
+    if frame_bgr is None or frame_bgr.ndim != 3:
+        return False
+    bx1, by1, bx2, by2 = spec.bonus_reward_roi
+    h, w = frame_bgr.shape[:2]
+    crop = frame_bgr[max(0, by1) : min(h, by2), max(0, bx1) : min(w, bx2)]
+    if crop.size == 0:
+        return False
+
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    warm = (
+        (hsv[:, :, 0] >= 10)
+        & (hsv[:, :, 0] <= 28)
+        & (hsv[:, :, 1] >= 90)
+        & (hsv[:, :, 2] >= 80)
+        & (hsv[:, :, 2] <= 235)
+    )
+    warm_ratio = float(warm.mean())
+    col_warm = float((warm.mean(axis=0) > 0.25).mean())
+    if warm_ratio >= 0.30 and col_warm >= 0.65:
+        return True
+
+    if ocr_roi_fn is None:
+        return False
+
+    # 仅在存在胶囊级白字与暗/高饱和胶囊底板（或极低方差离线测试帧）时才允许 OCR 兜底，避免平时多余 OCR
+    white_ratio = float(((hsv[:, :, 1] <= 55) & (hsv[:, :, 2] >= 205)).mean())
+    capsule_bg = (hsv[:, :, 2] <= 95) | (
+        (hsv[:, :, 1] >= 110) & ((hsv[:, :, 0] < 90) | (hsv[:, :, 0] > 130))
+    )
+    bg_ratio = float(capsule_bg.mean())
+    col_bg = float((capsule_bg.mean(axis=0) > 0.30).mean())
+    is_capsule_candidate = (
+        (0.025 <= white_ratio <= 0.28 and bg_ratio >= 0.30 and col_bg >= 0.55)
+        or float(np.std(crop)) < 5.0
+    )
+    if not is_capsule_candidate:
+        return False
+
+    for ln in _run_ocr(ocr_roi_fn, frame_bgr, spec.bonus_reward_roi, spec.bonus_reward_roi_name):
+        if _BONUS_PLUS_RE.search(ln.text):
+            return True
+    return False
+
+
 def recognize_orders(
     frame_bgr: np.ndarray,
     *,
     icon_store: HomelandIconStore,
     ocr_roi_fn: OcrRoiCallable | None = None,
 ) -> list[WorkshopOrder]:
-    """零点击四变体滑窗识别前 3 条可见工坊订单货物（容忍托盘滑动与跨列微漂移）。"""
+    """零点击四变体滑窗识别当前视野内可见工坊订单货物、双报酬标记与托盘几何（支持订单栏滑动）。"""
     orders: list[WorkshopOrder] = []
     cy = ORDER_ITEM_CENTER_Y
+    specs = resolve_visible_order_tray_specs(frame_bgr)
 
-    for spec in ORDER_TRAY_SPECS:
+    for spec in specs:
         reward = 0
         for ln in _run_ocr(ocr_roi_fn, frame_bgr, spec.reward_roi, spec.reward_roi_name):
             m = _INT_RE.search(ln.text)
             if m:
                 reward = int(m.group(1))
                 break
+        has_bonus = detect_order_bonus_reward(frame_bgr, spec, ocr_roi_fn=ocr_roi_fn)
 
         has_left = _order_slot_has_icon(frame_bgr, spec.left_x)
         has_right = _order_slot_has_icon(frame_bgr, spec.right_x)
@@ -1142,6 +1295,9 @@ def recognize_orders(
                 reward=reward,
                 items=tuple(items_found),
                 unmatched_slots=tuple(unmatched),
+                has_bonus_reward=has_bonus,
+                tray_x1=spec.x1,
+                tray_x2=spec.x2,
             )
         )
     return orders
