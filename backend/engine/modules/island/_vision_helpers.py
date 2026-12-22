@@ -9,9 +9,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+import cv2
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.vision.calibration import crop_ref
 from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.ports import (
     CapturedFrame,
@@ -252,6 +254,48 @@ def ocr_roi(
     return result
 
 
+def ocr_roi_upscaled(
+    ctx: CycleContext,
+    frame: CapturedFrame,
+    roi: tuple[int, int, int, int],
+    *,
+    roi_name: str,
+    scale: float = 2.0,
+) -> list[OcrLine]:
+    """对指定 ROI 做双三次放大后执行纯文本 OCR 补读（复用同帧缓存，供低分/小字 ROI 回退调用）。"""
+    ports = require_ports(ctx)
+    vision = getattr(ports, "vision", None)
+    ocr_backend = getattr(vision, "ocr_backend", None) if vision is not None else None
+    if ocr_backend is None or not hasattr(ocr_backend, "recognize"):
+        return []
+    roi_map = _get_frame_ocr_cache(vision, frame)
+    cache_key = (roi, roi_name)
+    if roi_map is not None and cache_key in roi_map:
+        return list(roi_map[cache_key])
+    crop = crop_ref(frame.frame_bgr, *roi)
+    if crop.size == 0:
+        return []
+    eff_scale = max(1.0, float(scale))
+    target_img = (
+        cv2.resize(crop, None, fx=eff_scale, fy=eff_scale, interpolation=cv2.INTER_CUBIC)
+        if eff_scale > 1.0
+        else crop
+    )
+    try:
+        lines = ocr_backend.recognize(
+            target_img,
+            frame_id=frame.frame_id,
+            roi_name=roi_name,
+            roi_bbox=roi,
+        )
+    except RuntimeError:
+        return []
+    result = list(lines)
+    if roi_map is not None:
+        roi_map[cache_key] = tuple(result)
+    return result
+
+
 def post_click_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
     """统一读取点击后稳定等待时长（兼容 TaskExecutionContext 与 CycleContext）。"""
     tuning = getattr(ctx, "tuning", None)
@@ -341,6 +385,7 @@ __all__ = [
     "is_clean_hud_frame",
     "match_ui_anchor",
     "ocr_roi",
+    "ocr_roi_upscaled",
     "post_click_settle_s",
     "raise_if_interrupted",
     "require_ports",

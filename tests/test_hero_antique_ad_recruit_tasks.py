@@ -36,6 +36,7 @@ from backend.engine.modules.hero.ad_recruit import (
     RECRUIT_TV_SAFE_CLICK_PT,
     HeroAdRecruitClaimTask,
     HeroAdRecruitModule,
+    _has_tv_trigger_keyword,
     _parse_tv_count,
     probe_recruit_tv,
     verify_recruit_panel_context,
@@ -602,6 +603,10 @@ def test_antique_ad_recruit_budget_exhausted_with_unverified_no_change_returns_d
         ("招募1次 (I/3)", (1, 3)),
         ("招募1次 (l/3)", (1, 3)),
         ("招募1次 (|/3)", (1, 3)),
+        # 实机低分下括号内细体斜杠误识为冒号
+        ("招毒1次 (0:3)", (0, 3)),
+        ("招募1次 （2：3）", (2, 3)),
+        ("招募1次 (I:3)", (1, 3)),
         # 实机 Apple Vision 漏斜杠兼容（括号内合法 0..3 + 日上限 3）
         ("(03)", (0, 3)),
         ("(13)", (1, 3)),
@@ -612,7 +617,10 @@ def test_antique_ad_recruit_budget_exhausted_with_unverified_no_change_returns_d
         ("招募1次 (l3)", (1, 3)),
         ("招募1次 (|3)", (1, 3)),
         ("(33)", (3, 3)),
-        # 严格负向防误匹配：无括号、分子越界、分母不等于 3、三位数字或无计数
+        # 严格负向防误匹配：无括号、倒计时冒号、分子越界、分母不等于 3、三位数字或无计数
+        ("00:30", (None, 3)),
+        ("招募1次 (4:3)", (None, 3)),
+        ("招募1次 (0:8)", (None, 3)),
         ("招募1次 23", (None, 3)),
         ("招募1次 (43)", (None, 3)),
         ("招募1次 (25)", (None, 3)),
@@ -798,3 +806,160 @@ def test_hero_ad_recruit_debounces_transient_absent_and_uses_12h_recheck_cycle()
         )
     )
     assert elig_due.status is TaskEligibilityStatus.RUNNABLE
+
+
+@pytest.mark.parametrize(
+    ("ocr_text", "expected"),
+    [
+        ("招募1次", True),
+        ("搜集1次", True),
+        ("招毒1次", True),
+        ("招幕1次", True),
+        ("招毒I次", True),
+        ("收募1次", True),
+        ("搜焦1次", True),
+        ("1次", False),
+        ("点击关闭", False),
+        ("传说英雄", False),
+        ("", False),
+    ],
+)
+def test_has_tv_trigger_keyword_tolerates_vm_single_char_typos_without_false_positives(
+    ocr_text: str,
+    expected: bool,
+) -> None:
+    assert _has_tv_trigger_keyword(ocr_text) is expected
+
+
+def test_probe_recruit_tv_upscales_2x_on_vm_typo_or_bad_cap_and_keeps_cache() -> None:
+    """回归：VM 1x 低分下首次 OCR 为「招毒1次」或「(0/8)」时触发 2x 放大补读并复用同帧缓存。"""
+    from backend.engine.modules.island._vision_helpers import ocr_roi_upscaled
+
+    hero_avail = _make_recruit_frame(active="hero", has_tv=True)
+    antique_gone = _make_recruit_frame(active="antique", has_tv=False)
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("f_typo_upscaled", hero_avail),
+            ("f_typo_only", hero_avail),
+            ("f_bad_cap_0of8", hero_avail),
+            ("f_unrelated_with_icon", hero_avail),
+            ("f_no_icon_typo", antique_gone),
+        ],
+        jitter_scale=0.0,
+    )
+    # 1. 首次读作「招毒1次」（漏计数），2x 放大补读还原「招募1次 (0/3)」
+    _register_recruit_ocr(bundle.ocr, "f_typo_upscaled", target="hero", tv_texts=["招毒1次"])
+    bundle.ocr.register(
+        "f_typo_upscaled",
+        "recruit_tv_count_2x",
+        [OcrLine("招募1次", 0.99), OcrLine("(0/3)", 0.6)],
+    )
+    # 2. 首次读作「招毒1次」且 2x 放大为空 -> 仍凭形近字+图标判 available，不误降级
+    _register_recruit_ocr(bundle.ocr, "f_typo_only", target="hero", tv_texts=["招毒1次"])
+    # 3. 首次读作「招募1次 (0/8)」（分母 != 3），2x 放大补读修正为「招募1次 (0/3)」
+    _register_recruit_ocr(bundle.ocr, "f_bad_cap_0of8", target="hero", tv_texts=["招募1次", "(0/8)"])
+    bundle.ocr.register(
+        "f_bad_cap_0of8",
+        "recruit_tv_count_2x",
+        [OcrLine("招募1次", 0.99), OcrLine("(0/3)", 0.6)],
+    )
+    # 4. 图标存在但首次与 2x 均为无关文案 -> 维持 unknown 防假阳性
+    _register_recruit_ocr(bundle.ocr, "f_unrelated_with_icon", target="hero", tv_texts=["点击关闭"])
+    # 5. 无图标但意外读出「招毒1次」 -> 绝不误判 available 或 absent，维持 unknown
+    _register_recruit_ocr(bundle.ocr, "f_no_icon_typo", target="antique", tv_texts=["招毒1次"])
+
+    ctx = TaskExecutionContext.standalone(ports=bundle.ports)
+
+    f1 = bundle.ports.window.capture_frame()
+    tv1 = probe_recruit_tv(ctx, f1)
+    assert tv1.state == "available"
+    assert tv1.claimed_count == 0
+    assert tv1.daily_cap == 3
+    assert "(0/3)" in tv1.ocr_text
+
+    # 验证 ocr_roi_upscaled 复用同帧缓存（第二次调用不重复调用 recognize）
+    call_count_before = len(bundle.ocr.calls)
+    cached_lines = ocr_roi_upscaled(ctx, f1, (15, 515, 165, 600), roi_name="recruit_tv_count_2x")
+    assert len(cached_lines) == 2
+    assert len(bundle.ocr.calls) == call_count_before
+
+    f2 = bundle.ports.window.capture_frame()
+    tv2 = probe_recruit_tv(ctx, f2)
+    assert tv2.state == "available"
+    assert tv2.claimed_count is None
+    assert tv2.icon_present is True
+
+    f3 = bundle.ports.window.capture_frame()
+    tv3 = probe_recruit_tv(ctx, f3)
+    assert tv3.state == "available"
+    assert tv3.claimed_count == 0
+    assert tv3.daily_cap == 3
+
+    f4 = bundle.ports.window.capture_frame()
+    tv4 = probe_recruit_tv(ctx, f4)
+    assert tv4.state == "unknown"
+    assert tv4.icon_present is True
+
+    f5 = bundle.ports.window.capture_frame()
+    tv5 = probe_recruit_tv(ctx, f5)
+    assert tv5.state == "unknown"
+    assert tv5.icon_present is False
+
+
+@pytest.mark.parametrize("target", ["hero", "antique"])
+def test_ad_recruit_e2e_recovers_from_vm_zhaodu_ocr_via_2x_upscale(target: str) -> None:
+    """端到端回归：英雄视频招募与藏品视频搜集在首次 OCR 均误识为「招毒1次」时，经 2x 补读完成完播与计数递增验真。"""
+    store = VisionTemplateStore()
+    clean = make_clean_hud_frame(store)
+    hero_main = _make_hero_main_frame()
+    panel_avail = _make_recruit_frame(active=target, has_tv=True)
+
+    frames = [
+        ("clean_0", clean),
+        ("hero_main", hero_main),
+        ("opened_zhaodu", panel_avail),
+        ("after_zhaodu", panel_avail),
+        ("withdraw_clean", clean),
+        ("exit_clean", clean),
+    ]
+    bundle = build_offline_platform_ports(
+        frames=frames,
+        template_store=store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    bundle.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
+    _register_recruit_ocr(bundle.ocr, "opened_zhaodu", target=target, tv_texts=["招毒1次"])
+    bundle.ocr.register(
+        "opened_zhaodu",
+        "recruit_tv_count_2x",
+        [OcrLine("招募1次", 0.99), OcrLine("(0/3)", 0.5)],
+    )
+    _register_recruit_ocr(bundle.ocr, "after_zhaodu", target=target, tv_texts=["招毒1次"])
+    bundle.ocr.register(
+        "after_zhaodu",
+        "recruit_tv_count_2x",
+        [OcrLine("招募1次", 0.99), OcrLine("(1/3)", 0.5)],
+    )
+
+    player = _ScriptedPlayer([RewardedAdResult(RewardedAdStatus.REWARDED_COMPLETED, 28.0, True, 1, "ok")])
+    ledger = RewardedAdSessionLedger(epoch=f"ep-{target}-zhaodu")
+    ctx = TaskExecutionContext.standalone(
+        ports=bundle.ports,
+        desired_config=_make_ad_config(max_per_wake=1),
+        rewarded_ad_ledger=ledger,
+        now_ms=1_770_000_000_000,
+    )
+    task = (
+        HeroAdRecruitClaimTask(player_factory=lambda _c: player)
+        if target == "hero"
+        else AntiqueAdRecruitClaimTask(player_factory=lambda _c: player)
+    )
+    rep = asyncio.run(TaskPipelineExecutor().run_task_unit(task, ctx))
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep.outcome.finish_scope is FinishScope.CYCLE
+    assert rep.outcome.made_progress is True
+    assert len(rep.evidence.action_evidences) == 1
+    assert rep.evidence.action_evidences[0].verified is True
+    bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)
