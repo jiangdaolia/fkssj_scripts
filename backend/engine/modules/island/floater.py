@@ -1,9 +1,9 @@
-"""基地大地图外海漂浮物 15 分钟零缩放环海平移打捞模块（`island.floater`，ADR-0009 / ADR-0011 / ADR-0014 / ADR-0033）。
+"""基地大地图外海漂浮物 1 小时零缩放环海平移打捞模块（`island.floater`，ADR-0009 / ADR-0011 / ADR-0014 / ADR-0033）。
 
 职责边界：
 - 归属九大玩法域 `island`，以自身一等能力键 `island.floater` 参与 `island:采集` 与「资源」复合能力聚合；
 - 作为扁平调度自治任务单元 `island.floater:scan`（`P3`, `preemptible=True`, `leaves_clean_hud=False`），
-  开启 `gather.floater` 后每 15 分钟冷却到期即无条件执行全外海巡航打捞（不再因基础原料满仓跳过，避免遗漏宝箱/浮标/广告浮物）；
+  开启 `gather.floater` 后每 1 小时冷却到期即无条件执行全外海巡航打捞（不再因基础原料满仓跳过，避免遗漏宝箱/浮标/广告浮物）；
 - 实机经装备厂确定性复位后先快速归位至西北角（左上角），随后沿左上到右下小步幅 S 型（蛇形往复行）
   全图覆盖平移（严禁滚轮缩放，针对四边 HUD 图标遮挡保留高重叠率，每步滑完截一帧即判别），
   并结合全海面孤立漂浮物检测、微平移避 10 类付费硬黑名单（打捞后自动回正防行漂移）与四态打捞闭环；
@@ -53,10 +53,10 @@ from backend.engine.pipeline_types import BasicMaterialStatus, FloaterScanResult
 from backend.vision.ports import CapturedFrame
 
 # ---------------------------------------------------------------------------
-# 外海漂浮物 15 分钟巡航打捞常量
+# 外海漂浮物 1 小时巡航打捞常量
 # ---------------------------------------------------------------------------
 
-FLOATER_COOLDOWN_MS = 15 * 60 * 1000
+FLOATER_COOLDOWN_MS = 60 * 60 * 1000
 FLOATER_STREAM_FPS = 6.0
 FLOATER_STREAM_TIMEOUT_S = 0.5
 FLOATER_CLICK_SETTLE_S = 0.05
@@ -122,7 +122,7 @@ def _sample_raw_owned_map(
 
 
 class IslandFloaterScanTask(BaseAutonomousTask):
-    """基地大地图外海漂浮物 15 分钟零缩放环海平移打捞任务单元（`island.floater:scan`，ADR-0033）。"""
+    """基地大地图外海漂浮物 1 小时零缩放环海平移打捞任务单元（`island.floater:scan`，ADR-0033）。"""
 
     descriptor = TaskDescriptor(
         task_id="island.floater:scan",
@@ -162,7 +162,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 reason="cooldown_active",
                 persistent=True,
             )
-        # ADR-0033：每 15 分钟无条件巡海打捞全量目标（含特殊漂浮物/浮标/激励广告浮物），不再因基础原料满仓跳过
+        # ADR-0033：每 1 小时无条件巡海打捞全量目标（含特殊漂浮物/浮标/激励广告浮物），不再因基础原料满仓跳过
         return TaskEligibility.runnable()
 
     @staticmethod
@@ -243,7 +243,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 },
             )
 
-        # ADR-0033：0 帧采集、0 视口扫描或归位/巡航中途异常中止严禁伪装为 no_floater_detected 或写入 15m 冷却
+        # ADR-0033：0 帧采集、0 视口扫描或归位/巡航中途异常中止严禁伪装为 no_floater_detected 或写入 1h 冷却
         if patrol.frames_processed == 0 or patrol.viewports_visited == 0 or bool(patrol.aborted_reason):
             skip_reason = (
                 "no_frames_captured"
@@ -272,7 +272,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 no_change_attempts=max(1, patrol.no_change_attempts),
             )
 
-        # 检测到目标并尝试点击但全部无变化 -> 假阳性拦截，不写 15m 冷却，不标 made_progress=True
+        # 检测到目标并尝试点击但全部无变化 -> 假阳性拦截，不写 1h 冷却，不标 made_progress=True
         if patrol.floaters_clicked == 0 and patrol.no_change_attempts > 0:
             res = FloaterScanResult(
                 enabled=True,
@@ -320,7 +320,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
         self._record_result(ctx, res)
 
         if patrol.floaters_clicked == 0:
-            # 已实帧巡海验真外海当前无未标记漂浮物 -> 合法静默完结并写入 15 分钟冷却
+            # 已实帧巡海验真外海当前无未标记漂浮物 -> 合法静默完结并写入 1 小时冷却
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
                 claimed_made_progress=False,
@@ -365,7 +365,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
 
 
 class IslandFloaterModule(BaseGameplayModule):
-    """基地外海动态漂浮物 15 分钟环海平移打捞一等玩法模块（`island.floater`，贡献「资源」卡片，薄宿主）。"""
+    """基地外海动态漂浮物 1 小时环海平移打捞一等玩法模块（`island.floater`，贡献「资源」卡片，薄宿主）。"""
 
     descriptor = ModuleDescriptor(
         module_id="island.floater",
@@ -402,7 +402,7 @@ class IslandFloaterModule(BaseGameplayModule):
         floater_label = "待巡海"
         latest_status = "info"
         latest_title = "外海漂浮物打捞子模块待命"
-        latest_desc = "每 15 分钟零缩放环海平移打捞全量海面漂浮物（含浮标与广告浮物）"
+        latest_desc = "每 1 小时零缩放环海平移打捞全量海面漂浮物（含浮标与广告浮物）"
 
         if res is not None:
             if res.scanned:

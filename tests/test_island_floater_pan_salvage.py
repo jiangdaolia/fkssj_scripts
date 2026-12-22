@@ -770,7 +770,7 @@ async def test_paid_hazard_popup_aborts_safely_and_zero_frames_never_reports_noo
 def test_console_default_single_module_loop_allows_floater_and_resolves_wakeup(
     tmp_path: Path,
 ) -> None:
-    """控制台默认单模块独立循环放行 `island.floater` 并按 `gather.floater` 与 15m 冷却汇聚最短唤醒。"""
+    """控制台默认单模块独立循环放行 `island.floater` 并按 `gather.floater` 与 1h 冷却汇聚最短唤醒。"""
     from backend.app import create_app
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
     from backend.engine.three_module_loop import (
@@ -804,7 +804,7 @@ def test_console_default_single_module_loop_allows_floater_and_resolves_wakeup(
     assert "island.floater" in policy.allowed_module_ids
     assert policy.is_task_allowed("island.floater", "island.floater:scan") is True
 
-    # 3. 唤醒解析遵循 gather.floater 开关门控，并支持 floaterNextDueAt 与 floaterLastScannedAt+15m 兜底
+    # 3. 唤醒解析遵循 gather.floater 开关门控，并支持 floaterNextDueAt 与 floaterLastScannedAt+1h 兜底
     now_ms = 1_781_600_000_000
     floater_due = now_ms + 5 * 60_000
     cfg_on = {"gather": {"floater": True}}

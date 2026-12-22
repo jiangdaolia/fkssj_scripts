@@ -189,7 +189,7 @@ async def _run_modular_stage6(
 async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_skip(
     tmp_path: Path,
 ) -> None:
-    """外海漂浮物：未满仓开启 6 FPS SCStream + FloaterDetector 波纹复核打捞，15 分钟内冷却跳过，满仓跳过。"""
+    """外海漂浮物：未满仓开启 6 FPS SCStream + FloaterDetector 波纹复核打捞，1 小时内冷却跳过。"""
 
     store, sink, acc_id, _, _ = _create_accounts_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -217,8 +217,8 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
     }
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s6-flt", sink=sink)
 
-    # 1. ADR-0033：满仓时（all_raw_full=True）也无条件每 15 分钟巡海打捞（不错过特殊漂浮物/浮标/广告浮物），
-    #    开启 6 FPS SCStream 检测到安全带漂浮物并点击，退出时关闭流并落盘 15 分钟冷却
+    # 1. ADR-0033：满仓时（all_raw_full=True）也无条件每 1 小时巡海打捞（不错过特殊漂浮物/浮标/广告浮物），
+    #    开启 6 FPS SCStream 检测到安全带漂浮物并点击，退出时关闭流并落盘 1 小时冷却
     ctx_scan = await _run_modular_stage6(
         bundle=bundle,
         safety=safety,
@@ -240,10 +240,10 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
 
     rt = store.get_real_engine_runtime_state(acc_id)
     assert rt["floaterLastScannedAt"] is not None
-    assert rt["floaterNextDueAt"] - rt["floaterLastScannedAt"] == 15 * 60 * 1000
+    assert rt["floaterNextDueAt"] - rt["floaterLastScannedAt"] == 60 * 60 * 1000
 
-    # 3. 仅推进 10 分钟 (< 15 分钟) -> 冷却命中跳过
-    bundle.clock.advance(10 * 60.0)
+    # 3. 仅推进 30 分钟 (< 1 小时) -> 冷却命中跳过
+    bundle.clock.advance(30 * 60.0)
     ctx_cd = await _run_modular_stage6(
         bundle=bundle,
         safety=safety,
@@ -256,8 +256,8 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
     assert "island.floater:scan" not in ctx_cd.executed_tasks
     assert bundle.window.stream_start_count == 1
 
-    # 4. 再推进 6 分钟（总计 16 分钟 >= 15 分钟）-> 冷却到期重新开流扫描
-    bundle.clock.advance(6 * 60.0)
+    # 4. 再推进 31 分钟（总计 61 分钟 >= 1 小时）-> 冷却到期重新开流扫描
+    bundle.clock.advance(31 * 60.0)
     ctx_again = await _run_modular_stage6(
         bundle=bundle,
         safety=safety,

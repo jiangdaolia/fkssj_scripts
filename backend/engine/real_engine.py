@@ -208,7 +208,7 @@ class RealSchedulerConfig:
         绝不连带放开晚间任务或兑换码）；
         当 `include_league=True` 时，额外放行跨服积分赛 5h±20% 挂机奖励模块（受 `battle.league.enabled && hangupReward` 门控）；
         当 `include_arena=True` 时，额外放行竞技场每 9 小时定时扫荡模块（受 `battle.arena.enabled && sweep` 门控）；
-        当 `include_floater=True` 时，额外放行基地外海漂浮物 15 分钟巡海打捞模块（受 `gather.floater` 与 15m 持久化冷却门控）。
+        当 `include_floater=True` 时，额外放行基地外海漂浮物 1 小时巡海打捞模块（受 `gather.floater` 与 1h 持久化冷却门控）。
         """
         extra_allowed: list[str] = []
         if include_rewarded_ad:

@@ -71,7 +71,7 @@ HOMELAND_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.homeland",)
 # 联盟情报循环模块（ADR-0013 / ADR-0025）：受 `world.radar.enabled` 与带正向随机抖动的刷新周期持久化冷却门控
 RADAR_ALLOWED_MODULE_IDS: tuple[str, ...] = ("world.radar",)
 
-# 基地外海漂浮物 15 分钟环海平移打捞模块（ADR-0033）：受 `gather.floater` 与 15m 持久化冷却门控
+# 基地外海漂浮物 1 小时环海平移打捞模块（ADR-0033）：受 `gather.floater` 与 1h 持久化冷却门控
 FLOATER_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.floater",)
 
 # 英雄 & 藏品纯免费倒计时领取模块：受各自纯免费开关与实测倒计时持久化冷却门控（Issue #196）
@@ -766,7 +766,7 @@ def resolve_earliest_floater_due_ms(
     desired_config: Mapping[str, Any] | None = None,
     now_ms: int | None = None,
 ) -> int | None:
-    """读取基地外海漂浮物打捞（`island.floater:scan`，15 分钟冷却）下一次计划唤醒时间戳；仅在 `gather.floater` 开启时生效。"""
+    """读取基地外海漂浮物打捞（`island.floater:scan`，1 小时冷却）下一次计划唤醒时间戳；仅在 `gather.floater` 开启时生效。"""
     from backend.engine.modules.island.floater import FLOATER_COOLDOWN_MS
 
     cfg = desired_config

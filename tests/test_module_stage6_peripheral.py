@@ -890,13 +890,13 @@ def _make_sea_frame_with_floater(
 async def test_island_floater_module_shared_capability_full_warehouse_short_circuit_15m_cooldown_and_card(
     tmp_path: Path,
 ) -> None:
-    """Slice 3: island.floater 共享 island.gather 父能力键、7 行满仓协同短路、6 FPS 15 分钟冷却短扫与「资源」卡片投影。"""
+    """Slice 3: island.floater 共享 island.gather 父能力键、7 行满仓协同短路、6 FPS 1 小时冷却短扫与「资源」卡片投影。"""
     from backend.engine.capabilities import ALL_CAPABILITY_MODULE_IDS
     from backend.engine.core import BaseGameplayModule, ModuleDescriptor
     from backend.engine.modules.island.floater import FLOATER_COOLDOWN_MS, IslandFloaterModule
     from backend.engine.pipeline_types import BasicMaterialStatus
 
-    assert FLOATER_COOLDOWN_MS == 15 * 60 * 1000
+    assert FLOATER_COOLDOWN_MS == 60 * 60 * 1000
 
     floater_mod = IslandFloaterModule()
     assert floater_mod.descriptor.module_id == "island.floater"
@@ -995,7 +995,7 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
 
     cfg = {"gather": {"floater": True, "floaterCollectWhenFull": False}}
 
-    # Round 1: ADR-0033：7 行满仓亦无条件执行 15 分钟巡海打捞（不因满仓跳过），退出必关流并落盘 15 分钟冷却
+    # Round 1: ADR-0033：7 行满仓亦无条件执行 1 小时巡海打捞（不因满仓跳过），退出必关流并落盘 1 小时冷却
     out_scan, sched_flt = await _run_flat_guarded_round(
         registry=registry,
         bundle=bundle,
@@ -1020,7 +1020,7 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
 
     rt = store.get_real_engine_runtime_state(acc_id)
     assert rt["floaterLastScannedAt"] is not None
-    assert rt["floaterNextDueAt"] - rt["floaterLastScannedAt"] == 15 * 60 * 1000
+    assert rt["floaterNextDueAt"] - rt["floaterLastScannedAt"] == 60 * 60 * 1000
 
     cards_scan = assembler.assemble_cards(ctx_scan)
     assert set(cards_scan.keys()) == {"资源"}
@@ -1030,8 +1030,8 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     assert flt_events[0]["module"] == "资源"
     assert "打捞外海漂浮物" in flt_events[0]["desc"]
 
-    # Round 3: 仅推进 10 分钟 (< 15 分钟) -> 冷却跳过、不开流
-    bundle.clock.advance(10 * 60.0)
+    # Round 3: 仅推进 30 分钟 (< 1 小时) -> 冷却跳过、不开流
+    bundle.clock.advance(30 * 60.0)
     out_cd, _ = await _run_flat_guarded_round(
         registry=registry,
         bundle=bundle,
@@ -1049,8 +1049,8 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     assert cd_view.state == TaskState.WAITING and cd_view.reason == "waiting_schedule"
     assert bundle.window.stream_start_count == 1
 
-    # Round 4: 再推进 6 分钟 (共 16 分钟 >= 15 分钟) -> 冷却到期重扫
-    bundle.clock.advance(6 * 60.0)
+    # Round 4: 再推进 31 分钟 (共 61 分钟 >= 1 小时) -> 冷却到期重扫
+    bundle.clock.advance(31 * 60.0)
     out_again, _ = await _run_flat_guarded_round(
         registry=registry,
         bundle=bundle,

@@ -372,7 +372,7 @@ class Stage5BacktrackResult:
 
 @dataclass(frozen=True)
 class FloaterScanResult:
-    """阶段 6.1 外海动态漂浮物 6 FPS SCStream 安全带短扫与 15 分钟冷却结果。"""
+    """阶段 6.1 外海动态漂浮物 6 FPS SCStream 安全带短扫与 1 小时冷却结果。"""
 
     enabled: bool
     scanned: bool = False
