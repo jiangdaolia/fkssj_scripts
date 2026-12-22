@@ -832,22 +832,29 @@ def test_has_tv_trigger_keyword_tolerates_vm_single_char_typos_without_false_pos
 
 
 def test_probe_recruit_tv_upscales_2x_on_vm_typo_or_bad_cap_and_keeps_cache() -> None:
-    """回归：VM 1x 低分下首次 OCR 为「招毒1次」或「(0/8)」时触发 2x 放大补读并复用同帧缓存。"""
-    from backend.engine.modules.island._vision_helpers import ocr_roi_upscaled
+    """回归：VM 1x 低分下首次 OCR 为「招毒1次」「(0/8)」「(8/3)」时触发 2x 放大补读，
+    正常高分帧零触发 2x，无图标帧不放行 `(0:3)`，同帧不同倍率缓存键互不碰撞。
+    """
+    from backend.engine.modules.island._vision_helpers import ocr_roi
 
     hero_avail = _make_recruit_frame(active="hero", has_tv=True)
     antique_gone = _make_recruit_frame(active="antique", has_tv=False)
 
     bundle = build_offline_platform_ports(
         frames=[
+            ("f_normal_hd", hero_avail),
             ("f_typo_upscaled", hero_avail),
             ("f_typo_only", hero_avail),
             ("f_bad_cap_0of8", hero_avail),
+            ("f_bad_num_8of3", hero_avail),
             ("f_unrelated_with_icon", hero_avail),
             ("f_no_icon_typo", antique_gone),
+            ("f_no_icon_colon", antique_gone),
         ],
         jitter_scale=0.0,
     )
+    # 0. 高分正常帧：首次直接读出合法「招募1次 (0/3)」，零触发 recruit_tv_count_2x
+    _register_recruit_ocr(bundle.ocr, "f_normal_hd", target="hero", tv_texts=["招募1次", "(0/3)"])
     # 1. 首次读作「招毒1次」（漏计数），2x 放大补读还原「招募1次 (0/3)」
     _register_recruit_ocr(bundle.ocr, "f_typo_upscaled", target="hero", tv_texts=["招毒1次"])
     bundle.ocr.register(
@@ -864,12 +871,31 @@ def test_probe_recruit_tv_upscales_2x_on_vm_typo_or_bad_cap_and_keeps_cache() ->
         "recruit_tv_count_2x",
         [OcrLine("招募1次", 0.99), OcrLine("(0/3)", 0.6)],
     )
-    # 4. 图标存在但首次与 2x 均为无关文案 -> 维持 unknown 防假阳性
+    # 4. 首次读作「招募1次 (8/3)」（分子 > 3），2x 放大补读修正为「招募1次 (0/3)」
+    _register_recruit_ocr(bundle.ocr, "f_bad_num_8of3", target="hero", tv_texts=["招募1次", "(8/3)"])
+    bundle.ocr.register(
+        "f_bad_num_8of3",
+        "recruit_tv_count_2x",
+        [OcrLine("招募1次", 0.99), OcrLine("(0/3)", 0.6)],
+    )
+    # 5. 图标存在但首次与 2x 均为无关文案 -> 维持 unknown 防假阳性
     _register_recruit_ocr(bundle.ocr, "f_unrelated_with_icon", target="hero", tv_texts=["点击关闭"])
-    # 5. 无图标但意外读出「招毒1次」 -> 绝不误判 available 或 absent，维持 unknown
+    # 6. 无图标但意外读出「招毒1次」 -> 绝不误判 available 或 absent，维持 unknown
     _register_recruit_ocr(bundle.ocr, "f_no_icon_typo", target="antique", tv_texts=["招毒1次"])
+    # 7. 无图标但意外读出「(0:3)」 -> 冒号容错受 icon_present=True 门禁保护，绝不误判 available
+    _register_recruit_ocr(bundle.ocr, "f_no_icon_colon", target="antique", tv_texts=["(0:3)"])
 
     ctx = TaskExecutionContext.standalone(ports=bundle.ports)
+
+    f0 = bundle.ports.window.capture_frame()
+    tv0 = probe_recruit_tv(ctx, f0)
+    assert tv0.state == "available"
+    assert tv0.claimed_count == 0
+    assert tv0.daily_cap == 3
+    assert not any(
+        fid == "f_normal_hd" and rname == "recruit_tv_count_2x"
+        for fid, rname, _ in bundle.ocr.calls
+    )
 
     f1 = bundle.ports.window.capture_frame()
     tv1 = probe_recruit_tv(ctx, f1)
@@ -878,11 +904,17 @@ def test_probe_recruit_tv_upscales_2x_on_vm_typo_or_bad_cap_and_keeps_cache() ->
     assert tv1.daily_cap == 3
     assert "(0/3)" in tv1.ocr_text
 
-    # 验证 ocr_roi_upscaled 复用同帧缓存（第二次调用不重复调用 recognize）
+    # 验证 ocr_roi(scale=2.0) 复用同帧缓存，且同 roi_name 不同倍率缓存键隔离不碰撞
     call_count_before = len(bundle.ocr.calls)
-    cached_lines = ocr_roi_upscaled(ctx, f1, (15, 515, 165, 600), roi_name="recruit_tv_count_2x")
+    cached_lines = ocr_roi(
+        ctx, f1, (15, 515, 165, 600), roi_name="recruit_tv_count_2x", scale=2.0
+    )
     assert len(cached_lines) == 2
     assert len(bundle.ocr.calls) == call_count_before
+    # 用相同 roi_name="recruit_tv_count" 分别以 1x 与 2x 读取，2x 不得错命中 1x 缓存
+    call_count_before_same_name = len(bundle.ocr.calls)
+    _ = ocr_roi(ctx, f1, (15, 515, 165, 600), roi_name="recruit_tv_count", scale=2.0)
+    assert len(bundle.ocr.calls) == call_count_before_same_name + 1
 
     f2 = bundle.ports.window.capture_frame()
     tv2 = probe_recruit_tv(ctx, f2)
@@ -898,13 +930,24 @@ def test_probe_recruit_tv_upscales_2x_on_vm_typo_or_bad_cap_and_keeps_cache() ->
 
     f4 = bundle.ports.window.capture_frame()
     tv4 = probe_recruit_tv(ctx, f4)
-    assert tv4.state == "unknown"
-    assert tv4.icon_present is True
+    assert tv4.state == "available"
+    assert tv4.claimed_count == 0
+    assert tv4.daily_cap == 3
 
     f5 = bundle.ports.window.capture_frame()
     tv5 = probe_recruit_tv(ctx, f5)
     assert tv5.state == "unknown"
-    assert tv5.icon_present is False
+    assert tv5.icon_present is True
+
+    f6 = bundle.ports.window.capture_frame()
+    tv6 = probe_recruit_tv(ctx, f6)
+    assert tv6.state == "unknown"
+    assert tv6.icon_present is False
+
+    f7 = bundle.ports.window.capture_frame()
+    tv7 = probe_recruit_tv(ctx, f7)
+    assert tv7.state == "absent"
+    assert tv7.icon_present is False
 
 
 @pytest.mark.parametrize("target", ["hero", "antique"])

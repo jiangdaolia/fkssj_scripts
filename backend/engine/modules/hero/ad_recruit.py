@@ -53,7 +53,6 @@ from backend.engine.modules.island._vision_helpers import (
     capture_frame,
     is_clean_hud_frame as _is_clean_hud,
     ocr_roi,
-    ocr_roi_upscaled,
     post_click_settle_s as _settle_s,
     raise_if_interrupted,
     require_ports,
@@ -136,11 +135,11 @@ def _has_tv_trigger_keyword(ocr_text: str) -> bool:
     return _TV_TRIGGER_FUZZY_RE.search(text) is not None
 
 
-def _parse_tv_count(ocr_text: str) -> tuple[int | None, int]:
+def _parse_tv_count(ocr_text: str, *, allow_colon: bool = True) -> tuple[int | None, int]:
     """解析小电视下方 `(n/3)` 计数（兼容全角括号、空格、细体 1 抖动 I/l/| 及偶发冒号/漏斜杠）。"""
     text = str(ocr_text or "")
     m = _TV_COUNT_RE.search(text)
-    if m is None:
+    if m is None and allow_colon:
         m = _TV_COUNT_COLON_RE.search(text)
     if m is None:
         m = _TV_COUNT_NO_SLASH_RE.search(text)
@@ -150,6 +149,11 @@ def _parse_tv_count(ocr_text: str) -> tuple[int | None, int]:
     claimed = 1 if raw_claimed in ("I", "l", "|") else int(raw_claimed)
     cap = max(1, int(m.group(2)))
     return claimed, cap
+
+
+def _is_valid_tv_count(claimed: int | None, cap: int) -> bool:
+    """判断解析出的 `(n/3)` 计数是否落入合法日上限范围 `0 <= n <= 3` 且分母精确为 `3`。"""
+    return claimed is not None and cap == RECRUIT_DAILY_CAP and 0 <= claimed <= RECRUIT_DAILY_CAP
 
 RecruitTarget = Literal["hero", "antique"]
 RecruitTvState = Literal["available", "absent", "unknown"]
@@ -295,13 +299,14 @@ def probe_recruit_tv(
     lines = ocr_roi(ctx, frame, RECRUIT_TV_COUNT_ROI, roi_name="recruit_tv_count")
     ocr_text = " ".join(ln.text.strip() for ln in lines if ln.text.strip())
 
-    claimed, cap = _parse_tv_count(ocr_text)
+    claimed, cap = _parse_tv_count(ocr_text, allow_colon=icon_present)
     has_trigger_kw = _has_tv_trigger_keyword(ocr_text)
 
-    # 实机 VM 1x 低分辨率下，150×85 计数 ROI 常漏识第二行 `(n/3)`、将 `3` 识作 `8` 或将「招募1次」识作「招毒1次」；
-    # 仅在确认小电视图标存在且首次未读出合法 `(n/3)` 或未命中触发词时，2x 双三次放大重读择优补全。
-    if icon_present and (claimed is None or cap != RECRUIT_DAILY_CAP or not has_trigger_kw):
-        up_lines = ocr_roi_upscaled(
+    # 实机 VM 1x 低分辨率下，150×85 计数 ROI 常漏识第二行 `(n/3)`、将 `3` 识作 `8`（如 `(0/8)` / `(8/3)`）
+    # 或将「招募1次」识作「招毒1次」；仅在确认小电视图标存在且首次未读出合法 `0..3/3` 或未命中触发词时，
+    # 2x 双三次放大重读择优补全。
+    if icon_present and (not _is_valid_tv_count(claimed, cap) or not has_trigger_kw):
+        up_lines = ocr_roi(
             ctx,
             frame,
             RECRUIT_TV_COUNT_ROI,
@@ -310,10 +315,10 @@ def probe_recruit_tv(
         )
         up_text = " ".join(ln.text.strip() for ln in up_lines if ln.text.strip())
         if up_text:
-            up_claimed, up_cap = _parse_tv_count(up_text)
+            up_claimed, up_cap = _parse_tv_count(up_text, allow_colon=True)
             up_has_kw = _has_tv_trigger_keyword(up_text)
-            has_valid_primary = claimed is not None and cap == RECRUIT_DAILY_CAP
-            has_valid_upscaled = up_claimed is not None and up_cap == RECRUIT_DAILY_CAP
+            has_valid_primary = _is_valid_tv_count(claimed, cap)
+            has_valid_upscaled = _is_valid_tv_count(up_claimed, up_cap)
             if (has_valid_upscaled and not has_valid_primary) or (
                 claimed is None and up_claimed is not None
             ):
@@ -333,10 +338,12 @@ def probe_recruit_tv(
             ocr_text=ocr_text,
         )
     if has_trigger_kw and icon_present:
+        safe_claimed = claimed if _is_valid_tv_count(claimed, cap) else None
+        safe_cap = cap if safe_claimed is not None else RECRUIT_DAILY_CAP
         return RecruitTvProbe(
             state="available",
-            claimed_count=claimed,
-            daily_cap=cap,
+            claimed_count=safe_claimed,
+            daily_cap=safe_cap,
             icon_present=True,
             ocr_text=ocr_text,
         )
