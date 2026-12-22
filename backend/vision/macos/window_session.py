@@ -21,6 +21,7 @@ from backend.vision.calibration import (
     REF_CANVAS_W,
     REF_TITLEBAR_HEIGHT_PT,
     SIDEBAR_EXPANDED_ASPECT_THRESHOLD,
+    detect_fullscreen_canvas_roi,
     normalize_to_ref_frame,
 )
 from backend.vision.macos.runtime import (
@@ -119,6 +120,52 @@ def _is_same_frame_wechat_twin(
     return same_pid or in_wechat_family
 
 
+def _is_wechat_fullscreen_chrome_overlay(
+    *,
+    prev_pid: int,
+    prev_owner: str,
+    prev_name: str,
+    prev_bounds: tuple[float, float, float, float],
+    target_pid: int,
+    target_bounds: tuple[float, float, float, float],
+    target_owners: Sequence[str] = TARGET_WECHAT_OWNERS,
+) -> bool:
+    """判断上层窗口是否为微信全屏态自带的无标题顶栏/菜单栏壳窗口（如 44pt 浮动顶栏或 30pt 菜单栏占位）。"""
+    if prev_name:
+        return False
+    px, py, pw, ph = prev_bounds
+    x_pt, y_pt, w_pt, _h_pt = target_bounds
+    same_pid = target_pid > 0 and prev_pid == target_pid
+    in_wechat_family = any(tok in prev_owner for tok in target_owners)
+    if not (same_pid or in_wechat_family):
+        return False
+    same_x_and_w = abs(px - x_pt) < 4.0 and abs(pw - w_pt) < 4.0
+    if not same_x_and_w:
+        return False
+    return ph <= (TITLEBAR_HEIGHT_PT + 4.0) and py <= (y_pt + TITLEBAR_HEIGHT_PT)
+
+
+def _matches_display_fullscreen(
+    bounds: tuple[float, float, float, float],
+    display_bounds: Sequence[tuple[float, float, float, float]] | None,
+) -> bool:
+    """判断窗口逻辑边界是否与任一显示器全屏边界匹配（允许 <= 2pt 舍入误差）。"""
+    if not display_bounds:
+        return False
+    x_pt, y_pt, w_pt, h_pt = bounds
+    for dx, dy, dw, dh in display_bounds:
+        if dw <= 0.0 or dh <= 0.0:
+            continue
+        if (
+            abs(x_pt - dx) <= 2.0
+            and abs(y_pt - dy) <= 2.0
+            and abs(w_pt - dw) <= 2.0
+            and abs(h_pt - dh) <= 2.0
+        ):
+            return True
+    return False
+
+
 def _iter_upper_layer0_windows(
     upper_windows: Sequence[Mapping[str, Any]],
     *,
@@ -127,7 +174,7 @@ def _iter_upper_layer0_windows(
     target_owners: Sequence[str] = TARGET_WECHAT_OWNERS,
     ignore_pids: set[int] | frozenset[int] = frozenset(),
 ) -> Iterator[tuple[str, float, float, float, float]]:
-    """迭代目标窗口上方的层-0 候选遮挡窗口，跳过 ignore_pids、零尺寸及微信家族同框双生壳。"""
+    """迭代目标窗口上方的层-0 候选遮挡窗口，跳过 ignore_pids、零尺寸、微信同框双生壳与全屏顶栏壳。"""
     for prev in upper_windows:
         if int(prev.get("kCGWindowLayer", -1)) != 0:
             continue
@@ -142,6 +189,7 @@ def _iter_upper_layer0_windows(
         if pw <= 0.0 or ph <= 0.0:
             continue
         p_owner = str(prev.get("kCGWindowOwnerName", "") or "")
+        p_name = str(prev.get("kCGWindowName", "") or "")
         if _is_same_frame_wechat_twin(
             prev_pid=prev_pid,
             prev_owner=p_owner,
@@ -151,7 +199,16 @@ def _iter_upper_layer0_windows(
             target_owners=target_owners,
         ):
             continue
-        p_name = str(prev.get("kCGWindowName", "") or "")
+        if _is_wechat_fullscreen_chrome_overlay(
+            prev_pid=prev_pid,
+            prev_owner=p_owner,
+            prev_name=p_name,
+            prev_bounds=(px, py, pw, ph),
+            target_pid=target_pid,
+            target_bounds=target_bounds,
+            target_owners=target_owners,
+        ):
+            continue
         yield (f"{p_owner}:{p_name}", px, py, pw, ph)
 
 
@@ -161,6 +218,7 @@ def select_game_window_from_cg_list(
     title_keyword: str = DEFAULT_WINDOW_TITLE_KEYWORD,
     target_owners: Sequence[str] = TARGET_WECHAT_OWNERS,
     ignore_pids: set[int] | frozenset[int] = frozenset(),
+    display_bounds: Sequence[tuple[float, float, float, float]] | None = None,
 ) -> WindowGeometry | None:
     """从 Quartz CGWindowListCopyWindowInfo 列表筛选《疯狂水世界》小游戏窗口并计算 Z 序遮挡。"""
     ordered_all = list(cg_windows or ())
@@ -195,6 +253,7 @@ def select_game_window_from_cg_list(
     y_pt = float(b.get("Y", 0.0) or 0.0)
     w_pt = float(b.get("Width", 0.0) or 0.0)
     h_pt = float(b.get("Height", 0.0) or 0.0)
+    is_fullscreen = _matches_display_fullscreen((x_pt, y_pt, w_pt, h_pt), display_bounds)
 
     occluders: list[str] = []
     for label, px, py, pw, ph in _iter_upper_layer0_windows(
@@ -218,8 +277,13 @@ def select_game_window_from_cg_list(
         y_pt=y_pt,
         w_pt=w_pt,
         h_pt=h_pt,
-        sidebar_expanded=(w_pt / max(1.0, h_pt)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD,
+        sidebar_expanded=(
+            False
+            if is_fullscreen
+            else (w_pt / max(1.0, h_pt)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD
+        ),
         z_occluded_by=occluders,
+        is_fullscreen=is_fullscreen,
     )
 
 
@@ -487,6 +551,74 @@ class MacOSWindowSession:
         )
         return list(raw_windows or ())
 
+    def _list_all_cg_windows(self) -> list[Mapping[str, Any]]:
+        quartz = self._fw("Quartz")
+        opt = getattr(quartz, "kCGWindowListOptionAll", 0) | getattr(
+            quartz, "kCGWindowListExcludeDesktopElements", 0
+        )
+        raw_windows = quartz.CGWindowListCopyWindowInfo(opt, quartz.kCGNullWindowID)
+        return list(raw_windows or ())
+
+    def _get_display_bounds_pt(self) -> tuple[tuple[float, float, float, float], ...]:
+        """获取本机显示器逻辑边界（用于识别 macOS 全屏窗口）；伪框架缺失 API 时静默返回空元组。"""
+        try:
+            quartz = self._fw("Quartz")
+        except Exception:
+            return ()
+        if not (hasattr(quartz, "CGMainDisplayID") and hasattr(quartz, "CGDisplayBounds")):
+            return ()
+        display_ids: list[Any] = []
+        if hasattr(quartz, "CGGetActiveDisplayList"):
+            try:
+                res = quartz.CGGetActiveDisplayList(16, None, None)
+                if isinstance(res, tuple) and len(res) >= 2 and res[1]:
+                    display_ids.extend(list(res[1]))
+            except Exception:
+                pass
+        if not display_ids:
+            try:
+                display_ids.append(quartz.CGMainDisplayID())
+            except Exception:
+                return ()
+        bounds_list: list[tuple[float, float, float, float]] = []
+        for did in display_ids:
+            try:
+                rect = quartz.CGDisplayBounds(did)
+                bounds_list.append(
+                    (
+                        float(rect.origin.x),
+                        float(rect.origin.y),
+                        float(rect.size.width),
+                        float(rect.size.height),
+                    )
+                )
+            except Exception:
+                continue
+        return tuple(bounds_list)
+
+    def _locate_other_space_fullscreen_window(
+        self,
+        keyword: str,
+        *,
+        display_bounds: Sequence[tuple[float, float, float, float]],
+    ) -> WindowGeometry | None:
+        """在当前 Space 找不到窗口时，探测是否位于其他 macOS 全屏 Space（排除已最小化窗口）。"""
+        if not display_bounds:
+            return None
+        try:
+            all_windows = self._list_all_cg_windows()
+        except Exception:
+            return None
+        candidate = select_game_window_from_cg_list(
+            all_windows,
+            title_keyword=keyword,
+            display_bounds=display_bounds,
+        )
+        if candidate is None or not candidate.is_fullscreen:
+            return None
+        candidate.z_occluded_by = ["<other_fullscreen_space>"]
+        return candidate
+
     def _frontmost_app_info(self) -> tuple[str | None, int | None]:
         return resolve_frontmost_app(
             self._injected,
@@ -506,6 +638,8 @@ class MacOSWindowSession:
         ):
             geom.w_px = prev.w_px
             geom.h_px = prev.h_px
+            if prev.is_fullscreen == geom.is_fullscreen and prev.content_roi_px is not None:
+                geom.content_roi_px = prev.content_roi_px
         self._last_geometry = geom
         return geom
 
@@ -518,8 +652,18 @@ class MacOSWindowSession:
         if fresh_frontmost:
             clear_frontmost_app_cache()
         keyword = self.title_keyword
+        display_bounds = self._get_display_bounds_pt()
         cg_windows = tuple(self._list_on_screen_cg_windows())
-        fresh_geom = select_game_window_from_cg_list(cg_windows, title_keyword=keyword)
+        fresh_geom = select_game_window_from_cg_list(
+            cg_windows,
+            title_keyword=keyword,
+            display_bounds=display_bounds,
+        )
+        if fresh_geom is None:
+            fresh_geom = self._locate_other_space_fullscreen_window(
+                keyword,
+                display_bounds=display_bounds,
+            )
         if fresh_geom is not None:
             fresh_geom = self._merge_cached_pixel_size(fresh_geom)
         front_name, front_pid = self._frontmost_app_info()
@@ -724,10 +868,59 @@ class MacOSWindowSession:
         finally:
             self._post_signed_mouse_event(q.kCGEventLeftMouseUp, x_pt, y_pt)
 
+    def _activate_window_via_ax_menubar(self, geom: WindowGeometry) -> tuple[bool, int | None]:
+        """通过微信菜单栏（窗口 -> 疯狂水世界）执行 AXPress，可靠切换至其他 macOS 全屏 Space。"""
+        try:
+            app_services = self._fw("ApplicationServices")
+            ax_app = app_services.AXUIElementCreateApplication(geom.pid)
+            err, menubar = app_services.AXUIElementCopyAttributeValue(ax_app, "AXMenuBar", None)
+            if err != 0 or menubar is None:
+                return (False, None)
+            err_items, top_items = app_services.AXUIElementCopyAttributeValue(
+                menubar, "AXChildren", None
+            )
+            if err_items != 0 or not top_items:
+                return (False, None)
+            target_keyword = geom.title or self.title_keyword
+            for top_item in top_items:
+                err_sub, sub_menus = app_services.AXUIElementCopyAttributeValue(
+                    top_item, "AXChildren", None
+                )
+                if err_sub != 0 or not sub_menus:
+                    continue
+                for sub_menu in sub_menus:
+                    err_mi, menu_items = app_services.AXUIElementCopyAttributeValue(
+                        sub_menu, "AXChildren", None
+                    )
+                    if err_mi != 0 or not menu_items:
+                        continue
+                    for menu_item in menu_items:
+                        err_t, title = app_services.AXUIElementCopyAttributeValue(
+                            menu_item, "AXTitle", None
+                        )
+                        if err_t == 0 and title and target_keyword in str(title):
+                            press_err = int(
+                                app_services.AXUIElementPerformAction(menu_item, "AXPress")
+                            )
+                            return (press_err == 0, press_err)
+        except Exception:
+            return (False, None)
+        return (False, None)
+
     def locate_window(self, title_keyword: str | None = None) -> WindowGeometry | None:
         keyword = self.title_keyword if title_keyword is None else str(title_keyword)
+        display_bounds = self._get_display_bounds_pt()
         cg_windows = self._list_on_screen_cg_windows()
-        geom = select_game_window_from_cg_list(cg_windows, title_keyword=keyword)
+        geom = select_game_window_from_cg_list(
+            cg_windows,
+            title_keyword=keyword,
+            display_bounds=display_bounds,
+        )
+        if geom is None:
+            geom = self._locate_other_space_fullscreen_window(
+                keyword,
+                display_bounds=display_bounds,
+            )
         if geom is None:
             return None
         return self._merge_cached_pixel_size(geom)
@@ -905,7 +1098,18 @@ class MacOSWindowSession:
             )
 
         ax2_found, ax2_raise_err, ax2_main_err = self._raise_ax_game_window(geom)
-        probe = self._poll_until_frontmost(geom)
+        menubar_switched = False
+        menubar_press_err: int | None = None
+        if geom.is_fullscreen and (
+            not ax2_found or "<other_fullscreen_space>" in geom.z_occluded_by
+        ):
+            menubar_switched, menubar_press_err = self._activate_window_via_ax_menubar(geom)
+        poll_timeout_s = (
+            max(self._raise_poll_timeout_s, 1.5)
+            if menubar_switched
+            else self._raise_poll_timeout_s
+        )
+        probe = self._poll_until_frontmost(geom, timeout_s=poll_timeout_s)
         if probe.geometry is not None:
             geom = probe.geometry
         layer2_status = (
@@ -920,6 +1124,8 @@ class MacOSWindowSession:
                 "axWindowFound": ax2_found,
                 "axRaiseErr": ax2_raise_err,
                 "axMainErr": ax2_main_err,
+                "menubarSwitched": menubar_switched,
+                "menubarPressErr": menubar_press_err,
                 "elapsedS": round(probe.elapsed_s, 4),
                 "frontmostApp": probe.frontmost_app,
                 "occluders": list(geom.z_occluded_by),
@@ -1137,17 +1343,54 @@ class MacOSWindowSession:
                 cfg.setPixelFormat_(CV_PIXEL_FORMAT_32BGRA)
         return cfg
 
+    def _resolve_fullscreen_content_roi(
+        self,
+        geom: WindowGeometry,
+        *,
+        w_px: int,
+        h_px: int,
+        raw_bgr: np.ndarray | None,
+    ) -> tuple[int, int, int, int] | None:
+        """全屏模式下解析实测非黑 9:16 游戏画布 ROI；过场纯黑帧复用同尺寸缓存 ROI。"""
+        if not geom.is_fullscreen:
+            return None
+        if raw_bgr is not None:
+            detected = detect_fullscreen_canvas_roi(raw_bgr)
+            if detected is not None:
+                return detected
+        cached = geom.content_roi_px
+        if cached is None and self._last_geometry is not None:
+            prev = self._last_geometry
+            if prev.is_fullscreen and prev.w_px == w_px and prev.h_px == h_px:
+                cached = prev.content_roi_px
+        if cached is not None:
+            rx1, ry1, rx2, ry2 = cached
+            if 0 <= rx1 < rx2 <= w_px and 0 <= ry1 < ry2 <= h_px:
+                return cached
+        return None
+
     def _apply_measured_geometry(
         self,
         geom: WindowGeometry,
         *,
         w_px: int,
         h_px: int,
+        raw_bgr: np.ndarray | None = None,
     ) -> WindowGeometry:
-        """回写实测物理像素尺寸与侧栏态，同步更新 `_last_geometry` 并执行几何安全门禁校验。"""
+        """回写实测物理像素尺寸、侧栏态与全屏画布 ROI，同步更新 `_last_geometry` 并执行几何安全门禁校验。"""
         geom.w_px = int(w_px)
         geom.h_px = int(h_px)
-        geom.sidebar_expanded = (geom.w_px / max(1, geom.h_px)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD
+        if geom.is_fullscreen:
+            geom.sidebar_expanded = False
+            geom.content_roi_px = self._resolve_fullscreen_content_roi(
+                geom,
+                w_px=geom.w_px,
+                h_px=geom.h_px,
+                raw_bgr=raw_bgr,
+            )
+        else:
+            geom.content_roi_px = None
+            geom.sidebar_expanded = (geom.w_px / max(1, geom.h_px)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD
         self._last_geometry = geom
         validation = validate_window_geometry(geom)
         if not validation.valid:
@@ -1189,12 +1432,13 @@ class MacOSWindowSession:
             bytes(data_ref), width=iw, height=ih, bytes_per_row=bpr
         )
 
-        geom = self._apply_measured_geometry(geom, w_px=iw, h_px=ih)
+        geom = self._apply_measured_geometry(geom, w_px=iw, h_px=ih, raw_bgr=raw_bgr)
 
         norm_bgr, expanded = normalize_to_ref_frame(
             raw_bgr,
             title_px=geom.title_px,
             sidebar_expanded=geom.sidebar_expanded,
+            content_roi_px=geom.content_roi_px,
         )
         self._frame_seq += 1
         return CapturedFrame(
@@ -1217,12 +1461,28 @@ class MacOSWindowSession:
             base_geom = self._stream_geometry if self._stream_geometry is not None else self._last_geometry
         frame_geom: WindowGeometry | None = None
         if base_geom is not None:
-            frame_geom = replace(
-                base_geom,
-                w_px=iw,
-                h_px=ih,
-                sidebar_expanded=(iw / max(1, ih)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD,
-            )
+            if base_geom.is_fullscreen:
+                content_roi = self._resolve_fullscreen_content_roi(
+                    base_geom,
+                    w_px=iw,
+                    h_px=ih,
+                    raw_bgr=raw_bgr,
+                )
+                frame_geom = replace(
+                    base_geom,
+                    w_px=iw,
+                    h_px=ih,
+                    sidebar_expanded=False,
+                    content_roi_px=content_roi,
+                )
+            else:
+                frame_geom = replace(
+                    base_geom,
+                    w_px=iw,
+                    h_px=ih,
+                    sidebar_expanded=(iw / max(1, ih)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD,
+                    content_roi_px=None,
+                )
             validation = validate_window_geometry(frame_geom)
             if not validation.valid:
                 err = WindowGeometryInvalidError(validation)
@@ -1236,6 +1496,7 @@ class MacOSWindowSession:
             raw_bgr,
             title_px=(frame_geom.title_px if frame_geom is not None else None),
             sidebar_expanded=(frame_geom.sidebar_expanded if frame_geom is not None else None),
+            content_roi_px=(frame_geom.content_roi_px if frame_geom is not None else None),
         )
         ts = self._now_monotonic() if timestamp_s is None else float(timestamp_s)
 
@@ -1374,6 +1635,7 @@ class MacOSWindowSession:
         fresh = select_game_window_from_cg_list(
             self._list_on_screen_cg_windows(),
             title_keyword=self.title_keyword,
+            display_bounds=self._get_display_bounds_pt(),
         )
         if fresh is None:
             return False
