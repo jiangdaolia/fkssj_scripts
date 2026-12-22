@@ -100,6 +100,7 @@ from backend.engine.three_module_loop import (
     HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
+    RADAR_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
     STAGE_AFK_ALLOWED_TASK_IDS,
     build_single_module_loop_policy,
@@ -117,6 +118,7 @@ from backend.engine.three_module_loop import (
     resolve_earliest_league_challenge_due_ms,
     resolve_earliest_league_hangup_due_ms,
     resolve_earliest_museum_due_ms,
+    resolve_earliest_radar_due_ms,
 )
 from backend.engine.wave_log_tracker import (
     WaveLogTracker,
@@ -187,6 +189,7 @@ class RealSchedulerConfig:
         include_league: bool = False,
         include_arena: bool = False,
         include_homeland: bool = False,
+        include_radar: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -215,6 +218,8 @@ class RealSchedulerConfig:
             extra_allowed.extend(ARENA_ALLOWED_MODULE_IDS)
         if include_homeland:
             extra_allowed.extend(HOMELAND_ALLOWED_MODULE_IDS)
+        if include_radar:
+            extra_allowed.extend(RADAR_ALLOWED_MODULE_IDS)
         extra_tasks: list[str] = []
         if include_stage_afk:
             extra_tasks.extend(STAGE_AFK_ALLOWED_TASK_IDS)
@@ -243,6 +248,7 @@ class RealSchedulerConfig:
         include_league: bool = False,
         include_arena: bool = False,
         include_homeland: bool = False,
+        include_radar: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -258,6 +264,7 @@ class RealSchedulerConfig:
             include_league=include_league,
             include_arena=include_arena,
             include_homeland=include_homeland,
+            include_radar=include_radar,
             gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
             independent_module_loops=independent_module_loops,
             **kwargs,
@@ -1131,6 +1138,23 @@ class RealExecutionEngine:
             now_ms=now_ms,
         )
 
+    def _resolve_radar_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="world.radar",
+            task_id="world.radar",
+        )
+        if not allowed:
+            return None
+        return resolve_earliest_radar_due_ms(
+            session.modular_ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
     def _resolve_independent_group_wake_ms(
         self,
         session: _RealAccountSession,
@@ -1259,6 +1283,11 @@ class RealExecutionEngine:
                 and int(earliest_homeland_ms) > now_ms
             ):
                 candidates.append(int(earliest_homeland_ms))
+            earliest_radar_ms = self._resolve_radar_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if earliest_radar_ms is not None and int(earliest_radar_ms) > now_ms:
+                candidates.append(int(earliest_radar_ms))
             if candidates:
                 t_regular = min(candidates)
             else:
@@ -1344,6 +1373,9 @@ class RealExecutionEngine:
             earliest_homeland_ms = self._resolve_homeland_workshop_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_radar_ms = self._resolve_radar_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             next_wake_at, _source = compute_shortest_production_wake_at_ms(
                 now_ms=now_ms,
                 earliest_production_ms=earliest_factory_ms,
@@ -1359,6 +1391,7 @@ class RealExecutionEngine:
                 earliest_league_challenge_ms=earliest_league_challenge_ms,
                 earliest_arena_sweep_ms=earliest_arena_sweep_ms,
                 earliest_homeland_workshop_ms=earliest_homeland_ms,
+                earliest_radar_ms=earliest_radar_ms,
             )
             t_regular = next_wake_at
             wake_kind = "regular"
@@ -1395,6 +1428,7 @@ class RealExecutionEngine:
         )
         arena_due = self._resolve_arena_sweep_earliest_due_ms(session, now_ms=now_ms)
         homeland_due = self._resolve_homeland_workshop_earliest_due_ms(session, now_ms=now_ms)
+        radar_due = self._resolve_radar_earliest_due_ms(session, now_ms=now_ms)
         production_candidates = [
             int(ts)
             for ts in (
@@ -1406,6 +1440,7 @@ class RealExecutionEngine:
                 league_challenge_due,
                 arena_due,
                 homeland_due,
+                radar_due,
             )
             if ts is not None
         ]

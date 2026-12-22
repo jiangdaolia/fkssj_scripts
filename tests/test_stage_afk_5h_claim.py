@@ -46,6 +46,7 @@ from backend.engine.three_module_loop import (
     HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
+    RADAR_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
     STAGE_AFK_ALLOWED_TASK_IDS,
     THREE_MODULE_ALLOWED_MODULE_IDS,
@@ -114,6 +115,7 @@ def test_app_default_single_module_policy_allows_only_idle_chest_task_from_welfa
         *LEAGUE_ALLOWED_MODULE_IDS,
         *ARENA_ALLOWED_MODULE_IDS,
         *HOMELAND_ALLOWED_MODULE_IDS,
+        *RADAR_ALLOWED_MODULE_IDS,
     )
     assert "welfare.daily" not in policy.allowed_module_ids
     assert policy.allowed_task_ids == STAGE_AFK_ALLOWED_TASK_IDS == ("welfare.daily:idle_chest",)

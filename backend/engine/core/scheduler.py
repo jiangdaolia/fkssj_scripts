@@ -1049,6 +1049,7 @@ class TaskScheduler:
                     elig.status is TaskEligibilityStatus.WAITING_SCHEDULE
                     and elig.wake_at_ms is not None
                     and elig.wake_at_ms > now_ms
+                    and not existing.manual_trigger_pending
                 ):
                     if tdesc.task_id in reactivate_set and existing.finish_scope is FinishScope.CYCLE:
                         existing.finish_scope = None

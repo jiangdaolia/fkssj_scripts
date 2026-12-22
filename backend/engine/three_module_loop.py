@@ -67,6 +67,9 @@ MUSEUM_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.museum",)
 # 家园工坊 10 小时固定持久化周期模块（ADR-0032）：受 `island.homeland.enabled && workshop.enabled` 与 10h 持久化冷却门控
 HOMELAND_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.homeland",)
 
+# 联盟情报循环模块（ADR-0013 / ADR-0025）：受 `world.radar.enabled` 与带正向随机抖动的刷新周期持久化冷却门控
+RADAR_ALLOWED_MODULE_IDS: tuple[str, ...] = ("world.radar",)
+
 # 英雄 & 藏品纯免费倒计时领取模块：受各自纯免费开关与实测倒计时持久化冷却门控（Issue #196）
 FREE_RECRUIT_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "hero.recruit",
@@ -627,6 +630,59 @@ def resolve_earliest_homeland_workshop_due_ms(
     )
 
 
+def resolve_earliest_radar_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取联盟情报（`world.radar`）下一次计划唤醒时间戳（含在途返航、汽油恢复与带正向随机抖动的周期刷新）；仅在开关开启时生效。"""
+    from backend.engine.modules.world.radar_wait import (
+        compute_radar_config_sig,
+        read_radar_next_refresh_cfg_sig,
+        read_radar_next_refresh_due_ms,
+    )
+
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    if isinstance(cfg, Mapping):
+        world_cfg = cfg.get("world")
+        radar_cfg = world_cfg.get("radar") if isinstance(world_cfg, Mapping) else None
+        if not (isinstance(radar_cfg, Mapping) and bool(radar_cfg.get("enabled", False))):
+            return None
+
+    rt_map = runtime_state
+    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+        rt_map = ctx.runtime_state
+
+    cur_sig = compute_radar_config_sig(cfg) if isinstance(cfg, Mapping) else None
+    stored_due = read_radar_next_refresh_due_ms(rt_map, module_id="world.radar")
+    stored_sig = read_radar_next_refresh_cfg_sig(rt_map, module_id="world.radar")
+
+    candidates: list[int] = []
+    if ctx is not None:
+        raw_out = ctx.get_module_output("world.radar")
+        due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
+        out_sig = getattr(raw_out, "config_sig", None)
+        if due_out is not None and (
+            cur_sig is None or out_sig is None or int(out_sig) == cur_sig
+        ):
+            candidates.append(due_out)
+    if stored_due is not None and (
+        cur_sig is None or stored_sig is None or stored_sig == cur_sig
+    ):
+        candidates.append(stored_due)
+
+    if not candidates:
+        return None
+    if now_ms is not None:
+        future = [ts for ts in candidates if ts > int(now_ms)]
+        return min(future) if future else None
+    return min(candidates)
+
+
 def compute_shortest_production_wake_at_ms(
     *,
     now_ms: int,
@@ -644,6 +700,7 @@ def compute_shortest_production_wake_at_ms(
     earliest_league_challenge_ms: int | None = None,
     earliest_arena_sweep_ms: int | None = None,
     earliest_homeland_workshop_ms: int | None = None,
+    earliest_radar_ms: int | None = None,
 ) -> tuple[int, str]:
     """根据工厂最短剩余生成时间（含最低 5 分钟循环底线）、农田独立成熟唤醒（第 1 波成熟 + 2 分钟）与保底时长计算下次循环唤醒时刻。
 
@@ -728,6 +785,11 @@ def compute_shortest_production_wake_at_ms(
         homeland_target_ms = int(earliest_homeland_workshop_ms)
         if homeland_target_ms > now_i:
             candidates.append((homeland_target_ms, "homeland_workshop_due"))
+
+    if earliest_radar_ms is not None and not isinstance(earliest_radar_ms, bool):
+        radar_target_ms = int(earliest_radar_ms)
+        if radar_target_ms > now_i:
+            candidates.append((radar_target_ms, "radar_due"))
 
     if not candidates:
         return fallback_ms, "fallback_5m"
@@ -837,6 +899,7 @@ __all__ = [
     "HOMELAND_ALLOWED_MODULE_IDS",
     "LEAGUE_ALLOWED_MODULE_IDS",
     "MUSEUM_ALLOWED_MODULE_IDS",
+    "RADAR_ALLOWED_MODULE_IDS",
     "REWARDED_AD_ALLOWED_MODULE_IDS",
     "SINGLE_MODULE_LOOP_GROUPS",
     "STAGE_AFK_ALLOWED_TASK_IDS",
@@ -859,4 +922,5 @@ __all__ = [
     "resolve_earliest_league_challenge_due_ms",
     "resolve_earliest_league_hangup_due_ms",
     "resolve_earliest_museum_due_ms",
+    "resolve_earliest_radar_due_ms",
 ]
