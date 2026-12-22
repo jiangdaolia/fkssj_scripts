@@ -506,7 +506,9 @@ async def test_e2e_unopened_pin_with_idle_fleet_still_waits_to_claim_in_progress
     assert rep.ok is True and rep.pipeline_report is not None
     assert len(sim.dispatch_order) == 2
     assert set(sim.claim_order) == {"征收科技点", "打捞宝箱"}
-    assert rep.pipeline_report.outcome.persistent_schedule is True
+    # 存在未展开底卡的瞬时跳过图钉，本圈完整领完 2 枚在途后应以 COMPLETED(CYCLE) 收尾，严禁写 8h 持久冷却锁死
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep.pipeline_report.outcome.wake_at_ms is None
     assert sim.screen == "hud"
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
 

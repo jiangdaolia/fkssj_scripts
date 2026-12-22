@@ -74,6 +74,7 @@ from backend.engine.modules.world.radar_wait import (
     IN_MAP_POLL_INTERVAL_S,
     IN_MAP_TOTAL_WAIT_BUDGET_S,
     MARCH_WAKE_BUFFER_S,
+    RADAR_SUBSWITCH_SPECS,
     InMapWaitContext,
     MarchTimerTracker,
     classify_dispatch_skip,
@@ -104,14 +105,7 @@ REFILL_SETTLE_S: float = 0.8
 REFUGEE_COOLDOWN_MS: int = 30 * 60 * 1000
 GASOLINE_SHORTAGE_WAKE_MS: int = 30 * 60 * 1000
 
-_RADAR_SUBSWITCH_KEYS: tuple[tuple[RadarEventType, str, bool], ...] = (
-    (RadarEventType.PIRATE, "pirate", True),
-    (RadarEventType.COLLECT_RES, "collectRes", True),
-    (RadarEventType.CITY_SPY, "citySpy", True),
-    (RadarEventType.OTHER, "other", True),
-    (RadarEventType.FIXED, "fixed", True),
-    (RadarEventType.REFUGEE, "refugee", False),
-)
+_RADAR_SUBSWITCH_KEYS = RADAR_SUBSWITCH_SPECS
 
 
 @dataclass
@@ -123,6 +117,7 @@ class WorldRadarOutput:
     level_progress: LevelProgress | None = None
     next_refresh_at_ms: int | None = None
     next_due_at_ms: int | None = None
+    config_sig: int | None = None
     claimable_count: int = 0
     radar_items: list[dict[str, Any]] = field(default_factory=list)
     fleet_items: list[dict[str, Any]] = field(default_factory=list)
@@ -147,6 +142,8 @@ class _RadarSessionState:
         self._stuck_badge_cycle_key: str | None = None
         # 最近一次已见子开关指纹（子开关重载时自动清空难民冷却）
         self._last_subswitch_sig: tuple[tuple[str, bool], ...] | None = None
+        # 干净 HUD 绿勾唤醒待执行标记（防排队至开跑期间被 refresh_eligibility 盖回持久化冷却）
+        self._hud_badge_woken: bool = False
 
     def bind(self, epoch: str, *, subswitch_sig: tuple[tuple[str, bool], ...] | None = None) -> None:
         if self._epoch != str(epoch):
@@ -163,6 +160,7 @@ class _RadarSessionState:
         self._unknown_skipped.clear()
         self._stuck_badge_cycle_key = None
         self._last_subswitch_sig = None
+        self._hud_badge_woken = False
 
     def is_refugee_cooling(self, cycle_key: str, slot_key: str, title: str, *, now_ms: int) -> bool:
         key = (cycle_key, slot_key, title)
@@ -179,13 +177,30 @@ class _RadarSessionState:
         self._refugee_cooldowns[(cycle_key, slot_key, title)] = until
         return until
 
-    def earliest_refugee_cooldown_ms(self, cycle_key: str, *, now_ms: int) -> int | None:
+    def earliest_refugee_cooldown_ms(
+        self,
+        cycle_key: str,
+        *,
+        now_ms: int,
+        active_slot_keys: set[str] | None = None,
+    ) -> int | None:
         active = [
             until
-            for (ck, _slot, _title), until in self._refugee_cooldowns.items()
-            if ck == cycle_key and until > now_ms
+            for (ck, slot_key, _title), until in self._refugee_cooldowns.items()
+            if ck == cycle_key
+            and until > now_ms
+            and (active_slot_keys is None or slot_key in active_slot_keys)
         ]
         return min(active) if active else None
+
+    def mark_hud_badge_woken(self) -> None:
+        self._hud_badge_woken = True
+
+    def clear_hud_badge_woken(self) -> None:
+        self._hud_badge_woken = False
+
+    def is_hud_badge_woken(self) -> bool:
+        return self._hud_badge_woken
 
     def is_unknown_skipped(self, cycle_key: str, slot_key: str) -> bool:
         return (cycle_key, slot_key) in self._unknown_skipped
@@ -289,6 +304,8 @@ class WorldRadarTask(BaseAutonomousTask):
         cfg = _read_radar_config(view)
         if not bool(cfg.get("enabled", False)):
             return TaskEligibility.disabled("网页配置未开启联盟情报")
+        if self._session_state.is_hud_badge_woken():
+            return TaskEligibility.runnable()
         stored_due = read_radar_next_refresh_due_ms(
             view.runtime_state,
             module_id=WORLD_RADAR_MODULE_ID,
@@ -317,7 +334,10 @@ class WorldRadarTask(BaseAutonomousTask):
             return False
         if hud_frame is None:
             return False
-        return self._navigator.has_radar_claim_badge(hud_frame)
+        has_badge = self._navigator.has_radar_claim_badge(hud_frame)
+        if has_badge:
+            self._session_state.mark_hud_badge_woken()
+        return has_badge
 
     # ------------------------------------------------------------------
     # Stage 3: enter（一步进海图 + 正交锚点验真）
@@ -572,12 +592,14 @@ class WorldRadarTask(BaseAutonomousTask):
     ) -> TaskExecutionDraft:
         _ = session
         _io.raise_if_interrupted(ctx)
+        self._session_state.clear_hud_badge_woken()
         await persist_radar_refresh_cooldown(
             ctx,
             module_id=WORLD_RADAR_MODULE_ID,
             next_due_at_ms=None,
         )
         cfg = _read_radar_config(ctx)
+        cur_cfg_sig = compute_radar_config_sig(ctx)
         sub_enabled = _resolve_subswitches(cfg)
         pure_claim_mode = not any(sub_enabled.values())
         self._session_state.bind(ctx.epoch, subswitch_sig=_subswitch_signature(sub_enabled))
@@ -620,6 +642,7 @@ class WorldRadarTask(BaseAutonomousTask):
         pending_idle_skip_warning: str | None = None
         last_has_pending_dispatch = False
         transient_pin_skip = False
+        any_popup_wait_frozen = False
 
         def _publish_output(
             cur_scan: RadarMapScan,
@@ -633,6 +656,7 @@ class WorldRadarTask(BaseAutonomousTask):
                 level_progress=cur_scan.level_progress,
                 next_refresh_at_ms=cur_scan.next_refresh_at_ms,
                 next_due_at_ms=next_due_at_ms,
+                config_sig=cur_cfg_sig,
                 claimable_count=cur_scan.claimable_count,
                 radar_items=self._build_radar_snapshot_items(
                     cur_scan,
@@ -1256,6 +1280,7 @@ class WorldRadarTask(BaseAutonomousTask):
                                     popup_wait_exhausted = True
                                 if popup_res.frozen:
                                     popup_wait_frozen = True
+                                    any_popup_wait_frozen = True
                                 if popup_res.preempted:
                                     return _preempted_draft()
                                 if popup_res.left_world_map:
@@ -1610,10 +1635,19 @@ class WorldRadarTask(BaseAutonomousTask):
                 event=summary_event,
             )
 
-        # 若存在已启用但因物资不足进入 30 分钟冷却的救援难民，按 30 分钟复检（严禁写入 8 小时持久化冷却）
+        # 若存在已启用、仍在图上且因物资不足进入 30 分钟冷却的救援难民，按 30 分钟复检（严禁写入 8 小时持久化冷却）
+        active_idle_slot_keys = (
+            set()
+            if scan.empty_map
+            else {p.slot_key for p in scan.pins if p.state is RadarPinState.IDLE}
+        )
         earliest_refugee_due = (
-            self._session_state.earliest_refugee_cooldown_ms(cycle_key, now_ms=now_ms)
-            if sub_enabled.get(RadarEventType.REFUGEE, False)
+            self._session_state.earliest_refugee_cooldown_ms(
+                cycle_key,
+                now_ms=now_ms,
+                active_slot_keys=active_idle_slot_keys,
+            )
+            if (not scan.empty_map and sub_enabled.get(RadarEventType.REFUGEE, False))
             else None
         )
         if earliest_refugee_due is not None:
@@ -1632,21 +1666,32 @@ class WorldRadarTask(BaseAutonomousTask):
                 event=summary_event,
             )
 
-        # 分流 3：无在途且全清/全跳过 -> nextRefreshAt + 正向随机抖动；仅干净收尾时持久化跨重启（防瞬时卡顿锁死 8h）
+        # 分流 3：无在途且干净全清/全跳过 -> nextRefreshAt + 正向随机抖动（持久化跨重启）；
+        # 非干净收尾（瞬时未开卡/弹窗计时停摆/领奖卡死/触及单轮上限）仅结束本圈，严禁写 8h 冷却或 persistent=True 锁死
         if refresh_wake_at is not None:
             can_persist_refresh = not (
                 transient_pin_skip
+                or any_popup_wait_frozen
                 or bool(skipped_claim_slots)
                 or claim_cap_hit
                 or dispatched_total >= MAX_DISPATCHES_PER_RUN
             )
-            if can_persist_refresh:
-                await persist_radar_refresh_cooldown(
-                    ctx,
-                    module_id=WORLD_RADAR_MODULE_ID,
-                    next_due_at_ms=refresh_wake_at,
-                    cfg_sig=compute_radar_config_sig(ctx),
+            if not can_persist_refresh:
+                _publish_output(scan)
+                return TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.CYCLE,
+                    claimed_made_progress=bool(evidences),
+                    action_evidences=evidences,
+                    verified_noop=(not evidences),
+                    verified_noop_reason=("本轮存在瞬时未展开图钉或达到单轮上限，待下圈复检" if not evidences else ""),
+                    event=summary_event,
                 )
+            await persist_radar_refresh_cooldown(
+                ctx,
+                module_id=WORLD_RADAR_MODULE_ID,
+                next_due_at_ms=refresh_wake_at,
+                cfg_sig=cur_cfg_sig,
+            )
             _publish_output(scan, next_due_at_ms=refresh_wake_at)
             return TaskExecutionDraft.waiting_schedule(
                 wake_at_ms=refresh_wake_at,

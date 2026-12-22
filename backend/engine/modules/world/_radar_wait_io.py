@@ -198,6 +198,25 @@ async def wait_for_fleet_on_popup(
     )
 
 
+def _apply_radar_cooldown_entries(
+    target: dict[str, int],
+    *,
+    due_key: str,
+    sig_key: str,
+    next_due_at_ms: int | None,
+    cfg_sig: int | None,
+) -> None:
+    if next_due_at_ms is None:
+        target.pop(due_key, None)
+        target.pop(sig_key, None)
+        return
+    target[due_key] = int(next_due_at_ms)
+    if cfg_sig is not None:
+        target[sig_key] = int(cfg_sig)
+    else:
+        target.pop(sig_key, None)
+
+
 async def persist_radar_refresh_cooldown(
     ctx: TaskExecutionContext,
     *,
@@ -224,28 +243,30 @@ async def persist_radar_refresh_cooldown(
         )
         if not has_any:
             return
-        cur_flat.pop(due_ns, None)
-        cur_flat.pop(sig_ns, None)
-        cur_mod_map.pop(RADAR_NEXT_REFRESH_COOLDOWN_KEY, None)
-        cur_mod_map.pop(RADAR_NEXT_REFRESH_CFG_SIG_KEY, None)
         patch: dict[str, int | None] = {
             RADAR_NEXT_REFRESH_COOLDOWN_KEY: None,
             RADAR_NEXT_REFRESH_CFG_SIG_KEY: None,
         }
     else:
-        due_val = int(next_due_at_ms)
-        cur_flat[due_ns] = due_val
-        cur_mod_map[RADAR_NEXT_REFRESH_COOLDOWN_KEY] = due_val
-        patch = {RADAR_NEXT_REFRESH_COOLDOWN_KEY: due_val}
-        if cfg_sig is not None:
-            sig_val = int(cfg_sig)
-            cur_flat[sig_ns] = sig_val
-            cur_mod_map[RADAR_NEXT_REFRESH_CFG_SIG_KEY] = sig_val
-            patch[RADAR_NEXT_REFRESH_CFG_SIG_KEY] = sig_val
-        else:
-            cur_flat.pop(sig_ns, None)
-            cur_mod_map.pop(RADAR_NEXT_REFRESH_CFG_SIG_KEY, None)
-            patch[RADAR_NEXT_REFRESH_CFG_SIG_KEY] = None
+        patch = {
+            RADAR_NEXT_REFRESH_COOLDOWN_KEY: int(next_due_at_ms),
+            RADAR_NEXT_REFRESH_CFG_SIG_KEY: int(cfg_sig) if cfg_sig is not None else None,
+        }
+
+    _apply_radar_cooldown_entries(
+        cur_flat,
+        due_key=due_ns,
+        sig_key=sig_ns,
+        next_due_at_ms=next_due_at_ms,
+        cfg_sig=cfg_sig,
+    )
+    _apply_radar_cooldown_entries(
+        cur_mod_map,
+        due_key=RADAR_NEXT_REFRESH_COOLDOWN_KEY,
+        sig_key=RADAR_NEXT_REFRESH_CFG_SIG_KEY,
+        next_due_at_ms=next_due_at_ms,
+        cfg_sig=cfg_sig,
+    )
 
     cur_mods[clean_mod] = cur_mod_map
     cur_rt["cooldowns"] = cur_flat
@@ -261,15 +282,13 @@ async def persist_radar_refresh_cooldown(
             if ctx.sink is None:
                 rt_after = dict(ctx.runtime_state or {})
                 flat_after = dict(rt_after.get("cooldowns") or {})
-                if next_due_at_ms is None:
-                    flat_after.pop(due_ns, None)
-                    flat_after.pop(sig_ns, None)
-                else:
-                    flat_after[due_ns] = int(next_due_at_ms)
-                    if cfg_sig is not None:
-                        flat_after[sig_ns] = int(cfg_sig)
-                    else:
-                        flat_after.pop(sig_ns, None)
+                _apply_radar_cooldown_entries(
+                    flat_after,
+                    due_key=due_ns,
+                    sig_key=sig_ns,
+                    next_due_at_ms=next_due_at_ms,
+                    cfg_sig=cfg_sig,
+                )
                 rt_after["cooldowns"] = flat_after
                 ctx.runtime_state = rt_after
                 if legacy is not None:

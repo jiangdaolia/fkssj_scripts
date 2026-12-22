@@ -22,13 +22,13 @@ RADAR_NEXT_REFRESH_CFG_SIG_KEY: str = "next_refresh_cfg_sig"
 RADAR_REFRESH_JITTER_MIN_MS: int = 60_000  # 正向刷新抖动下界：+1 分钟（严禁早于游戏刷新时间）
 RADAR_REFRESH_JITTER_MAX_MS: int = 600_000  # 正向刷新抖动上界：+10 分钟
 
-_RADAR_SIG_SUBSWITCH_DEFAULTS: tuple[tuple[str, bool], ...] = (
-    ("pirate", True),
-    ("collectRes", True),
-    ("citySpy", True),
-    ("other", True),
-    ("fixed", True),
-    ("refugee", False),
+RADAR_SUBSWITCH_SPECS: tuple[tuple[RadarEventType, str, bool], ...] = (
+    (RadarEventType.PIRATE, "pirate", True),
+    (RadarEventType.COLLECT_RES, "collectRes", True),
+    (RadarEventType.CITY_SPY, "citySpy", True),
+    (RadarEventType.OTHER, "other", True),
+    (RadarEventType.FIXED, "fixed", True),
+    (RadarEventType.REFUGEE, "refugee", False),
 )
 
 MARCH_WAKE_BUFFER_S: int = 10
@@ -81,7 +81,7 @@ def compute_radar_config_sig(source: Any) -> int:
     radar_cfg = _extract_world_sub_mapping(source, "radar")
     fleet_cfg = _extract_world_sub_mapping(source, "fleet")
     bits = 0
-    for idx, (key, default_val) in enumerate(_RADAR_SIG_SUBSWITCH_DEFAULTS):
+    for idx, (_ev_type, key, default_val) in enumerate(RADAR_SUBSWITCH_SPECS):
         if bool(radar_cfg.get(key, default_val)):
             bits |= 1 << idx
     raw_margin = fleet_cfg.get("powerMarginPct", 100)
@@ -481,6 +481,7 @@ __all__ = [
     "RADAR_NEXT_REFRESH_COOLDOWN_KEY",
     "RADAR_REFRESH_JITTER_MAX_MS",
     "RADAR_REFRESH_JITTER_MIN_MS",
+    "RADAR_SUBSWITCH_SPECS",
     "WorldPopupWaitPlan",
     "classify_dispatch_skip",
     "compute_radar_config_sig",

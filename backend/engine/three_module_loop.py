@@ -657,23 +657,22 @@ def resolve_earliest_radar_due_ms(
     if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
         rt_map = ctx.runtime_state
 
+    cur_sig = compute_radar_config_sig(cfg) if isinstance(cfg, Mapping) else None
     stored_due = read_radar_next_refresh_due_ms(rt_map, module_id="world.radar")
     stored_sig = read_radar_next_refresh_cfg_sig(rt_map, module_id="world.radar")
-    if (
-        stored_due is not None
-        and stored_sig is not None
-        and isinstance(cfg, Mapping)
-        and stored_sig != compute_radar_config_sig(cfg)
-    ):
-        return None
 
     candidates: list[int] = []
     if ctx is not None:
         raw_out = ctx.get_module_output("world.radar")
         due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
-        if due_out is not None:
+        out_sig = getattr(raw_out, "config_sig", None)
+        if due_out is not None and (
+            cur_sig is None or out_sig is None or int(out_sig) == cur_sig
+        ):
             candidates.append(due_out)
-    if stored_due is not None:
+    if stored_due is not None and (
+        cur_sig is None or stored_sig is None or stored_sig == cur_sig
+    ):
         candidates.append(stored_due)
 
     if not candidates:
