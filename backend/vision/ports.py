@@ -84,6 +84,8 @@ class WindowGeometry:
     h_px: int = 0
     sidebar_expanded: bool = False
     z_occluded_by: list[str] = field(default_factory=list)
+    is_fullscreen: bool = False
+    content_roi_px: tuple[int, int, int, int] | None = None
 
     @property
     def scale_x(self) -> float:
@@ -104,7 +106,7 @@ class WindowGeometry:
         title_px = self.title_px
         canvas_h = eff_h_px - title_px
         expected_w = int(round(max(1, canvas_h) * (REF_CANVAS_W / REF_CANVAS_H)))
-        expanded = bool(
+        expanded = False if self.is_fullscreen else bool(
             self.sidebar_expanded
             or (eff_h_px > 0 and (eff_w_px / eff_h_px) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD)
         )
@@ -113,6 +115,17 @@ class WindowGeometry:
     def canvas_roi_px(self) -> tuple[int, int, int, int]:
         """返回原始整窗截图中的 9:16 游戏画布像素 ROI (x1, y1, x2, y2)。"""
         eff_w_px, eff_h_px, title_px, _canvas_h, expected_w, expanded = self._resolve_canvas_metrics()
+        if self.content_roi_px is not None:
+            rx1 = max(0, min(eff_w_px, int(self.content_roi_px[0])))
+            ry1 = max(0, min(eff_h_px, int(self.content_roi_px[1])))
+            rx2 = max(rx1, min(eff_w_px, int(self.content_roi_px[2])))
+            ry2 = max(ry1, min(eff_h_px, int(self.content_roi_px[3])))
+            return (rx1, ry1, rx2, ry2)
+        if self.is_fullscreen:
+            if eff_w_px >= expected_w:
+                left = max(0, (eff_w_px - expected_w) // 2)
+                return (left, title_px, left + expected_w, eff_h_px)
+            return (0, title_px, eff_w_px, eff_h_px)
         if expanded:
             x1 = max(0, eff_w_px - expected_w)
             return (x1, title_px, eff_w_px, eff_h_px)
@@ -145,6 +158,7 @@ class WindowGeometry:
                 canvas_h_px=canvas_h_px,
                 canvas_aspect=canvas_aspect,
                 sidebar_expanded=sidebar_expanded,
+                is_fullscreen=bool(self.is_fullscreen),
             )
 
         if self.w_pt <= 0.0 or self.h_pt <= 0.0 or eff_w_px <= 0 or canvas_h <= 0:
@@ -161,7 +175,44 @@ class WindowGeometry:
                 sidebar_expanded=expanded,
             )
 
-        if expanded:
+        if self.content_roi_px is not None:
+            rx1, ry1, rx2, ry2 = self.canvas_roi_px()
+            canvas_w = rx2 - rx1
+            canvas_h = ry2 - ry1
+            if canvas_w <= 0 or canvas_h <= 0:
+                return _result(
+                    valid=False,
+                    reason_code="invalid_dimensions",
+                    message=(
+                        f"当前《疯狂水世界》全屏画布区域无效（实测 {canvas_w}×{canvas_h} px），"
+                        "已保护性停机。请确认游戏画面正常显示后重新启动。"
+                    ),
+                    canvas_w_px=max(0, canvas_w),
+                    canvas_h_px=max(0, canvas_h),
+                    canvas_aspect=0.0,
+                    sidebar_expanded=False,
+                )
+            canvas_aspect = canvas_w / canvas_h
+            if not (MIN_CANVAS_ASPECT <= canvas_aspect <= MAX_CANVAS_ASPECT):
+                return _result(
+                    valid=False,
+                    reason_code="aspect_ratio_out_of_range",
+                    message=(
+                        f"当前《疯狂水世界》全屏游戏画布宽高比异常（实测 {canvas_w}×{canvas_h} px，比例 "
+                        f"{canvas_aspect:.3f}，安全范围 {MIN_CANVAS_ASPECT:.2f}–{MAX_CANVAS_ASPECT:.2f}），"
+                        "为避免误点高危付费区域已保护性停机。请检查游戏全屏显示或切换普通窗口后重新启动。"
+                    ),
+                    canvas_w_px=canvas_w,
+                    canvas_h_px=canvas_h,
+                    canvas_aspect=canvas_aspect,
+                    sidebar_expanded=False,
+                )
+        elif self.is_fullscreen and eff_w_px >= expected_w:
+            # 全屏接管前尚未截帧（无 content_roi_px）：整屏宽度足以容纳 9:16 居中画布，
+            # 以期望 9:16 画布尺寸预检下限；首帧截屏后将基于实测黑边 ROI 执行精确比例校验。
+            canvas_w = expected_w
+            canvas_aspect = canvas_w / canvas_h
+        elif expanded:
             if eff_w_px < expected_w:
                 return _result(
                     valid=False,
@@ -260,6 +311,7 @@ class WindowGeometryValidation:
     canvas_h_px: int = 0
     canvas_aspect: float = 0.0
     sidebar_expanded: bool = False
+    is_fullscreen: bool = False
 
     def to_meta(self) -> dict[str, Any]:
         return {
@@ -274,6 +326,7 @@ class WindowGeometryValidation:
             "canvasHeightPx": int(self.canvas_h_px),
             "canvasAspect": round(float(self.canvas_aspect), 4),
             "sidebarExpanded": bool(self.sidebar_expanded),
+            "isFullscreen": bool(self.is_fullscreen),
             "minCanvasWidthPx": MIN_CANVAS_W_PX,
             "minCanvasHeightPx": MIN_CANVAS_H_PX,
             "minCanvasAspect": MIN_CANVAS_ASPECT,

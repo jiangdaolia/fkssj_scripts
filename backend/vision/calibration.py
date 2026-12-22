@@ -797,20 +797,85 @@ def _resize_bgr(src: np.ndarray, dst_w: int, dst_h: int) -> np.ndarray:
     return cv2.resize(src, (dst_w, dst_h), interpolation=interp)
 
 
+def detect_fullscreen_canvas_roi(
+    bgr: np.ndarray,
+    *,
+    min_channel_threshold: int = 10,
+    coarse_ratio_threshold: float = 0.05,
+    active_ratio_threshold: float = 0.25,
+) -> tuple[int, int, int, int] | None:
+    """从全屏整窗原始 BGR 截图中精确检测 9:16 游戏画布边界 (x1, y1, x2, y2)，剔除黑边留白。
+
+    采用两阶段边界定位：先用低阈值粗定位非黑列区间（避免横屏/带鱼屏宽黑边稀释行占比），
+    再在有效内容带内用严格占比阈值精修上下与左右边界，并验证结果落在最小画布像素与
+    9:16 安全比例门禁 [MIN_CANVAS_ASPECT, MAX_CANVAS_ASPECT] 内。
+    """
+    if bgr is None or bgr.ndim != 3 or bgr.shape[0] == 0 or bgr.shape[1] == 0:
+        return None
+    h, w = bgr.shape[:2]
+    non_black = bgr.max(axis=2) > int(min_channel_threshold)
+
+    col_coarse = np.where(non_black.mean(axis=0) > float(coarse_ratio_threshold))[0]
+    if col_coarse.size == 0:
+        return None
+    cx1_c = int(col_coarse[0])
+    cx2_c = int(col_coarse[-1]) + 1
+
+    row_frac = non_black[:, cx1_c:cx2_c].mean(axis=1)
+    active_rows = np.where(row_frac > float(active_ratio_threshold))[0]
+    if active_rows.size == 0:
+        return None
+    y1 = int(active_rows[0])
+    y2 = int(active_rows[-1]) + 1
+
+    col_frac = non_black[y1:y2, :].mean(axis=0)
+    active_cols = np.where(col_frac > float(active_ratio_threshold))[0]
+    if active_cols.size == 0:
+        return None
+    x1 = int(active_cols[0])
+    x2 = int(active_cols[-1]) + 1
+
+    cw = x2 - x1
+    ch = y2 - y1
+    if cw < MIN_CANVAS_W_PX or ch < MIN_CANVAS_H_PX:
+        return None
+    aspect = cw / max(1, ch)
+    if not (MIN_CANVAS_ASPECT <= aspect <= MAX_CANVAS_ASPECT):
+        return None
+    return (x1, y1, x2, y2)
+
+
 def normalize_to_ref_frame(
     bgr: np.ndarray,
     *,
     title_px: int | None = None,
     sidebar_expanded: bool | None = None,
+    content_roi_px: tuple[int, int, int, int] | None = None,
 ) -> tuple[np.ndarray, bool]:
-    """将任意合法等比缩放尺寸（含左侧栏展开态）的整窗 BGR 截图归一化至 894×1674 基准坐标系（ADR-0018）。
+    """将任意合法等比缩放尺寸（含左侧栏展开态与全屏带黑边态）的整窗 BGR 截图归一化至 894×1674 基准坐标系（ADR-0018）。
 
-    与 `WindowGeometry.canvas_roi_px()` 保持同口径：先按固定标题栏像素高度 `title_px` 分离顶栏与下方 9:16
-    游戏画布，再分别归一化至 `894×88` 与 `894×1586` 拼接输出，消除等比缩放时的顶栏占比 Y 轴漂移。
+    与 `WindowGeometry.canvas_roi_px()` 保持同口径：
+    - 若显式传入 `content_roi_px=(x1, y1, x2, y2)`（全屏模式实测画布边界），直接裁取该 9:16
+      画布区域缩放至 `894×1586`，顶部区域按需缩放或补黑至 `894×88` 后拼接输出；
+    - 否则按固定标题栏像素高度 `title_px` 分离顶栏与下方 9:16 游戏画布，再分别归一化拼接。
     """
     if bgr is None or bgr.ndim != 3 or bgr.shape[0] == 0 or bgr.shape[1] == 0:
         raise ValueError("Expected non-empty 3-channel BGR image array")
     h, w = bgr.shape[:2]
+
+    if content_roi_px is not None:
+        rx1 = max(0, min(w - 1, int(content_roi_px[0])))
+        ry1 = max(0, min(h - 1, int(content_roi_px[1])))
+        rx2 = max(rx1 + 1, min(w, int(content_roi_px[2])))
+        ry2 = max(ry1 + 1, min(h, int(content_roi_px[3])))
+        raw_canvas = bgr[ry1:ry2, rx1:rx2]
+        norm_canvas = _resize_bgr(raw_canvas, REF_CANVAS_W, REF_CANVAS_H)
+        if ry1 > 0:
+            norm_title = _resize_bgr(bgr[:ry1, rx1:rx2], REF_WIN_W, REF_TITLE_H)
+        else:
+            norm_title = np.zeros((REF_TITLE_H, REF_WIN_W, bgr.shape[2]), dtype=bgr.dtype)
+        return np.vstack([norm_title, norm_canvas]), False
+
     eff_title_px = (
         max(0, min(h - 1, int(title_px)))
         if title_px is not None
