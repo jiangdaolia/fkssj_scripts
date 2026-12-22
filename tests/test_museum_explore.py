@@ -55,6 +55,7 @@ from backend.engine.three_module_loop import (
     HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
+    RADAR_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
     THREE_MODULE_ALLOWED_MODULE_IDS,
     compute_shortest_production_wake_at_ms,
@@ -714,6 +715,7 @@ async def test_museum_explore_runs_after_three_module_loop_and_respects_cooldown
         *LEAGUE_ALLOWED_MODULE_IDS,
         *ARENA_ALLOWED_MODULE_IDS,
         *HOMELAND_ALLOWED_MODULE_IDS,
+        *RADAR_ALLOWED_MODULE_IDS,
         *FLOATER_ALLOWED_MODULE_IDS,
     )
 
