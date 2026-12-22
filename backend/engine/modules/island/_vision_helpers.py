@@ -9,9 +9,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+import cv2
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.vision.calibration import crop_ref
 from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.ports import (
     CapturedFrame,
@@ -231,19 +233,44 @@ def ocr_roi(
     roi: tuple[int, int, int, int],
     *,
     roi_name: str,
+    scale: float = 1.0,
 ) -> list[OcrLine]:
+    """对指定 ROI 执行 OCR 并复用同帧缓存；`scale > 1.0` 时按双三次插值放大补读并按倍率隔离缓存键。"""
     ports = require_ports(ctx)
-    roi_map = _get_frame_ocr_cache(ports.vision, frame)
-    cache_key = (roi, roi_name)
+    vision = getattr(ports, "vision", None)
+    eff_scale = max(1.0, float(scale))
+    roi_map = _get_frame_ocr_cache(vision, frame)
+    cache_key = (roi, roi_name) if eff_scale <= 1.0 else (roi, f"{roi_name}@x{eff_scale:.2f}")
     if roi_map is not None and cache_key in roi_map:
         return list(roi_map[cache_key])
     try:
-        lines = ports.vision.ocr_roi(
-            frame.frame_bgr,
-            roi,
-            frame_id=frame.frame_id,
-            roi_name=roi_name,
-        )
+        if eff_scale <= 1.0:
+            lines = ports.vision.ocr_roi(
+                frame.frame_bgr,
+                roi,
+                frame_id=frame.frame_id,
+                roi_name=roi_name,
+            )
+        else:
+            ocr_backend = getattr(vision, "ocr_backend", None) if vision is not None else None
+            if ocr_backend is None or not hasattr(ocr_backend, "recognize"):
+                return []
+            crop = crop_ref(frame.frame_bgr, *roi)
+            if crop.size == 0:
+                return []
+            upscaled = cv2.resize(
+                crop,
+                None,
+                fx=eff_scale,
+                fy=eff_scale,
+                interpolation=cv2.INTER_CUBIC,
+            )
+            lines = ocr_backend.recognize(
+                upscaled,
+                frame_id=frame.frame_id,
+                roi_name=roi_name,
+                roi_bbox=roi,
+            )
     except RuntimeError:
         return []
     result = list(lines)
