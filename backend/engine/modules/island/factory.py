@@ -2534,6 +2534,7 @@ class SeedFactoryQueueExecutionResult:
     last_selected_item: str | None = None
     queued_slot_sequence: tuple[str, ...] = ()
     slot1_remaining_s: float | None = None
+    slot1_probed_unit_duration_s: float | None = None
 
 
 def execute_seed_factory_three_tier_plan(
@@ -2670,6 +2671,7 @@ def execute_seed_factory_three_tier_plan(
     last_selected_item: str | None = initial_selected_item
     instant_queue_blocked = False
     slot1_remaining_s_out: float | None = None
+    slot1_probed_unit_duration_s_out: float | None = None
     probed_accumulated_s: float | None = None
     long_batch_cap_reached = False
     promoted_slot1_instant = False
@@ -3027,6 +3029,7 @@ def execute_seed_factory_three_tier_plan(
                         if (probe_unit_dur_s is not None and probe_unit_dur_s > 0)
                         else float(DEFAULT_MIN_BATCH_DURATION_S)
                     )
+                    slot1_probed_unit_duration_s_out = eff_unit_s
                     slot1_remaining_s_out = (
                         float(probe_rem_s)
                         if (probe_rem_s is not None and probe_rem_s > 0)
@@ -3069,6 +3072,7 @@ def execute_seed_factory_three_tier_plan(
         last_selected_item=last_selected_item,
         queued_slot_sequence=tuple(queued_slot_seq),
         slot1_remaining_s=slot1_remaining_s_out,
+        slot1_probed_unit_duration_s=slot1_probed_unit_duration_s_out,
     )
 
 

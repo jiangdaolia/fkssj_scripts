@@ -1580,6 +1580,9 @@ def test_seed_factory_and_arsenal_empty_slot1_daily_5s_probe_refresh() -> None:
     sf_dyn = fp_sf.dynamic.buildings.get("选种厂")
     assert sf_dyn is not None and sf_dyn.slot1_remaining_s is not None
     assert 110.0 <= sf_dyn.slot1_remaining_s <= 120.0
+    # 探测出 120s <= 5 分钟后，当轮立即原地重算续排第 2 槽（115s + 120s = 235s <= 300s，3 槽超 300s 止步）
+    assert sf_dyn.queue_slots == ("小麦种子", "小麦种子")
+    assert [it for _, it, _ in sim_sf["produce_events"]] == ["小麦种子", "小麦种子"]
 
     # 同日第 2 次清空选种厂队列重跑 -> 今日已刷新，不再等 5 秒
     sim_sf["queues"]["选种厂"].clear()
@@ -1703,4 +1706,122 @@ def test_seed_factory_and_arsenal_empty_slot1_daily_5s_probe_refresh() -> None:
     assert "耐火砖" in fp_ar.permanent.permanent_instant_items
     assert "耐火砖" not in fp_ar.daily.daily_non_instant_items
     assert sim_ar["stock"]["耐火砖"] == 2
+
+
+def test_seed_factory_slot1_probe_short_duration_replans_to_5min_cap() -> None:
+    """选种厂首槽实测出 <=5 分钟短耗时非秒产后，当轮原地重算续排至接近但不超过 5 分钟（单件 >5 分钟绝不续排）。"""
+
+    def _run_seed_probe_case(
+        *,
+        level: int,
+        initial_stock: dict[str, int],
+        real_durations_s: dict[str, float],
+        seed_stock_cfg: dict[str, int],
+        unlocked: tuple[str, ...],
+        prior_observed_s: dict[str, float] | None = None,
+        prior_non_instant: set[str] | None = None,
+    ) -> tuple[Any, Any, dict[str, Any], float]:
+        unit, reg, harness, sim = _build_unified_produce_sim(
+            ring=[("选种厂", level)],
+            initial_stock=initial_stock,
+            item_real_durations_s=real_durations_s,
+            keep_stock=10,
+            probe_enabled=True,
+            factory_cfg_overrides={
+                "disabledFactories": ["种子厂", "军工厂"],
+                "seedRestock": True,
+                "seedStock": seed_stock_cfg,
+            },
+        )
+        fp = resolve_factory_progress_state(harness.ctx)
+        fp.daily.unlocked_items_by_building["选种厂"] = unlocked
+        fp.daily.observed_effective_durations_s.clear()
+        if prior_observed_s:
+            fp.daily.observed_effective_durations_s.update(prior_observed_s)
+        if prior_non_instant:
+            fp.daily.daily_non_instant_items.update(prior_non_instant)
+        fp.daily.duration_refreshed_day_by_item.clear()
+        runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+        t0 = harness.bundle.clock.monotonic()
+        rep = asyncio.run(
+            runner.run_task_unit(
+                unit, harness.ctx, no_deps=True, inject_stock=initial_stock
+            )
+        )
+        elapsed = harness.bundle.clock.monotonic() - t0
+        assert rep.ok is True
+        return fp, harness, sim, elapsed
+
+    # --- (1) 首次无实测耗时（规划器回退 1800s 仅计划 1 槽）-> 实测 50s 后当轮立即补满 6/6 槽（45+5*50=295s <= 300s） ---
+    fp_1, harness_1, sim_1, elapsed_1 = _run_seed_probe_case(
+        level=6,
+        initial_stock={"绿洲原种": 50000, "卷心菜种子": 0},
+        real_durations_s={"卷心菜种子": 50.0},
+        seed_stock_cfg={"卷心菜种子": 10},
+        unlocked=("卷心菜种子",),
+    )
+    assert 5.0 <= elapsed_1 < 9.0
+    learned_1 = fp_1.daily.observed_effective_durations_s.get("卷心菜种子")
+    assert learned_1 is not None and 48.0 <= learned_1 <= 52.0
+    assert [it for _, it, _ in sim_1["produce_events"]] == ["卷心菜种子"] * 6
+    dyn_1 = fp_1.dynamic.buildings.get("选种厂")
+    assert dyn_1 is not None and dyn_1.queue_slots == ("卷心菜种子",) * 6
+    out_1 = harness_1.ctx.get_module_output("island.factory:produce")
+    assert out_1["seed_factory_queued"] == {"卷心菜种子": 6}
+    assert out_1["seed_factory_plan"]["totalQuantity"] == 6
+
+    # --- (2) 昨日记录 120s（Pass 0 计划 2 槽），今日缩短至 40s -> 探测后当轮续排补齐其余 4 槽达满 6/6（35+5*40=235s <= 300s） ---
+    fp_2, harness_2, sim_2, elapsed_2 = _run_seed_probe_case(
+        level=1,
+        initial_stock={"绿洲原种": 50000, "小麦种子": 0},
+        real_durations_s={"小麦种子": 40.0},
+        seed_stock_cfg={"小麦种子": 10},
+        unlocked=("小麦种子",),
+        prior_observed_s={"小麦种子": 120.0},
+        prior_non_instant={"小麦种子"},
+    )
+    assert 5.0 <= elapsed_2 < 9.0
+    assert [it for _, it, _ in sim_2["produce_events"]] == ["小麦种子"] * 6
+    dyn_2 = fp_2.dynamic.buildings.get("选种厂")
+    assert dyn_2 is not None and dyn_2.queue_slots == ("小麦种子",) * 6
+    out_2 = harness_2.ctx.get_module_output("island.factory:produce")
+    assert out_2["seed_factory_queued"] == {"小麦种子": 6}
+    assert out_2["seed_factory_plan"]["totalQuantity"] == 6
+
+    # --- (3) 实测单件 > 5 分钟边界（302s，5 秒后剩余 297s < 300s）-> 严守单件超 5 分钟只排 1 件，绝不触发二次续排 ---
+    fp_3, _harness_3, sim_3, _elapsed_3 = _run_seed_probe_case(
+        level=3,
+        initial_stock={"绿洲原种": 50000, "土豆种子": 0, "玉米种子": 1},
+        real_durations_s={"土豆种子": 302.0, "玉米种子": 2.5},
+        seed_stock_cfg={"土豆种子": 5, "玉米种子": 5},
+        unlocked=("土豆种子", "玉米种子"),
+        prior_observed_s={"玉米种子": 2.5},
+        prior_non_instant={"土豆种子", "玉米种子"},
+    )
+    assert [it for _, it, _ in sim_3["produce_events"]] == ["土豆种子"]
+    dyn_3 = fp_3.dynamic.buildings.get("选种厂")
+    assert dyn_3 is not None and dyn_3.queue_slots == ("土豆种子",)
+
+    # --- (4) 昨日 120s（Pass 0 计划小麦×2+玉米×1）今日变长至 180s（Pass 0 实排小麦×1 触顶），Pass 1 续排已知 60s 玉米×2（175+120=295s <= 300s）-> 快照精确为 3 ---
+    fp_4, harness_4, sim_4, elapsed_4 = _run_seed_probe_case(
+        level=2,
+        initial_stock={"绿洲原种": 50000, "小麦种子": 0, "玉米种子": 1},
+        real_durations_s={"小麦种子": 180.0, "玉米种子": 60.0},
+        seed_stock_cfg={"小麦种子": 5, "玉米种子": 5},
+        unlocked=("小麦种子", "玉米种子"),
+        prior_observed_s={"小麦种子": 120.0, "玉米种子": 60.0},
+        prior_non_instant={"小麦种子", "玉米种子"},
+    )
+    assert 5.0 <= elapsed_4 < 9.0
+    assert [it for _, it, _ in sim_4["produce_events"]] == [
+        "小麦种子",
+        "玉米种子",
+        "玉米种子",
+    ]
+    dyn_4 = fp_4.dynamic.buildings.get("选种厂")
+    assert dyn_4 is not None and dyn_4.queue_slots == ("小麦种子", "玉米种子", "玉米种子")
+    out_4 = harness_4.ctx.get_module_output("island.factory:produce")
+    assert out_4["seed_factory_queued"] == {"小麦种子": 1, "玉米种子": 2}
+    assert out_4["seed_factory_plan"]["totalQuantity"] == 3
+
 

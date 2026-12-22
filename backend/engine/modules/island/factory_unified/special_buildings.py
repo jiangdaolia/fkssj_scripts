@@ -31,6 +31,10 @@ from backend.engine.recipe_dag import (
     normalize_factory_to_short,
     plan_arsenal_factory_restock,
 )
+from backend.engine.seed_factory_planner import (
+    SeedFactoryPlan,
+    SeedFactoryPlanEntry,
+)
 
 
 def _fac_module() -> Any:
@@ -134,6 +138,43 @@ def assess_seed_factory_queue(
     )
 
 
+def _executed_seed_plan_snapshot(
+    plan: SeedFactoryPlan,
+    sf_exec: Any,
+) -> SeedFactoryPlan:
+    """按单趟实际执行产出/入队数裁剪选种厂计划条目，供短耗时续排精确合并快照。"""
+    rem_inst_rigid = dict(sf_exec.instant_mandatory_crafted)
+    rem_inst_idle = dict(sf_exec.instant_idle_crafted)
+    rem_long_rigid = dict(sf_exec.long_mandatory_queued)
+    rem_long_idle = dict(sf_exec.long_idle_queued)
+    kept: list[SeedFactoryPlanEntry] = []
+    for entry in plan.entries:
+        if entry.is_instant:
+            bucket = rem_inst_rigid if entry.tier == "rigid" else rem_inst_idle
+        else:
+            bucket = rem_long_rigid if entry.tier == "rigid" else rem_long_idle
+        avail = max(0, int(bucket.get(entry.seed, 0)))
+        take = min(max(0, int(entry.quantity)), avail)
+        if take <= 0:
+            continue
+        bucket[entry.seed] = avail - take
+        kept.append(
+            SeedFactoryPlanEntry(
+                seed=entry.seed,
+                quantity=take,
+                tier=entry.tier,
+                reason=entry.reason,
+                is_instant=entry.is_instant,
+                target_stock=entry.target_stock,
+            )
+        )
+    return SeedFactoryPlan(
+        entries=tuple(kept),
+        mode=plan.mode,
+        target_cap=plan.target_cap,
+    )
+
+
 def _record_special_building_dynamic_state(
     runtime: Any,
     official_name: str,
@@ -233,9 +274,40 @@ def service_special_building(
         sf_queue_full_hit = False
         sf_last_selected: str | None = None
         sf_slot1_rem_out_s: float | None = None
+        sf_slot1_anchor_ms: int | None = None
+        replan_base_plan: SeedFactoryPlan | None = None
+        next_q_state: SeedFactoryQueueAssessment | None = None
 
-        # 空队列执行若动态观测晋升了新秒产（且队列仍全空），原地重算并补满该新秒产及续排长耗时（最多 3 轮有界防死循环）
-        for _sf_pass in range(3):
+        def _current_sf_slots() -> tuple[str, ...]:
+            return (
+                tuple(existing_queue_slots) + tuple(sf_queued_seq)
+            )[:DEFAULT_QUEUE_CAPACITY]
+
+        def _live_sf_slot1_rem_s() -> float | None:
+            if existing_queue_slots:
+                return slot1_remaining_s
+            if sf_slot1_rem_out_s is None:
+                return None
+            if sf_slot1_anchor_ms is None:
+                return sf_slot1_rem_out_s
+            elapsed_s = max(0.0, (ctx.now_ms() - sf_slot1_anchor_ms) / 1000.0)
+            return max(0.0, sf_slot1_rem_out_s - elapsed_s)
+
+        def _assess_current_sf_queue() -> SeedFactoryQueueAssessment:
+            return assess_seed_factory_queue(
+                existing_queue_slots=_current_sf_slots(),
+                slot1_remaining_s=_live_sf_slot1_rem_s(),
+                free_slots=free_slots,
+                daily=runtime.state.daily,
+                permanent_instant_items=runtime.effective_instant_items,
+                recipes=ctx.recipes,
+                queue_capacity=DEFAULT_QUEUE_CAPACITY,
+                treat_under_5s_as_empty=False,
+            )
+
+        # 空队列执行若动态观测晋升了新秒产（且队列仍全空），或首槽实测出 <=5 分钟短耗时非秒产且尚有空槽/预算，
+        # 原地重算并补满剩余秒产或续排第 2~6 槽至接近但不超过 5 分钟（最多 4 轮有界防死循环）。
+        for _sf_pass in range(4):
             demand_plan = runtime.current_demand_plan()
             seed_order_gaps = (
                 dict(demand_plan.crafted_by_building.get("选种厂", {}))
@@ -245,16 +317,12 @@ def service_special_building(
             farm_seed_demands = runtime.current_farm_seed_demands()
             item_rank = dict(demand_plan.item_best_priority_rank)
             working_stock = dict(runtime.raw_inventory)
-            q_state = assess_seed_factory_queue(
-                existing_queue_slots=existing_queue_slots,
-                slot1_remaining_s=slot1_remaining_s,
-                free_slots=free_slots,
-                daily=runtime.state.daily,
-                permanent_instant_items=runtime.effective_instant_items,
-                recipes=ctx.recipes,
-                queue_capacity=DEFAULT_QUEUE_CAPACITY,
-                treat_under_5s_as_empty=False,
+            q_state = (
+                next_q_state
+                if next_q_state is not None
+                else _assess_current_sf_queue()
             )
+            next_q_state = None
 
             seed_plan = fac.build_seed_factory_three_tier_plan(
                 ctx,
@@ -275,8 +343,15 @@ def service_special_building(
                 initial_accumulated_s=q_state.remaining_s,
                 initial_has_unknown_slot=q_state.has_unknown_slot,
             )
-            if _sf_pass == 0 or seed_plan.entries:
+            if _sf_pass == 0:
                 runtime.seed_factory_plan_out = seed_plan.to_dict()
+            elif seed_plan.entries:
+                if replan_base_plan is not None:
+                    runtime.seed_factory_plan_out = replan_base_plan.merged_with(
+                        seed_plan
+                    ).to_dict()
+                else:
+                    runtime.seed_factory_plan_out = seed_plan.to_dict()
             if not seed_plan.entries:
                 break
 
@@ -368,20 +443,44 @@ def service_special_building(
             sf_queued_seq.extend(sf_exec.queued_slot_sequence)
             if sf_slot1_rem_out_s is None and sf_exec.slot1_remaining_s is not None:
                 sf_slot1_rem_out_s = sf_exec.slot1_remaining_s
+                sf_slot1_anchor_ms = ctx.now_ms()
 
-            # 仅当本轮刚动态发现新秒产且队列仍全空时原地重算补满剩余缺口与续排长耗时
             if (
-                not sf_exec.newly_observed_instant_items
-                or free_slots < DEFAULT_QUEUE_CAPACITY
-                or runtime.preempted_now
+                runtime.preempted_now
                 or runtime.no_change_limit_hit
                 or sf_queue_full_hit
             ):
                 break
 
-        final_sf_slots = (
-            tuple(existing_queue_slots) + tuple(sf_queued_seq)
-        )[:DEFAULT_QUEUE_CAPACITY]
+            promoted_instant_replan = (
+                bool(sf_exec.newly_observed_instant_items)
+                and free_slots >= DEFAULT_QUEUE_CAPACITY
+            )
+            probed_short_non_instant = False
+            if (
+                not promoted_instant_replan
+                and sf_exec.slot1_probed_unit_duration_s is not None
+                and sf_exec.slot1_probed_unit_duration_s
+                <= DEFAULT_MIN_BATCH_DURATION_S + 1e-9
+                and free_slots > 0
+                and bool(sf_exec.queued_slot_sequence)
+            ):
+                after_q = _assess_current_sf_queue()
+                probed_short_non_instant = (
+                    not after_q.has_unknown_slot
+                    and after_q.remaining_s < DEFAULT_MIN_BATCH_DURATION_S - 1e-9
+                )
+                if probed_short_non_instant:
+                    next_q_state = after_q
+                    replan_base_plan = _executed_seed_plan_snapshot(seed_plan, sf_exec)
+                    runtime.seed_factory_plan_out = replan_base_plan.to_dict()
+            else:
+                replan_base_plan = None
+
+            if not promoted_instant_replan and not probed_short_non_instant:
+                break
+
+        final_sf_slots = _current_sf_slots()
         if sf_queue_full_hit and len(final_sf_slots) < DEFAULT_QUEUE_CAPACITY:
             final_sf_slots = tuple(
                 list(final_sf_slots)
@@ -391,9 +490,7 @@ def service_special_building(
             runtime,
             official_name,
             final_queue_slots=final_sf_slots,
-            slot1_remaining_s=(
-                slot1_remaining_s if existing_queue_slots else sf_slot1_rem_out_s
-            ),
+            slot1_remaining_s=_live_sf_slot1_rem_s(),
             preserved_next_claim_at_ms=preserved_next_claim_at_ms,
             level=level,
             mutated_queue=bool(sf_queued_seq or sf_queue_full_hit or claimed_freed),
