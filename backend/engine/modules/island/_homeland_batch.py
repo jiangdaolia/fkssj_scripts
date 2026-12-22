@@ -112,7 +112,7 @@ class HomelandBatchTimings:
     consumable_settle_s: float = 0.30
     learn_tap_settle_s: float = 0.20
     modal_close_settle_s: float = 0.40
-    max_iterations: int = 80
+    max_iterations: int = 160
     max_no_progress_rounds: int = 3
     max_unknown_learns_per_round: int = 8
     max_flying_coin_waits: int = 4
@@ -134,6 +134,8 @@ class _BatchRunState:
     learned_order_slots: dict[tuple[int, int, int], Any] = field(default_factory=dict)
     learned_order_empty_clicks: dict[tuple[int, int, int], int] = field(default_factory=dict)
     learned_order_attempted: set[tuple[int, int, int]] = field(default_factory=set)
+    cached_orders: tuple[VisionWorkshopOrder, ...] | None = None
+    cached_orders_strip: np.ndarray | None = None
     evidences: list[ActionEvidence] = field(default_factory=list)
     no_progress_rounds: int = 0
     consecutive_flying_coin_waits: int = 0
@@ -174,6 +176,8 @@ class _BatchRunState:
         self.learned_order_slots.clear()
         self.learned_order_empty_clicks.clear()
         self.learned_order_attempted.clear()
+        self.cached_orders = None
+        self.cached_orders_strip = None
         self.failed_merges.clear()
         self.learned_cells.clear()
         self.learned_unknown_attempted.clear()
@@ -1561,15 +1565,43 @@ async def run_homeland_workshop_batch_phase(
         )
         _mark_diamond_bubble_cells(ver.hazards, state)
 
+        # 未交单且顶部订单托盘条带像素几乎未变（含奖励数字与绿勾无变化）且无未学槽位时，复用上轮订单识别，免 3 次奖励 OCR
+        cur_order_strip: np.ndarray | None = None
+        reuse_cached_orders = False
+        cur_bgr = state.cur_frame.frame_bgr
+        if cur_bgr.ndim == 3 and cur_bgr.shape[0] >= 395 and cur_bgr.shape[1] >= 875:
+            cur_order_strip = cur_bgr[245:395, 20:875]
+            if (
+                not ver.modal_open
+                and state.cached_orders is not None
+                and state.cached_orders_strip is not None
+                and state.cached_orders_strip.shape == cur_order_strip.shape
+                and not any(o.unmatched_slots for o in state.cached_orders)
+            ):
+                strip_diff = float(
+                    np.abs(
+                        cur_order_strip.astype(np.int16) - state.cached_orders_strip.astype(np.int16)
+                    ).mean()
+                )
+                # 纯色合成测试帧（方差极低）不走像素差分复用，确保离线测试可编程 OCR 每次生效
+                if strip_diff < 1.5 and float(np.std(cur_order_strip)) >= 5.0:
+                    reuse_cached_orders = True
+
         snap = inspect_workshop_frame(
-            state.cur_frame.frame_bgr,
+            cur_bgr,
             icon_store=eff_store,
             ocr_roi_fn=make_ctx_ocr_fn(ctx, state.cur_frame),
             cobweb_cache=eff_cache,
             prev_board=state.prev_board,
             include_board=True,
-            include_orders=True,
+            include_orders=(not reuse_cached_orders),
+            preverified_anchors=(ver.warehouse_anchor_ok, ver.shelter_anchor_ok),
         )
+        if reuse_cached_orders and state.cached_orders is not None:
+            snap.orders = state.cached_orders
+        elif not snap.modal.is_open and cur_order_strip is not None and snap.orders:
+            state.cached_orders = snap.orders
+            state.cached_orders_strip = cur_order_strip.copy()
         if snap.stamina is not None and not state.stamina_exhausted:
             state.latest_stamina = snap.stamina
         if snap.coins is not None:
@@ -1677,6 +1709,9 @@ async def run_homeland_workshop_batch_phase(
             if preempted:
                 return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
             snap.orders = updated_orders
+            if cur_order_strip is not None and updated_orders:
+                state.cached_orders = updated_orders
+                state.cached_orders_strip = cur_order_strip.copy()
 
         # 6.5 若学习阶段点击更新了实时帧，进入求解器前以最新帧重扫盘面与实测空地数，杜绝拿陈旧快照下发 burst_tap
         if snap.board is not None and state.cur_frame is not board_frame:

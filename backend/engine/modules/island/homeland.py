@@ -69,6 +69,10 @@ HOMELAND_WORKSHOP_COOLDOWN_KEY: str = "workshop_next_due_at"
 HOMELAND_WORKSHOP_COOLDOWN_FULL_KEY: str = f"{HOMELAND_MODULE_ID}:{HOMELAND_WORKSHOP_COOLDOWN_KEY}"
 HOMELAND_WORKSHOP_INTERVAL_HOURS: int = 10
 HOMELAND_WORKSHOP_INTERVAL_MS: int = HOMELAND_WORKSHOP_INTERVAL_HOURS * 3600 * 1000
+HOMELAND_WORKSHOP_WAKE_TARGET_STAMINA: int = 150
+HOMELAND_STAMINA_REGEN_MINUTES_PER_POINT: int = 4
+HOMELAND_STAMINA_REGEN_MS_PER_POINT: int = HOMELAND_STAMINA_REGEN_MINUTES_PER_POINT * 60 * 1000
+HOMELAND_WORKSHOP_MIN_COOLDOWN_MS: int = 15 * 60 * 1000
 
 
 @dataclass(frozen=True)
@@ -198,10 +202,27 @@ def read_homeland_workshop_next_due_ms(
 def compute_homeland_workshop_next_due_ms(
     completed_at_ms: int,
     *,
+    latest_stamina: int | None = None,
+    target_stamina: int = HOMELAND_WORKSHOP_WAKE_TARGET_STAMINA,
+    regen_ms_per_point: int = HOMELAND_STAMINA_REGEN_MS_PER_POINT,
+    min_cooldown_ms: int = HOMELAND_WORKSHOP_MIN_COOLDOWN_MS,
     interval_ms: int = HOMELAND_WORKSHOP_INTERVAL_MS,
 ) -> int:
-    """按固定 10 小时周期计算下次唤醒时间戳：`completed_at_ms + 10h`。"""
-    return int(completed_at_ms) + max(1, int(interval_ms))
+    """按收尾实测体力计算下次自然回体至目标值（默认 150 点，4 分钟/点）的持久化唤醒时间戳。
+
+    - 未读出体力（`latest_stamina is None`）或满盘死锁回退默认 `interval_ms`（10 小时 = 150×4min）；
+    - `0 <= latest_stamina < target_stamina`：`completed_at_ms + max(min_cooldown_ms, (target - cur) * 4min)`；
+    - `latest_stamina >= target_stamina`：采用 `min_cooldown_ms`（15 分钟）防高频空转。
+    """
+    if latest_stamina is None or isinstance(latest_stamina, bool):
+        return int(completed_at_ms) + max(1, int(interval_ms))
+    cur = max(0, int(latest_stamina))
+    target = max(1, int(target_stamina))
+    floor_ms = max(1, int(min_cooldown_ms))
+    if cur >= target:
+        return int(completed_at_ms) + floor_ms
+    wait_ms = max(floor_ms, (target - cur) * max(1, int(regen_ms_per_point)))
+    return int(completed_at_ms) + wait_ms
 
 
 async def persist_homeland_workshop_cooldown(
@@ -571,7 +592,16 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         now_ms = live_now_ms(ctx)
         next_due_ms: int | None = None
         if completed_cleanly:
-            next_due_ms = compute_homeland_workshop_next_due_ms(now_ms)
+            raw_stamina = metrics.get("latestStamina")
+            parsed_stamina = (
+                int(raw_stamina)
+                if raw_stamina is not None and not isinstance(raw_stamina, bool)
+                else None
+            )
+            next_due_ms = compute_homeland_workshop_next_due_ms(
+                now_ms,
+                latest_stamina=parsed_stamina,
+            )
             await persist_homeland_workshop_cooldown(
                 ctx,
                 module_id=self._module_id,
@@ -579,12 +609,12 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
             )
 
         effective_summary = summary or (
-            "家园工坊本轮未完整收尾（未提前推进 10 小时周期）"
+            "家园工坊本轮未完整收尾（未提前推进回体休眠周期）"
             if not completed_cleanly
             else (
-                "家园工坊本轮已完成，已进入 10 小时休眠周期"
+                f"家园工坊本轮已完成，待工坊体力自然恢复至 {HOMELAND_WORKSHOP_WAKE_TARGET_STAMINA} 点后唤醒"
                 if made_progress
-                else "家园工坊界面已验真，当前无可执行动作，已进入 10 小时休眠周期"
+                else f"家园工坊界面已验真，当前无可执行动作，待工坊体力自然恢复至 {HOMELAND_WORKSHOP_WAKE_TARGET_STAMINA} 点后唤醒"
             )
         )
         ctx.set_module_output(
@@ -719,7 +749,10 @@ class IslandHomelandModule(BaseGameplayModule):
         metrics = dict(result.metrics) if result is not None else {}
         kv_items = [
             {"label": "家园工坊", "value": "局部降级" if alert else ("休眠冷却" if in_cooldown else "就绪")},
-            {"label": "固定周期", "value": f"{HOMELAND_WORKSHOP_INTERVAL_HOURS} 小时持久化"},
+            {
+                "label": "回体唤醒",
+                "value": f"满 {HOMELAND_WORKSHOP_WAKE_TARGET_STAMINA} 点（{HOMELAND_STAMINA_REGEN_MINUTES_PER_POINT} 分钟/点）",
+            },
             {"label": "下次唤醒", "value": _format_shanghai_time(next_due_ms)},
         ]
         if "latestStamina" in metrics or "latestCoins" in metrics:
@@ -784,8 +817,12 @@ __all__ = [
     "HOMELAND_TARGET_CARD",
     "HOMELAND_WORKSHOP_COOLDOWN_FULL_KEY",
     "HOMELAND_WORKSHOP_COOLDOWN_KEY",
+    "HOMELAND_STAMINA_REGEN_MINUTES_PER_POINT",
+    "HOMELAND_STAMINA_REGEN_MS_PER_POINT",
     "HOMELAND_WORKSHOP_INTERVAL_HOURS",
     "HOMELAND_WORKSHOP_INTERVAL_MS",
+    "HOMELAND_WORKSHOP_MIN_COOLDOWN_MS",
+    "HOMELAND_WORKSHOP_WAKE_TARGET_STAMINA",
     "HOMELAND_WORKSHOP_TASK_ID",
     "HomelandPhaseHook",
     "HomelandPhaseOutcome",

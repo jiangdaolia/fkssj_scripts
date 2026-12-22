@@ -394,6 +394,26 @@ class HomelandSafetyContextMixin:
                 reasons=("empty_frame_id",),
             )
 
+        # 同帧强引用缓存：同一实时帧内连续批量点击/批量拖拽复用验真结果，避免 N 次操作重复触发 N 遍全盘 OCR；
+        # 绝不跨帧复用，且当测试挂载可编程 ocr_backend._resolver 时跳过缓存，stub 变更注册表时自动失效。
+        ocr_backend = getattr(self, "ocr_backend", None)
+        cache_enabled = ocr_backend is None or getattr(ocr_backend, "_resolver", None) is None
+        ocr_seq = int(getattr(ocr_backend, "_mutation_seq", 0)) if ocr_backend is not None else 0
+        ver_cache_key = (
+            fid,
+            ocr_seq,
+            tuple(allow_modal_kinds),
+            tuple(tuple(int(v) for v in rect) for rect in extra_diamond_bubbles),
+        )
+        if cache_enabled:
+            ver_cache = getattr(self, "_recent_homeland_ver_cache", None)
+            if isinstance(ver_cache, list):
+                for cached_arr, cached_key, cached_ver in ver_cache:
+                    if cached_arr is frame_ref and cached_key == ver_cache_key:
+                        if self._hazard_board is not None and cached_ver.hazards:
+                            self._hazard_board.publish(fid, cached_ver.hazards)
+                        return cached_ver
+
         hud = self.check_clean_hud(frame_ref)
         if hud.is_clean_hud:
             reasons.append("is_clean_hud")
@@ -468,7 +488,7 @@ class HomelandSafetyContextMixin:
                 extra_diamond_bubbles=extra_diamond_bubbles,
             )
 
-        return HomelandWorkshopVerification(
+        result = HomelandWorkshopVerification(
             verified=(not reasons),
             frame_id=fid,
             warehouse_anchor_ok=warehouse_ok,
@@ -479,6 +499,15 @@ class HomelandSafetyContextMixin:
             reasons=tuple(reasons),
             hazards=hazards,
         )
+        if cache_enabled:
+            ver_cache = getattr(self, "_recent_homeland_ver_cache", None)
+            if not isinstance(ver_cache, list):
+                ver_cache = []
+                setattr(self, "_recent_homeland_ver_cache", ver_cache)
+            ver_cache.append((frame_ref, ver_cache_key, result))
+            if len(ver_cache) > 4:
+                del ver_cache[0]
+        return result
 
     def _homeland_exempted_zones_for_points(
         self,

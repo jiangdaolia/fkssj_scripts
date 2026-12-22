@@ -13,4 +13,7 @@
 
 - **多变体图形资产与夹具沉淀**：棋盘绿勾（居中压底、浅蓝格底）与订单绿勾（偏右上、银色托盘）形态不同，模板库必须按 `board_clean` / `board_checked` / `order_clean` / `order_checked` 分态存储（种子预置 + `data/vision-overrides/` 热覆盖），并基于实机截帧建立离线回放夹具验证滑窗匹配与动画等待窗口（连点后 `~0.5s` 落位、交单后 `~1.2s` 飞币动画）。
 - **无钻一期能力边界清晰**：一期聚焦 `island.homeland.workshop` 无钻闭环（`autoCompose`、`staminaReserve`、`submitOrders`、`useStaminaBottles`/`useCoins`、`buyFree`），`island.homeland` 能力状态标为 `partial`；`buyDiamonds`、仓库自动存取与庇护所外围建设（升级/装扮/科技/家园币管理）均明确留待后续期。
-- **与既有控制台零重复建设**：直接消费 [schema.json](../../backend/assets/schema.json) 已有的 `基地 › 家园` 23 字段配置树与 [capabilities.json](../../backend/assets/capabilities.json) 映射，无需新增前端配置页面；后端仅补充模块注册、独立循环白名单、10 小时与每日免费双账本持久化及通用运行状态卡片输出。
+- **与既有控制台零重复建设**：直接消费 [schema.json](../../backend/assets/schema.json) 已有的 `基地 › 家园` 23 字段配置树与 [capabilities.json](../../backend/assets/capabilities.json) 映射，无需新增前端配置页面；后端仅补充模块注册、独立循环白名单、持久化冷却与每日免费双账本持久化及通用运行状态卡片输出。
+- **局部演进（回体目标动态唤醒与同帧 OCR 缓存）**：
+  - 正常闭环收尾的持久化休眠周期由固定 `10 小时` 细化为**按收尾实测工坊体力自然恢复至 `150` 点（每 `4 分钟` 回 `1` 点）动态计算**：`completed_at + max(15min, (150 - latest_stamina) * 4min)`（配合 `staminaReserve ≈ 10` 可避免触底弹买体力窗并在恰好回到 `150` 点不溢出 `200` 上限时唤醒；未读出体力或满盘死锁回退 `10 小时`）；
+  - `OpenCVVisionPipeline.ocr_roi` 与 `verify_homeland_workshop` 增加同帧强引用只读缓存（绝不跨帧复用），配合绿色「完成」按钮 HSV 预筛短路与未交单订单条带像素复用，消除批量连点/拖拽中的同帧重复 OCR 瓶颈。

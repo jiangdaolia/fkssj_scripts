@@ -824,13 +824,31 @@ def read_detail_bar(img: np.ndarray, *, ocr_roi_fn: OcrRoiCallable | None) -> De
     )
 
 
+def _green_button_pixel_count(img: np.ndarray, rect: tuple[int, int, int, int]) -> int:
+    x1, y1, x2, y2 = rect
+    crop = img[max(0, y1) : min(img.shape[0], y2), max(0, x1) : min(img.shape[1], x2)]
+    if crop.size == 0:
+        return 0
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    mask = (
+        (hsv[:, :, 0] >= 35)
+        & (hsv[:, :, 0] <= 85)
+        & (hsv[:, :, 1] >= 80)
+        & (hsv[:, :, 2] >= 120)
+    )
+    return int(mask.sum())
+
+
 def detect_ready_order_button(
     img: np.ndarray,
     *,
     ocr_roi_fn: OcrRoiCallable | None,
 ) -> tuple[float, float] | None:
-    """检出顶部订单栏就绪绿色「完成」交单按钮中心坐标。"""
+    """检出顶部订单栏就绪绿色「完成」交单按钮中心坐标（先以绿色按钮像素门禁短路，无绿按钮免 OCR）。"""
     roi = WORKSHOP_READY_ORDER_ROI
+    # 按钮复核要求 90×40=3600px 内绿像素占比 > 0.25（> 900 像素），整条 ROI 连 300 绿像素都不足时必无就绪按钮
+    if _green_button_pixel_count(img, roi) < 300:
+        return None
     for ln in _run_ocr(ocr_roi_fn, img, roi, "homeland_ready_order"):
         if "完成" not in ln.text:
             continue
@@ -1138,9 +1156,13 @@ def inspect_workshop_frame(
     prev_board: Mapping[tuple[int, int], BoardCell] | None = None,
     include_board: bool = True,
     include_orders: bool = True,
+    preverified_anchors: tuple[bool, bool] | None = None,
 ) -> WorkshopFrameSnapshot:
     """单帧全量感知工坊双锚点、工坊体力、家园币、完成按钮、飞币动画、模态弹窗、棋盘与前 3 订单。"""
-    has_wh, has_sh = check_workshop_anchors(frame_bgr, ocr_roi_fn=ocr_roi_fn)
+    if preverified_anchors is not None:
+        has_wh, has_sh = bool(preverified_anchors[0]), bool(preverified_anchors[1])
+    else:
+        has_wh, has_sh = check_workshop_anchors(frame_bgr, ocr_roi_fn=ocr_roi_fn)
     in_workshop = has_wh and has_sh
     stamina = read_stamina(frame_bgr, ocr_roi_fn=ocr_roi_fn)
     coins = read_coins(frame_bgr, ocr_roi_fn=ocr_roi_fn)

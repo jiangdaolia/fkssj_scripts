@@ -1606,4 +1606,108 @@ def test_verify_homeland_workshop_tolerates_shelter_ocr_variants_and_rejects_non
         assert "shelter_anchor_missing" in ver.reasons
 
 
+def test_homeland_same_frame_cache_deduplicates_burst_ocr_and_never_reuses_across_frames() -> None:
+    """性能回归：同帧连续签发 10 次点击/拖拽证明与 ocr_roi 只跑 1 次底层 OCR，换新帧立即重验不跨帧。"""
+    store = VisionTemplateStore()
+    f1 = np.full((REF_WIN_H, REF_WIN_W, 3), 210, dtype=np.uint8)
+    f2 = np.full((REF_WIN_H, REF_WIN_W, 3), 211, dtype=np.uint8)
+    bundle = build_offline_platform_ports(
+        frames=[("f1", f1), ("f2", f2)],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    for fid in ("f1", "f2"):
+        bundle.ocr.register(fid, "homeland_warehouse_anchor", [OcrLine("仓库", 0.98, (26, 39, 82, 73))])
+        bundle.ocr.register(fid, "homeland_shelter_anchor", [OcrLine("庇护所", 0.98, (28, 39, 108, 70))])
+
+    # 统计底层 ocr.recognize 调用次数（保持 _resolver 为 None 以覆盖真实引擎缓存路径）
+    call_count = 0
+    orig_recognize = bundle.ocr.recognize
+
+    def _counting_recognize(*args: Any, **kwargs: Any) -> list[OcrLine]:
+        nonlocal call_count
+        call_count += 1
+        return orig_recognize(*args, **kwargs)
+
+    bundle.ocr.recognize = _counting_recognize  # type: ignore[method-assign]
+
+    # 同一帧 f1：1 次验真 + 10 次点击证明 + 6 次拖拽证明 -> 全部复用同帧缓存，不增加额外 OCR
+    ver1 = bundle.vision.verify_homeland_workshop(f1, frame_id="f1")
+    assert ver1.verified is True
+    calls_after_first_ver = call_count
+    assert calls_after_first_ver >= 3
+
+    for _ in range(10):
+        proof = bundle.vision.issue_homeland_workshop_click_proof(
+            f1, frame_id="f1", target=(200.0, 600.0), action_word="产出"
+        )
+        assert proof is not None
+    for _ in range(6):
+        dproof = bundle.vision.issue_homeland_workshop_drag_proof(
+            f1, frame_id="f1", start=(200.0, 600.0), end=(310.0, 600.0), action_word="drag_merge"
+        )
+        assert dproof is not None
+    assert call_count == calls_after_first_ver
+
+    # 换新帧 f2：必须重新验真（绝不跨帧复用）
+    ver2 = bundle.vision.verify_homeland_workshop(f2, frame_id="f2")
+    assert ver2.verified is True
+    assert call_count > calls_after_first_ver
+
+
+def test_detect_ready_order_button_short_circuits_ocr_when_no_green_pixels() -> None:
+    """性能回归：顶部订单栏无绿色按钮像素时直接短路跳过 OCR，存在绿按钮时正常识别。"""
+    from backend.engine.modules.island._homeland_vision import (
+        WORKSHOP_READY_ORDER_ROI,
+        detect_ready_order_button,
+    )
+
+    ocr_calls = 0
+
+    def _ocr_fn(_img: np.ndarray, _roi: tuple[int, int, int, int], _name: str) -> list[OcrLine]:
+        nonlocal ocr_calls
+        ocr_calls += 1
+        return [OcrLine("完成", 0.99, (66, 20, 124, 52))]
+
+    # 1. 无绿色按钮像素 -> 短路，0 次 OCR
+    plain = np.full((REF_WIN_H, REF_WIN_W, 3), 200, dtype=np.uint8)
+    assert detect_ready_order_button(plain, ocr_roi_fn=_ocr_fn) is None
+    assert ocr_calls == 0
+
+    # 2. 在按钮区涂绿色按钮像素 -> 正常触发 OCR 并返回坐标
+    with_green = plain.copy()
+    rx1, ry1, _, _ = WORKSHOP_READY_ORDER_ROI
+    cx, cy = rx1 + 95, ry1 + 36
+    with_green[cy - 20 : cy + 20, cx - 45 : cx + 45] = (40, 210, 40)  # BGR 鲜绿
+    pt = detect_ready_order_button(with_green, ocr_roi_fn=_ocr_fn)
+    assert pt is not None
+    assert ocr_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("latest_stamina", "expected_wait_minutes"),
+    [
+        (None, 600),  # 未读出体力回退 10h
+        (0, 600),     # 0 -> 150: 150 * 4min = 10h
+        (10, 560),    # 留 10 体力 -> 150: 140 * 4min = 9h20m
+        (50, 400),    # 50 -> 150: 100 * 4min = 6h40m
+        (148, 15),    # 仅差 2 点(8min) < 保底 15min -> 15min
+        (150, 15),    # 已达 150 点 -> 保底 15min 防空转
+        (180, 15),    # 超 150 点 -> 保底 15min 防空转
+    ],
+)
+def test_compute_homeland_workshop_next_due_ms_targets_150_stamina(
+    latest_stamina: int | None,
+    expected_wait_minutes: int,
+) -> None:
+    """回归：家园工坊按收尾实测体力（4 分钟/点）计算下次涨回 150 体力的精准唤醒时间。"""
+    from backend.engine.modules.island.homeland import compute_homeland_workshop_next_due_ms
+
+    base_ms = 1_797_900_000_000
+    due_ms = compute_homeland_workshop_next_due_ms(base_ms, latest_stamina=latest_stamina)
+    assert due_ms == base_ms + expected_wait_minutes * 60 * 1000
+
+
+
+
 
