@@ -212,8 +212,8 @@ describe('日志抽屉调度总览、单任务控制与首页简报集成验证'
         ],
         bootstrapTasks: [
           {
-            taskId: 'island.farm:harvest',
-            displayName: '农田收割',
+            taskId: 'island.building:collector',
+            displayName: '资源收集器',
             state: 'finished',
             reason: 'cycle',
             canPause: false,
@@ -371,7 +371,7 @@ describe('日志抽屉调度总览、单任务控制与首页简报集成验证'
     expect(fullText).toContain('等待前置事实')
     expect(fullText).toContain('工厂排产')
     expect(fullText).toContain('前置建账')
-    expect(fullText).toContain('农田收割')
+    expect(fullText).toContain('资源收集器')
     expect(fullText).toContain('自适应刷新 · 4秒（活跃排空，后台暂停）')
 
     // 彻底不含废弃徽标与旧联动文案

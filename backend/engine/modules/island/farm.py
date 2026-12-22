@@ -499,8 +499,15 @@ def _compute_farm_cfg_sig(farm_cfg: Any) -> int:
 def _read_farm_cooldown_value(
     runtime_state: Mapping[str, Any] | None,
     key: str,
+    *,
+    pick_max: bool = True,
 ) -> Any:
-    """合并读取扁平 `cooldowns` 与嵌套 `moduleCooldowns['island.farm']` 冷却键。"""
+    """合并读取扁平 `cooldowns` 与嵌套 `moduleCooldowns['island.farm']` 冷却键。
+
+    - 时间戳类键（`pick_max=True`）：双源均有值时取较大（较新）时刻；
+    - 配置指纹哈希类键（`pick_max=False`）：按权威持久化源 `cooldowns` 优先于 `moduleCooldowns`
+      读取，绝不对哈希数值做 `max()` 比较。
+    """
     if not isinstance(runtime_state, Mapping):
         return None
     flat_cds = runtime_state.get("cooldowns")
@@ -508,11 +515,19 @@ def _read_farm_cooldown_value(
     farm_cd = mod_cds.get("island.farm") if isinstance(mod_cds, Mapping) else None
     flat_val = flat_cds.get(f"island.farm:{key}") if isinstance(flat_cds, Mapping) else None
     nested_val = farm_cd.get(key) if isinstance(farm_cd, Mapping) else None
-    if isinstance(flat_val, (int, float)) and not isinstance(flat_val, bool):
-        if isinstance(nested_val, (int, float)) and not isinstance(nested_val, bool):
+    flat_is_num = isinstance(flat_val, (int, float)) and not isinstance(flat_val, bool)
+    nested_is_num = isinstance(nested_val, (int, float)) and not isinstance(nested_val, bool)
+    if not pick_max:
+        if flat_is_num:
+            return int(flat_val)
+        if nested_is_num:
+            return int(nested_val)
+        return flat_val if flat_val is not None else nested_val
+    if flat_is_num:
+        if nested_is_num:
             return max(int(flat_val), int(nested_val))
         return int(flat_val)
-    if isinstance(nested_val, (int, float)) and not isinstance(nested_val, bool):
+    if nested_is_num:
         return int(nested_val)
     return nested_val if nested_val is not None else flat_val
 
@@ -527,10 +542,12 @@ def resolve_stored_farm_wake_at_ms(
     if not isinstance(runtime_state, Mapping):
         return None, ""
     if farm_cfg is not None:
-        stored_sig = _read_farm_cooldown_value(runtime_state, FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY)
+        stored_sig = _read_farm_cooldown_value(
+            runtime_state, FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY, pick_max=False
+        )
         if isinstance(stored_sig, int) and stored_sig > 0:
             if stored_sig != _compute_farm_cfg_sig(farm_cfg):
-                return None, ""
+                return None, "cfg_changed"
 
     from backend.engine.three_module_loop import compute_farm_wakeup_at_ms
 
@@ -556,34 +573,13 @@ def _format_farm_wait_summary(wake_at_ms: int, wake_tag: str) -> str:
     return f"农田暂无在田作物，5 分钟后复检（{hhmm}）"
 
 
-async def _persist_farm_cooldowns(
+async def _apply_farm_cooldown_updates(
     ctx: TaskExecutionContext | CycleContext,
-    *,
-    next_mature_at_ms: int | None,
-    next_wake_at_ms: int | None,
-    cfg_sig: int | None = None,
-    now_ms: int,
+    updates: Mapping[str, int | None],
 ) -> None:
-    """将农田独立循环冷却键（`nextMatureAt`、`nextWakeAt`、`nextWakeCfgSig`）同步持久化至 `island.farm`。"""
-    mature_val = (
-        int(next_mature_at_ms)
-        if (next_mature_at_ms is not None and int(next_mature_at_ms) > 0)
-        else None
-    )
-    wake_val = (
-        int(next_wake_at_ms)
-        if (next_wake_at_ms is not None and int(next_wake_at_ms) > 0)
-        else None
-    )
-    updates: dict[str, int | None] = {
-        FARM_COOLDOWN_NEXT_MATURE_AT_KEY: mature_val,
-        FARM_COOLDOWN_NEXT_WAKE_AT_KEY: wake_val,
-    }
-    if cfg_sig is not None:
-        updates[FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY] = int(cfg_sig) if int(cfg_sig) > 0 else None
-
+    """统一将农田模块冷却键值写入 `sink` 或内存 `runtime_state`（扁平/嵌套双视图同步）。"""
     if ctx.sink is not None and hasattr(ctx.sink, "update_module_cooldowns"):
-        await ctx.update_module_cooldowns("island.farm", updates)
+        await ctx.update_module_cooldowns("island.farm", dict(updates))
         return
     rt = dict(ctx.runtime_state or {})
     mod_cds = dict(rt.get("moduleCooldowns") or {})
@@ -604,43 +600,45 @@ async def _persist_farm_cooldowns(
     legacy = _legacy_ctx(ctx)
     if legacy is not None and legacy is not ctx:
         legacy.runtime_state = rt
-    _ = now_ms
+
+
+async def _persist_farm_cooldowns(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    next_mature_at_ms: int | None,
+    next_wake_at_ms: int | None,
+    cfg_sig: int | None = None,
+) -> None:
+    """将农田独立循环冷却键（`nextMatureAt`、`nextWakeAt`、`nextWakeCfgSig`）同步持久化至 `island.farm`。"""
+    mature_val = (
+        int(next_mature_at_ms)
+        if (next_mature_at_ms is not None and int(next_mature_at_ms) > 0)
+        else None
+    )
+    wake_val = (
+        int(next_wake_at_ms)
+        if (next_wake_at_ms is not None and int(next_wake_at_ms) > 0)
+        else None
+    )
+    updates: dict[str, int | None] = {
+        FARM_COOLDOWN_NEXT_MATURE_AT_KEY: mature_val,
+        FARM_COOLDOWN_NEXT_WAKE_AT_KEY: wake_val,
+    }
+    if cfg_sig is not None:
+        updates[FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY] = int(cfg_sig) if int(cfg_sig) > 0 else None
+    await _apply_farm_cooldown_updates(ctx, updates)
 
 
 async def _persist_farm_next_mature_at(
     ctx: TaskExecutionContext | CycleContext,
     next_mature_at_ms: int | None,
     *,
-    now_ms: int,
+    now_ms: int | None = None,
 ) -> None:
     """将农田最早成熟时间戳同步写入 `island.farm` 模块冷却 `nextMatureAt`。"""
-    val = int(next_mature_at_ms) if (next_mature_at_ms is not None and int(next_mature_at_ms) > 0) else None
-    if ctx.sink is not None and hasattr(ctx.sink, "update_module_cooldowns"):
-        await ctx.update_module_cooldowns(
-            "island.farm", {FARM_COOLDOWN_NEXT_MATURE_AT_KEY: val}
-        )
-        return
-    rt = dict(ctx.runtime_state or {})
-    mod_cds = dict(rt.get("moduleCooldowns") or {})
-    farm_cd = dict(mod_cds.get("island.farm") or {})
-    if val is None:
-        farm_cd.pop(FARM_COOLDOWN_NEXT_MATURE_AT_KEY, None)
-    else:
-        farm_cd[FARM_COOLDOWN_NEXT_MATURE_AT_KEY] = val
-    mod_cds["island.farm"] = farm_cd
-    rt["moduleCooldowns"] = mod_cds
-    cds_flat = dict(rt.get("cooldowns") or {})
-    flat_key = f"island.farm:{FARM_COOLDOWN_NEXT_MATURE_AT_KEY}"
-    if val is None:
-        cds_flat.pop(flat_key, None)
-    else:
-        cds_flat[flat_key] = val
-    rt["cooldowns"] = cds_flat
-    ctx.runtime_state = rt
-    legacy = _legacy_ctx(ctx)
-    if legacy is not None and legacy is not ctx:
-        legacy.runtime_state = rt
     _ = now_ms
+    val = int(next_mature_at_ms) if (next_mature_at_ms is not None and int(next_mature_at_ms) > 0) else None
+    await _apply_farm_cooldown_updates(ctx, {FARM_COOLDOWN_NEXT_MATURE_AT_KEY: val})
 
 
 def _can_skip_farm_harvest_via_gate(
@@ -3147,9 +3145,14 @@ class FarmHarvestTask(BaseAutonomousTask):
                 for p in unlocked_now
             )
         )
-        await _persist_farm_next_mature_at(
-            ctx, next_mature_at_ms, now_ms=live_now_ms(ctx)  # type: ignore[arg-type]
-        )
+        # 仅独立调用 FarmHarvestTask（非外层原子任务）且未中途抢占时直接落盘 nextMatureAt；
+        # 常规原子 `island.farm:replant` 统一延后至 `withdraw + exit_gate` 通过后的 `daily_commit_fn` 原子提交，
+        # 避免抢占或退场失败提前写入未来冷却导致误入 WAITING_SCHEDULE。
+        if (
+            not preempted_mid_harvest
+            and str(getattr(ctx, "current_task_id", "") or "") != "island.farm:replant"
+        ):
+            await _persist_farm_next_mature_at(ctx, next_mature_at_ms)
         ctx.set_module_output(
             _FARM_SKIP_GATE_KEY,
             {
@@ -3866,7 +3869,6 @@ class FarmReplantTask(BaseAutonomousTask):
                 next_mature_at_ms=persisted_mature_ms,
                 next_wake_at_ms=wake_at_ms,
                 cfg_sig=cfg_sig,
-                now_ms=end_ms,
             )
 
         return TaskExecutionDraft.waiting_schedule(
@@ -3958,7 +3960,7 @@ class FarmReplantTask(BaseAutonomousTask):
                     event=h_draft.event,
                 )
             return TaskExecutionDraft.degraded(
-                r_entry.error_reason or "农田补种进场正交验真失败",
+                r_entry.reason or "农田补种进场正交验真失败",
                 claimed_made_progress=False,
                 action_evidences=h_draft.action_evidences,
                 event=h_draft.event,
@@ -4877,9 +4879,8 @@ class FarmReplantTask(BaseAutonomousTask):
             if plot_matures:
                 replant_next_mature_ms = min(plot_matures)
         if replant_next_mature_ms is not None:
-            await _persist_farm_next_mature_at(
-                ctx, replant_next_mature_ms, now_ms=live_now_ms(ctx)  # type: ignore[arg-type]
-            )
+            # 不在执行中途提前持久化 `nextMatureAt`（防止抢占或退场门禁失败时误留未来冷却）；
+            # 仅写入 wave_state 与 skip_gate，待外层 `daily_commit_fn` 在退场验真通过后原子提交。
             wave_state["next_mature_at_ms"] = replant_next_mature_ms
             if active_lattice_map is not None:
                 unlocked_after = active_lattice_map.unlocked_plots()

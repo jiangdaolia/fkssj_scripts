@@ -303,6 +303,27 @@ def resolve_earliest_farm_mature_ms(
     return min(candidates)
 
 
+def is_farm_linked_cycle_enabled(desired_config: Mapping[str, Any] | None) -> bool:
+    """判定农田模块总开关及「自动收割/开启种植」双向联动开关是否处于启用态。"""
+    if not isinstance(desired_config, Mapping):
+        return False
+    island_cfg = desired_config.get("island")
+    farm_cfg = island_cfg.get("farm") if isinstance(island_cfg, Mapping) else None
+    if not isinstance(farm_cfg, Mapping) or not bool(farm_cfg.get("enabled", False)):
+        return False
+    has_h = "harvest" in farm_cfg
+    has_p = "plantingEnabled" in farm_cfg
+    if has_h and has_p:
+        return bool(farm_cfg.get("harvest", True)) and bool(
+            farm_cfg.get("plantingEnabled", True)
+        )
+    if has_h:
+        return bool(farm_cfg.get("harvest", True))
+    if has_p:
+        return bool(farm_cfg.get("plantingEnabled", True))
+    return True
+
+
 def resolve_earliest_farm_due_ms(
     ctx: CycleContext | None,
     *,
@@ -310,60 +331,46 @@ def resolve_earliest_farm_due_ms(
     desired_config: Mapping[str, Any] | None = None,
     now_ms: int | None = None,
 ) -> int | None:
-    """读取农田持久化独立循环下次唤醒时间戳（合并 `nextMatureAt + 2min` 与 `nextWakeAt` 严格未来最小值）。"""
+    """读取农田持久化独立循环下次唤醒时间戳（与 `farm.resolve_stored_farm_wake_at_ms` 同源校验配置指纹，合并取严格未来最小值）。"""
     cfg = desired_config
     if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
         cfg = ctx.desired_config
-    if isinstance(cfg, Mapping):
-        island_cfg = cfg.get("island")
-        farm_cfg = island_cfg.get("farm") if isinstance(island_cfg, Mapping) else None
-        if not isinstance(farm_cfg, Mapping) or not bool(farm_cfg.get("enabled", False)):
-            return None
-        has_h = "harvest" in farm_cfg
-        has_p = "plantingEnabled" in farm_cfg
-        if has_h and has_p:
-            linked_on = bool(farm_cfg.get("harvest", True)) and bool(
-                farm_cfg.get("plantingEnabled", True)
-            )
-        elif has_h:
-            linked_on = bool(farm_cfg.get("harvest", True))
-        elif has_p:
-            linked_on = bool(farm_cfg.get("plantingEnabled", True))
-        else:
-            linked_on = True
-        if not linked_on:
-            return None
+    if isinstance(cfg, Mapping) and not is_farm_linked_cycle_enabled(cfg):
+        return None
 
     rt_map = runtime_state
     if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
         rt_map = ctx.runtime_state
 
+    farm_proj: Any = None
+    if ctx is not None and getattr(ctx, "projection", None) is not None:
+        farm_proj = getattr(ctx.projection, "farm", None)
+    elif isinstance(cfg, Mapping):
+        from backend.engine.scheduling_projector import project_scheduling_config
+
+        farm_proj = project_scheduling_config(cfg).farm
+
+    from backend.engine.modules.island.farm import resolve_stored_farm_wake_at_ms
+
+    now_i = int(now_ms) if now_ms is not None else 0
+    stored_wake, stored_tag = resolve_stored_farm_wake_at_ms(
+        rt_map,
+        now_ms=now_i,
+        farm_cfg=farm_proj,
+    )
+    if stored_tag == "cfg_changed":
+        return None
+
     candidates: list[int] = []
+    if stored_wake is not None and (now_ms is None or stored_wake > now_i):
+        candidates.append(int(stored_wake))
+
     mature_ms = resolve_earliest_farm_mature_ms(
         ctx, runtime_state=rt_map, now_ms=now_ms
     )
     mature_wake = compute_farm_wakeup_at_ms(mature_ms)
-    if mature_wake is not None and (now_ms is None or mature_wake > int(now_ms)):
+    if mature_wake is not None and (now_ms is None or mature_wake > now_i):
         candidates.append(int(mature_wake))
-
-    if isinstance(rt_map, Mapping):
-        wake_vals: list[int] = []
-        flat_cds = rt_map.get("cooldowns")
-        if isinstance(flat_cds, Mapping):
-            fv = _extract_positive_int(flat_cds.get("island.farm:nextWakeAt"))
-            if fv is not None:
-                wake_vals.append(fv)
-        mod_cds = rt_map.get("moduleCooldowns")
-        if isinstance(mod_cds, Mapping):
-            farm_cd = mod_cds.get("island.farm")
-            if isinstance(farm_cd, Mapping):
-                nv = _extract_positive_int(farm_cd.get("nextWakeAt"))
-                if nv is not None:
-                    wake_vals.append(nv)
-        if wake_vals:
-            latest_wake = max(wake_vals)
-            if now_ms is None or latest_wake > int(now_ms):
-                candidates.append(latest_wake)
 
     return min(candidates) if candidates else None
 

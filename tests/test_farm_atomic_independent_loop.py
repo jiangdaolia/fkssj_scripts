@@ -10,9 +10,11 @@ import pytest
 from backend.engine.core import (
     CycleContext,
     EligibilityView,
+    EntryVerificationResult,
     FactScope,
     ModuleRegistry,
     TaskEligibilityStatus,
+    TaskExecutionDraft,
     TaskOutcomeStatus,
     TaskRole,
     TaskScheduler,
@@ -25,8 +27,10 @@ from backend.engine.modules.island.farm import (
     FARM_COOLDOWN_NEXT_MATURE_AT_KEY,
     FARM_COOLDOWN_NEXT_WAKE_AT_KEY,
     FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY,
+    FarmReplantTask,
     IslandFarmModule,
     _compute_farm_cfg_sig,
+    _read_farm_cooldown_value,
     resolve_stored_farm_wake_at_ms,
 )
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
@@ -484,3 +488,146 @@ async def test_farm_manual_trigger_runs_atomically_during_cooldown_and_recompute
         )
         == persisted_cds[FARM_COOLDOWN_NEXT_WAKE_AT_KEY]
     )
+
+
+def test_farm_due_ms_respects_cfg_sig_and_hash_reader_prefers_authoritative_flat_source() -> None:
+    """审查边界回归：resolve_earliest_farm_due_ms 同步校验配置指纹，且指纹读取不按哈希数值取 max。"""
+    assets = load_static_asset_bundle()
+    cfg_custom = assets.clone_default_desired_config()
+    cfg_custom["island"]["farm"]["enabled"] = True
+    cfg_custom["island"]["farm"]["plantMode"] = "custom"
+    proj_custom = project_scheduling_config(cfg_custom)
+    sig_custom = _compute_farm_cfg_sig(proj_custom.farm)
+
+    cfg_demand = assets.clone_default_desired_config()
+    cfg_demand["island"]["farm"]["enabled"] = True
+    cfg_demand["island"]["farm"]["plantMode"] = "demand"
+
+    now_ms = 1_800_000_000_000
+    rt_mismatch = {
+        "cooldowns": {
+            f"island.farm:{FARM_COOLDOWN_NEXT_MATURE_AT_KEY}": now_ms + 600_000,
+            f"island.farm:{FARM_COOLDOWN_NEXT_WAKE_AT_KEY}": now_ms + 720_000,
+            f"island.farm:{FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY}": sig_custom,
+        }
+    }
+
+    # 1. 同配置命中持久化冷却；切换 plantMode 后 resolve_earliest_farm_due_ms 同步穿透返回 None
+    assert (
+        resolve_earliest_farm_due_ms(
+            None,
+            runtime_state=rt_mismatch,
+            desired_config=cfg_custom,
+            now_ms=now_ms,
+        )
+        == now_ms + 720_000
+    )
+    assert (
+        resolve_earliest_farm_due_ms(
+            None,
+            runtime_state=rt_mismatch,
+            desired_config=cfg_demand,
+            now_ms=now_ms,
+        )
+        is None
+    )
+
+    # 2. 扁平权威 cooldowns 存较小的新哈希、嵌套 moduleCooldowns 残留较大的旧哈希时，必须采信权威扁平值
+    stale_larger_sig = sig_custom + 999_999
+    rt_split = {
+        "cooldowns": {
+            f"island.farm:{FARM_COOLDOWN_NEXT_WAKE_AT_KEY}": now_ms + 500_000,
+            f"island.farm:{FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY}": sig_custom,
+        },
+        "moduleCooldowns": {
+            "island.farm": {
+                FARM_COOLDOWN_NEXT_WAKE_AT_KEY: now_ms + 500_000,
+                FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY: stale_larger_sig,
+            }
+        },
+    }
+    assert (
+        _read_farm_cooldown_value(
+            rt_split, FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY, pick_max=False
+        )
+        == sig_custom
+    )
+    wake_ms, _ = resolve_stored_farm_wake_at_ms(
+        rt_split, now_ms=now_ms, farm_cfg=proj_custom.farm
+    )
+    assert wake_ms == now_ms + 500_000
+
+
+@pytest.mark.asyncio
+async def test_farm_atomic_replant_enter_failure_returns_degraded_and_preempt_does_not_persist_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查边界回归：补种进场失败读取 EntryVerificationResult.reason 返回 DEGRADED；中途抢占不提前落盘冷却。"""
+    assets = load_static_asset_bundle()
+    cfg = assets.clone_default_desired_config()
+    cfg["island"]["farm"]["enabled"] = True
+    cfg["island"]["farm"]["harvest"] = True
+    cfg["island"]["farm"]["plantingEnabled"] = True
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    reg = ModuleRegistry([IslandFarmModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    unit = FarmReplantTask()
+    tctx = harness.ctx
+    tctx.current_task_id = "island.farm:replant"
+
+    async def _fake_harvest_execute(_ctx: Any, *, entry: Any = None, session: Any = None) -> TaskExecutionDraft:
+        _ = (entry, session)
+        return TaskExecutionDraft.completed(
+            claimed_made_progress=False,
+            verified_noop=True,
+            verified_noop_reason="no_mature",
+        )
+
+    async def _fake_harvest_withdraw(_ctx: Any, *, reason: Any, session: Any = None) -> None:
+        _ = (reason, session)
+
+    async def _fake_enter_replant_fail(_ctx: Any) -> EntryVerificationResult:
+        return EntryVerificationResult.failed("补种面板正交验真失败模拟", target_name="农田")
+
+    monkeypatch.setattr(unit._harvest_phase, "execute", _fake_harvest_execute)
+    monkeypatch.setattr(unit._harvest_phase, "withdraw", _fake_harvest_withdraw)
+    monkeypatch.setattr(unit, "_enter_replant_phase", _fake_enter_replant_fail)
+
+    atomic_entry = EntryVerificationResult.ok(
+        target_name="农田",
+        ocr_summary="ok",
+        panel_session={
+            "_atomic_mode": "atomic_harvest_replant",
+            "harvest_entry": EntryVerificationResult.ok(
+                target_name="农田", ocr_summary="ok", panel_session={"lattice_walk": True}
+            ),
+            "skip_gate_hit": False,
+        },
+    )
+    degraded_draft = await unit.execute(tctx, entry=atomic_entry)
+    assert degraded_draft.status is TaskOutcomeStatus.DEGRADED
+    assert "补种面板正交验真失败模拟" in degraded_draft.error_reason
+
+    # 2. 中途抢占时返回 PREEMPTED 且绝不提前落盘 nextMatureAt / nextWakeAt
+    async def _fake_enter_replant_ok(_ctx: Any) -> EntryVerificationResult:
+        return EntryVerificationResult.ok(target_name="农田", ocr_summary="ok", panel_session={})
+
+    async def _fake_replant_preempt(_ctx: Any, *, entry: Any) -> TaskExecutionDraft:
+        _ = entry
+        return TaskExecutionDraft.preempted(claimed_made_progress=True)
+
+    monkeypatch.setattr(unit, "_enter_replant_phase", _fake_enter_replant_ok)
+    monkeypatch.setattr(unit, "_execute_replant_phase", _fake_replant_preempt)
+
+    preempt_draft = await unit.execute(tctx, entry=atomic_entry)
+    assert preempt_draft.status is TaskOutcomeStatus.PREEMPTED
+    assert preempt_draft.daily_commit_fn is None
+    assert _read_farm_cooldown_value(tctx.runtime_state, FARM_COOLDOWN_NEXT_MATURE_AT_KEY) is None
+    assert _read_farm_cooldown_value(tctx.runtime_state, FARM_COOLDOWN_NEXT_WAKE_AT_KEY) is None
