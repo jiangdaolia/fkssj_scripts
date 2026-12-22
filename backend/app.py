@@ -99,6 +99,7 @@ def create_app(
             include_league=True,
             include_arena=True,
             include_homeland=True,
+            include_floater=True,
         )
     )
     default_real_engine = RealExecutionEngine(

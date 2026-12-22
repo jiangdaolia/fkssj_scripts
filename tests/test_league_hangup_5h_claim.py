@@ -53,6 +53,7 @@ from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.three_module_loop import (
     ARENA_ALLOWED_MODULE_IDS,
+    FLOATER_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
     HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
@@ -469,6 +470,7 @@ def test_app_default_single_module_policy_allows_battle_league_and_marks_partial
         *LEAGUE_ALLOWED_MODULE_IDS,
         *ARENA_ALLOWED_MODULE_IDS,
         *HOMELAND_ALLOWED_MODULE_IDS,
+        *FLOATER_ALLOWED_MODULE_IDS,
     )
     assert policy.allowed_task_ids == STAGE_AFK_ALLOWED_TASK_IDS
     assert policy.is_task_allowed(LEAGUE_MODULE_ID, LEAGUE_HANGUP_TASK_ID) is True

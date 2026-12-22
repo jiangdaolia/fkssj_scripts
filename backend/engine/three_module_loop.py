@@ -67,6 +67,9 @@ MUSEUM_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.museum",)
 # 家园工坊 10 小时固定持久化周期模块（ADR-0032）：受 `island.homeland.enabled && workshop.enabled` 与 10h 持久化冷却门控
 HOMELAND_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.homeland",)
 
+# 基地外海漂浮物 15 分钟环海平移打捞模块（ADR-0033）：受 `gather.floater` 与 15m 持久化冷却门控
+FLOATER_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.floater",)
+
 # 英雄 & 藏品纯免费倒计时领取模块：受各自纯免费开关与实测倒计时持久化冷却门控（Issue #196）
 FREE_RECRUIT_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "hero.recruit",
@@ -627,6 +630,53 @@ def resolve_earliest_homeland_workshop_due_ms(
     )
 
 
+def resolve_earliest_floater_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取基地外海漂浮物打捞（`island.floater:scan`，15 分钟冷却）下一次计划唤醒时间戳；仅在 `gather.floater` 开启时生效。"""
+    from backend.engine.modules.island.floater import FLOATER_COOLDOWN_MS
+
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    if isinstance(cfg, Mapping):
+        gather_cfg = cfg.get("gather")
+        if not (isinstance(gather_cfg, Mapping) and bool(gather_cfg.get("floater", False))):
+            return None
+
+    candidates: list[int] = []
+    if ctx is not None:
+        raw_out = ctx.get_module_output("island.floater:scan")
+        if raw_out is None:
+            raw_out = ctx.get_module_output("island.floater")
+        due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
+        if due_out is not None:
+            candidates.append(due_out)
+
+    rt_map = runtime_state
+    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+        rt_map = ctx.runtime_state
+    if isinstance(rt_map, Mapping):
+        rt_due = _extract_positive_int(rt_map.get("floaterNextDueAt"))
+        if rt_due is None:
+            last_scanned = _extract_positive_int(rt_map.get("floaterLastScannedAt"))
+            if last_scanned is not None:
+                rt_due = last_scanned + FLOATER_COOLDOWN_MS
+        if rt_due is not None:
+            candidates.append(rt_due)
+
+    if not candidates:
+        return None
+    if now_ms is not None:
+        future = [ts for ts in candidates if ts > int(now_ms)]
+        return min(future) if future else None
+    return min(candidates)
+
+
 def compute_shortest_production_wake_at_ms(
     *,
     now_ms: int,
@@ -644,6 +694,7 @@ def compute_shortest_production_wake_at_ms(
     earliest_league_challenge_ms: int | None = None,
     earliest_arena_sweep_ms: int | None = None,
     earliest_homeland_workshop_ms: int | None = None,
+    earliest_floater_ms: int | None = None,
 ) -> tuple[int, str]:
     """根据工厂最短剩余生成时间（含最低 5 分钟循环底线）、农田独立成熟唤醒（第 1 波成熟 + 2 分钟）与保底时长计算下次循环唤醒时刻。
 
@@ -728,6 +779,11 @@ def compute_shortest_production_wake_at_ms(
         homeland_target_ms = int(earliest_homeland_workshop_ms)
         if homeland_target_ms > now_i:
             candidates.append((homeland_target_ms, "homeland_workshop_due"))
+
+    if earliest_floater_ms is not None and not isinstance(earliest_floater_ms, bool):
+        floater_target_ms = int(earliest_floater_ms)
+        if floater_target_ms > now_i:
+            candidates.append((floater_target_ms, "floater_due"))
 
     if not candidates:
         return fallback_ms, "fallback_5m"
@@ -833,6 +889,7 @@ __all__ = [
     "FACTORY_LOOP_GROUP_ID",
     "FACTORY_POST_COMPLETION_TRIGGERS",
     "FARM_LOOP_GROUP_ID",
+    "FLOATER_ALLOWED_MODULE_IDS",
     "FREE_RECRUIT_ALLOWED_MODULE_IDS",
     "HOMELAND_ALLOWED_MODULE_IDS",
     "LEAGUE_ALLOWED_MODULE_IDS",
@@ -853,6 +910,7 @@ __all__ = [
     "resolve_earliest_arena_sweep_due_ms",
     "resolve_earliest_factory_claim_ms",
     "resolve_earliest_farm_mature_ms",
+    "resolve_earliest_floater_due_ms",
     "resolve_earliest_free_recruit_due_ms",
     "resolve_earliest_homeland_workshop_due_ms",
     "resolve_earliest_idle_chest_due_ms",
