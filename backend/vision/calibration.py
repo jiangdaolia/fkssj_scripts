@@ -260,9 +260,9 @@ def forbidden_zone_layer(name: str) -> ForbiddenZoneLayer:
 # 强上下文证明（radar_fullscreen_map / world_target_cta）与单帧单次消费签发机构
 # ---------------------------------------------------------------------------
 
-ContextKind = Literal["radar_fullscreen_map", "world_target_cta", "homeland_workshop"]
+ContextKind = Literal["radar_fullscreen_map", "world_target_cta", "homeland_workshop", "world_fleet_free_repair"]
 STRONG_CONTEXT_KINDS: frozenset[str] = frozenset(
-    {"radar_fullscreen_map", "world_target_cta", "homeland_workshop"}
+    {"radar_fullscreen_map", "world_target_cta", "homeland_workshop", "world_fleet_free_repair"}
 )
 CONTEXT_PROOF_MAX_OFFSET_PX: float = 16.0
 # 全屏海图有效图钉区（含右侧禁区图钉如 (792, 520) 与他屏局部禁区重叠位如 (668, 955)）

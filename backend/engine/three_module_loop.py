@@ -74,6 +74,9 @@ RADAR_ALLOWED_MODULE_IDS: tuple[str, ...] = ("world.radar",)
 # 基地外海漂浮物 15 分钟环海平移打捞模块（ADR-0033）：受 `gather.floater` 与 15m 持久化冷却门控
 FLOATER_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.floater",)
 
+# 城战自动出征与在线宝箱模块：受 `world.cityWar.enabled`、`online` / 舰队开关与 20:00–21:00 时间窗门控
+CITY_WAR_ALLOWED_MODULE_IDS: tuple[str, ...] = ("cityWar.core",)
+
 # 英雄 & 藏品纯免费倒计时领取模块：受各自纯免费开关与实测倒计时持久化冷却门控（Issue #196）
 FREE_RECRUIT_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "hero.recruit",
@@ -1024,6 +1027,7 @@ __all__ = [
     "FACTORY_LOOP_GROUP_ID",
     "FACTORY_POST_COMPLETION_TRIGGERS",
     "FARM_LOOP_GROUP_ID",
+    "CITY_WAR_ALLOWED_MODULE_IDS",
     "FLOATER_ALLOWED_MODULE_IDS",
     "FREE_RECRUIT_ALLOWED_MODULE_IDS",
     "HOMELAND_ALLOWED_MODULE_IDS",

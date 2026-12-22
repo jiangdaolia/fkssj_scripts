@@ -1,0 +1,113 @@
+"""城战（`cityWar.core`）纯调度与等待时长决策逻辑（无 I/O、无副作用）。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Any, Mapping, Sequence
+from zoneinfo import ZoneInfo
+
+from backend.engine.modules.city_war.vision import CityWarFleetSlot, CityWarFleetState
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+# 城战开放时间窗（北京时间 20:00–21:00，前后各留小幅缓冲以便提前就位与收尾）
+CITY_WAR_WINDOW_START_MIN: int = 19 * 60 + 58
+CITY_WAR_WINDOW_END_MIN: int = 21 * 60 + 5
+CITY_WAR_WAKE_HOUR: int = 19
+CITY_WAR_WAKE_MINUTE: int = 59
+CITY_WAR_WAKE_SECOND: int = 30
+
+# 非空闲且非倒计时（如备战中 / 交战中）固定 5 秒轮询间隔
+CITY_WAR_POLL_INTERVAL_S: float = 5.0
+# 倒计时清零后再多等 1 秒确认状态跃迁
+CITY_WAR_COUNTDOWN_BUFFER_S: float = 1.0
+# 宝箱倒计时到期后再多等 2 秒打开领取
+CITY_WAR_CHEST_BUFFER_S: float = 2.0
+
+
+def resolve_enabled_fleet_indices(city_war_cfg: Mapping[str, Any] | None) -> tuple[int, ...]:
+    """解析 `world.cityWar.fleets.{0,1,2}.enabled` 启用的舰队槽位索引（升序）。"""
+    if not isinstance(city_war_cfg, Mapping):
+        return ()
+    raw_fleets = city_war_cfg.get("fleets")
+    if not isinstance(raw_fleets, Sequence) or isinstance(raw_fleets, (str, bytes)):
+        return ()
+    indices: list[int] = []
+    for idx, item in enumerate(raw_fleets[:3]):
+        if isinstance(item, Mapping) and bool(item.get("enabled", False)):
+            indices.append(idx)
+    return tuple(indices)
+
+
+def is_within_city_war_window(now_ms: int) -> bool:
+    """判断当前北京时间是否处于城战活跃时间窗（19:58–21:05）。"""
+    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
+    minute_of_day = dt.hour * 60 + dt.minute
+    return CITY_WAR_WINDOW_START_MIN <= minute_of_day <= CITY_WAR_WINDOW_END_MIN
+
+
+def next_city_war_window_start_ms(now_ms: int) -> int:
+    """计算下一次北京时间 19:59:30 的毫秒时间戳。"""
+    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
+    target = dt.replace(
+        hour=CITY_WAR_WAKE_HOUR,
+        minute=CITY_WAR_WAKE_MINUTE,
+        second=CITY_WAR_WAKE_SECOND,
+        microsecond=0,
+    )
+    if target <= dt:
+        target = target + timedelta(days=1)
+    return int(target.timestamp() * 1000)
+
+
+def compute_fleet_wait_s(
+    slots: Sequence[CityWarFleetSlot],
+    enabled_indices: Sequence[int],
+    *,
+    poll_interval_s: float = CITY_WAR_POLL_INTERVAL_S,
+    countdown_buffer_s: float = CITY_WAR_COUNTDOWN_BUFFER_S,
+) -> float:
+    """按城战盯防规则计算舰队侧下次截帧等待秒数：
+    1. 任一启用舰队 `IDLE` -> 0.0（立即点击左上首条攻防入口检查耐久/出征）；
+    2. 无 `IDLE` 且存在非空闲非倒计时（`ACTIVE_BUSY` / `UNKNOWN`）-> 固定 `5.0s` 轮询；
+    3. 全部启用舰队均处于 `COUNTDOWN` -> 等待最早倒计时清零（`min(countdown_s) + 1.0s`）。
+    """
+    enabled_set = set(int(i) for i in enabled_indices)
+    relevant = [s for s in slots if not enabled_set or s.index in enabled_set]
+    if not relevant:
+        return float(poll_interval_s)
+    if any(s.state is CityWarFleetState.IDLE for s in relevant):
+        return 0.0
+    if any(s.state is not CityWarFleetState.COUNTDOWN for s in relevant):
+        return float(poll_interval_s)
+    countdowns = [int(s.countdown_s) for s in relevant if s.countdown_s is not None]
+    if not countdowns:
+        return float(poll_interval_s)
+    return max(1.0, float(min(countdowns)) + float(countdown_buffer_s))
+
+
+def compute_next_step_wait_s(
+    *,
+    fleet_wait_s: float | None,
+    chest_wait_s: float | None,
+    fallback_s: float = CITY_WAR_POLL_INTERVAL_S,
+) -> float:
+    """多等待源取最小值（CODING_STANDARDS #5），确保更早的宝箱领取或舰队倒计时不被覆盖。"""
+    candidates = [float(v) for v in (fleet_wait_s, chest_wait_s) if v is not None]
+    if not candidates:
+        return float(fallback_s)
+    return max(0.0, min(candidates))
+
+
+__all__ = [
+    "CITY_WAR_CHEST_BUFFER_S",
+    "CITY_WAR_COUNTDOWN_BUFFER_S",
+    "CITY_WAR_POLL_INTERVAL_S",
+    "CITY_WAR_WINDOW_END_MIN",
+    "CITY_WAR_WINDOW_START_MIN",
+    "compute_fleet_wait_s",
+    "compute_next_step_wait_s",
+    "is_within_city_war_window",
+    "next_city_war_window_start_ms",
+    "resolve_enabled_fleet_indices",
+]

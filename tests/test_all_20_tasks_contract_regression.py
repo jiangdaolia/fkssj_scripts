@@ -97,6 +97,7 @@ EXPECTED_13_MODULE_IDS: frozenset[str] = frozenset(
         "battle.trial.adSweep",
         "battle.stage.adAfk",
         "world.radar",
+        "cityWar.core",
     }
 )
 
@@ -133,6 +134,7 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "battle.trial.adSweep:claim",
         "battle.stage.adAfk:claim",
         "world.radar",
+        "cityWar.core:battle",
     }
 )
 
@@ -256,13 +258,13 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     reg = build_default_module_registry()
     expected_default_modules = EXPECTED_13_MODULE_IDS
     expected_default_tasks = EXPECTED_20_TASK_IDS
-    assert len(expected_default_modules) == 25
-    assert len(expected_default_tasks) == 31
+    assert len(expected_default_modules) == 26
+    assert len(expected_default_tasks) == 32
     assert frozenset(reg.module_ids) == expected_default_modules
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 31
-    assert len(all_units) == 31
+    assert len(all_descs) == 32
+    assert len(all_units) == 32
     assert {t.task_id for t in all_descs} == expected_default_tasks
     assert {u.descriptor.task_id for u in all_units} == expected_default_tasks
 
@@ -298,6 +300,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
     """校验全部 20 个真实调度任务均已纳入批次 A/B/C 离线 6 项契约测试矩阵，零遗漏、零跳过、零豁免。"""
     from tests import (
         test_arena_9h_sweep as arena_contract,
+        test_city_war_contract as city_war_contract,
         test_contract_batch_a_gather_and_basic as batch_a,
         test_contract_batch_b_farm_and_factory as batch_b,
         test_contract_batch_c_fulfillment_and_daily as batch_c,
@@ -352,17 +355,20 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         free_recruit_contract._build_contract_scenario("antique"),
         # World (Spec #101 / Issue #105)
         world_radar_contract._build_world_radar_scenario(),
+        # City War (城战自动出征与宝箱)
+        city_war_contract._build_city_war_scenario(),
     ]
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
-    assert len(scenarios) == 31
+    assert len(scenarios) == 32
     assert len(scenarios) == len(EXPECTED_20_TASK_IDS)
     assert covered_ids == EXPECTED_20_TASK_IDS
 
     # 校验全部契约矩阵测试文件本身无 skip / skipif / xfail 豁免标记
     for mod in (
         arena_contract,
+        city_war_contract,
         batch_a,
         batch_b,
         batch_c,

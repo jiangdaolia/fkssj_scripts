@@ -77,6 +77,7 @@ WORLD_GASOLINE_ROI_NAME = "world_gasoline"
 WORLD_FLEET_BAR_ROI_NAME = "world_fleet_bar"
 
 _MMSS_RE = re.compile(r"(?<!\d)(\d{1,2})[:：](\d{2})(?!\d)")
+_IDLE_TEXT_RE = re.compile(r"空.{0,2}中|空闲")
 _FLEET_NAME_RE = re.compile(r"舰队[一二三四五六1-6]")
 # 复选框像素判别（实测：勾选绿≈ 800~930 px；未勾选深色描边≈ 500 px；隐藏 / 空行≈ 0）
 _CHECK_GREEN_HSV = ((35, 100, 120), (85, 255, 255))
@@ -88,11 +89,11 @@ _ROW_POWER_X_BAND: tuple[float, float] = (380.0, 670.0)
 
 
 def _state_from_text(text: str) -> tuple[FleetState, int | None] | None:
-    if "空闲" in text:
+    if _IDLE_TEXT_RE.search(text):
         return FleetState.IDLE, None
     if "驻防" in text:
         return FleetState.GARRISONED, None
-    if "交战" in text or "战斗" in text:
+    if "交战" in text or "战斗" in text or "备战" in text:
         return FleetState.MARCHING, None
     match = _MMSS_RE.search(text)
     if match is not None:

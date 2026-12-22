@@ -536,6 +536,7 @@ def build_default_module_registry(
         from backend.engine.modules.battle.stage_ad_afk import BattleStageAdAfkModule
         from backend.engine.modules.battle.trial import BattleTrialModule
         from backend.engine.modules.battle.trial_ad_sweep import BattleTrialAdSweepModule
+        from backend.engine.modules.city_war.task import CityWarModule
         from backend.engine.modules.guild.order import GuildOrderModule
         from backend.engine.modules.hero.ad_recruit import HeroAdRecruitModule
         from backend.engine.modules.hero.free_recruit import HeroFreeRecruitModule
@@ -584,6 +585,7 @@ def build_default_module_registry(
                 BattleTrialAdSweepModule(),
                 BattleStageAdAfkModule(),
                 WorldRadarModule(),
+                CityWarModule(),
             )
         )
     for mod in extra_modules:
