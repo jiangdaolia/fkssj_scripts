@@ -101,6 +101,38 @@ class SeedFactoryPlan:
             out[entry.seed] = out.get(entry.seed, 0) + entry.quantity
         return out
 
+    def merged_with(self, extra: "SeedFactoryPlan") -> "SeedFactoryPlan":
+        """合并同轮续排计划条目（同 `(seed, tier, is_instant)` 累加数量并保留顺序）。"""
+        merged: list[SeedFactoryPlanEntry] = []
+        idx_by_key: dict[tuple[str, SeedFactoryTier, bool], int] = {}
+        for entry in (*self.entries, *extra.entries):
+            qty = max(0, int(entry.quantity))
+            if qty <= 0:
+                continue
+            key = (entry.seed, entry.tier, entry.is_instant)
+            if key in idx_by_key:
+                prev = merged[idx_by_key[key]]
+                merged[idx_by_key[key]] = SeedFactoryPlanEntry(
+                    seed=prev.seed,
+                    quantity=prev.quantity + qty,
+                    tier=prev.tier,
+                    reason=prev.reason or entry.reason,
+                    is_instant=prev.is_instant,
+                    target_stock=(
+                        entry.target_stock
+                        if entry.target_stock is not None
+                        else prev.target_stock
+                    ),
+                )
+            else:
+                idx_by_key[key] = len(merged)
+                merged.append(entry)
+        return SeedFactoryPlan(
+            entries=tuple(merged),
+            mode=extra.mode,
+            target_cap=extra.target_cap,
+        )
+
     def to_dict(self) -> dict[str, object]:
         return {
             "mode": self.mode,

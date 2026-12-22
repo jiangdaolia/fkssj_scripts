@@ -31,6 +31,10 @@ from backend.engine.recipe_dag import (
     normalize_factory_to_short,
     plan_arsenal_factory_restock,
 )
+from backend.engine.seed_factory_planner import (
+    SeedFactoryPlan,
+    SeedFactoryPlanEntry,
+)
 
 
 def _fac_module() -> Any:
@@ -134,39 +138,41 @@ def assess_seed_factory_queue(
     )
 
 
-def _merge_seed_factory_plan_dicts(
-    base_plan: Mapping[str, Any],
-    extra_plan: Mapping[str, Any],
-) -> dict[str, Any]:
-    """将短耗时首槽探测后原地续排的计划条目合并至首轮计划快照（同品同档累加数量）。"""
-    merged_entries: list[dict[str, Any]] = []
-    index_by_key: dict[tuple[str, str, bool], int] = {}
-    for src in (base_plan, extra_plan):
-        for raw_entry in src.get("entries") or ():
-            if not isinstance(raw_entry, Mapping):
-                continue
-            entry = dict(raw_entry)
-            key = (
-                str(entry.get("seed") or ""),
-                str(entry.get("tier") or ""),
-                bool(entry.get("isInstant", False)),
+def _executed_seed_plan_snapshot(
+    plan: SeedFactoryPlan,
+    sf_exec: Any,
+) -> SeedFactoryPlan:
+    """按单趟实际执行产出/入队数裁剪选种厂计划条目，供短耗时续排精确合并快照。"""
+    rem_inst_rigid = dict(sf_exec.instant_mandatory_crafted)
+    rem_inst_idle = dict(sf_exec.instant_idle_crafted)
+    rem_long_rigid = dict(sf_exec.long_mandatory_queued)
+    rem_long_idle = dict(sf_exec.long_idle_queued)
+    kept: list[SeedFactoryPlanEntry] = []
+    for entry in plan.entries:
+        if entry.is_instant:
+            bucket = rem_inst_rigid if entry.tier == "rigid" else rem_inst_idle
+        else:
+            bucket = rem_long_rigid if entry.tier == "rigid" else rem_long_idle
+        avail = max(0, int(bucket.get(entry.seed, 0)))
+        take = min(max(0, int(entry.quantity)), avail)
+        if take <= 0:
+            continue
+        bucket[entry.seed] = avail - take
+        kept.append(
+            SeedFactoryPlanEntry(
+                seed=entry.seed,
+                quantity=take,
+                tier=entry.tier,
+                reason=entry.reason,
+                is_instant=entry.is_instant,
+                target_stock=entry.target_stock,
             )
-            qty = max(0, int(entry.get("quantity") or 0))
-            if qty <= 0:
-                continue
-            if key in index_by_key:
-                existing = merged_entries[index_by_key[key]]
-                existing["quantity"] = max(0, int(existing.get("quantity") or 0)) + qty
-            else:
-                entry["quantity"] = qty
-                index_by_key[key] = len(merged_entries)
-                merged_entries.append(entry)
-    return {
-        "mode": extra_plan.get("mode", base_plan.get("mode")),
-        "targetCap": extra_plan.get("targetCap", base_plan.get("targetCap")),
-        "totalQuantity": sum(int(e["quantity"]) for e in merged_entries),
-        "entries": merged_entries,
-    }
+        )
+    return SeedFactoryPlan(
+        entries=tuple(kept),
+        mode=plan.mode,
+        target_cap=plan.target_cap,
+    )
 
 
 def _record_special_building_dynamic_state(
@@ -269,7 +275,13 @@ def service_special_building(
         sf_last_selected: str | None = None
         sf_slot1_rem_out_s: float | None = None
         sf_slot1_anchor_ms: int | None = None
-        replan_after_short_probe = False
+        replan_base_plan: SeedFactoryPlan | None = None
+        next_q_state: SeedFactoryQueueAssessment | None = None
+
+        def _current_sf_slots() -> tuple[str, ...]:
+            return (
+                tuple(existing_queue_slots) + tuple(sf_queued_seq)
+            )[:DEFAULT_QUEUE_CAPACITY]
 
         def _live_sf_slot1_rem_s() -> float | None:
             if existing_queue_slots:
@@ -280,6 +292,18 @@ def service_special_building(
                 return sf_slot1_rem_out_s
             elapsed_s = max(0.0, (ctx.now_ms() - sf_slot1_anchor_ms) / 1000.0)
             return max(0.0, sf_slot1_rem_out_s - elapsed_s)
+
+        def _assess_current_sf_queue() -> SeedFactoryQueueAssessment:
+            return assess_seed_factory_queue(
+                existing_queue_slots=_current_sf_slots(),
+                slot1_remaining_s=_live_sf_slot1_rem_s(),
+                free_slots=free_slots,
+                daily=runtime.state.daily,
+                permanent_instant_items=runtime.effective_instant_items,
+                recipes=ctx.recipes,
+                queue_capacity=DEFAULT_QUEUE_CAPACITY,
+                treat_under_5s_as_empty=False,
+            )
 
         # 空队列执行若动态观测晋升了新秒产（且队列仍全空），或首槽实测出 <=5 分钟短耗时非秒产且尚有空槽/预算，
         # 原地重算并补满剩余秒产或续排第 2~6 槽至接近但不超过 5 分钟（最多 4 轮有界防死循环）。
@@ -293,19 +317,12 @@ def service_special_building(
             farm_seed_demands = runtime.current_farm_seed_demands()
             item_rank = dict(demand_plan.item_best_priority_rank)
             working_stock = dict(runtime.raw_inventory)
-            current_sf_slots = (
-                tuple(existing_queue_slots) + tuple(sf_queued_seq)
-            )[:DEFAULT_QUEUE_CAPACITY]
-            q_state = assess_seed_factory_queue(
-                existing_queue_slots=current_sf_slots,
-                slot1_remaining_s=_live_sf_slot1_rem_s(),
-                free_slots=free_slots,
-                daily=runtime.state.daily,
-                permanent_instant_items=runtime.effective_instant_items,
-                recipes=ctx.recipes,
-                queue_capacity=DEFAULT_QUEUE_CAPACITY,
-                treat_under_5s_as_empty=False,
+            q_state = (
+                next_q_state
+                if next_q_state is not None
+                else _assess_current_sf_queue()
             )
+            next_q_state = None
 
             seed_plan = fac.build_seed_factory_three_tier_plan(
                 ctx,
@@ -329,13 +346,10 @@ def service_special_building(
             if _sf_pass == 0:
                 runtime.seed_factory_plan_out = seed_plan.to_dict()
             elif seed_plan.entries:
-                if (
-                    replan_after_short_probe
-                    and isinstance(runtime.seed_factory_plan_out, Mapping)
-                ):
-                    runtime.seed_factory_plan_out = _merge_seed_factory_plan_dicts(
-                        runtime.seed_factory_plan_out, seed_plan.to_dict()
-                    )
+                if replan_base_plan is not None:
+                    runtime.seed_factory_plan_out = replan_base_plan.merged_with(
+                        seed_plan
+                    ).to_dict()
                 else:
                     runtime.seed_factory_plan_out = seed_plan.to_dict()
             if not seed_plan.entries:
@@ -451,31 +465,22 @@ def service_special_building(
                 and free_slots > 0
                 and bool(sf_exec.queued_slot_sequence)
             ):
-                after_sf_slots = (
-                    tuple(existing_queue_slots) + tuple(sf_queued_seq)
-                )[:DEFAULT_QUEUE_CAPACITY]
-                after_q = assess_seed_factory_queue(
-                    existing_queue_slots=after_sf_slots,
-                    slot1_remaining_s=_live_sf_slot1_rem_s(),
-                    free_slots=free_slots,
-                    daily=runtime.state.daily,
-                    permanent_instant_items=runtime.effective_instant_items,
-                    recipes=ctx.recipes,
-                    queue_capacity=DEFAULT_QUEUE_CAPACITY,
-                    treat_under_5s_as_empty=False,
-                )
+                after_q = _assess_current_sf_queue()
                 probed_short_non_instant = (
                     not after_q.has_unknown_slot
                     and after_q.remaining_s < DEFAULT_MIN_BATCH_DURATION_S - 1e-9
                 )
+                if probed_short_non_instant:
+                    next_q_state = after_q
+                    replan_base_plan = _executed_seed_plan_snapshot(seed_plan, sf_exec)
+                    runtime.seed_factory_plan_out = replan_base_plan.to_dict()
+            else:
+                replan_base_plan = None
 
-            replan_after_short_probe = probed_short_non_instant
             if not promoted_instant_replan and not probed_short_non_instant:
                 break
 
-        final_sf_slots = (
-            tuple(existing_queue_slots) + tuple(sf_queued_seq)
-        )[:DEFAULT_QUEUE_CAPACITY]
+        final_sf_slots = _current_sf_slots()
         if sf_queue_full_hit and len(final_sf_slots) < DEFAULT_QUEUE_CAPACITY:
             final_sf_slots = tuple(
                 list(final_sf_slots)
