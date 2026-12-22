@@ -857,11 +857,13 @@ def test_homeland_e2e_burst_tap_disjoint_merge_order_submit_and_10h_cycle(
     assert harness.bundle.clock.total_slept_s >= 1.7
     harness.bundle.raw_input.assert_no_forbidden_clicks()
 
-    # 10h 持久化周期与运行摘要卡片字段
+    # 按收尾实测体力 5 点自然回体至 150 点（145 × 4 分钟）计算持久化唤醒周期与运行摘要卡片字段
+    from backend.engine.modules.island.homeland import compute_homeland_workshop_next_due_ms
+
     cds = store_db.get_module_cooldowns(aid, HOMELAND_MODULE_ID)
     assert HOMELAND_WORKSHOP_COOLDOWN_KEY in cds
     due_ms = int(cds[HOMELAND_WORKSHOP_COOLDOWN_KEY])
-    assert due_ms >= start_ms + HOMELAND_WORKSHOP_INTERVAL_MS
+    assert due_ms >= compute_homeland_workshop_next_due_ms(start_ms, latest_stamina=5)
 
     res = harness.ctx.get_module_output(HOMELAND_OUTPUT_KEY)
     assert isinstance(res, HomelandWorkshopResult)

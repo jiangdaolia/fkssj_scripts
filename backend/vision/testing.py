@@ -319,6 +319,7 @@ class FixtureOcrBackend:
     def __init__(self, *, resolver: OcrResolver | None = None) -> None:
         self._exact: dict[tuple[str | None, str | None], list[OcrLine]] = {}
         self._resolver = resolver
+        self._mutation_seq: int = 0
         self.calls: list[tuple[str | None, str | None, tuple[int, int, int, int] | None]] = []
 
     def register(
@@ -332,6 +333,7 @@ class FixtureOcrBackend:
             for item in lines
         ]
         self._exact[(frame_id, roi_name)] = coerced
+        self._mutation_seq += 1
 
     def recognize(
         self,

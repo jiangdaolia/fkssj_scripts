@@ -463,6 +463,7 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             tuple[
                 np.ndarray,
                 str | None,
+                int,
                 dict[tuple[tuple[int, int, int, int], str], tuple[OcrLine, ...]],
             ]
         ] = []
@@ -476,15 +477,17 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
     ) -> dict[tuple[tuple[int, int, int, int], str], tuple[OcrLine, ...]] | None:
         """维护最近 N 帧的同帧只读 ROI OCR 缓存（保留帧强引用防 id 复用碰撞）。
 
-        严格遵守测试兼容铁律：当 `ocr_backend` 挂载可编程回调（`_resolver`）时跳过缓存。
+        严格遵守测试兼容铁律：当 `ocr_backend` 挂载可编程回调（`_resolver`）时跳过缓存；
+        当测试 stub 重新 `register(...)` 变更标注数据时通过 `_mutation_seq` 自动失效旧缓存。
         """
         if self.ocr_backend is not None and getattr(self.ocr_backend, "_resolver", None) is not None:
             return None
-        for cached_arr, cached_fid, roi_map in self._recent_frame_ocr_cache:
-            if cached_arr is frame_ref and cached_fid == frame_id:
+        ocr_seq = int(getattr(self.ocr_backend, "_mutation_seq", 0)) if self.ocr_backend is not None else 0
+        for cached_arr, cached_fid, cached_seq, roi_map in self._recent_frame_ocr_cache:
+            if cached_arr is frame_ref and cached_fid == frame_id and cached_seq == ocr_seq:
                 return roi_map
         roi_map: dict[tuple[tuple[int, int, int, int], str], tuple[OcrLine, ...]] = {}
-        self._recent_frame_ocr_cache.append((frame_ref, frame_id, roi_map))
+        self._recent_frame_ocr_cache.append((frame_ref, frame_id, ocr_seq, roi_map))
         limit = max(1, int(max_frames))
         if len(self._recent_frame_ocr_cache) > limit:
             del self._recent_frame_ocr_cache[0]
@@ -852,13 +855,23 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
     ) -> list[OcrLine]:
         if self.ocr_backend is None:
             raise RuntimeError("No OcrBackend configured on OpenCVVisionPipeline")
+        roi_key = (
+            (int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])),
+            str(roi_name or ""),
+        )
+        roi_map = self.get_frame_ocr_cache(frame_ref, frame_id=frame_id)
+        if roi_map is not None and roi_key in roi_map:
+            return list(roi_map[roi_key])
         roi_img = crop_ref(frame_ref, *roi)
-        return self.ocr_backend.recognize(
+        lines = self.ocr_backend.recognize(
             roi_img,
             frame_id=frame_id,
             roi_name=roi_name,
             roi_bbox=roi,
         )
+        if roi_map is not None:
+            roi_map[roi_key] = tuple(lines)
+        return list(lines)
 
     def detect_shortage_modal(
         self,
