@@ -14,6 +14,10 @@ from backend.engine.core.context import (
     SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY,
     CycleContext,
 )
+from backend.engine.modules.city_war.loop_logic import (
+    current_city_war_window_end_ms,
+    is_city_war_exclusive_active,
+)
 from backend.engine.core.contracts import (
     AutonomousTaskUnit,
     CycleLoopPolicy,
@@ -1709,6 +1713,12 @@ class TaskScheduler:
                 return slot
         return None
 
+    def _is_suppressed_by_city_war(self, task_id: str, now_ms: int) -> bool:
+        """城战独占时间窗（19:58–21:05）且已开启城战时，暂停所有非城战任务。"""
+        if str(task_id or "").startswith("cityWar."):
+            return False
+        return is_city_war_exclusive_active(self._last_desired_config, now_ms)
+
     def _ready_schedulable_slots(self, now_ms: int) -> list[_TaskSlot]:
         self._activate_due_schedules(now_ms)
         self._sync_fact_dependencies(now_ms)
@@ -1716,12 +1726,15 @@ class TaskScheduler:
             slot
             for slot in self._slots.values()
             if slot.descriptor.role is not TaskRole.BOOTSTRAP
+            and not self._is_suppressed_by_city_war(slot.descriptor.task_id, now_ms)
             and self._derive_slot_state(slot, now_ms)[0] is TaskState.READY
         ]
         ready.sort(key=self._dispatch_sort_key)
         return ready
 
     def _ready_bootstrap_slots(self, now_ms: int) -> list[_TaskSlot]:
+        if is_city_war_exclusive_active(self._last_desired_config, now_ms):
+            return []
         self._activate_due_schedules(now_ms)
         ready = [
             slot
@@ -1954,9 +1967,12 @@ class TaskScheduler:
     ) -> int | None:
         """遍历活跃非 BOOTSTRAP `waiting_schedule` 槽位，返回满足谓词的严格未来最早唤醒时间戳。"""
         ts = self._now_ms() if now_ms is None else int(now_ms)
+        cw_exclusive = is_city_war_exclusive_active(self._last_desired_config, ts)
         earliest: int | None = None
         for slot in self._slots.values():
             if slot.descriptor.role is TaskRole.BOOTSTRAP:
+                continue
+            if cw_exclusive and not slot.descriptor.task_id.startswith("cityWar."):
                 continue
             st, reason = self._derive_slot_state(slot, ts)
             if st is not TaskState.WAITING or reason != WaitingReason.WAITING_SCHEDULE.value:
@@ -1986,9 +2002,12 @@ class TaskScheduler:
     ) -> int | None:
         """返回全部活跃非 BOOTSTRAP `waiting_schedule` 槽位（含单模块独立循环与定时冷却）的最早唤醒时刻。"""
         ts = self._now_ms() if now_ms is None else int(now_ms)
+        cw_exclusive = is_city_war_exclusive_active(self._last_desired_config, ts)
         earliest: int | None = None
         for slot in self._slots.values():
             if slot.descriptor.role is TaskRole.BOOTSTRAP:
+                continue
+            if cw_exclusive and not slot.descriptor.task_id.startswith("cityWar."):
                 continue
             if slot.manual_paused or slot.degraded or slot.is_running:
                 continue
@@ -2001,6 +2020,10 @@ class TaskScheduler:
             cand = max(ts, int(slot.wake_at_ms)) if include_due else int(slot.wake_at_ms)
             if earliest is None or cand < earliest:
                 earliest = cand
+        if cw_exclusive:
+            end_ms = current_city_war_window_end_ms(ts)
+            if earliest is None or end_ms < earliest:
+                earliest = end_ms
         return earliest
 
     def schedule_independent_loop_group(

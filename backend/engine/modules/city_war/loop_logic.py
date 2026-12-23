@@ -46,6 +46,30 @@ def is_within_city_war_window(now_ms: int) -> bool:
     return CITY_WAR_WINDOW_START_MIN <= minute_of_day <= CITY_WAR_WINDOW_END_MIN
 
 
+def is_city_war_exclusive_active(desired_config: Mapping[str, Any] | None, now_ms: int) -> bool:
+    """城战独占期判据：已开启城战（含在线宝箱或任一舰队）且当前处于城战活跃时间窗（19:58–21:05）。
+
+    城战期间其他一切日常/采集/生产/雷达任务全部暂停，直至城战时间窗结束。
+    """
+    if not isinstance(desired_config, Mapping) or not is_within_city_war_window(now_ms):
+        return False
+    world = desired_config.get("world")
+    cw = world.get("cityWar") if isinstance(world, Mapping) else None
+    if not isinstance(cw, Mapping) or not bool(cw.get("enabled", False)):
+        return False
+    return bool(cw.get("online", False)) or bool(resolve_enabled_fleet_indices(cw))
+
+
+def current_city_war_window_end_ms(now_ms: int) -> int:
+    """返回当前城战独占窗口结束并恢复常态任务的时刻（当日北京时间 21:06:00）。"""
+    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
+    end_min = CITY_WAR_WINDOW_END_MIN + 1
+    target = dt.replace(hour=end_min // 60, minute=end_min % 60, second=0, microsecond=0)
+    if target <= dt:
+        target = target + timedelta(days=1)
+    return int(target.timestamp() * 1000)
+
+
 def next_city_war_window_start_ms(now_ms: int) -> int:
     """计算下一次北京时间 19:59:30 的毫秒时间戳。"""
     dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
@@ -107,6 +131,8 @@ __all__ = [
     "CITY_WAR_WINDOW_START_MIN",
     "compute_fleet_wait_s",
     "compute_next_step_wait_s",
+    "current_city_war_window_end_ms",
+    "is_city_war_exclusive_active",
     "is_within_city_war_window",
     "next_city_war_window_start_ms",
     "resolve_enabled_fleet_indices",
