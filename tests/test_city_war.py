@@ -23,7 +23,7 @@ from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.modules.city_war.layout import (
     CITY_WAR_BUTTON_PT,
     CITY_WAR_CHEST_CIRCLE_Y,
-    CITY_WAR_MODAL_SAFE_CLOSE_PT,
+    CITY_WAR_MODAL_CLOSE_X_PT,
 )
 from backend.engine.modules.city_war.loop_logic import (
     CITY_WAR_POLL_INTERVAL_S,
@@ -441,7 +441,7 @@ class _StubCityWarHarness:
     def classify_world_overlay(self, frame_bgr: np.ndarray, *, frame_id: str) -> Any:
         _ = (frame_bgr, frame_id)
         if self.screen == "chest_modal":
-            return type("O", (), {"kind": "city_war_modal", "dismiss_pt": CITY_WAR_MODAL_SAFE_CLOSE_PT, "detail": ""})()
+            return type("O", (), {"kind": "city_war_modal", "dismiss_pt": CITY_WAR_MODAL_CLOSE_X_PT, "detail": ""})()
         return None
 
     def ocr_roi(self, frame_bgr: np.ndarray, roi: tuple[int, int, int, int], *, roi_name: str = "", **kw: Any) -> list[OcrLine]:
@@ -626,5 +626,20 @@ def test_city_war_task_e2e_chest_repair_dispatch_and_countdown() -> None:
     assert harness.screen == "base"
     assert any(pt == WORLD_RETURN_TO_BASE_PT for _, pt in harness.clicks)
     assert any(pt == CITY_WAR_BUTTON_PT for _, pt in harness.clicks)
-    assert any(pt == CITY_WAR_MODAL_SAFE_CLOSE_PT for _, pt in harness.clicks)
+    assert any(pt == CITY_WAR_MODAL_CLOSE_X_PT for _, pt in harness.clicks)
     assert FLEET_SELECT_SAFE_CLOSE_PT or FLEET_SELECT_DEPART_PT
+
+    # 验证 build_card 正常构造 CardContribution（不抛出 TypeError）
+    from backend.engine.core.context import CycleContext
+    cycle_ctx = CycleContext(
+        account_id=1,
+        epoch="ep-1",
+        day_key="2026-12-22",
+        desired_config=desired,
+        projection=project_scheduling_config(desired),
+        sink=ctx.sink,
+        clock_fn=lambda: clock.now_ms,
+    )
+    contrib = mod.build_card(cycle_ctx)
+    assert contrib.card_name == "世界"
+    assert contrib.module_id == "cityWar.core"

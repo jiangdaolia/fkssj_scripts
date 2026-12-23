@@ -122,6 +122,7 @@ _SCOUT_RING_SIBLINGS: tuple[str, ...] = ("宣战", "守军")
 _CITY_WAR_RING_SIBLINGS: tuple[str, ...] = ("守军", "集结", "宣战", "取消宣战")
 _CITY_WAR_MODAL_TITLE_ROI: tuple[int, int, int, int] = (100, 265, 380, 345)
 _CITY_WAR_MODAL_HEADER_ROI: tuple[int, int, int, int] = (320, 920, 570, 975)
+CITY_WAR_MODAL_CLOSE_X_PT: tuple[float, float] = (786.0, 219.0)
 CITY_WAR_MODAL_SAFE_OUTSIDE_PT: tuple[float, float] = (60.0, 800.0)
 _FLEET_FREE_REPAIR_ROW0_TOP: int = 425
 _FLEET_FREE_REPAIR_ROW_PITCH: int = 260
@@ -1037,8 +1038,8 @@ class WorldSafetyContextMixin:
                 return WorldOverlayClassification(
                     kind="city_war_modal",
                     frame_id=fid,
-                    dismiss_pt=CITY_WAR_MODAL_SAFE_OUTSIDE_PT,
-                    detail="城市争夺战在线奖励弹窗（点左侧安全暗区关闭）",
+                    dismiss_pt=CITY_WAR_MODAL_CLOSE_X_PT,
+                    detail="城市争夺战在线奖励弹窗（点右上角红 X 关闭）",
                 )
             return None
 

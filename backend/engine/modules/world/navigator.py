@@ -349,7 +349,26 @@ class WorldNavigator:
                 )
             attempts[key] += 1
             label = f"world_nav:withdraw:{key}"
-            _io.click(ctx, pt, label=label)
+            clicked_verified = False
+            if key == "city_war_modal":
+                ports = _io.require_ports(ctx)
+                issuer = getattr(ports.vision, "issue_modal_control_proof", None)
+                click_verified = getattr(ports.input_driver, "click_verified_anchor", None)
+                if callable(issuer) and callable(click_verified):
+                    proof = issuer(
+                        frame.frame_bgr,
+                        frame_id=frame.frame_id,
+                        anchor_name="modal_close_x",
+                        expected_pt=pt,
+                        panel_verified=True,
+                    )
+                    if proof is not None:
+                        _io.raise_if_interrupted(ctx)
+                        click_verified(proof, label=label)
+                        _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+                        clicked_verified = True
+            if not clicked_verified:
+                _io.click(ctx, pt, label=label)
             clicks.append(label)
             steps.append(f"{frame_id}->{key}")
             if key == "world_to_base" and _io.settle_s(ctx) > 0.0:

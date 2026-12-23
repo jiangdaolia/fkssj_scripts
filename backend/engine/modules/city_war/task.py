@@ -46,6 +46,7 @@ from backend.engine.modules.city_war.layout import (
     CITY_WAR_CHEST_SWIPE_LEFT_END,
     CITY_WAR_CHEST_SWIPE_LEFT_START,
     CITY_WAR_CHEST_TRACK_ROI,
+    CITY_WAR_MODAL_CLOSE_X_PT,
     CITY_WAR_MODAL_ONLINE_HEADER_ROI,
     CITY_WAR_MODAL_SAFE_CLOSE_PT,
     CITY_WAR_MODAL_STATUS_ROI,
@@ -281,8 +282,30 @@ class CityWarTask(BaseAutonomousTask):
             and any(s.is_last_chest for s in scan.slots)
         )
         if scan.modal_open:
-            _io.click(ctx, CITY_WAR_MODAL_SAFE_CLOSE_PT, label="city_war:close_chest_modal")
+            self._close_chest_modal(ctx, frame)
         return claimed, next_cd, all_non_last_done
+
+    @staticmethod
+    def _close_chest_modal(ctx: TaskExecutionContext, frame: CapturedFrame) -> None:
+        """通过 `modal_close_x` 强上下文证明点击右上角红 `X` 关闭 `城市争夺战` 弹窗。"""
+        ports = _io.require_ports(ctx)
+        issuer = getattr(ports.vision, "issue_modal_control_proof", None)
+        driver = ports.input_driver
+        click_verified = getattr(driver, "click_verified_anchor", None)
+        if callable(issuer) and callable(click_verified):
+            proof = issuer(
+                frame.frame_bgr,
+                frame_id=frame.frame_id,
+                anchor_name="modal_close_x",
+                expected_pt=CITY_WAR_MODAL_CLOSE_X_PT,
+                panel_verified=True,
+            )
+            if proof is not None:
+                _io.raise_if_interrupted(ctx)
+                click_verified(proof, label="city_war:close_chest_modal")
+                _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+                return
+        _io.click(ctx, CITY_WAR_MODAL_CLOSE_X_PT, label="city_war:close_chest_modal")
 
     # ------------------------------------------------------------------
     # 空闲舰队处理：首条攻防入口 -> 城市进攻/防守 -> 免费维修 / 勾选出征 -> 关窗
@@ -593,11 +616,20 @@ class CityWarModule(BaseGameplayModule):
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         stats = ctx.get_module_output(CITY_WAR_MODULE_ID)
+        now_ms = ctx.now_ms()
         if isinstance(stats, CityWarRunStats):
+            summary = stats.last_summary or "城战已就绪"
             return CardContribution(
                 card_name=CITY_WAR_TARGET_CARD,
-                summary=stats.last_summary or "城战已就绪",
-                data={
+                module_id=CITY_WAR_MODULE_ID,
+                updated_at=stats.observed_at_ms or now_ms,
+                latest={
+                    "ts": stats.observed_at_ms or now_ms,
+                    "status": "success" if stats.war_active else "info",
+                    "title": "城战自动出征与宝箱",
+                    "desc": summary,
+                },
+                meta={
                     "cityWar": {
                         "warActive": stats.war_active,
                         "dispatchedCount": stats.dispatched_count,
@@ -608,7 +640,11 @@ class CityWarModule(BaseGameplayModule):
                     }
                 },
             )
-        return CardContribution(card_name=CITY_WAR_TARGET_CARD, summary="")
+        return CardContribution(
+            card_name=CITY_WAR_TARGET_CARD,
+            module_id=CITY_WAR_MODULE_ID,
+            updated_at=now_ms,
+        )
 
 
 __all__ = [

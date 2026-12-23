@@ -131,7 +131,7 @@ def _build_city_war_contract_harness(
             state["chest_claimed"] = True
             if preempt_after_first_step:
                 state["preempt"] = True
-        elif state["screen"] == "chest_modal" and x <= 100.0:
+        elif state["screen"] == "chest_modal" and 750.0 <= x <= 820.0 and 185.0 <= y <= 255.0:
             state["screen"] = "world"
         elif state["screen"] == "world" and y >= 1630.0:
             state["screen"] = "base"

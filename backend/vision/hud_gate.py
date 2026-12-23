@@ -553,11 +553,19 @@ class HudGate:
             if world_overlay.kind == "paid_hazard_subcard" or world_overlay.dismiss_pt is None:
                 raise _PaidHazardDetected(world_overlay.detail or world_overlay.kind)
             wx, wy = world_overlay.dismiss_pt
+            proof: VerifiedAnchorProof | None = None
+            if world_overlay.kind == "city_war_modal":
+                proof = self._issue_modal_proof(
+                    frame,
+                    anchor_name="modal_close_x",
+                    expected_pt=(float(wx), float(wy)),
+                    panel_verified=True,
+                )
             return (
                 "P1",
                 f"dismiss_world_overlay:{world_overlay.kind}",
                 world_overlay.detail,
-                ((float(wx), float(wy), None),),
+                ((float(wx), float(wy), proof),),
             )
 
         # P3a: 左下角红色返回箭头按钮（退出子面板）
