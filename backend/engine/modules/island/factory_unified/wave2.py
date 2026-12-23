@@ -24,6 +24,7 @@ from backend.engine.factory_production_planner import (
     EXCLUDED_REGULAR_FACTORY_BUILDINGS,
     compute_higher_priority_forbidden_items,
     compute_restock_forbidden_items,
+    is_single_unlocked_item_building,
     select_next_item_for_empty_building,
 )
 from backend.engine.factory_progress_bridge import persist_factory_progress_state
@@ -527,6 +528,13 @@ def _execute_single_wave2_building(
     bldg_skipped_items: set[str] = set()
     last_selected_item: str | None = None
     stopped_on_unknown_slot = False
+    # 基于该厂真实解锁表（不受本轮临时跳过项影响）判断是否仅解锁 1 个产品：
+    # 单解锁品不存在同厂秒产阻塞或同厂竞品抢槽，允许在未覆盖周期前多排 1 件刚好覆盖循环周期。
+    allow_overshoot_cycle = is_single_unlocked_item_building(
+        bldg,
+        unlocked_items_by_building=runtime.current_unlocked_map() or None,
+        recipes=runtime.ctx.recipes,
+    )
 
     # ── 统一 `<= 5 分钟` 封顶排货循环（保障 #1 实机缺料/满仓动态回退 + 保障 #2 探测晋升新秒产后继续选非秒产） ──
     for _cycle_iter in range(24):
@@ -568,12 +576,14 @@ def _execute_single_wave2_building(
             for k, v in runtime.state.daily.observed_effective_durations_s.items()
             if v is not None and float(v) > 0.0
         }
-        # 空厂第 1 槽无预算上限（保障非空与单件超循环周期排 1 件）；第 2~6 槽与短剩余非空厂空槽统一 <= 循环周期
+        # 空厂第 1 槽无预算上限（保障非空与单件超循环周期排 1 件）；
+        # 第 2~6 槽与短剩余非空厂空槽：多品厂严守 <= 循环周期，单解锁品厂允许刚好覆盖周期（仍要求已知正耗时）
         slot_budget_s = (
-            max(0.0, runtime.cycle_seconds - live_accumulated_s)
-            if occupied_slots > 0
-            else None
+            None
+            if (occupied_slots == 0 or allow_overshoot_cycle)
+            else max(0.0, runtime.cycle_seconds - live_accumulated_s)
         )
+        req_known_dur = occupied_slots > 0 and allow_overshoot_cycle
         decision = select_next_item_for_empty_building(
             bldg,
             recipes=runtime.ctx.recipes,
@@ -590,6 +600,7 @@ def _execute_single_wave2_building(
             daily_known_durations_s=known_durs_now,
             daily_non_instant_items=runtime.state.daily.daily_non_instant_items,
             max_known_duration_s=slot_budget_s,
+            require_known_duration=req_known_dur,
         )
         if decision is None:
             break

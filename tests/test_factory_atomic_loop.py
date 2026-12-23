@@ -1789,4 +1789,49 @@ def test_wave1_special_building_with_snap1_prefers_live_countdown_ocr_over_stale
     assert sf_state.next_claim_at_ms < t0_ms + 400_000
 
 
+def test_wave2_single_unlocked_item_building_covers_cycle_while_multi_item_stays_capped() -> None:
+    """端到端：仅解锁 1 个产品的建材厂（木板 200s，周期 300s）允许排 2 件（400s >= 300s）刚好覆盖周期；
+    同环解锁 2 个产品的材料厂（布匹秒产已满 + 长绳 200s）仍严格 <= 300s 只排 1 件长绳。
+    """
+    ring = [("建材厂", 1), ("材料厂", 2)]
+    init_stock = {
+        "碎布": 5000,
+        "海藻": 5000,
+        "木材": 5000,
+        "废金属": 5000,
+        "塑料": 5000,
+        "布匹": 50,
+        "长绳": 10,
+        "木板": 10,
+    }
+    unit, _reg, harness, sim = _build_atomic_factory_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={"布匹": 0.0, "长绳": 200.0, "木板": 200.0},
+        keep_stock=50,
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+    fp.daily.unlocked_items_by_building = {
+        "建材厂": ("木板",),
+        "材料厂": ("布匹", "长绳"),
+    }
+    fp.daily.daily_non_instant_items.update({"长绳", "木板"})
+    fp.daily.observed_effective_durations_s.update({"长绳": 200.0, "木板": 200.0})
+    fp.daily.duration_refreshed_day_by_item.update(
+        {"长绳": fp.daily.day_key, "木板": fp.daily.day_key}
+    )
+
+    rep = _run_produce_unit(harness, unit, inject_stock=init_stock)
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+
+    bm_produced = [it for b, it, _ in sim["produce_events"] if b == "建材厂"]
+    mat_produced = [it for b, it, _ in sim["produce_events"] if b == "材料厂"]
+    # 建材厂仅解锁 1 个产品木板（200s，周期 300s）-> 排 2 件（400s）刚好覆盖周期即停
+    assert bm_produced == ["木板", "木板"]
+    # 材料厂解锁 2 个产品（布匹+长绳），即使布匹满仓也严守 <= 300s 仅排 1 件长绳
+    assert mat_produced == ["长绳"]
+
+
+
 

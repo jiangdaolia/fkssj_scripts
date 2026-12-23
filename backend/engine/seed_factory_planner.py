@@ -346,6 +346,8 @@ def plan_seed_factory_three_tier(
         seed: str,
         slot_budget_s: float | None,
         oasis_left: int | None,
+        *,
+        require_known_duration: bool = False,
     ) -> bool:
         if seed in instant_set:
             return False
@@ -354,19 +356,31 @@ def plan_seed_factory_three_tier(
             if unit_cost > 0 and unit_cost > oasis_left:
                 return False
         if slot_budget_s is None:
+            if require_known_duration:
+                return known_durs.get(seed) is not None
             return True
         dur = known_durs.get(seed)
         return dur is not None and dur <= slot_budget_s + 1e-9
 
     long_rem_oasis: int | None = rem_oasis
+    allow_overshoot_cycle = False
+    if unlocked_seeds is not None and len(unlocked_set) == 1:
+        only_seed = next(iter(unlocked_set))
+        only_seed_node = catalog.get(only_seed)
+        allow_overshoot_cycle = (
+            only_seed_node is None
+            or only_seed_node.unlock_level is None
+            or int(only_seed_node.unlock_level) <= 1
+        )
 
     if can_plan_long:
         while long_planned_slots < max_slots:
             if cap_enabled and occupied_slots > 0 and accumulated_s >= threshold_s - 1e-9:
                 break
+            req_known_dur = cap_enabled and occupied_slots > 0 and allow_overshoot_cycle
             budget_s: float | None = (
                 max(0.0, threshold_s - accumulated_s)
-                if (cap_enabled and occupied_slots > 0)
+                if (cap_enabled and occupied_slots > 0 and not allow_overshoot_cycle)
                 else None
             )
 
@@ -379,7 +393,10 @@ def plan_seed_factory_three_tier(
             if seed_on_demand_enabled:
                 for seed in ordered_rigid:
                     if seed not in unlocked_set or not _fits_long_slot(
-                        seed, budget_s, long_rem_oasis
+                        seed,
+                        budget_s,
+                        long_rem_oasis,
+                        require_known_duration=req_known_dur,
                     ):
                         continue
                     cur = _current_total(seed)
@@ -401,7 +418,12 @@ def plan_seed_factory_three_tier(
                     gap
                     for gap in idle_gaps.values()
                     if gap.seed_item in unlocked_set
-                    and _fits_long_slot(gap.seed_item, budget_s, long_rem_oasis)
+                    and _fits_long_slot(
+                        gap.seed_item,
+                        budget_s,
+                        long_rem_oasis,
+                        require_known_duration=req_known_dur,
+                    )
                     and _current_total(gap.seed_item) < cap
                     and _current_total(gap.seed_item) < gap.plots_needed
                 ]
@@ -424,7 +446,12 @@ def plan_seed_factory_three_tier(
                 tier3_cands = [
                     (seed, target)
                     for seed in unlocked
-                    if _fits_long_slot(seed, budget_s, long_rem_oasis)
+                    if _fits_long_slot(
+                        seed,
+                        budget_s,
+                        long_rem_oasis,
+                        require_known_duration=req_known_dur,
+                    )
                     and (target := _tier3_target(seed)) > 0
                     and _current_total(seed) < min(target, cap)
                 ]
