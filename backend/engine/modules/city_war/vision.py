@@ -276,9 +276,9 @@ def find_city_popup_action(
     if title_line is None:
         return None
     action_order: tuple[tuple[Literal["attack", "defend"], str], ...] = (
-        (("defend", "防守"), ("attack", "进攻"))
+        (("defend", "防守"), ("defend", "前往"), ("defend", "驻防"), ("attack", "进攻"))
         if preferred_action == "defend"
-        else (("attack", "进攻"), ("defend", "防守"))
+        else (("attack", "进攻"), ("defend", "防守"), ("defend", "前往"))
     )
     for act, word in action_order:
         matched = next(
