@@ -16,6 +16,8 @@ from backend.engine.core.context import TaskExecutionContext
 from backend.vision.ports import CapturedFrame, OperationInterruptedError, PlatformPorts
 
 HARD_INTERRUPT_SLICE_S: float = 0.05
+# 世界玩法交互默认相对全局 post_click_settle_s 提速 2x（0.20s -> 0.10s；离线 0.0s 保持零延迟）
+WORLD_POST_CLICK_SETTLE_SCALE: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -62,7 +64,7 @@ def sleep_hard_interruptible(ctx: TaskExecutionContext, seconds: float) -> None:
 
 
 def settle_s(ctx: TaskExecutionContext) -> float:
-    return max(0.0, float(ctx.tuning.post_click_settle_s))
+    return max(0.0, float(ctx.tuning.post_click_settle_s) * WORLD_POST_CLICK_SETTLE_SCALE)
 
 
 def capture(ctx: TaskExecutionContext) -> CapturedFrame:

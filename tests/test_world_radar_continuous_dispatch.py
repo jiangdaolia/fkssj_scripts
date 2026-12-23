@@ -517,9 +517,8 @@ async def test_e2e_unopened_pin_with_idle_fleet_still_waits_to_claim_in_progress
 async def test_e2e_popup_countdown_wait_dispatches_all_non_refugee_before_batch_claim_and_refill_loop(
     tmp_path: Path,
 ) -> None:
-    """新交互契约：一直前往 → 无船时在大地图目标弹窗原地等倒计时结束再派出，
-    先把当前海图除未开启「救援难民」外的全部情报（含「救助海豚」）派完，再一次性收割所有绿勾，
-    领奖刷出新情报后立刻转入下一轮前往，直至全部情报结束。"""
+    """新交互契约：每次前往选队出征后顺手确认剩余空闲船数，有空船继续派下一个图钉，
+    0 空船时立刻回海图等返航并顺手收割绿勾、刷出补位新情报继续续派，直至除未开启「救援难民」外全部清光。"""
     refill_1 = SimPin(180, 940, RadarQuality.ORANGE, "box", RadarPinState.IDLE, "补位橙箱", cta_word="打捞")
     refill_2 = SimPin(420, 940, RadarQuality.PURPLE, "swords", RadarPinState.IDLE, "补位海盗", cta_word="攻击", recommended_power_text="100.00万")
     sim = _RealtimeMarchSim(
@@ -548,13 +547,13 @@ async def test_e2e_popup_countdown_wait_dispatches_all_non_refugee_before_batch_
     rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
     assert rep.ok is True and rep.pipeline_report is not None
 
-    # 1) 首波必须先把当前海图全部 6 枚可执行情报（含救助海豚）连续派完，中途零零散散不领奖
+    # 1) 首波 3 艘空闲船连续派满 3 枚后，顺手确认剩余 0 空船即停，回海图收割并续派，全程不碰未开启的救援难民
     assert len(sim.event_log) == 16
-    assert all(ev.startswith("dispatch:") for ev in sim.event_log[:6]), f"event_log={sim.event_log}"
-    assert "dispatch:救助海豚" in sim.event_log[:6]
+    assert all(ev.startswith("dispatch:") for ev in sim.event_log[:3]), f"event_log={sim.event_log}"
+    assert "dispatch:救助海豚" in sim.event_log
     assert not any("难民" in ev for ev in sim.event_log)
 
-    # 2) 首波派完后批量领奖，刷出 2 枚新情报并立刻续派，最终 8 派 8 领，海图仅剩未开启的救援难民
+    # 2) 领奖刷出 2 枚新情报并立刻续派，最终 8 派 8 领，海图仅剩未开启的救援难民
     assert len(sim.dispatch_order) == 8
     assert len(sim.claim_order) == 8
     assert {"补位橙箱", "补位海盗"} <= set(sim.claim_order)
@@ -572,23 +571,33 @@ async def test_e2e_leaving_world_map_during_popup_wait_degrades_honestly(tmp_pat
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             self._drifted = False
+            self._initial_arrive_ms: int | None = None
+
+        def _sync_clock(self) -> None:
+            if self._clock is None:
+                return
+            now = int(self._clock.now_ms())
+            if self._initial_arrive_ms is None:
+                self._initial_arrive_ms = now + 5000
+            if now < self._initial_arrive_ms:
+                rem_s = max(1, int((self._initial_arrive_ms - now + 999) // 1000))
+                self.fleets[0].state = f"00:{rem_s:02d}"
+            else:
+                self.fleets[0].state = "空闲中"
 
         def render_frame(self) -> tuple[str, Any]:
-            if len(self.dispatch_order) >= 1 and self.screen == "popup" and self._clock is not None:
-                if not self._drifted and self._active_trips:
-                    arrive_ms = next(iter(self._active_trips.values()))[1]
-                    if arrive_ms - int(self._clock.now_ms()) <= 0:
-                        # 倒计时结束瞬间模拟被挤回未知非世界界面
-                        self._drifted = True
-                        self.screen = "hud"
+            if self.screen == "popup" and self._clock is not None and self._initial_arrive_ms is not None:
+                if not self._drifted and int(self._clock.now_ms()) >= self._initial_arrive_ms:
+                    # 倒计时结束瞬间模拟被挤回未知非世界界面
+                    self._drifted = True
+                    self.screen = "hud"
             return super().render_frame()
 
     sim = _DriftOffPopupSim(
         pins=[
             SimPin(220, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE, "征收科技点", cta_word="征收"),
-            SimPin(420, 520, RadarQuality.PURPLE, "box", RadarPinState.IDLE, "打捞宝箱", cta_word="打捞"),
         ],
-        fleets=[SimFleet("舰队一", "220.00万", "空闲中")],
+        fleets=[SimFleet("舰队一", "220.00万", "00:05")],
         outbound_s=5,
         return_s=0,
         dispatch_time_cost_s=0.0,
@@ -701,3 +710,58 @@ async def test_e2e_in_map_claim_wait_covers_post_arrival_battle_animation_delay(
     assert rep.pipeline_report.outcome.persistent_schedule is True
     assert sim.screen == "hud"
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_zero_remaining_idle_after_dispatch_stops_visiting_next_pin(tmp_path: Path) -> None:
+    """选队出征后顺手确认剩余空闲船数：3 艘船派满后确认剩余 0 空船，绝不再白点第 4 枚图钉前往大地图。"""
+    fourth_pin = SimPin(220, 760, RadarQuality.ORANGE, "flag", RadarPinState.IDLE, "占领橙宝", cta_word="占领")
+    sim = _RealtimeMarchSim(
+        pins=[
+            SimPin(220, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE, "征收科技点", cta_word="征收"),
+            SimPin(420, 520, RadarQuality.PURPLE, "tools", RadarPinState.IDLE, "征收种子", cta_word="征收"),
+            SimPin(620, 520, RadarQuality.BLUE, "tools", RadarPinState.IDLE, "征收金属", cta_word="征收"),
+            fourth_pin,
+        ],
+        fleets=[
+            SimFleet("舰队一", "220.00万", "空闲中"),
+            SimFleet("舰队二", "180.00万", "空闲中"),
+            SimFleet("舰队三", "150.00万", "空闲中"),
+        ],
+        outbound_s=90,
+        return_s=30,
+        dispatch_time_cost_s=1.0,
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    assert len(sim.dispatch_order) == 3
+    # 确认第 4 枚图钉坐标 (220, 760) 全程未被选中或点击前往
+    fourth_clicks = [
+        c for c in bundle.raw_input.clicks if abs(c.x - fourth_pin.x) <= 25 and abs(c.y - fourth_pin.y) <= 25
+    ]
+    assert fourth_clicks == [], f"不应在 0 空闲船时白点第 4 枚图钉: {fourth_clicks}"
+    assert sim.screen == "hud"
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+def test_world_io_settle_scales_half_and_preserves_zero(tmp_path: Path) -> None:
+    """联盟情报交互默认 2x 提速：post_click_settle_s=0.20 -> 0.10，离线 0.0 仍为零延迟。"""
+    from dataclasses import replace
+
+    from backend.engine.core.context import ExecutionTuningConfig
+    from backend.engine.modules.world import _io
+
+    sim = _RealtimeMarchSim(
+        pins=[],
+        fleets=[SimFleet("舰队一", "220.00万", "空闲中")],
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, _, ctx_default, _, _ = _mount_sim(tmp_path / "default", sim)
+    assert _io.settle_s(ctx_default) == pytest.approx(0.10)
+
+    ctx_zero = replace(ctx_default, tuning=ExecutionTuningConfig(post_click_settle_s=0.0))
+    assert _io.settle_s(ctx_zero) == 0.0

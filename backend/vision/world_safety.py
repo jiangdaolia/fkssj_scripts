@@ -390,8 +390,11 @@ class WorldSafetyContextMixin:
                 refresh_lines = self._ocr_abs_lines(
                     frame_ref, RADAR_REFRESH_CENTER_ROI, frame_id=fid, roi_name="radar_refresh_center"
                 )
-            rules_lines = self._ocr_abs_lines(
-                frame_ref, RADAR_RULES_CARD_ROI, frame_id=fid, roi_name="radar_rules_card"
+            rules_ratio = _hsv_ratio(frame_ref, RADAR_RULES_CARD_ROI, _RULES_CARD_HSV_LO, _RULES_CARD_HSV_HI)
+            rules_lines = (
+                self._ocr_abs_lines(frame_ref, RADAR_RULES_CARD_ROI, frame_id=fid, roi_name="radar_rules_card")
+                if rules_ratio >= _RADAR_RULES_CARD_MIN_RATIO
+                else []
             )
         except RuntimeError:
             return RadarMapVerification(verified=False, frame_id=fid, reasons=("ocr_unavailable",))
@@ -437,7 +440,6 @@ class WorldSafetyContextMixin:
         if not any(k in scores for k in ("red_back_btn", "bottom_card", "refresh_countdown")):
             reasons.append("strong_anchor_missing")
 
-        rules_ratio = _hsv_ratio(frame_ref, RADAR_RULES_CARD_ROI, _RULES_CARD_HSV_LO, _RULES_CARD_HSV_HI)
         rules_text_hit = any(kw in ln.text for ln in rules_lines for kw in _RULES_CARD_KEYWORDS)
         return RadarMapVerification(
             verified=not reasons,

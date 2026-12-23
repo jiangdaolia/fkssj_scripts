@@ -170,6 +170,7 @@ class DispatchOutcome:
     recall: RecallAssessment | None = None
     evidence: ActionEvidence | None = None
     clicks: tuple[str, ...] = field(default_factory=tuple)
+    after_frame: CapturedFrame | None = None
 
 
 class WorldFleetService:
@@ -282,6 +283,7 @@ class WorldFleetService:
         *,
         expected_cost: int | None = None,
         refresh_cache: bool = True,
+        skip_focused_power: bool = False,
     ) -> FleetSelectSnapshot | None:
         """同屏解析 `选择舰队` 弹窗；正向识别失败返回 None。识别成功默认全量覆写会话缓存。"""
         frm = frame if frame is not None else _io.capture(ctx)
@@ -310,9 +312,10 @@ class WorldFleetService:
             checkbox = classify_checkbox(frm.frame_bgr, idx)
             if name_line is None and power is None and checkbox is CheckboxState.HIDDEN:
                 continue
-            focused_power = self._read_row_power_focused(ctx, frm, idx)
-            if focused_power is not None:
-                power = focused_power
+            if not skip_focused_power:
+                focused_power = self._read_row_power_focused(ctx, frm, idx)
+                if focused_power is not None:
+                    power = focused_power
             name_match = _FLEET_NAME_RE.search(name_line.compact) if name_line is not None else None
             fleet_state, remaining = state if state is not None else (FleetState.UNKNOWN, None)
             rows.append(
@@ -491,6 +494,17 @@ class WorldFleetService:
         clicks.append(label)
         return DispatchOutcome(dispatched=False, reason=reason, closed_dialog=True, clicks=tuple(clicks), **kwargs)
 
+    @staticmethod
+    def _is_fleet_select_open(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
+        """轻量判定「选择舰队」弹窗是否仍在屏（仅 1 次弹窗 OCR，免去 3 行战力与聚焦汽油 OCR）。"""
+        if _io.is_clean_hud(ctx, frame):
+            return False
+        lines = _io.ocr_lines(ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name=WORLD_POPUP_SCAN_ROI_NAME)
+        compacts = [line.compact for line in lines]
+        if any("选择舰队" in c for c in compacts):
+            return True
+        return any(c == "出征" for c in compacts) and any(c == "舰队详情" for c in compacts)
+
     def _verify_before_depart(
         self, snapshot: FleetSelectSnapshot, plan: DispatchPlan
     ) -> str | None:
@@ -520,9 +534,9 @@ class WorldFleetService:
         frame = _io.capture(ctx)
         first = self.read_fleet_select(ctx, frame)
         if first is None and _io.settle_s(ctx) > 0.0:
-            # 选队弹窗动画慢半拍时稳态重抓最多 2 拍，避免空手返回
-            for _ in range(2):
-                _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.45))
+            # 选队弹窗动画慢半拍时稳态重抓最多 4 拍（每拍 0.20s），加快首拍命中同时覆盖动画耗时
+            for _ in range(4):
+                _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.20))
                 frame = _io.capture(ctx)
                 first = self.read_fleet_select(ctx, frame)
                 if first is not None:
@@ -553,21 +567,44 @@ class WorldFleetService:
         # 先取消全部非目标默认勾选，再勾选目标
         toggles = [i for i in first.checked_indices if i not in plan.fleet_indices]
         toggles += [i for i in plan.fleet_indices if rows[i].checkbox is CheckboxState.UNCHECKED]
-        for idx in toggles:
-            label = f"world_fleet:toggle_fleet_{idx + 1}"
-            _io.click(ctx, fleet_select_checkbox_pt(idx), label=label)
-            clicks.append(label)
+        if toggles:
+            for idx in toggles:
+                label = f"world_fleet:toggle_fleet_{idx + 1}"
+                _io.click(ctx, fleet_select_checkbox_pt(idx), label=label)
+                clicks.append(label)
 
-        frame = _io.capture(ctx)
-        verified = self.read_fleet_select(ctx, frame, expected_cost=plan.cost)
-        if verified is None:
-            return DispatchOutcome(
-                dispatched=False,
-                reason="切队后选择舰队弹窗不可识别，交由规范撤退收敛",
-                plan=plan,
-                clicks=tuple(clicks),
+            frame = _io.capture(ctx)
+            # 切队不改变各队战力，复核勾选与耗油时跳过 3 行 2x 放大战力 OCR 并保留先验战力
+            verified = self.read_fleet_select(
+                ctx,
+                frame,
+                expected_cost=plan.cost,
+                refresh_cache=False,
+                skip_focused_power=True,
             )
-        self._publish_layer_a_hazards(ctx, frame)
+            if verified is None:
+                return DispatchOutcome(
+                    dispatched=False,
+                    reason="切队后选择舰队弹窗不可识别，交由规范撤退收敛",
+                    plan=plan,
+                    clicks=tuple(clicks),
+                )
+            self._publish_layer_a_hazards(ctx, frame)
+        else:
+            # 零切队：默认勾选已严格匹配目标舰队，免去重复截帧与 5 次重复 OCR
+            if first.gasoline_cost != plan.cost:
+                verified = (
+                    self.read_fleet_select(
+                        ctx,
+                        frame,
+                        expected_cost=plan.cost,
+                        refresh_cache=False,
+                        skip_focused_power=True,
+                    )
+                    or first
+                )
+            else:
+                verified = first
         failure = self._verify_before_depart(verified, plan)
         if failure is not None:
             return self._close(ctx, failure, clicks, plan=plan, snapshot=verified)
@@ -577,13 +614,13 @@ class WorldFleetService:
         _io.click(ctx, verified.depart_pt, label=label)
         clicks.append(label)
         after = _io.capture(ctx)
-        still_open = self.read_fleet_select(ctx, after, refresh_cache=False) is not None
+        still_open = self._is_fleet_select_open(ctx, after)
         if still_open and _io.settle_s(ctx) > 0.0:
-            # 实机选队弹窗关闭动画耗时 ~0.5~0.8s，最多稳态重抓 3 拍确认跃迁，避免已扣油出征被误判未关窗
-            for _ in range(3):
-                _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.35))
+            # 实机选队弹窗关闭动画耗时 ~0.5~0.8s，缩短轮询步长（0.16s × 5 拍）加快关窗确认
+            for _ in range(5):
+                _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.16))
                 after = _io.capture(ctx)
-                still_open = self.read_fleet_select(ctx, after, refresh_cache=False) is not None
+                still_open = self._is_fleet_select_open(ctx, after)
                 if not still_open:
                     break
         if still_open:
@@ -618,6 +655,7 @@ class WorldFleetService:
             snapshot=verified,
             evidence=evidence,
             clicks=tuple(clicks),
+            after_frame=after,
         )
 
 

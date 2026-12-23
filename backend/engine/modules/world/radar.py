@@ -100,8 +100,8 @@ MAX_DISPATCHES_PER_RUN: int = 20
 MAX_WORK_CYCLES: int = 25
 MAX_SAME_PIN_CLAIM_NO_CHANGE: int = 2
 MAX_REWARD_DISMISS_CLICKS: int = 4
-RADAR_OPEN_SETTLE_MIN_S: float = 0.75
-REFILL_SETTLE_S: float = 0.8
+RADAR_OPEN_SETTLE_MIN_S: float = 0.35
+REFILL_SETTLE_S: float = 0.40
 REFUGEE_COOLDOWN_MS: int = 30 * 60 * 1000
 GASOLINE_SHORTAGE_WAKE_MS: int = 30 * 60 * 1000
 
@@ -482,12 +482,22 @@ class WorldRadarTask(BaseAutonomousTask):
             return cur
         return cur
 
-    def _return_to_radar_map(self, ctx: TaskExecutionContext) -> CapturedFrame | None:
+    def _return_to_radar_map(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        initial_frame: CapturedFrame | None = None,
+    ) -> CapturedFrame | None:
         """从大地图目标弹窗 / 世界大地图安全返回全屏海图；若遇高危付费子卡立即返回 None 交外层熔断。"""
         base_settle = _io.settle_s(ctx)
         reopen_settle = max(base_settle, RADAR_OPEN_SETTLE_MIN_S) if base_settle > 0.0 else 0.0
-        for _ in range(4):
-            frame = _io.capture(ctx)
+        seed = initial_frame
+        for _ in range(6):
+            if seed is not None:
+                frame = seed
+                seed = None
+            else:
+                frame = _io.capture(ctx)
             radar = self._verify_radar(ctx, frame)
             if radar is not None and radar.verified:
                 if radar.bottom_card_open:
@@ -1032,9 +1042,9 @@ class WorldRadarTask(BaseAutonomousTask):
                         ),
                     )
 
-            # 3b. 按固定类序 + 同类品质序（橙 → 紫 → 蓝）持续派发，直至本波清空或三船全忙
+            # 3b. 按固定类序 + 同类品质序（橙 → 紫 → 蓝）持续派发，直至本波清空或确认无剩余空闲船
             candidates = _collect_dispatch_candidates(scan)
-            for cand in candidates:
+            for cand_idx, cand in enumerate(candidates):
                 if gasoline_exhausted or no_idle_fleets or dispatched_total >= MAX_DISPATCHES_PER_RUN:
                     break
                 eff_type = _pin_eff_type(cand)
@@ -1114,13 +1124,13 @@ class WorldRadarTask(BaseAutonomousTask):
                 popup_frame = _io.capture(ctx)
                 # 三级故障隔离：检出高危 `购买 💎` 付费子卡直接穿透安全熔断（绝不盲点退出）
                 overlay = self._classify_overlay(ctx, popup_frame)
-                max_go_settle_polls = 4 if _io.settle_s(ctx) > 0.0 else 2
+                max_go_settle_polls = 6 if _io.settle_s(ctx) > 0.0 else 2
                 for _ in range(max_go_settle_polls):
                     if overlay is not None and overlay.kind != "radar_bottom_card":
                         break
-                    # 首次从基地切世界大地图或加载特殊目标（如路易斯）时渲染可冻结 1.5~2.2s，须稳态重抓确认
+                    # 首次从基地切世界大地图或加载特殊目标（如路易斯）时渲染可冻结 1.5~2.2s，缩短步长加快首拍命中
                     if _io.settle_s(ctx) > 0.0:
-                        _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.55))
+                        _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.25))
                     popup_frame = _io.capture(ctx)
                     overlay = self._classify_overlay(ctx, popup_frame)
                 if overlay is not None and overlay.kind == "paid_hazard_subcard":
@@ -1316,6 +1326,7 @@ class WorldRadarTask(BaseAutonomousTask):
                             recoverable_skip = recoverable_skip or skip_cls.recoverable
 
                 # 通过预检：签发 `world_target_cta` 强证明点击白名单动作钮并走 `WorldFleetService.dispatch`
+                return_seed_frame: CapturedFrame | None = None
                 if skip_reason is None and mission is not None:
                     ports = _io.require_ports(ctx)
                     cta_issuer = getattr(ports.vision, "issue_world_target_cta_proof", None)
@@ -1353,8 +1364,12 @@ class WorldRadarTask(BaseAutonomousTask):
                                 timer_tracker.bind_dispatched_slot(cand.slot_key, outcome.plan.fleet_indices)
                             state_overrides[cand.slot_key] = RadarPinState.IN_PROGRESS
                             evidences.append(outcome.evidence)
-                            # 读一次出征后世界大地图舰队条获取行军倒计时（不因三船刚满中断当前派发波，下枚图钉前往弹窗原地等船）
-                            post_frame = _io.capture(ctx)
+                            # 复用出征关窗确认帧读取世界大地图舰队条，并结合刚弹出的选队框顺手确认剩余空闲船数，
+                            # 决定接下来是否继续做下一个图钉（0 空闲船时不再白点下一枚图钉前往）
+                            post_frame = (
+                                outcome.after_frame if outcome.after_frame is not None else _io.capture(ctx)
+                            )
+                            return_seed_frame = post_frame
                             post_ws = self._fleet.read_world_status(ctx, post_frame)
                             if post_ws is not None:
                                 latest_world_status = post_ws
@@ -1362,6 +1377,38 @@ class WorldRadarTask(BaseAutonomousTask):
                                     latest_gasoline = post_ws.coarse_gasoline
                                 if timer_tracker.record_world_status(post_ws, ctx.now_ms()):
                                     wave_timer_progressed = True
+
+                            dispatched_indices = (
+                                set(outcome.plan.fleet_indices) if outcome.plan is not None else set()
+                            )
+                            snapshot_remaining_idle: int | None = None
+                            snapshot_has_garrisoned = False
+                            if outcome.snapshot is not None and outcome.snapshot.rows:
+                                snapshot_remaining_idle = sum(
+                                    1
+                                    for r in outcome.snapshot.rows
+                                    if r.state is FleetState.IDLE and r.index not in dispatched_indices
+                                )
+                                snapshot_has_garrisoned = any(
+                                    r.state is FleetState.GARRISONED and r.index not in dispatched_indices
+                                    for r in outcome.snapshot.rows
+                                )
+                            if post_ws is not None:
+                                remaining_idle_fleets: int | None = post_ws.idle_count
+                                has_garrisoned_fleet = (
+                                    any(s.state is FleetState.GARRISONED for s in post_ws.slots)
+                                    or snapshot_has_garrisoned
+                                )
+                            else:
+                                remaining_idle_fleets = snapshot_remaining_idle
+                                has_garrisoned_fleet = snapshot_has_garrisoned
+                            if remaining_idle_fleets == 0:
+                                has_recallable_fixed_next = has_garrisoned_fleet and any(
+                                    _pin_eff_type(nxt) is RadarEventType.FIXED
+                                    for nxt in candidates[cand_idx + 1 :]
+                                )
+                                if not has_recallable_fixed_next:
+                                    no_idle_fleets = True
                         else:
                             skip_reason = outcome.reason or "选队出征未通过双保险校验"
                             has_marching_now = latest_world_status is not None and any(
@@ -1390,7 +1437,7 @@ class WorldRadarTask(BaseAutonomousTask):
                         non_recoverable_slots.add(cand.slot_key)
 
                 # 非阻塞：每枚处理完毕立即回到海图继续下一枚，并在安全检查点检测软抢占
-                returned = self._return_to_radar_map(ctx)
+                returned = self._return_to_radar_map(ctx, initial_frame=return_seed_frame)
                 if returned is None:
                     cur_f = _io.capture(ctx)
                     ov = self._classify_overlay(ctx, cur_f)
