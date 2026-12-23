@@ -84,6 +84,7 @@ from backend.engine.modules.world.layout import (
 )
 from backend.engine.modules.world.navigator import WorldNavigator
 from backend.engine.modules.world.radar_vision import is_reward_overlay
+from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
 from backend.vision.ports import CapturedFrame
 from backend.vision.world_safety import WORLD_POPUP_SCAN_ROI
 
@@ -207,7 +208,7 @@ class CityWarTask(BaseAutonomousTask):
         for _ in range(MAX_REWARD_DISMISS_CLICKS):
             if not is_reward_overlay(ctx, cur):
                 return cur
-            _io.click(ctx, RADAR_REWARD_DISMISS_PT, label="city_war:dismiss_chest_reward")
+            _io.click(ctx, CONGRATS_SAFE_BLANK_PT, label="city_war:dismiss_chest_reward")
             cur = _io.capture(ctx)
         return cur
 
@@ -251,7 +252,12 @@ class CityWarTask(BaseAutonomousTask):
                 frame = after
                 scan = self._scan_chest_modal(ctx, frame)
                 if not scan.modal_open:
-                    break
+                    # 宝箱领奖后可能因动画延迟导致恭喜获得遮罩稍晚渲染，补点底部安全空白一次再复扫
+                    _io.click(ctx, CONGRATS_SAFE_BLANK_PT, label="city_war:dismiss_chest_reward_fallback")
+                    frame = _io.capture(ctx)
+                    scan = self._scan_chest_modal(ctx, frame)
+                    if not scan.modal_open:
+                        break
                 continue
             if scan.has_unverified_right_claimable and not swiped_left:
                 swiped_left = True
