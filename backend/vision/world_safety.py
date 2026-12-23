@@ -129,8 +129,8 @@ _FLEET_FREE_REPAIR_ROW_PITCH: int = 260
 _FLEET_FREE_REPAIR_ROW_HEIGHT: int = 240
 _FLEET_FREE_REPAIR_MMSS_RE = re.compile(r"(?<!\d)\d{1,2}[:：]\d{2}(?!\d)")
 _FLEET_FREE_REPAIR_IDLE_RE = re.compile(r"空.{0,2}中|空闲")
-# HudGate 世界目标弹窗清场识别动作词（含野生海盗红色 `进攻` 与城战 `防守`，仅用于关闭弹窗，绝不签发 CTA 证明）
-WORLD_POPUP_DISMISS_ACTION_WORDS: tuple[str, ...] = (*WORLD_CTA_ACTION_WORDS, "进攻", "防守")
+# HudGate 世界目标弹窗清场识别动作词（含野生海盗红色 `进攻` 与城战 `防守`/`前往`，仅用于关闭弹窗，绝不签发 CTA 证明）
+WORLD_POPUP_DISMISS_ACTION_WORDS: tuple[str, ...] = (*WORLD_CTA_ACTION_WORDS, "进攻", "防守", "前往")
 
 # HudGate 世界/海图零付费浮层已实证确定性关闭点
 # 海图展开底卡收起点（正中上方空白海图区，同时避开世界大地图左上角小地图 x<=260,y<=410 与全部付费禁区）
