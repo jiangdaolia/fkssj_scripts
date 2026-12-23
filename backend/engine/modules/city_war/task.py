@@ -591,24 +591,54 @@ class CityWarModule(BaseGameplayModule):
             ),
         )
 
-    def build_card(self, ctx: CycleContext) -> CardContribution:
+    def build_card(self, ctx: CycleContext) -> CardContribution | None:
         stats = ctx.get_module_output(CITY_WAR_MODULE_ID)
-        if isinstance(stats, CityWarRunStats):
-            return CardContribution(
-                card_name=CITY_WAR_TARGET_CARD,
-                summary=stats.last_summary or "城战已就绪",
-                data={
-                    "cityWar": {
-                        "warActive": stats.war_active,
-                        "dispatchedCount": stats.dispatched_count,
-                        "repairedCount": stats.repaired_count,
-                        "chestsClaimed": stats.chests_claimed,
-                        "nextWakeAtMs": stats.next_wake_at_ms,
-                        "observedAtMs": stats.observed_at_ms,
+        if not isinstance(stats, CityWarRunStats):
+            return None
+        now_ms = stats.observed_at_ms or ctx.now_ms()
+        summary = stats.last_summary or "城战已就绪"
+        has_action = bool(stats.dispatched_count or stats.repaired_count or stats.chests_claimed)
+        return CardContribution(
+            card_name=CITY_WAR_TARGET_CARD,
+            module_id=CITY_WAR_MODULE_ID,
+            updated_at=now_ms,
+            latest={
+                "ts": now_ms,
+                "status": "success" if has_action else "info",
+                "title": summary,
+                "desc": (
+                    f"交战中 · 出征 {stats.dispatched_count} / 免费维修 {stats.repaired_count} / 宝箱 {stats.chests_claimed}"
+                    if stats.war_active
+                    else summary
+                ),
+            },
+            header_stats=[
+                {
+                    "label": "城战状态",
+                    "value": "交战进行中" if stats.war_active else "筹备待命",
+                    "color": "green" if stats.war_active else "slate",
+                },
+            ],
+            raw_layout={
+                "schemaVersion": 2,
+                "projection": {
+                    "world": {
+                        "cityWar": {
+                            "known": True,
+                            "data": {
+                                "phase": "active" if stats.war_active else "standby",
+                                "nextOpenAt": stats.next_wake_at_ms,
+                                "dispatchedCount": stats.dispatched_count,
+                                "repairedCount": stats.repaired_count,
+                                "chestsClaimed": stats.chests_claimed,
+                                "observedAtMs": stats.observed_at_ms,
+                                "fleets": [],
+                            },
+                        }
                     }
                 },
-            )
-        return CardContribution(card_name=CITY_WAR_TARGET_CARD, summary="")
+            },
+        )
 
 
 __all__ = [
