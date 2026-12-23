@@ -15,11 +15,13 @@ from backend.engine.modules.island._homeland_chains import (
     validate_homeland_chains_asset,
 )
 from backend.engine.modules.island._homeland_solver import (
+    DEFAULT_BURST_EMPTY_RESERVE,
     BoardCell,
     OrderItem,
     WorkshopBoardState,
     WorkshopOrder,
     WorkshopSolverConfig,
+    compute_burst_empty_budget,
     estimate_lv1_deficit,
     plan_burst_tap,
     plan_consumable_use,
@@ -469,7 +471,7 @@ class TestPlanBurstTap:
         assert act_cap.producer_coord == (0, 0)
         assert act_cap.is_consumable_producer is False
 
-        # 2. 受盘面空位数 5 约束
+        # 2. 受盘面空位数 5 约束（默认预留 2 个安全空位 -> 本批最多点 3 下；显式 reserve=0 可放开至 5 下）
         few_empty = _board(
             BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
             empty_count=5,
@@ -479,7 +481,14 @@ class TestPlanBurstTap:
             WorkshopSolverConfig(auto_compose=True, stamina_reserve=0),
         )
         assert act_empty is not None
-        assert act_empty.taps == 5
+        assert act_empty.taps == 5 - DEFAULT_BURST_EMPTY_RESERVE == 3
+
+        act_empty_no_reserve = plan_burst_tap(
+            WorkshopBoardState(cells=few_empty, orders=order, stamina=100),
+            WorkshopSolverConfig(auto_compose=True, stamina_reserve=0, burst_empty_reserve=0),
+        )
+        assert act_empty_no_reserve is not None
+        assert act_empty_no_reserve.taps == 5
 
         # 3. 受距离 staminaReserve 的可消耗体力余额约束（200 - 199 = 1）
         act_reserve_one = plan_burst_tap(
@@ -1063,6 +1072,69 @@ class TestPlanNextActionAndConsumables:
             orders=(),
         )
         assert plan_disjoint_merge_wave(state_toy, cfg) == ()
+
+    def test_burst_empty_reserve_prefers_merge_and_exits_cleanly_without_filling_board(
+        self,
+    ) -> None:
+        """默认预留 2 个安全空位：空位 <= 2 时先合成腾格，无可合对则安全 noop(empty_cells_reserved)，绝不塞满棋盘或误判死锁。"""
+        assert compute_burst_empty_budget(0) == 0
+        assert compute_burst_empty_budget(1) == 0
+        assert compute_burst_empty_budget(2) == 0
+        assert compute_burst_empty_budget(3) == 1
+        assert compute_burst_empty_budget(5, empty_reserve=2) == 3
+        assert compute_burst_empty_budget(2, empty_reserve=1) == 1
+        assert compute_burst_empty_budget(2, empty_reserve=0) == 2
+
+        cfg = WorkshopSolverConfig(auto_compose=True, submit_orders=True)
+        order = (WorkshopOrder(tray_index=0, items=(OrderItem("烤鱼", 6, checked=False),)),)
+
+        # 场景 1：仅剩 2 个空位但存在可合对 -> 优先返回 merge_wave 先合成腾格
+        state_can_merge = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+                BoardCell(0, 1, "NORMAL", "鱼", 1),
+                BoardCell(0, 2, "NORMAL", "鱼", 1),
+                empty_count=2,
+            ),
+            orders=order,
+            stamina=80,
+        )
+        plan_merge = plan_next_action(state_can_merge, cfg)
+        assert plan_merge.kind == "merge_wave"
+        assert plan_merge.merge_wave is not None
+        assert len(plan_merge.merge_wave.steps) == 1
+
+        # 场景 2：仅剩 2 个空位且无可合对、仍有订单目标 -> 禁止点击生成器，安全返回 empty_cells_reserved（非 deadlock）
+        state_reserved = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+                BoardCell(0, 1, "NORMAL", "鱼", 1),
+                empty_count=2,
+            ),
+            orders=order,
+            stamina=80,
+        )
+        assert plan_burst_tap(state_reserved, cfg) is None
+        plan_noop = plan_next_action(state_reserved, cfg)
+        assert plan_noop.kind == "noop"
+        assert plan_noop.noop is not None
+        assert plan_noop.noop.reason == "empty_cells_reserved"
+        assert plan_noop.noop.empty_cells_reserved is True
+
+        # 场景 3：仅剩 2 个空位且无任何产出目标 -> 返回 no_feasible_spawn_goal
+        state_no_goal = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+                empty_count=2,
+            ),
+            orders=(),
+            stamina=80,
+        )
+        plan_no_goal = plan_next_action(state_no_goal, cfg)
+        assert plan_no_goal.kind == "noop"
+        assert plan_no_goal.noop is not None
+        assert plan_no_goal.noop.reason == "no_feasible_spawn_goal"
+        assert plan_no_goal.noop.empty_cells_reserved is False
 
 
 

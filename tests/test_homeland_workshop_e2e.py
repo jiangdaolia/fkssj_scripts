@@ -2655,7 +2655,7 @@ def test_homeland_execute_burst_tap_short_circuits_on_zero_empty_cells_and_clamp
     assert sim_full.taps_on_board == []
     assert state_a.empty_cells == 0
 
-    # 场景 B：盘面仅剩 2 空位，但 action.taps=10 -> 实际连点严格钳制为 2 下
+    # 场景 B：盘面仅剩 2 空位（触及默认安全预留线 empty_reserve=2），但 action.taps=10 -> 零点击短路，严禁塞满棋盘
     two_empty_board = dict(full_board)
     del two_empty_board[(0, 0)]
     del two_empty_board[(0, 1)]
@@ -2680,15 +2680,51 @@ def test_homeland_execute_burst_tap_short_circuits_on_zero_empty_cells_and_clamp
     assert (progressed_z, preempted_z) == (False, False)
     assert sim_two.taps_on_board == []
 
-    # state.empty_cells == 5 与实测 2 空位 -> 钳制为恰好 2 下
+    # 默认预留 2 个安全空位：实测仅剩 2 空位 -> 零点击短路，保留 2 个空位并更新实时空位计数
     state_b = _BatchRunState(cur_frame=cur_two, empty_cells=5)
     progressed_b, preempted_b = _execute_burst_tap(
         harness_two.ctx, snap_stub, action, state_b, timings=timings
     )
-    assert (progressed_b, preempted_b) == (True, False)
+    assert (progressed_b, preempted_b) == (False, False)
+    assert sim_two.taps_on_board == []
+    assert state_b.burst_taps_total == 0
+    assert state_b.empty_cells == 2
+
+    # 显式 empty_reserve=0 时允许用尽 2 空位（钳制为恰好 2 下）
+    state_b_zero_res = _BatchRunState(cur_frame=cur_two, empty_cells=5)
+    progressed_bz, preempted_bz = _execute_burst_tap(
+        harness_two.ctx, snap_stub, action, state_b_zero_res, timings=timings, empty_reserve=0
+    )
+    assert (progressed_bz, preempted_bz) == (True, False)
     assert sim_two.taps_on_board == [(6, 3), (6, 3)]
-    assert state_b.burst_taps_total == 2
-    assert state_b.empty_cells == 0
+    assert state_b_zero_res.burst_taps_total == 2
+    assert state_b_zero_res.empty_cells == 0
+
+    # 场景 C：盘面实测 4 空位，action.taps=10，默认预留 2 空位 -> 严格钳制为 2 下，点完恰好保留 2 个安全空位
+    four_empty_board = dict(full_board)
+    for rc in ((0, 0), (0, 1), (0, 2), (0, 3)):
+        del four_empty_board[rc]
+    sim_four = HomelandE2ESimulator(
+        icon_store=icon_store, board=four_empty_board, stamina=50, coins=100
+    )
+    sim_four.screen = "workshop"
+    harness_four = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness_four.ctx.post_click_settle_s = 0.0
+    sim_four.attach(harness_four)
+    cur_four = harness_four.bundle.ports.window.capture_frame()
+
+    state_c = _BatchRunState(cur_frame=cur_four, empty_cells=8)
+    progressed_c, preempted_c = _execute_burst_tap(
+        harness_four.ctx, snap_stub, action, state_c, timings=timings
+    )
+    assert (progressed_c, preempted_c) == (True, False)
+    assert sim_four.taps_on_board == [(6, 3), (6, 3)]
+    assert state_c.burst_taps_total == 2
+    assert state_c.empty_cells == 2
 
 
 def test_homeland_task_default_icon_store_binds_to_vision_template_store_override_dir(
@@ -3653,6 +3689,411 @@ def test_homeland_learn_unmatched_order_caches_learned_slot_and_stops_repeated_t
     # 交单后缓存自动失效
     state.invalidate_after_order_submit()
     assert state.learned_order_slots == {}
+
+
+def test_homeland_execute_burst_tap_recaptures_live_frame_before_tapping_and_respects_empty_reserve(
+    tmp_path: Path,
+) -> None:
+    """回归：每批点击生成器前强制实时截帧核查棋盘空位，旧帧空位偏大时按实时帧空位扣除预留后钳制或零点击短路。"""
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        _BatchRunState,
+        _execute_burst_tap,
+    )
+    from backend.engine.modules.island._homeland_solver import BurstTapAction
+    from backend.engine.modules.island._homeland_vision import (
+        BoardCell as VisionBoardCell,
+        WorkshopFrameSnapshot,
+        WorkshopModalState,
+    )
+
+    icon_store = HomelandIconStore(override_dir=tmp_path / "live_recapture_overrides")
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "live_recapture_tpl")
+
+    # 初始构造 6 空位棋盘，捕获陈旧缓存帧 stale_frame（6 空位）
+    board: dict[tuple[int, int], SimCell] = {
+        (r, c): (
+            SimCell(kind="PRODUCER", name="线团", level=5, spawn_chain="cloth_main")
+            if (r, c) == (6, 3)
+            else SimCell(kind="WOOD")
+        )
+        for r in range(ROWS)
+        for c in range(COLS)
+    }
+    for rc in ((0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 5)):
+        del board[rc]
+
+    sim = HomelandE2ESimulator(icon_store=icon_store, board=board, stamina=50, coins=100)
+    sim.screen = "workshop"
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    stale_frame = harness.bundle.ports.window.capture_frame()
+    snap_stub = WorkshopFrameSnapshot(
+        in_workshop=True,
+        has_warehouse_anchor=True,
+        has_shelter_anchor=True,
+        stamina=50,
+        coins=100,
+        ready_order_button=None,
+        flying_coins_active=False,
+        modal=WorkshopModalState(is_open=False, kind="none", top_v=200.0, bot_v=200.0),
+        board=None,
+        orders=(),
+    )
+    action = BurstTapAction(
+        producer_coord=(6, 3),
+        producer_name="线团",
+        producer_level=5,
+        taps=4,
+        target_chain="cloth_main",
+        target_item="布匹",
+        target_level=3,
+        deficit=4,
+        is_consumable_producer=False,
+    )
+    timings = HomelandBatchTimings(burst_tap_interval_s=0.0, burst_settle_s=0.0)
+
+    # 场景 1：点击前实机盘面被延迟落位/泡泡占掉 3 格（实时仅剩 3 空位，而非 stale_frame 的 6 空位）
+    # -> 必须通过点击前实时截帧发现仅剩 3 空位，扣除 2 个安全预留空位后仅点 1 下，点完仍留 2 空位！
+    sim.board[(0, 3)] = SimCell(kind="WOOD")
+    sim.board[(0, 4)] = SimCell(kind="WOOD")
+    sim.board[(0, 5)] = SimCell(kind="WOOD")
+
+    state_shrunk = _BatchRunState(cur_frame=stale_frame, empty_cells=6)
+    progressed_1, preempted_1 = _execute_burst_tap(
+        harness.ctx, snap_stub, action, state_shrunk, timings=timings
+    )
+    assert (progressed_1, preempted_1) == (True, False)
+    assert state_shrunk.cur_frame.frame_id != stale_frame.frame_id
+    assert sim.taps_on_board == [(6, 3)]
+    assert state_shrunk.burst_taps_total == 1
+    assert state_shrunk.empty_cells == 2
+
+    # 场景 2：点击前旧缓存帧仍有 6 空位，但实时棋盘已缩水至 2 空位（触及安全预留线）
+    # -> 零点击短路、刷新 state.cur_frame 与 state.empty_cells=2，并清空 prev_board 让主循环用实时帧重算
+    sim.taps_on_board.clear()
+    state_at_reserve = _BatchRunState(
+        cur_frame=stale_frame,
+        empty_cells=6,
+        prev_board={(6, 3): VisionBoardCell(row=6, col=3, kind="PRODUCER", name="线团", level=5)},
+    )
+    progressed_2, preempted_2 = _execute_burst_tap(
+        harness.ctx, snap_stub, action, state_at_reserve, timings=timings
+    )
+    assert (progressed_2, preempted_2) == (False, False)
+    assert sim.taps_on_board == []
+    assert state_at_reserve.cur_frame.frame_id != stale_frame.frame_id
+    assert state_at_reserve.empty_cells == 2
+    assert state_at_reserve.prev_board == {}
+
+    # 场景 3：点击前实时截帧发现意外弹出购买体力模态弹窗 -> 零点击生成器，安全关窗并标记体力耗尽
+    sim.active_modal = "stamina"
+    state_modal = _BatchRunState(cur_frame=stale_frame, empty_cells=6, latest_stamina=10)
+    progressed_3, preempted_3 = _execute_burst_tap(
+        harness.ctx, snap_stub, action, state_modal, timings=timings
+    )
+    assert (progressed_3, preempted_3) == (True, False)
+    assert sim.taps_on_board == []
+    assert sim.active_modal is None
+    assert state_modal.stamina_exhausted is True
+    assert state_modal.latest_stamina == 0
+    assert state_modal.modals_recovered == 1
+
+
+def test_homeland_batch_maintains_empty_reserve_through_merge_and_cleanly_stops_when_at_reserve(
+    tmp_path: Path,
+) -> None:
+    """全闭环回归：4 空位起手时每批保留至少 2 个安全空位并交替合并完成交单；2 空位无可合对时零点击安全收尾。"""
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        run_homeland_workshop_batch_phase,
+    )
+    from backend.engine.modules.island.homeland import HomelandWorkshopSettings
+
+    icon_store = HomelandIconStore(override_dir=tmp_path / "reserve_loop_overrides")
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "reserve_loop_tpl")
+
+    # 场景 1：仅 5 个空位 + 咸鱼风干机，目标 鱼饼(Lv3，缺口 4)
+    # 预留 2 空位 -> 首批最多连点 3 下（盘面保持 2 空位），随后合并 2 鱼->1 生鱼片（空位回升至 3），
+    # 再点 1 下（盘面保持 2 空位）-> 连续合并出 鱼饼(Lv3) 并交单，全程最低空位始终 >= 2！
+    board_5_empty: dict[tuple[int, int], SimCell] = {
+        (r, c): (
+            SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main")
+            if (r, c) == (6, 3)
+            else SimCell(kind="WOOD")
+        )
+        for r in range(ROWS)
+        for c in range(COLS)
+    }
+    for rc in ((0, 0), (0, 1), (0, 2), (0, 3), (0, 4)):
+        del board_5_empty[rc]
+
+    sim = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board=board_5_empty,
+        orders=[SimOrder(tray_index=0, items=[("鱼饼", 3)], reward=35)],
+        stamina=30,
+        coins=100,
+    )
+    sim.screen = "workshop"
+
+    min_empty_seen = 99
+    orig_tap = sim._handle_board_tap
+
+    def _track_min_empty(rc: tuple[int, int]) -> None:
+        nonlocal min_empty_seen
+        orig_tap(rc)
+        min_empty_seen = min(min_empty_seen, len(sim._empty_coords()))
+
+    sim._handle_board_tap = _track_min_empty  # type: ignore[method-assign]
+
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    res = asyncio.run(
+        run_homeland_workshop_batch_phase(
+            harness.ctx,
+            frame=harness.bundle.ports.window.capture_frame(),
+            settings=HomelandWorkshopSettings(
+                enabled=True,
+                auto_compose=True,
+                submit_orders=True,
+                stamina_reserve=0,
+            ),
+            icon_store=icon_store,
+            timings=HomelandBatchTimings(
+                burst_tap_interval_s=0.0,
+                burst_settle_s=0.0,
+                drag_duration_s=0.0,
+                drag_steps=2,
+                drag_gap_s=0.0,
+                merge_wave_settle_s=0.0,
+                order_submit_settle_s=0.0,
+                flying_coins_retry_s=0.0,
+                max_iterations=25,
+            ),
+        )
+    )
+    assert res.completed_cleanly is True
+    assert res.metrics["ordersSubmitted"] == 1
+    assert res.metrics["deadlock"] is False
+    assert min_empty_seen >= 2, f"全程必须保留至少 2 个安全空位，实测最低空位={min_empty_seen}"
+
+    # 场景 2：仅剩 2 空位且盘面无可合对 -> 零点击生成器，安全收尾 empty_cells_reserved（非 deadlock）
+    board_2_empty: dict[tuple[int, int], SimCell] = {
+        (r, c): (
+            SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main")
+            if (r, c) == (6, 3)
+            else SimCell(kind="WOOD")
+        )
+        for r in range(ROWS)
+        for c in range(COLS)
+    }
+    del board_2_empty[(0, 0)]
+    del board_2_empty[(0, 1)]
+
+    sim2 = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board=board_2_empty,
+        orders=[SimOrder(tray_index=0, items=[("烤鱼", 6)], reward=50)],
+        stamina=50,
+        coins=100,
+    )
+    sim2.screen = "workshop"
+    harness2 = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness2.ctx.post_click_settle_s = 0.0
+    sim2.attach(harness2)
+
+    res2 = asyncio.run(
+        run_homeland_workshop_batch_phase(
+            harness2.ctx,
+            frame=harness2.bundle.ports.window.capture_frame(),
+            settings=HomelandWorkshopSettings(
+                enabled=True,
+                auto_compose=True,
+                submit_orders=True,
+                stamina_reserve=0,
+            ),
+            icon_store=icon_store,
+            timings=HomelandBatchTimings(
+                burst_tap_interval_s=0.0,
+                burst_settle_s=0.0,
+                max_iterations=10,
+            ),
+        )
+    )
+    assert res2.completed_cleanly is True
+    assert res2.degraded_reason == ""
+    assert res2.metrics["deadlock"] is False
+    assert res2.metrics["stopReason"] == "empty_cells_reserved"
+    assert res2.metrics["emptyCells"] == 2
+    assert sim2.taps_on_board == []
+
+
+def test_homeland_execute_burst_tap_select_retry_skips_when_empty_cells_drop_to_reserve(
+    tmp_path: Path,
+) -> None:
+    """回归：未选中生成器首击仅选中后，若落位实时帧空位已跌至安全预留线（<= 2），绝不补点第 2 下。"""
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        _BatchRunState,
+        _execute_burst_tap,
+    )
+    from backend.engine.modules.island._homeland_solver import BurstTapAction
+    from backend.engine.modules.island._homeland_vision import (
+        WorkshopFrameSnapshot,
+        WorkshopModalState,
+    )
+
+    icon_store = HomelandIconStore(override_dir=tmp_path / "select_retry_reserve_overrides")
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "select_retry_reserve_tpl")
+    board: dict[tuple[int, int], SimCell] = {
+        (r, c): (
+            SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main")
+            if (r, c) == (6, 3)
+            else SimCell(kind="WOOD")
+        )
+        for r in range(ROWS)
+        for c in range(COLS)
+    }
+    for rc in ((0, 0), (0, 1), (0, 2)):
+        del board[rc]
+
+    sim = HomelandE2ESimulator(icon_store=icon_store, board=board, stamina=50, coins=100)
+    sim.screen = "workshop"
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    # 模拟未选中首击仅选中不产出，且期间棋盘空位被占 1 格跌至 2 空位（触及安全预留线）
+    tap_count = 0
+
+    def _select_and_shrink(x: float, y: float, *args: Any, **kwargs: Any) -> None:
+        nonlocal tap_count
+        tap_count += 1
+        sim.taps_on_board.append((6, 3))
+        sim.selected_cell = (6, 3)
+        sim.board[(0, 2)] = SimCell(kind="WOOD")
+
+    harness.bundle.raw_input.click = _select_and_shrink  # type: ignore[method-assign]
+
+    snap_stub = WorkshopFrameSnapshot(
+        in_workshop=True,
+        has_warehouse_anchor=True,
+        has_shelter_anchor=True,
+        stamina=50,
+        coins=100,
+        ready_order_button=None,
+        flying_coins_active=False,
+        modal=WorkshopModalState(is_open=False, kind="none", top_v=200.0, bot_v=200.0),
+        board=None,
+        orders=(),
+    )
+    action = BurstTapAction(
+        producer_coord=(6, 3),
+        producer_name="咸鱼风干机",
+        producer_level=5,
+        taps=1,
+        target_chain="fish_main",
+        target_item="生鱼片",
+        target_level=2,
+        deficit=1,
+        is_consumable_producer=False,
+    )
+    state = _BatchRunState(
+        cur_frame=harness.bundle.ports.window.capture_frame(),
+        empty_cells=3,
+        latest_stamina=50,
+        last_selected=(6, 2),
+    )
+    progressed, preempted = _execute_burst_tap(
+        harness.ctx,
+        snap_stub,
+        action,
+        state,
+        timings=HomelandBatchTimings(
+            burst_tap_interval_s=0.0,
+            burst_settle_s=0.0,
+            learn_tap_settle_s=0.0,
+        ),
+    )
+    assert preempted is False
+    assert tap_count == 1, "空位已跌至 2 格预留线，严禁继续补点第 2 下"
+    assert state.empty_cells == 2
+
+    # 场景 B：3 空位未选中首击仅选中且空位仍为 3（预算 1 > 0）-> 补点 1 下产出并恰好保留 2 个安全空位
+    board_b: dict[tuple[int, int], SimCell] = {
+        (r, c): (
+            SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main")
+            if (r, c) == (6, 3)
+            else SimCell(kind="WOOD")
+        )
+        for r in range(ROWS)
+        for c in range(COLS)
+    }
+    for rc in ((0, 0), (0, 1), (0, 2)):
+        del board_b[rc]
+    sim_b = HomelandE2ESimulator(icon_store=icon_store, board=board_b, stamina=50, coins=100)
+    sim_b.screen = "workshop"
+    harness_b = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness_b.ctx.post_click_settle_s = 0.0
+    sim_b.attach(harness_b)
+    orig_click_b = harness_b.bundle.raw_input.click
+    tap_count_b = 0
+
+    def _select_then_spawn_b(x: float, y: float, *args: Any, **kwargs: Any) -> None:
+        nonlocal tap_count_b
+        tap_count_b += 1
+        if tap_count_b == 1:
+            sim_b.taps_on_board.append((6, 3))
+            sim_b.selected_cell = (6, 3)
+            return
+        orig_click_b(x, y, *args, **kwargs)
+
+    harness_b.bundle.raw_input.click = _select_then_spawn_b  # type: ignore[method-assign]
+    state_b = _BatchRunState(
+        cur_frame=harness_b.bundle.ports.window.capture_frame(),
+        empty_cells=3,
+        latest_stamina=50,
+        last_selected=(6, 2),
+    )
+    progressed_b, preempted_b = _execute_burst_tap(
+        harness_b.ctx,
+        snap_stub,
+        action,
+        state_b,
+        timings=HomelandBatchTimings(
+            burst_tap_interval_s=0.0,
+            burst_settle_s=0.0,
+            learn_tap_settle_s=0.0,
+        ),
+    )
+    assert (progressed_b, preempted_b) == (True, False)
+    assert tap_count_b == 2
+    assert state_b.empty_cells == 2
 
 
 def test_homeland_e2e_test_module_has_zero_skip_or_xfail_markers() -> None:

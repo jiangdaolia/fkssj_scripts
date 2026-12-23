@@ -17,6 +17,7 @@ from backend.engine.modules.island._homeland_chains import (
 )
 
 Coord = tuple[int, int]
+DEFAULT_BURST_EMPTY_RESERVE: int = 2
 CellKind = Literal[
     "EMPTY",
     "WOOD",
@@ -75,6 +76,7 @@ class WorkshopSolverConfig:
     stamina_use_threshold: int = 200
     byproduct_keep_limit: int = 2
     tight_empty_threshold: int = 4
+    burst_empty_reserve: int = DEFAULT_BURST_EMPTY_RESERVE
     default_max_burst: int = 18
     consumable_producer_max_burst: int = 10
     max_visible_orders: int = 3
@@ -169,6 +171,7 @@ class DeadlockAction:
 class NoopAction:
     reason: str
     stamina_reserved: bool = False
+    empty_cells_reserved: bool = False
     all_producers_on_cooldown: bool = False
 
 
@@ -892,13 +895,27 @@ def _collect_spawn_goals(
     return goals
 
 
+def compute_burst_empty_budget(
+    empty_count: int,
+    *,
+    empty_reserve: int = DEFAULT_BURST_EMPTY_RESERVE,
+) -> int:
+    """按当前棋盘空位数与安全预留空位数计算本批点击生成器最多可消耗的空位预算。
+
+    - 预留至少 `empty_reserve`（默认 2）个安全空位，避免将棋盘彻底塞满；
+    - 当 `empty_count <= empty_reserve` 时返回 `0`（应先合成腾格或安全收尾）。
+    """
+    reserve = max(0, int(empty_reserve))
+    return max(0, int(empty_count) - reserve)
+
+
 def plan_burst_tap(
     state: WorkshopBoardState,
     config: WorkshopSolverConfig,
     *,
     catalog: HomelandChainCatalog | None = None,
 ) -> BurstTapAction | None:
-    """结合目标 1 级缺口、空位数、可用工坊体力余额与单批上限，规划一次性批量连点生成器动作。"""
+    """结合目标 1 级缺口、空位数（扣除安全预留）、可用工坊体力余额与单批上限，规划一次性批量连点生成器动作。"""
     if not config.auto_compose:
         return None
     if state.stamina is None:
@@ -909,7 +926,10 @@ def plan_burst_tap(
         return None
 
     empty_count = sum(1 for c in state.cells.values() if c.kind == "EMPTY")
-    if empty_count <= 0:
+    empty_budget = compute_burst_empty_budget(
+        empty_count, empty_reserve=config.burst_empty_reserve
+    )
+    if empty_budget <= 0:
         return None
 
     cat = catalog or get_default_homeland_chains()
@@ -940,7 +960,7 @@ def plan_burst_tap(
                 config.consumable_producer_max_burst if is_consumable else config.default_max_burst
             )
             max_burst = max(1, min(chain_cap, cfg_cap))
-            taps = min(goal.deficit, empty_count, spendable_stamina, max_burst)
+            taps = min(goal.deficit, empty_budget, spendable_stamina, max_burst)
             if taps <= 0:
                 continue
             return BurstTapAction(
@@ -1104,6 +1124,14 @@ def plan_next_action(
         return WorkshopPlan(
             kind="noop",
             noop=NoopAction(reason="stamina_reserved", stamina_reserved=True),
+        )
+    if (
+        compute_burst_empty_budget(empty_count, empty_reserve=config.burst_empty_reserve) <= 0
+        and _collect_spawn_goals(state, config, cat)
+    ):
+        return WorkshopPlan(
+            kind="noop",
+            noop=NoopAction(reason="empty_cells_reserved", empty_cells_reserved=True),
         )
     if _has_cooldown_blocked_goal(state, config, cat):
         return WorkshopPlan(

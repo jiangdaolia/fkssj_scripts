@@ -36,6 +36,7 @@ from backend.engine.modules.island._homeland_safety import (
     verify_workshop_frame,
 )
 from backend.engine.modules.island._homeland_solver import (
+    DEFAULT_BURST_EMPTY_RESERVE,
     BoardCell as SolverBoardCell,
     BurstTapAction,
     Coord,
@@ -47,6 +48,7 @@ from backend.engine.modules.island._homeland_solver import (
     WorkshopOrder as SolverWorkshopOrder,
     WorkshopPlan,
     WorkshopSolverConfig,
+    compute_burst_empty_budget,
     plan_next_action,
 )
 from backend.engine.modules.island._homeland_templates import HomelandIconStore
@@ -258,6 +260,8 @@ class _BatchRunState:
             return f"{'、'.join(parts)}（{tail}）"
         if self.deadlock:
             return f"棋盘满盘死锁安全撤退（{tail}）"
+        if self.stop_reason == "empty_cells_reserved":
+            return f"棋盘空位已达安全预留线停止产出（{tail}）"
         return f"工坊巡检收尾（{tail}）"
 
 
@@ -1355,6 +1359,46 @@ def _detect_generator_cooldown_after_dry_burst(
     return (has_cd_kw or no_lightning), check_frame
 
 
+def _recover_burst_modal(
+    ctx: TaskExecutionContext,
+    state: _BatchRunState,
+    modal: Any,
+    *,
+    stamina_before: int | None,
+    label_prefix: str,
+) -> tuple[bool, bool, bool]:
+    """连点前/后/补点阶段共享的意外模态弹窗安全关闭与买体力耗尽标记 helper。
+
+    返回 `(recovered, preempted, hit_buy_stamina)`。
+    """
+    hit_buy_stamina = modal.kind == "buy_stamina"
+    modal_snap = WorkshopFrameSnapshot(
+        in_workshop=True,
+        has_warehouse_anchor=True,
+        has_shelter_anchor=True,
+        stamina=stamina_before,
+        coins=state.latest_coins,
+        ready_order_button=None,
+        flying_coins_active=False,
+        modal=modal,
+        board=None,
+        orders=(),
+    )
+    recovered, preempted = _recover_unexpected_modal(
+        ctx,
+        state,
+        modal_snap,
+        label_prefix=label_prefix,
+    )
+    if preempted:
+        return False, True, hit_buy_stamina
+    if hit_buy_stamina:
+        # 游戏主动弹出「购买体力」弹窗即权威确认当前工坊体力已耗尽，强制归零避免 0 体力漏读引发死循环
+        state.stamina_exhausted = True
+        state.latest_stamina = 0
+    return recovered, False, hit_buy_stamina
+
+
 def _execute_burst_tap(
     ctx: TaskExecutionContext,
     snap: WorkshopFrameSnapshot,
@@ -1362,32 +1406,67 @@ def _execute_burst_tap(
     state: _BatchRunState,
     *,
     timings: HomelandBatchTimings,
+    empty_reserve: int = DEFAULT_BURST_EMPTY_RESERVE,
 ) -> tuple[bool, bool]:
-    """按规划快速连点生成器 K 下，等待落位动画，并处理耗尽消失、意外弹窗与冷却避让。"""
+    """每批点击生成器前强制实时截帧核查棋盘空位，扣除安全预留空位后连点 K 下并验真落位。"""
+    raise_if_interrupted(ctx)
+    if ctx.should_preempt():
+        return False, True
+
     prev_empty_cells = state.empty_cells
-    live_empty_cells = count_empty_board_cells(state.cur_frame.frame_bgr)
-    state.empty_cells = live_empty_cells
-    if prev_empty_cells <= 0 or live_empty_cells <= 0:
+    if prev_empty_cells <= 0:
         return False, False
 
-    effective_taps = min(int(action.taps), live_empty_cells)
+    stamina_before = (
+        0
+        if state.stamina_exhausted
+        else (snap.stamina if snap.stamina is not None else state.latest_stamina)
+    )
+
+    # 每批点击生成器前强制实时截帧核查棋盘空位数，杜绝沿用缓存旧帧超点或把棋盘点满
+    pre_tap_frame = capture_frame(ctx)
+    state.cur_frame = pre_tap_frame
+
+    pre_modal = detect_modal(
+        pre_tap_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, pre_tap_frame)
+    )
+    if pre_modal.is_open:
+        recovered, preempted, _ = _recover_burst_modal(
+            ctx,
+            state,
+            pre_modal,
+            stamina_before=stamina_before,
+            label_prefix="homeland:batch:pre_burst_modal_recover",
+        )
+        if preempted:
+            return False, True
+        state.prev_board = {}
+        return recovered, False
+
+    live_empty_cells = count_empty_board_cells(pre_tap_frame.frame_bgr)
+    state.empty_cells = live_empty_cells
+    empty_budget = compute_burst_empty_budget(
+        live_empty_cells, empty_reserve=empty_reserve
+    )
+    if live_empty_cells <= 0 or empty_budget <= 0:
+        # 实时空位不足以保留安全缓冲：零点击短路并刷新基线，交由主循环用最新实时帧重算（先合并腾格或安全收尾）
+        state.prev_board = {}
+        return False, False
+
+    effective_taps = min(int(action.taps), empty_budget)
     if effective_taps <= 0:
         return False, False
 
     pr, pc = action.producer_coord
     px, py = cell_center(pr, pc)
     was_selected = state.last_selected == (pr, pc)
-    stamina_before = (
-        0
-        if state.stamina_exhausted
-        else (snap.stamina if snap.stamina is not None else state.latest_stamina)
-    )
     empty_before = live_empty_cells
-    empty_coords_before = (
-        {rc for rc, c in snap.board.cells.items() if c.kind == "EMPTY"}
-        if snap.board is not None
-        else set()
-    )
+    empty_coords_before = {
+        (r, c)
+        for r in range(ROWS)
+        for c in range(COLS)
+        if is_empty_cell(pre_tap_frame.frame_bgr, r, c)
+    }
 
     taps_sent = 0
     for tap_idx in range(effective_taps):
@@ -1430,35 +1509,17 @@ def _execute_burst_tap(
     )
     if post_modal.is_open:
         modal_interrupted = True
-        if post_modal.kind == "buy_stamina":
-            hit_buy_stamina_modal = True
-        modal_snap = WorkshopFrameSnapshot(
-            in_workshop=True,
-            has_warehouse_anchor=True,
-            has_shelter_anchor=True,
-            stamina=stamina_before,
-            coins=state.latest_coins,
-            ready_order_button=None,
-            flying_coins_active=False,
-            modal=post_modal,
-            board=None,
-            orders=(),
-        )
-        recovered, preempted = _recover_unexpected_modal(
+        modal_recovered, preempted, hit_buy_stamina_modal = _recover_burst_modal(
             ctx,
             state,
-            modal_snap,
+            post_modal,
+            stamina_before=stamina_before,
             label_prefix="homeland:batch:burst_modal_recover",
         )
         if preempted:
             return False, True
-        modal_recovered = recovered
-        if recovered:
+        if modal_recovered:
             after_frame = state.cur_frame
-        if hit_buy_stamina_modal:
-            # 游戏主动弹出「购买体力」弹窗即权威确认当前工坊体力已耗尽，强制归零避免 0 体力漏读引发死循环
-            state.stamina_exhausted = True
-            state.latest_stamina = 0
 
     after_ocr = make_ctx_ocr_fn(ctx, after_frame)
     stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
@@ -1527,8 +1588,13 @@ def _execute_burst_tap(
     if modal_interrupted:
         return True, False
 
-    # 未选中生成器仅连点 1 下时，首击可能仅完成选中而不触发产出；在冷却判定前补点 1 下并复核
-    if taps_sent == 1 and not was_selected and not producer_emptied and empty_after > 0:
+    # 未选中生成器仅连点 1 下时，首击可能仅完成选中而不触发产出；在冷却判定前确认仍满足空位预留后再补点 1 下并复核
+    if (
+        taps_sent == 1
+        and not was_selected
+        and not producer_emptied
+        and compute_burst_empty_budget(empty_after, empty_reserve=empty_reserve) > 0
+    ):
         raise_if_interrupted(ctx)
         if ctx.should_preempt():
             return False, True
@@ -1555,32 +1621,17 @@ def _execute_burst_tap(
                 after_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, after_frame)
             )
             if retry_modal.is_open:
-                retry_hit_buy_stamina = retry_modal.kind == "buy_stamina"
-                retry_modal_snap = WorkshopFrameSnapshot(
-                    in_workshop=True,
-                    has_warehouse_anchor=True,
-                    has_shelter_anchor=True,
-                    stamina=stamina_before,
-                    coins=state.latest_coins,
-                    ready_order_button=None,
-                    flying_coins_active=False,
-                    modal=retry_modal,
-                    board=None,
-                    orders=(),
-                )
-                recovered, preempted = _recover_unexpected_modal(
+                recovered, preempted, _ = _recover_burst_modal(
                     ctx,
                     state,
-                    retry_modal_snap,
+                    retry_modal,
+                    stamina_before=stamina_before,
                     label_prefix="homeland:batch:burst_select_retry_modal_recover",
                 )
                 if preempted:
                     return False, True
                 if recovered:
                     after_frame = state.cur_frame
-                if retry_hit_buy_stamina:
-                    state.stamina_exhausted = True
-                    state.latest_stamina = 0
                 return True, False
             retry_ocr = make_ctx_ocr_fn(ctx, after_frame)
             stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=retry_ocr)
@@ -1692,7 +1743,14 @@ def _dispatch_plan(
             timings=timings,
         )
     if plan.kind == "burst_tap" and plan.burst_tap is not None:
-        return _execute_burst_tap(ctx, snap, plan.burst_tap, state, timings=timings)
+        return _execute_burst_tap(
+            ctx,
+            snap,
+            plan.burst_tap,
+            state,
+            timings=timings,
+            empty_reserve=solver_cfg.burst_empty_reserve,
+        )
     return False, False
 
 
