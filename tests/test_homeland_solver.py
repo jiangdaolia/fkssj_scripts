@@ -313,16 +313,22 @@ class TestPlanDisjointMergeWave:
         # 布匹已达 Lv3 且不可超过目标等级；第 4 条订单不可见 -> 衣服也不得合出 6 级
         assert plan_disjoint_merge_wave(state, cfg) == ()
 
-    def test_byproduct_and_non_target_keep_two_policy_and_safety_caps(self) -> None:
+    def test_byproduct_and_non_target_per_level_keep_under_three_policy(self) -> None:
         cfg = WorkshopSolverConfig(auto_compose=True)
 
-        # 1. 非目标副产/水/主产数量 <= 2 且空位 > 4 -> 原样保留不合
+        # 1. 每级独立保留 < 3 个（<= 2 个）：即使整条链总数 > 2，只要每个等级 <= 2 且空位宽裕 -> 原样保留不合
         state_keep = WorkshopBoardState(
             cells=_board(
                 BoardCell(0, 0, "NORMAL", "鱼皮", 1),
                 BoardCell(0, 1, "NORMAL", "鱼皮", 1),
+                BoardCell(0, 2, "NORMAL", "鱼露", 2),
+                BoardCell(0, 3, "NORMAL", "鱼露", 2),
                 BoardCell(1, 0, "NORMAL", "粗纸", 1),
                 BoardCell(1, 1, "NORMAL", "粗纸", 1),
+                BoardCell(1, 2, "NORMAL", "卷纸", 2),
+                BoardCell(1, 3, "NORMAL", "卷纸", 2),
+                BoardCell(1, 4, "NORMAL", "纸袋", 3),
+                BoardCell(1, 5, "NORMAL", "纸袋", 3),
                 BoardCell(2, 0, "NORMAL", "海水混合物", 1),
                 BoardCell(2, 1, "NORMAL", "海水混合物", 1),
                 BoardCell(3, 0, "NORMAL", "鱼", 1),
@@ -333,31 +339,106 @@ class TestPlanDisjointMergeWave:
         )
         assert plan_disjoint_merge_wave(state_keep, cfg) == ()
 
-        # 2. 同条副产链路超过 2 个（3 个鱼皮 + 2 个鱼露 = 5）且空位宽裕 -> 仅按最低阶两两归并至剩余 <= 2
-        state_over_two = WorkshopBoardState(
+        # 2. 实机回归：5 个 3 级纸袋（不再被 safetyCapLevel=3 截断）-> 单波合 2 对出礼品盒(Lv4)，留 1 个纸袋 (< 3)
+        state_five_paper_bags = WorkshopBoardState(
             cells=_board(
-                BoardCell(0, 0, "NORMAL", "鱼皮", 1),
-                BoardCell(0, 1, "NORMAL", "鱼皮", 1),
-                BoardCell(0, 2, "NORMAL", "鱼皮", 1),
-                empty_count=8,
+                BoardCell(0, 0, "NORMAL", "纸袋", 3),
+                BoardCell(0, 1, "NORMAL", "纸袋", 3),
+                BoardCell(0, 2, "NORMAL", "纸袋", 3),
+                BoardCell(0, 3, "NORMAL", "纸袋", 3),
+                BoardCell(0, 4, "NORMAL", "纸袋", 3),
+                empty_count=12,
             ),
             orders=(),
         )
-        wave_over = plan_disjoint_merge_wave(state_over_two, cfg)
-        assert len(wave_over) == 1
-        assert (wave_over[0].item_name, wave_over[0].result_name, wave_over[0].result_level) == (
-            "鱼皮",
-            "鱼露",
-            2,
+        wave_five = plan_disjoint_merge_wave(state_five_paper_bags, cfg)
+        assert len(wave_five) == 2
+        assert all(
+            (s.item_name, s.level, s.result_name, s.result_level) == ("纸袋", 3, "礼品盒", 4)
+            for s in wave_five
         )
 
-        # 3. 盘面空位 <= 4 格时，数量 <= 2 也允许低阶归并腾格，但严守副产/水 <= 3 级、主产 <= 5 级安全封顶
+        # 3. 沿副产整条合成链一路向上合并至满级：3个->合1对剩1个，4个->合1对剩2个，满级扑克牌(Lv7)不再合
+        state_chain_cascade = WorkshopBoardState(
+            cells=_board(
+                # Lv4 礼品盒 3 个 -> 合 1 对出 Lv5 风筝（剩 1 个）
+                BoardCell(0, 0, "NORMAL", "礼品盒", 4),
+                BoardCell(0, 1, "NORMAL", "礼品盒", 4),
+                BoardCell(0, 2, "NORMAL", "礼品盒", 4),
+                # Lv5 风筝 4 个 -> 合 1 对出 Lv6 报纸（剩 2 个）
+                BoardCell(1, 0, "NORMAL", "风筝", 5),
+                BoardCell(1, 1, "NORMAL", "风筝", 5),
+                BoardCell(1, 2, "NORMAL", "风筝", 5),
+                BoardCell(1, 3, "NORMAL", "风筝", 5),
+                # Lv6 报纸 3 个 -> 合 1 对出 Lv7 扑克牌（剩 1 个）
+                BoardCell(2, 0, "NORMAL", "报纸", 6),
+                BoardCell(2, 1, "NORMAL", "报纸", 6),
+                BoardCell(2, 2, "NORMAL", "报纸", 6),
+                # Lv7 扑克牌 3 个（满级）-> 不合并
+                BoardCell(3, 0, "NORMAL", "扑克牌", 7),
+                BoardCell(3, 1, "NORMAL", "扑克牌", 7),
+                BoardCell(3, 2, "NORMAL", "扑克牌", 7),
+                empty_count=10,
+            ),
+            orders=(),
+        )
+        wave_cascade = plan_disjoint_merge_wave(state_chain_cascade, cfg)
+        assert [(s.item_name, s.result_name, s.result_level) for s in wave_cascade] == [
+            ("礼品盒", "风筝", 5),
+            ("风筝", "报纸", 6),
+            ("报纸", "扑克牌", 7),
+        ]
+
+        # 4. 相对副产场景：正在做副产订单（风筝 Lv5）时，顺带产出的主产链（衣服 Lv5 / 救生衣 Lv6）同样每级留 < 3 个
+        state_main_as_byproduct = WorkshopBoardState(
+            cells=_board(
+                # 3 件 5 级衣服 -> 合 1 对出 6 级救生衣（留 1 件）
+                BoardCell(0, 0, "NORMAL", "衣服", 5),
+                BoardCell(0, 1, "NORMAL", "衣服", 5),
+                BoardCell(0, 2, "NORMAL", "衣服", 5),
+                # 2 件 4 级隔热棉 -> 保留不合
+                BoardCell(1, 0, "NORMAL", "隔热棉", 4),
+                BoardCell(1, 1, "NORMAL", "隔热棉", 4),
+                # 4 件 6 级救生衣 -> 合 1 对出 7 级渔夫帽（留 2 件）
+                BoardCell(2, 0, "NORMAL", "救生衣", 6),
+                BoardCell(2, 1, "NORMAL", "救生衣", 6),
+                BoardCell(2, 2, "NORMAL", "救生衣", 6),
+                BoardCell(2, 3, "NORMAL", "救生衣", 6),
+                empty_count=10,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("风筝", 5, checked=False),)),),
+        )
+        wave_main_overflow = plan_disjoint_merge_wave(state_main_as_byproduct, cfg)
+        assert [(s.item_name, s.result_name, s.result_level) for s in wave_main_overflow] == [
+            ("衣服", "救生衣", 6),
+            ("救生衣", "渔夫帽", 7),
+        ]
+
+        # 5. 目标链上高于目标等级的溢出件（如订单要纸袋 Lv3，盘面有 3 个礼品盒 Lv4）同样按每级 < 3 归并
+        state_above_target_overflow = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "粗纸", 1),
+                BoardCell(0, 1, "NORMAL", "粗纸", 1),
+                BoardCell(1, 0, "NORMAL", "礼品盒", 4),
+                BoardCell(1, 1, "NORMAL", "礼品盒", 4),
+                BoardCell(1, 2, "NORMAL", "礼品盒", 4),
+                empty_count=10,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("纸袋", 3, checked=False),)),),
+        )
+        wave_above = plan_disjoint_merge_wave(state_above_target_overflow, cfg)
+        assert [(s.item_name, s.result_name, s.result_level) for s in wave_above] == [
+            ("粗纸", "卷纸", 2),
+            ("礼品盒", "风筝", 5),
+        ]
+
+        # 6. 盘面空位 <= 4 格时，数量 <= 2 仍仅对低阶 (< safetyCap) 腾格，不把 2 件高阶瞎合上去
         state_tight_caps = WorkshopBoardState(
             cells=_board(
                 # 允许归并（< 3 级）
                 BoardCell(0, 0, "NORMAL", "鱼皮", 1),
                 BoardCell(0, 1, "NORMAL", "鱼皮", 1),
-                # 禁止越过安全封顶（副产 3 级、水系 3 级、主产 5 级）
+                # 仅 2 件且已达安全封顶 -> 保留不合
                 BoardCell(1, 0, "NORMAL", "鱼油", 3),
                 BoardCell(1, 1, "NORMAL", "鱼油", 3),
                 BoardCell(2, 0, "NORMAL", "净化水", 3),
@@ -392,12 +473,13 @@ class TestPlanDisjointMergeWave:
         assert wave[0].result_name == "海水过滤器"
         assert wave[0].result_level == 5
 
-        # 盘面已有 1 个 5 级海水过滤器 -> 禁止再把两个 4 级海水提取器合成第二个
+        # 盘面已有 1 个 5 级海水过滤器 -> 水系次级生成器链除外，即使已有 3 个 4 级海水提取器也禁止合出第二个
         state_already_one = WorkshopBoardState(
             cells=_board(
                 BoardCell(4, 4, "PRODUCER", "海水过滤器", 5, has_lightning=True),
                 BoardCell(0, 0, "NORMAL", "海水提取器", 4),
                 BoardCell(0, 1, "NORMAL", "海水提取器", 4),
+                BoardCell(0, 2, "NORMAL", "海水提取器", 4),
                 empty_count=3,
             ),
             orders=(WorkshopOrder(tray_index=0, items=(OrderItem("海藻水", 5, checked=False),)),),
@@ -565,13 +647,13 @@ class TestPlanBurstTap:
         assert act_water.taps == 10
         assert act_water.is_consumable_producer is True
 
-    def test_never_spends_stamina_for_byproducts_or_offscreen_orders_and_skips_cooldown_producers(
+    def test_allows_spawning_for_byproduct_orders_ignores_offscreen_and_skips_cooldown_producers(
         self,
     ) -> None:
         cfg = WorkshopSolverConfig(auto_compose=True)
 
-        # 仅有副产物订单（鱼油胶囊 Lv7）时绝不主动消耗体力刷副产物
-        state_byproduct_only = WorkshopBoardState(
+        # 放开副产物订单主动产出：仅有副产物订单（鱼油胶囊 Lv7 / 纸袋 Lv3）时可主动点击对应生成器
+        state_byproduct_fish = WorkshopBoardState(
             cells=_board(
                 BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
                 empty_count=15,
@@ -579,7 +661,44 @@ class TestPlanBurstTap:
             orders=(WorkshopOrder(tray_index=0, items=(OrderItem("鱼油胶囊", 7, checked=False),)),),
             stamina=100,
         )
-        assert plan_burst_tap(state_byproduct_only, cfg) is None
+        act_bp_fish = plan_burst_tap(state_byproduct_fish, cfg)
+        assert act_bp_fish is not None
+        assert act_bp_fish.producer_name == "咸鱼风干机"
+        assert act_bp_fish.target_chain == "fish_sub"
+        assert act_bp_fish.target_item == "鱼油胶囊"
+        assert act_bp_fish.taps == 15 - DEFAULT_BURST_EMPTY_RESERVE
+
+        state_byproduct_paper = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "线团", 5, has_lightning=True),
+                empty_count=15,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("纸袋", 3, checked=False),)),),
+            stamina=100,
+        )
+        act_bp_paper = plan_burst_tap(state_byproduct_paper, cfg)
+        assert act_bp_paper is not None
+        assert act_bp_paper.producer_name == "线团"
+        assert act_bp_paper.target_chain == "paper_sub"
+        assert act_bp_paper.target_item == "纸袋"
+        assert act_bp_paper.taps == 4
+
+        # 无订单但有副产网状格（纸袋 Lv3）且盘面有缝纫生成器 -> 允许为副产网状格产出
+        state_byproduct_cobweb = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "线团", 5, has_lightning=True),
+                BoardCell(2, 2, "COBWEB", "纸袋", 3),
+                empty_count=10,
+            ),
+            orders=(),
+            stamina=50,
+        )
+        act_bp_web = plan_burst_tap(state_byproduct_cobweb, cfg)
+        assert act_bp_web is not None
+        assert act_bp_web.producer_name == "线团"
+        assert act_bp_web.target_chain == "paper_sub"
+        assert act_bp_web.target_item == "纸袋"
+        assert act_bp_web.taps == 4
 
         # 第 1 个生成器冷却中，自动切换到第 2 个未冷却的同系生成器，并优先按最小缺口选择订单目标
         state_multi = WorkshopBoardState(
@@ -1026,22 +1145,46 @@ class TestPlanNextActionAndConsumables:
         assert plan_cd.noop is not None
         assert plan_cd.noop.all_producers_on_cooldown is True
 
-    def test_surplus_pieces_at_satisfied_order_level_never_over_merge_and_wood_coral_work_end_to_end(
+    def test_surplus_pieces_at_satisfied_order_level_preserve_order_and_merge_overflow_and_wood_coral(
         self,
     ) -> None:
         cfg = WorkshopSolverConfig(auto_compose=True)
 
-        # 订单 0 要布匹(Lv3)，即使盘面有 3 个布匹(Lv3) 且空位 <= 4，也不得把富余布匹合到高于目标的 Lv4 隔热棉
-        state_surplus = WorkshopBoardState(
+        # 订单 0 要 1 个布匹(Lv3)，盘面有 3 个布匹(Lv3)（1 勾 + 2 无勾）：
+        # 严格保护 1 个绿勾布匹留给订单，把多余的 2 个无勾布匹合 1 对成隔热棉(Lv4) 以使该级回落到 < 3 个
+        state_surplus_three = WorkshopBoardState(
             cells=_board(
                 BoardCell(0, 0, "NORMAL", "布匹", 3, has_check=True),
                 BoardCell(0, 1, "NORMAL", "布匹", 3),
                 BoardCell(0, 2, "NORMAL", "布匹", 3),
-                empty_count=3,
+                empty_count=8,
             ),
             orders=(WorkshopOrder(tray_index=0, items=(OrderItem("布匹", 3, checked=True),)),),
         )
-        assert plan_disjoint_merge_wave(state_surplus, cfg) == ()
+        wave_surplus = plan_disjoint_merge_wave(state_surplus_three, cfg)
+        assert len(wave_surplus) == 1
+        assert (wave_surplus[0].src, wave_surplus[0].dst) == ((0, 1), (0, 2))
+        assert (wave_surplus[0].result_name, wave_surplus[0].result_level) == ("隔热棉", 4)
+
+        # 订单 0 要 2 个布匹(Lv3)，盘面只有 3 个布匹(Lv3) -> 必须保护 2 个给订单，仅剩 1 个不可配对，绝不拆散订单
+        state_surplus_protected = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "布匹", 3, has_check=True),
+                BoardCell(0, 1, "NORMAL", "布匹", 3, has_check=True),
+                BoardCell(0, 2, "NORMAL", "布匹", 3),
+                empty_count=8,
+            ),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0,
+                    items=(
+                        OrderItem("布匹", 3, checked=True),
+                        OrderItem("布匹", 3, checked=True),
+                    ),
+                ),
+            ),
+        )
+        assert plan_disjoint_merge_wave(state_surplus_protected, cfg) == ()
 
         # 珊瑚与珠宝体系：1 级小海螺网状格可经珊瑚礁连点 1 次产出
         state_coral = WorkshopBoardState(
@@ -1062,8 +1205,8 @@ class TestPlanNextActionAndConsumables:
             plan_coral.burst_tap.taps,
         ) == ("珊瑚礁", "coral_main", 1)
 
-        # 木工副产玩具链：严格受 <= 3 级封顶（2 个 3 级鱼皮风筝即使空位 <= 4 也不合出 4 级海洋球）
-        state_toy = WorkshopBoardState(
+        # 木工副产玩具链：2 个 3 级鱼皮风筝保留不合；3 个 3 级鱼皮风筝合 1 对出 4 级海洋球（留 1 个）
+        state_toy_two = WorkshopBoardState(
             cells=_board(
                 BoardCell(0, 0, "NORMAL", "鱼皮风筝", 3),
                 BoardCell(0, 1, "NORMAL", "鱼皮风筝", 3),
@@ -1071,7 +1214,24 @@ class TestPlanNextActionAndConsumables:
             ),
             orders=(),
         )
-        assert plan_disjoint_merge_wave(state_toy, cfg) == ()
+        assert plan_disjoint_merge_wave(state_toy_two, cfg) == ()
+
+        state_toy_three = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "鱼皮风筝", 3),
+                BoardCell(0, 1, "NORMAL", "鱼皮风筝", 3),
+                BoardCell(0, 2, "NORMAL", "鱼皮风筝", 3),
+                empty_count=8,
+            ),
+            orders=(),
+        )
+        wave_toy = plan_disjoint_merge_wave(state_toy_three, cfg)
+        assert len(wave_toy) == 1
+        assert (wave_toy[0].item_name, wave_toy[0].result_name, wave_toy[0].result_level) == (
+            "鱼皮风筝",
+            "海洋球",
+            4,
+        )
 
     def test_burst_empty_reserve_prefers_merge_and_exits_cleanly_without_filling_board(
         self,
