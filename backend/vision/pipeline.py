@@ -770,6 +770,35 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             return None
         if self.check_clean_hud(frame_ref).is_clean_hud:
             return None
+        def _compact_text(lines: Sequence[OcrLine]) -> str:
+            return re.sub(
+                r"\s+", "", "".join(ln.text for ln in lines if ln.text and ln.text.strip())
+            )
+
+        def _ocr_with_2x_fallback(
+            roi: tuple[int, int, int, int],
+            roi_name: str,
+            matcher: Any,
+        ) -> tuple[list[OcrLine], str, str]:
+            lines_1x = self.ocr_roi(frame_ref, roi, frame_id=fid, roi_name=roi_name)
+            text_1x = _compact_text(lines_1x)
+            if matcher(text_1x) or self.ocr_backend is None:
+                return lines_1x, text_1x, text_1x
+            patch = crop_ref(frame_ref, *roi)
+            if patch.size == 0 or float(np.std(patch)) < 3.0:
+                return lines_1x, text_1x, text_1x
+            up = cv2.resize(patch, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            lines_2x = list(
+                self.ocr_backend.recognize(
+                    up, frame_id=f"{fid}_{roi_name}_2x", roi_name=f"{roi_name}_2x"
+                )
+            )
+            text_2x = _compact_text(lines_2x)
+            raw_both = f"{text_1x} {text_2x}".strip()
+            if matcher(text_2x):
+                return lines_2x, text_2x, raw_both
+            return lines_1x, text_1x, raw_both
+
         try:
             shortage, _ = self.detect_shortage_modal(frame_ref, frame_id=fid)
             if shortage:
@@ -780,31 +809,21 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
                 frame_id=fid,
                 roi_name="museum_form_team_title",
             )
-            duration_lines = self.ocr_roi(
-                frame_ref,
+            title_text = _compact_text(title_lines)
+            duration_lines, duration_text, duration_all = _ocr_with_2x_fallback(
                 MUSEUM_FORM_TEAM_DURATION_ROI,
-                frame_id=fid,
-                roi_name="museum_form_team_duration",
+                "museum_form_team_duration",
+                lambda t: any(lbl in t for lbl in ("4小时", "8小时", "12小时")),
             )
-            start_lines = self.ocr_roi(
-                frame_ref,
+            start_lines, start_text, start_all = _ocr_with_2x_fallback(
                 MUSEUM_FORM_TEAM_START_BTN_ROI,
-                frame_id=fid,
-                roi_name="museum_form_team_start_btn",
+                "museum_form_team_start_btn",
+                lambda t: ("开始探险" in t or "开始探索" in t),
             )
         except RuntimeError:
             return None
 
-        title_text = re.sub(
-            r"\s+", "", "".join(ln.text for ln in title_lines if ln.text and ln.text.strip())
-        )
-        duration_text = re.sub(
-            r"\s+", "", "".join(ln.text for ln in duration_lines if ln.text and ln.text.strip())
-        )
-        start_text = re.sub(
-            r"\s+", "", "".join(ln.text for ln in start_lines if ln.text and ln.text.strip())
-        )
-        combined = f"{title_text} {duration_text} {start_text}"
+        combined = f"{title_text} {duration_all} {start_all}"
 
         if any(bad in combined for bad in _MUSEUM_DURATION_PAID_KEYWORDS):
             return None

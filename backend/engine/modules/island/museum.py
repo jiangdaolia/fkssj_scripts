@@ -1091,6 +1091,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     "hasUnmetOrder": has_unmet_order,
                     "targetFactor": target_factor,
                     "effectiveFactor": effective_factor,
+                    **({"notes": list(notes)} if notes else {}),
                 },
             )
         elif slots_unrecognized:

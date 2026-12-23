@@ -1827,6 +1827,41 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
         is None
     )
 
+    # 7. 1x 低分窗口回归：1x 漏读黄底「开始探险」按钮时，2x 放大补读命中后正常签发；
+    #    但若 1x 检出付费词，即使 2x 命中也必须 100% 拒签
+    import cv2
+
+    textured_modal = modal_img.copy()
+    cv2.rectangle(textured_modal, (300, 1300), (600, 1410), (40, 195, 250), -1)
+    cv2.putText(
+        textured_modal, "START", (340, 1370), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (20, 20, 20), 4
+    )
+    bundle.ocr.register(
+        None,
+        "museum_form_team_duration",
+        [OcrLine("8小时", 0.5, (415, 1240, 495, 1274)), OcrLine("12小时", 0.3, (620, 1240, 718, 1274))],
+    )
+    bundle.ocr.register(None, "museum_form_team_start_btn", [])
+    bundle.ocr.register(
+        None, "museum_form_team_start_btn_2x", [OcrLine("开始探险", 1.0, (140, 88, 524, 198))]
+    )
+    proof_2x = bundle.vision.issue_museum_form_team_duration_proof(
+        textured_modal, frame_id="modal_1x_fallback_ok", factor=2
+    )
+    assert isinstance(proof_2x, StrongContextProof)
+    assert proof_2x.action_word == "8小时"
+
+    # 若 1x 存在付费词，2x 不得覆盖绕过拦截
+    bundle.ocr.register(
+        None, "museum_form_team_start_btn", [OcrLine("钻石购买", 0.99, (345, 1320, 540, 1385))]
+    )
+    assert (
+        bundle.vision.issue_museum_form_team_duration_proof(
+            textured_modal, frame_id="modal_1x_paid_blocked", factor=2
+        )
+        is None
+    )
+
 
 def _run_form_team_factor_scenario(
     *,
