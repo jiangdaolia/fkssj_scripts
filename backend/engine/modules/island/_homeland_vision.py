@@ -784,9 +784,9 @@ def check_workshop_anchors(
     return ("仓库" in bl), ("庇护" in br or "所" in br)
 
 
-def read_stamina(img: np.ndarray, *, ocr_roi_fn: OcrRoiCallable | None) -> int | None:
-    """读取顶部工坊体力数值（0..999），过滤回体倒计时（含冒号）并兼容 X/Y 分数格式。"""
-    for ln in _run_ocr(ocr_roi_fn, img, WORKSHOP_STAMINA_ROI, "homeland_stamina"):
+def parse_stamina_from_ocr_lines(lines: Sequence[OcrLine]) -> int | None:
+    """从工坊体力 ROI 的 OCR 行中解析数值（0..999），过滤回体倒计时并兼容 X/Y 分数格式。"""
+    for ln in lines:
         raw = str(ln.text or "").strip()
         if not raw or ":" in raw or "：" in raw:
             continue
@@ -798,6 +798,13 @@ def read_stamina(img: np.ndarray, *, ocr_roi_fn: OcrRoiCallable | None) -> int |
             if 0 <= val <= 999:
                 return val
     return None
+
+
+def read_stamina(img: np.ndarray, *, ocr_roi_fn: OcrRoiCallable | None) -> int | None:
+    """读取顶部工坊体力数值（0..999），过滤回体倒计时（含冒号）并兼容 X/Y 分数格式。"""
+    return parse_stamina_from_ocr_lines(
+        _run_ocr(ocr_roi_fn, img, WORKSHOP_STAMINA_ROI, "homeland_stamina")
+    )
 
 
 def read_coins(img: np.ndarray, *, ocr_roi_fn: OcrRoiCallable | None) -> int | None:

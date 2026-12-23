@@ -4096,6 +4096,303 @@ def test_homeland_execute_burst_tap_select_retry_skips_when_empty_cells_drop_to_
     assert state_b.empty_cells == 2
 
 
+def test_homeland_stamina_ocr_drop_and_reserve_exit_recheck_prevents_false_early_stop(
+    tmp_path: Path,
+) -> None:
+    """实机回归：防止体力 OCR 单帧丢位（如将 44 错读成 4）触发假 stamina_reserved 提前收尾并误锁 10h 冷却。
+
+    覆盖 4 个核心场景：
+    1. _execute_burst_tap 连点 1 下前体力 45，落位后首帧错读成 4（物理不可能暴跌）-> 重截帧复核恢复 44；
+    2. 批量主循环中单帧将真实体力 44 错读成 4（含首帧无基线错读）-> 退出 stamina_reserved 前强制重截帧复核并继续消耗至真实保留线 10；
+    3. 非纯色真实像素 ROI 上 1x 漏位读成 4、2x 放大补读出 44 -> 同帧自动采信 44；
+    4. 玩家真实低体力（连续独立截帧稳定读出 4）-> 正常以 stamina_reserved 干净收尾，绝不死循环。
+    """
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        _BatchRunState,
+        _execute_burst_tap,
+        run_homeland_workshop_batch_phase,
+    )
+    from backend.engine.modules.island._homeland_solver import BurstTapAction
+    from backend.engine.modules.island._homeland_vision import (
+        WORKSHOP_STAMINA_ROI,
+        WorkshopFrameSnapshot,
+        WorkshopModalState,
+    )
+    from backend.engine.modules.island.homeland import HomelandWorkshopSettings
+
+    icon_store = HomelandIconStore(override_dir=tmp_path / "stamina_drop_guard_overrides")
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "stamina_drop_guard_tpl")
+
+    # ------------------------------------------------------------------
+    # 场景 1：_execute_burst_tap 连点 1 下前 45，落位后单帧错读成 4 -> 自动重截帧恢复 44
+    # ------------------------------------------------------------------
+    sim1 = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={(4, 3): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main")},
+        stamina=45,
+        coins=100,
+    )
+    sim1.screen = "workshop"
+    harness1 = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness1.ctx.post_click_settle_s = 0.0
+    sim1.attach(harness1)
+
+    orig_resolver1 = harness1.bundle.ocr._resolver
+    calls1: list[tuple[str | None, list[str]]] = []
+
+    def _drop_to_4_once(
+        roi_bgr: np.ndarray,
+        frame_id: str | None,
+        roi_name: str | None,
+        roi: tuple[int, int, int, int] | None,
+    ) -> list[OcrLine]:
+        if roi_name == "homeland_stamina":
+            if len(calls1) == 0:
+                calls1.append((frame_id, ["4"]))
+                return [OcrLine(text="4", confidence=0.95, bbox=(10, 5, 40, 30))]
+            lines = orig_resolver1(roi_bgr, frame_id, roi_name, roi)
+            calls1.append((frame_id, [ln.text for ln in lines]))
+            return lines
+        return orig_resolver1(roi_bgr, frame_id, roi_name, roi)
+
+    harness1.bundle.ocr._resolver = _drop_to_4_once
+    snap_stub1 = WorkshopFrameSnapshot(
+        in_workshop=True,
+        has_warehouse_anchor=True,
+        has_shelter_anchor=True,
+        stamina=45,
+        coins=100,
+        ready_order_button=None,
+        flying_coins_active=False,
+        modal=WorkshopModalState(is_open=False, kind="none", top_v=200.0, bot_v=200.0),
+        board=None,
+        orders=(),
+    )
+    action1 = BurstTapAction(
+        producer_coord=(4, 3),
+        producer_name="咸鱼风干机",
+        producer_level=5,
+        taps=1,
+        target_chain="fish_main",
+        target_item="生鱼片",
+        target_level=2,
+        deficit=1,
+        is_consumable_producer=False,
+    )
+    state1 = _BatchRunState(
+        cur_frame=harness1.bundle.ports.window.capture_frame(),
+        empty_cells=62,
+        latest_stamina=45,
+        last_selected=(4, 3),
+    )
+    progressed1, preempted1 = _execute_burst_tap(
+        harness1.ctx,
+        snap_stub1,
+        action1,
+        state1,
+        timings=HomelandBatchTimings(
+            burst_tap_interval_s=0.0,
+            burst_settle_s=0.0,
+            stamina_retry_delay_s=0.0,
+        ),
+    )
+    assert (progressed1, preempted1) == (True, False)
+    assert len(calls1) == 2
+    assert calls1[0][1] == ["4"]
+    assert calls1[1][1] == ["44"]
+    assert calls1[1][0] != calls1[0][0], "异常暴跌必须触发独立重截帧复核"
+    assert state1.latest_stamina == 44
+
+    # ------------------------------------------------------------------
+    # 场景 2：批量主循环首帧（无基线）与中途各一次错读成 4 -> 退出前强制复核恢复并消耗至真实保留线 10
+    # ------------------------------------------------------------------
+    sim2 = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={(4, 3): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main")},
+        orders=[SimOrder(tray_index=0, items=[("烤鱼", 6)], reward=90)],
+        stamina=32,
+        coins=100,
+    )
+    sim2.screen = "workshop"
+    harness2 = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness2.ctx.post_click_settle_s = 0.0
+    sim2.attach(harness2)
+
+    orig_resolver2 = harness2.bundle.ocr._resolver
+    stamina_reads2 = 0
+    mid_glitch_injected = False
+
+    def _glitch_first_and_mid(
+        roi_bgr: np.ndarray,
+        frame_id: str | None,
+        roi_name: str | None,
+        roi: tuple[int, int, int, int] | None,
+    ) -> list[OcrLine]:
+        nonlocal stamina_reads2, mid_glitch_injected
+        if roi_name == "homeland_stamina":
+            stamina_reads2 += 1
+            if stamina_reads2 == 1:
+                # 首帧无基线时直接将 24 错读成 2（<= stamina_reserve=10）
+                return [OcrLine(text="2", confidence=0.92, bbox=(10, 5, 40, 30))]
+            if not mid_glitch_injected and 12 <= sim2.stamina <= 20:
+                mid_glitch_injected = True
+                return [OcrLine(text="4", confidence=0.92, bbox=(10, 5, 40, 30))]
+        return orig_resolver2(roi_bgr, frame_id, roi_name, roi)
+
+    harness2.bundle.ocr._resolver = _glitch_first_and_mid
+    res2 = asyncio.run(
+        run_homeland_workshop_batch_phase(
+            harness2.ctx,
+            frame=harness2.bundle.ports.window.capture_frame(),
+            settings=HomelandWorkshopSettings(
+                enabled=True,
+                auto_compose=True,
+                submit_orders=True,
+                stamina_reserve=10,
+            ),
+            icon_store=icon_store,
+            timings=HomelandBatchTimings(
+                burst_tap_interval_s=0.0,
+                burst_settle_s=0.0,
+                drag_duration_s=0.0,
+                drag_gap_s=0.0,
+                merge_wave_settle_s=0.0,
+                order_submit_settle_s=0.0,
+                flying_coins_retry_s=0.0,
+                stamina_retry_delay_s=0.0,
+                max_iterations=30,
+            ),
+        )
+    )
+    assert res2.completed_cleanly is True
+    assert mid_glitch_injected is True, "必须实际命中并拦截中途单帧丢位误读"
+    assert res2.metrics.get("stopReason") == "stamina_reserved"
+    assert res2.metrics.get("latestStamina") == 10
+    assert sim2.stamina == 10, "首帧与中途丢位误读都必须被复核拦截，不能把 24/1x 体力误留在盘面"
+
+    # ------------------------------------------------------------------
+    # 场景 3：非纯色真实像素 ROI 上 1x 漏位读成 4，同帧 2x 放大补读出 44 -> 立即采信 44
+    # ------------------------------------------------------------------
+    sim3 = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={(4, 3): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main")},
+        stamina=45,
+        coins=100,
+    )
+    sim3.screen = "workshop"
+    harness3 = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness3.ctx.post_click_settle_s = 0.0
+    sim3.attach(harness3)
+
+    orig_capture3 = harness3.bundle.ports.window.capture_frame
+
+    def _capture_with_textured_stamina_roi() -> CapturedFrame:
+        fr = orig_capture3()
+        sx1, sy1, sx2, sy2 = WORKSHOP_STAMINA_ROI
+        # 注入高对比度非纯色像素（模拟真实数字描边纹理，std >> 3.0）
+        fr.frame_bgr[sy1:sy2, sx1:sx2] = 40
+        fr.frame_bgr[sy1 + 8 : sy2 - 8, sx1 + 20 : sx2 - 20] = 245
+        return fr
+
+    harness3.bundle.ports.window.capture_frame = _capture_with_textured_stamina_roi  # type: ignore[method-assign]
+    orig_resolver3 = harness3.bundle.ocr._resolver
+    upscale_hits3: list[tuple[int, int]] = []
+
+    def _drop_1x_recover_2x(
+        roi_bgr: np.ndarray,
+        frame_id: str | None,
+        roi_name: str | None,
+        roi: tuple[int, int, int, int] | None,
+    ) -> list[OcrLine]:
+        if roi_name == "homeland_stamina":
+            return [OcrLine(text="4", confidence=0.90, bbox=(10, 5, 40, 30))]
+        if roi_name == "homeland_stamina_2x":
+            upscale_hits3.append((int(roi_bgr.shape[1]), int(roi_bgr.shape[0])))
+            return [OcrLine(text="44", confidence=0.99, bbox=(20, 10, 80, 60))]
+        return orig_resolver3(roi_bgr, frame_id, roi_name, roi)
+
+    harness3.bundle.ocr._resolver = _drop_1x_recover_2x
+    state3 = _BatchRunState(
+        cur_frame=harness3.bundle.ports.window.capture_frame(),
+        empty_cells=62,
+        latest_stamina=45,
+        last_selected=(4, 3),
+    )
+    progressed3, preempted3 = _execute_burst_tap(
+        harness3.ctx,
+        snap_stub1,
+        action1,
+        state3,
+        timings=HomelandBatchTimings(
+            burst_tap_interval_s=0.0,
+            burst_settle_s=0.0,
+            stamina_retry_delay_s=0.0,
+        ),
+    )
+    assert (progressed3, preempted3) == (True, False)
+    assert upscale_hits3, "非纯色帧 1x 异常暴跌时必须触发 2x 双三次放大补读"
+    assert upscale_hits3[0] == (
+        (WORKSHOP_STAMINA_ROI[2] - WORKSHOP_STAMINA_ROI[0]) * 2,
+        (WORKSHOP_STAMINA_ROI[3] - WORKSHOP_STAMINA_ROI[1]) * 2,
+    )
+    assert state3.latest_stamina == 44
+
+    # ------------------------------------------------------------------
+    # 场景 4：真实低体力（连续独立截帧稳定读出 4）-> 正常以 stamina_reserved 干净收尾，不死循环
+    # ------------------------------------------------------------------
+    sim4 = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={(4, 3): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main")},
+        orders=[SimOrder(tray_index=0, items=[("烤鱼", 6)], reward=50)],
+        stamina=4,
+        coins=100,
+    )
+    sim4.screen = "workshop"
+    harness4 = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness4.ctx.post_click_settle_s = 0.0
+    sim4.attach(harness4)
+
+    res4 = asyncio.run(
+        run_homeland_workshop_batch_phase(
+            harness4.ctx,
+            frame=harness4.bundle.ports.window.capture_frame(),
+            settings=HomelandWorkshopSettings(
+                enabled=True,
+                auto_compose=True,
+                submit_orders=True,
+                stamina_reserve=10,
+            ),
+            icon_store=icon_store,
+            timings=HomelandBatchTimings(
+                burst_tap_interval_s=0.0,
+                burst_settle_s=0.0,
+                stamina_retry_delay_s=0.0,
+                max_iterations=10,
+            ),
+        )
+    )
+    assert res4.completed_cleanly is True
+    assert res4.metrics.get("stopReason") == "stamina_reserved"
+    assert res4.metrics.get("latestStamina") == 4
+
+
 def test_homeland_e2e_test_module_has_zero_skip_or_xfail_markers() -> None:
     """AST 守护：工坊端到端离线回放与契约测试文件严禁使用 skip / skipif / xfail 豁免。"""
     import ast

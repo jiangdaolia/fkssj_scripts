@@ -61,6 +61,7 @@ from backend.engine.modules.island._homeland_vision import (
     ORDER_BAR_SCROLL_Y,
     ORDER_TRAY_SPECS,
     ROWS,
+    WORKSHOP_STAMINA_ROI,
     BoardCell as VisionBoardCell,
     WorkshopFrameSnapshot,
     WorkshopOrder as VisionWorkshopOrder,
@@ -74,6 +75,7 @@ from backend.engine.modules.island._homeland_vision import (
     is_empty_cell,
     learn_order_slot_once,
     learn_unknown_cell_once,
+    parse_stamina_from_ocr_lines,
     patch_diff_score,
     read_coins,
     read_detail_bar,
@@ -89,6 +91,7 @@ from backend.engine.modules.island._vision_helpers import (
     raise_if_interrupted,
     sleep_preemptible,
 )
+from backend.vision.calibration import crop_ref
 from backend.vision.ports import CapturedFrame, ForbiddenClickError, OcrLine
 
 # 生成器冷却详情栏识别关键词
@@ -154,6 +157,8 @@ class _BatchRunState:
     consecutive_flying_coin_waits: int = 0
     latest_stamina: int | None = None
     stamina_exhausted: bool = False
+    stamina_reserve_recheck_frame_id: str | None = None
+    stamina_reserve_recheck_count: int = 0
     latest_coins: int | None = None
     empty_cells: int = 0
     orders_submitted: int = 0
@@ -417,14 +422,99 @@ def _build_solver_state(
     )
 
 
+_STAMINA_IDLE_MAX_EXPECTED_DROP: int = 5
+_STAMINA_BURST_DROP_TOLERANCE: int = 3
+_STAMINA_UPSCALE_MIN_STD: float = 3.0
+_MAX_STAMINA_RESERVE_RECHECKS: int = 2
+
+
+def _is_suspicious_stamina_drop(
+    observed: int | None,
+    baseline: int | None,
+    *,
+    max_expected_drop: int,
+) -> bool:
+    """判定工坊体力单帧读数是否相对基线发生物理不可能的异常暴跌（如将 44 漏位读成 4）。"""
+    if observed is None or baseline is None:
+        return False
+    return (baseline - observed) > max(0, int(max_expected_drop))
+
+
+def _reconcile_stamina_1x_2x(
+    val_1x: int | None,
+    val_2x: int | None,
+    *,
+    baseline: int | None,
+    max_expected_drop: int,
+) -> int | None:
+    """融合 1x 原图与 2x 双三次放大体力 OCR 读数，优先恢复 1x 漏位丢字。"""
+    if val_2x is None:
+        return val_1x
+    if val_1x is None or val_1x == val_2x:
+        return val_2x
+    if baseline is not None:
+        lo = max(0, baseline - max(0, int(max_expected_drop)))
+        hi = baseline + 2
+        ok_1x = lo <= val_1x <= hi
+        ok_2x = lo <= val_2x <= hi
+        if ok_2x and not ok_1x:
+            return val_2x
+        if ok_1x and not ok_2x:
+            return val_1x
+    s1, s2 = str(val_1x), str(val_2x)
+    if val_2x > val_1x and s1 in s2:
+        return val_2x
+    return val_2x
+
+
+def _read_stamina_with_2x_fallback(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    *,
+    val_1x: int | None,
+    baseline: int | None,
+    max_expected_drop: int,
+    reserve: int = 0,
+) -> int | None:
+    """对非纯色真实帧在漏读、触及保留线或异常暴跌时追加 2x 放大 OCR 补读。"""
+    needs_upscale = (
+        val_1x is None
+        or val_1x <= reserve
+        or _is_suspicious_stamina_drop(val_1x, baseline, max_expected_drop=max_expected_drop)
+    )
+    if not needs_upscale:
+        return val_1x
+    patch = crop_ref(frame.frame_bgr, *WORKSHOP_STAMINA_ROI)
+    if patch.size == 0 or float(np.std(patch)) < _STAMINA_UPSCALE_MIN_STD:
+        return val_1x
+    lines_2x = ocr_roi(
+        ctx,
+        frame,
+        WORKSHOP_STAMINA_ROI,
+        roi_name="homeland_stamina_2x",
+        scale=2.0,
+    )
+    val_2x = parse_stamina_from_ocr_lines(lines_2x)
+    return _reconcile_stamina_1x_2x(
+        val_1x,
+        val_2x,
+        baseline=baseline,
+        max_expected_drop=max_expected_drop,
+    )
+
+
 def _retry_stamina_ocr_once(
     ctx: TaskExecutionContext,
     state: _BatchRunState,
     *,
     timings: HomelandBatchTimings,
     also_read_coins: bool = False,
+    baseline: int | None = None,
+    max_expected_drop: int = _STAMINA_IDLE_MAX_EXPECTED_DROP,
+    reserve: int = 0,
+    commit_state: bool = True,
 ) -> tuple[int | None, int | None, CapturedFrame | None, bool]:
-    """工坊体力 OCR 瞬时漏读时等待后重新截帧再 OCR 一遍。
+    """工坊体力 OCR 瞬时漏读或异常暴跌时等待后重新截帧再 OCR 一遍（非纯色帧附带 2x 放大补读）。
 
     返回 `(retry_stamina, retry_coins, retry_frame, preempted)`。
     """
@@ -436,18 +526,92 @@ def _retry_stamina_ocr_once(
 
     retry_frame = capture_frame(ctx)
     retry_ocr = make_ctx_ocr_fn(ctx, retry_frame)
-    retry_stamina = read_stamina(retry_frame.frame_bgr, ocr_roi_fn=retry_ocr)
+    retry_1x = read_stamina(retry_frame.frame_bgr, ocr_roi_fn=retry_ocr)
+    retry_stamina = _read_stamina_with_2x_fallback(
+        ctx,
+        retry_frame,
+        val_1x=retry_1x,
+        baseline=baseline,
+        max_expected_drop=max_expected_drop,
+        reserve=reserve,
+    )
     retry_coins = (
         read_coins(retry_frame.frame_bgr, ocr_roi_fn=retry_ocr)
         if also_read_coins
         else None
     )
-    if retry_stamina is not None:
+    if commit_state and retry_stamina is not None:
         state.latest_stamina = retry_stamina
         state.cur_frame = retry_frame
     if retry_coins is not None:
         state.latest_coins = retry_coins
     return retry_stamina, retry_coins, retry_frame, False
+
+
+def _confirm_stamina_reading(
+    ctx: TaskExecutionContext,
+    state: _BatchRunState,
+    *,
+    frame: CapturedFrame,
+    raw_stamina: int | None,
+    baseline: int | None,
+    max_expected_drop: int,
+    reserve: int,
+    timings: HomelandBatchTimings,
+    also_read_coins: bool = False,
+    allow_retry: bool = True,
+    fallback_on_unconfirmed_drop: int | None = None,
+) -> tuple[int | None, int | None, CapturedFrame, bool]:
+    """核验顶部工坊体力读数：2x 放大补读 + 漏读/物理异常暴跌时重截帧复核。
+
+    返回 `(verified_stamina, retry_coins, verified_frame, preempted)`。
+    """
+    val = _read_stamina_with_2x_fallback(
+        ctx,
+        frame,
+        val_1x=raw_stamina,
+        baseline=baseline,
+        max_expected_drop=max_expected_drop,
+        reserve=reserve,
+    )
+    is_drop = _is_suspicious_stamina_drop(val, baseline, max_expected_drop=max_expected_drop)
+    if not allow_retry or (val is not None and not is_drop):
+        return val, None, frame, False
+
+    retry_stamina, retry_coins, retry_frame, retry_preempted = _retry_stamina_ocr_once(
+        ctx,
+        state,
+        timings=timings,
+        also_read_coins=also_read_coins,
+        baseline=baseline,
+        max_expected_drop=max_expected_drop,
+        reserve=reserve,
+        commit_state=False,
+    )
+    if retry_preempted:
+        return val, None, frame, True
+
+    if val is None:
+        if retry_stamina is not None and retry_frame is not None:
+            state.latest_stamina = retry_stamina
+            state.cur_frame = retry_frame
+            return retry_stamina, retry_coins, retry_frame, False
+        return None, retry_coins, frame, False
+
+    # 首帧触发了物理不可能的异常暴跌（如 45 -> 4）：
+    # 1) 重截帧恢复至合理范围 -> 采信重截帧；
+    # 2) 两帧独立截帧读数一致（<= 2 误差，如人工退让期间手动消耗了体力）-> 采信真实新值；
+    # 3) 重截帧仍漏读或与首帧矛盾 -> 拒收单帧暴跌脏值，回退安全基线。
+    if retry_stamina is not None and retry_frame is not None:
+        retry_is_drop = _is_suspicious_stamina_drop(
+            retry_stamina, baseline, max_expected_drop=max_expected_drop
+        )
+        if not retry_is_drop or abs(retry_stamina - val) <= 2:
+            state.latest_stamina = retry_stamina
+            state.cur_frame = retry_frame
+            return retry_stamina, retry_coins, retry_frame, False
+    safe_fallback = fallback_on_unconfirmed_drop if fallback_on_unconfirmed_drop is not None else baseline
+    return safe_fallback, retry_coins, frame, False
 
 
 def _recover_unexpected_modal(
@@ -1407,6 +1571,7 @@ def _execute_burst_tap(
     *,
     timings: HomelandBatchTimings,
     empty_reserve: int = DEFAULT_BURST_EMPTY_RESERVE,
+    stamina_reserve: int = 0,
 ) -> tuple[bool, bool]:
     """每批点击生成器前强制实时截帧核查棋盘空位，扣除安全预留空位后连点 K 下并验真落位。"""
     raise_if_interrupted(ctx)
@@ -1522,18 +1687,27 @@ def _execute_burst_tap(
             after_frame = state.cur_frame
 
     after_ocr = make_ctx_ocr_fn(ctx, after_frame)
-    stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
-    if stamina_after is None and (not modal_interrupted or modal_recovered):
-        retry_stamina, _, retry_frame, retry_preempted = _retry_stamina_ocr_once(
-            ctx,
-            state,
-            timings=timings,
-        )
-        if retry_preempted:
-            return False, True
-        if retry_stamina is not None and retry_frame is not None:
-            stamina_after = retry_stamina
-            after_frame = retry_frame
+    raw_stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
+    empty_after_probe = count_empty_board_cells(after_frame.frame_bgr)
+    est_fallback_after = (
+        max(0, stamina_before - max(taps_sent, max(0, empty_before - empty_after_probe)))
+        if stamina_before is not None
+        else None
+    )
+    stamina_after, _, after_frame, retry_preempted = _confirm_stamina_reading(
+        ctx,
+        state,
+        frame=after_frame,
+        raw_stamina=raw_stamina_after,
+        baseline=stamina_before,
+        max_expected_drop=taps_sent + _STAMINA_BURST_DROP_TOLERANCE,
+        reserve=stamina_reserve,
+        timings=timings,
+        allow_retry=(not hit_buy_stamina_modal and (not modal_interrupted or modal_recovered)),
+        fallback_on_unconfirmed_drop=est_fallback_after,
+    )
+    if retry_preempted:
+        return False, True
     empty_after = count_empty_board_cells(after_frame.frame_bgr)
     producer_emptied = is_empty_cell(after_frame.frame_bgr, pr, pc)
 
@@ -1634,18 +1808,24 @@ def _execute_burst_tap(
                     after_frame = state.cur_frame
                 return True, False
             retry_ocr = make_ctx_ocr_fn(ctx, after_frame)
-            stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=retry_ocr)
-            if stamina_after is None:
-                retry_stamina, _, retry_frame, retry_preempted = _retry_stamina_ocr_once(
-                    ctx,
-                    state,
-                    timings=timings,
-                )
-                if retry_preempted:
-                    return False, True
-                if retry_stamina is not None and retry_frame is not None:
-                    stamina_after = retry_stamina
-                    after_frame = retry_frame
+            raw_retry_stamina = read_stamina(after_frame.frame_bgr, ocr_roi_fn=retry_ocr)
+            est_retry_fallback = (
+                max(0, stamina_before - 1) if stamina_before is not None else None
+            )
+            stamina_after, _, after_frame, retry_preempted = _confirm_stamina_reading(
+                ctx,
+                state,
+                frame=after_frame,
+                raw_stamina=raw_retry_stamina,
+                baseline=stamina_before,
+                max_expected_drop=1 + _STAMINA_BURST_DROP_TOLERANCE,
+                reserve=stamina_reserve,
+                timings=timings,
+                allow_retry=True,
+                fallback_on_unconfirmed_drop=est_retry_fallback,
+            )
+            if retry_preempted:
+                return False, True
             empty_after = count_empty_board_cells(after_frame.frame_bgr)
             producer_emptied = is_empty_cell(after_frame.frame_bgr, pr, pc)
             if stamina_after is not None:
@@ -1750,6 +1930,7 @@ def _dispatch_plan(
             state,
             timings=timings,
             empty_reserve=solver_cfg.burst_empty_reserve,
+            stamina_reserve=solver_cfg.stamina_reserve,
         )
     return False, False
 
@@ -1820,7 +2001,16 @@ async def run_homeland_workshop_batch_phase(
         elif not snap.modal.is_open and cur_order_strip is not None and snap.orders:
             state.cached_orders = snap.orders
             state.cached_orders_strip = cur_order_strip.copy()
-        if snap.stamina is not None and not state.stamina_exhausted:
+        prev_stamina_baseline = state.latest_stamina
+        if (
+            snap.stamina is not None
+            and not state.stamina_exhausted
+            and not _is_suspicious_stamina_drop(
+                snap.stamina,
+                prev_stamina_baseline,
+                max_expected_drop=_STAMINA_IDLE_MAX_EXPECTED_DROP,
+            )
+        ):
             state.latest_stamina = snap.stamina
         if snap.coins is not None:
             state.latest_coins = snap.coins
@@ -1870,18 +2060,27 @@ async def run_homeland_workshop_batch_phase(
         if not snap.flying_coins_active:
             state.consecutive_flying_coin_waits = 0
 
-        # 4.5 干净在场态下顶部工坊体力 OCR 瞬时漏读时，短等后重新截帧再 OCR 一遍（同步补读缺失家园币）
-        if snap.stamina is None and not state.stamina_exhausted:
-            retry_stamina, retry_coins, _, retry_preempted = _retry_stamina_ocr_once(
+        # 4.5 干净在场态下顶部工坊体力 OCR 瞬时漏读、触发保留线或相对上轮基线发生异常暴跌时，
+        #     执行 2x 放大补读与独立重截帧复核（同步补读缺失家园币），杜绝单帧丢位（如 44->4）污染状态
+        if not state.stamina_exhausted:
+            verified_stamina, retry_coins, _, retry_preempted = _confirm_stamina_reading(
                 ctx,
                 state,
+                frame=state.cur_frame,
+                raw_stamina=snap.stamina,
+                baseline=prev_stamina_baseline,
+                max_expected_drop=_STAMINA_IDLE_MAX_EXPECTED_DROP,
+                reserve=solver_cfg.stamina_reserve,
                 timings=eff_timings,
                 also_read_coins=(snap.coins is None),
+                allow_retry=True,
+                fallback_on_unconfirmed_drop=prev_stamina_baseline,
             )
             if retry_preempted:
                 return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
-            if retry_stamina is not None:
-                snap.stamina = retry_stamina
+            if verified_stamina is not None:
+                snap.stamina = verified_stamina
+                state.latest_stamina = verified_stamina
             if snap.coins is None and retry_coins is not None:
                 snap.coins = retry_coins
 
@@ -1979,6 +2178,36 @@ async def run_homeland_workshop_batch_phase(
             )
 
         if plan.kind == "noop":
+            # 触发 stamina_reserved 准备提前收尾（且非真实买体弹窗耗尽）前，
+            # 强制独立重截帧 + 2x 放大复核一次，彻底杜绝首帧/单帧丢位（如 44->4）误退并误锁 10h 冷却
+            if (
+                plan.noop is not None
+                and plan.noop.stamina_reserved
+                and not state.stamina_exhausted
+                and state.stamina_reserve_recheck_frame_id != state.cur_frame.frame_id
+                and state.stamina_reserve_recheck_count < _MAX_STAMINA_RESERVE_RECHECKS
+            ):
+                recheck_stamina, _, recheck_frame, recheck_preempted = _retry_stamina_ocr_once(
+                    ctx,
+                    state,
+                    timings=eff_timings,
+                    baseline=state.latest_stamina,
+                    max_expected_drop=_STAMINA_IDLE_MAX_EXPECTED_DROP,
+                    reserve=solver_cfg.stamina_reserve,
+                    commit_state=False,
+                )
+                if recheck_preempted:
+                    return state.make_result(
+                        preempted=True, completed_cleanly=False, stop_reason="preempted"
+                    )
+                state.stamina_reserve_recheck_count += 1
+                if recheck_frame is not None:
+                    state.cur_frame = recheck_frame
+                state.stamina_reserve_recheck_frame_id = state.cur_frame.frame_id
+                if recheck_stamina is not None:
+                    state.latest_stamina = recheck_stamina
+                    if recheck_stamina > solver_cfg.stamina_reserve:
+                        continue
             return state.make_result(
                 completed_cleanly=True,
                 stop_reason=(plan.noop.reason if plan.noop is not None else "noop"),
@@ -2008,6 +2237,9 @@ async def run_homeland_workshop_batch_phase(
 
         if progressed:
             state.no_progress_rounds = 0
+            if plan.kind == "burst_tap":
+                state.stamina_reserve_recheck_count = 0
+                state.stamina_reserve_recheck_frame_id = None
         else:
             state.no_progress_rounds += 1
             if state.no_progress_rounds >= eff_timings.max_no_progress_rounds:
