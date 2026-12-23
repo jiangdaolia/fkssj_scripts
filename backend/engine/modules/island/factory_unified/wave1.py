@@ -49,11 +49,49 @@ from backend.engine.recipe_dag import (
 )
 
 
+_SLOT1_COUNTDOWN_DRIFT_TOLERANCE_S: float = 2.0
+
+
 def _fac_module() -> Any:
     """延迟加载 `island.factory` 模块，避免子包导入期与 `factory.py` 循环依赖。"""
     from backend.engine.modules.island import factory as fac
 
     return fac
+
+
+def _read_slot1_countdown_from_frame(
+    ctx: Any,
+    frame: Any,
+) -> float | None:
+    """从当前工厂面板帧直接 OCR 第 1 槽倒计时（0 额外点击/切厂）。"""
+    if getattr(ctx, "ports", None) is None:
+        return None
+    fac = _fac_module()
+    cd_text = " ".join(
+        line.text.strip()
+        for line in ocr_roi(
+            ctx,
+            frame,
+            fac.FACTORY_SLOT1_COUNTDOWN_ROI,
+            roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
+        )
+    )
+    cd_raw = parse_duration_seconds_optional(cd_text)
+    if cd_raw is not None and cd_raw >= 0:
+        return float(cd_raw)
+    return None
+
+
+def _countdown_within_tolerance(
+    live_s: float | None,
+    decayed_s: float | None,
+) -> bool:
+    """判断实机 OCR 倒计时与账本衰减值是否处于整秒取整容差内。"""
+    if live_s is None:
+        return True
+    if decayed_s is None:
+        return False
+    return abs(float(live_s) - float(decayed_s)) <= _SLOT1_COUNTDOWN_DRIFT_TOLERANCE_S
 
 
 def calibrate_missing_crop_ingredients_for_empty_building(
@@ -287,13 +325,21 @@ def _service_special_building_wave1(
                 obs_slot_items, obs_in_progress, queue_occupied=obs_queue_occupied
             )
 
+    live_sp_rem_s: float | None = sp_slot1_rem_s
+    if existing_sp_slots and live_sp_rem_s is None:
+        live_sp_rem_s = _read_slot1_countdown_from_frame(runtime.ctx, navigator.frame)
+        if live_sp_rem_s is not None:
+            sp_slot1_rem_s = live_sp_rem_s
+
     if prev_dyn_sp is not None and prev_dyn_sp.queue_slots:
+        decayed_sp_rem_s = decay_slot1_remaining_s(prev_dyn_sp, now_sp_ms)
         if sp_slot1_rem_s is None:
-            sp_slot1_rem_s = decay_slot1_remaining_s(prev_dyn_sp, now_sp_ms)
+            sp_slot1_rem_s = decayed_sp_rem_s
         if (
             prev_dyn_sp.next_claim_at_ms is not None
             and existing_sp_slots == prev_dyn_sp.queue_slots
             and now_sp_ms < int(prev_dyn_sp.next_claim_at_ms)
+            and _countdown_within_tolerance(live_sp_rem_s, decayed_sp_rem_s)
         ):
             preserved_sp_next_claim_ms = int(prev_dyn_sp.next_claim_at_ms)
 
@@ -306,20 +352,6 @@ def _service_special_building_wave1(
 
     # 选种厂进厂 `< 5 秒` 判空（ADR-0024 / 工单 #191）：整队已知剩余 < 5s 出队清空后按空队列执行秒产全补满
     if official_name == "选种厂" and produce_allowed and existing_sp_slots:
-        if sp_slot1_rem_s is None and getattr(runtime.ctx, "ports", None) is not None:
-            cd_text_sp = " ".join(
-                line.text.strip()
-                for line in ocr_roi(
-                    runtime.ctx,
-                    navigator.frame,
-                    fac.FACTORY_SLOT1_COUNTDOWN_ROI,
-                    roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
-                )
-            )
-            cd_raw_sp = parse_duration_seconds_optional(cd_text_sp)
-            if cd_raw_sp is not None and cd_raw_sp >= 0:
-                sp_slot1_rem_s = float(cd_raw_sp)
-
         sp_in_prog_for_cls: dict[str, int] = {}
         for s_it in existing_sp_slots:
             if s_it != "__unknown__":
@@ -559,35 +591,41 @@ async def run_wave1_ring_and_instant_convergence(
                 prev_dyn_bldg.next_claim_at_ms is not None
                 and now_ms_cur >= int(prev_dyn_bldg.next_claim_at_ms)
             )
-            rem_expired = adjusted_rem_s is not None and adjusted_rem_s <= 0.0
             vis_occ_now = fac._observed_queue_occupied_fac(runtime.ctx, frame)
-            warm_cls = classify_entry_queue_snapshot(
-                queue_occupied=len(prev_dyn_bldg.queue_slots),
-                queue_slots=list(prev_dyn_bldg.queue_slots),
-                slot1_remaining_s=adjusted_rem_s,
-                daily=runtime.state.daily,
-                permanent_instant_items=runtime.effective_instant_items,
-            )
-            if (
-                not claim_due
-                and not rem_expired
-                and vis_occ_now == len(prev_dyn_bldg.queue_slots)
-                and warm_cls.classification == "non_empty"
-            ):
-                obs_frame = frame
-                templates: list[tuple[str, Any, Any]] = []
-                bldg_unlocked = set(
-                    runtime.state.daily.unlocked_items_by_building.get(
-                        official_name, ()
-                    )
+            if not claim_due and vis_occ_now == len(prev_dyn_bldg.queue_slots):
+                live_rem_s = _read_slot1_countdown_from_frame(runtime.ctx, frame)
+                eff_rem_s = live_rem_s if live_rem_s is not None else adjusted_rem_s
+                rem_expired = eff_rem_s is not None and eff_rem_s <= 0.0
+                warm_cls = classify_entry_queue_snapshot(
+                    queue_occupied=len(prev_dyn_bldg.queue_slots),
+                    queue_slots=list(prev_dyn_bldg.queue_slots),
+                    slot1_remaining_s=eff_rem_s,
+                    daily=runtime.state.daily,
+                    permanent_instant_items=runtime.effective_instant_items,
                 )
-                slot_items: list[str | None] | None = list(prev_dyn_bldg.queue_slots)
-                bldg_in_progress: dict[str, int] = {}
-                for s_it in prev_dyn_bldg.queue_slots:
-                    bldg_in_progress[s_it] = bldg_in_progress.get(s_it, 0) + 1
-                queue_occupied = len(prev_dyn_bldg.queue_slots)
-                slot1_remaining_s = adjusted_rem_s
-                preserved_next_claim_ms = prev_dyn_bldg.next_claim_at_ms
+                if not rem_expired and warm_cls.classification == "non_empty":
+                    obs_frame = frame
+                    templates: list[tuple[str, Any, Any]] = []
+                    bldg_unlocked = set(
+                        runtime.state.daily.unlocked_items_by_building.get(
+                            official_name, ()
+                        )
+                    )
+                    slot_items: list[str | None] | None = list(
+                        prev_dyn_bldg.queue_slots
+                    )
+                    bldg_in_progress: dict[str, int] = {}
+                    for s_it in prev_dyn_bldg.queue_slots:
+                        bldg_in_progress[s_it] = bldg_in_progress.get(s_it, 0) + 1
+                    queue_occupied = len(prev_dyn_bldg.queue_slots)
+                    slot1_remaining_s = eff_rem_s
+                    preserved_next_claim_ms = (
+                        prev_dyn_bldg.next_claim_at_ms
+                        if _countdown_within_tolerance(live_rem_s, adjusted_rem_s)
+                        else None
+                    )
+                else:
+                    warm_known_blocked = False
             else:
                 warm_known_blocked = False
 
@@ -648,6 +686,10 @@ async def run_wave1_ring_and_instant_convergence(
             if not snap1_expired:
                 bldg_in_progress = dict(snap1.in_progress)
                 queue_occupied = min(DEFAULT_QUEUE_CAPACITY, snap1.queue_occupied)
+                if slot1_remaining_s is None and queue_occupied > 0:
+                    slot1_remaining_s = _read_slot1_countdown_from_frame(
+                        runtime.ctx, obs_frame
+                    )
 
         if (
             runtime.state.dynamic.calibrated
