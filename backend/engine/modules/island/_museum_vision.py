@@ -154,7 +154,22 @@ MUSEUM_COMPLETE_CLAIM_BTN_ROI: tuple[int, int, int, int] = (280, 1280, 620, 1425
 MUSEUM_FORM_TEAM_TITLE_ROI: tuple[int, int, int, int] = (240, 265, 650, 385)
 MUSEUM_FORM_TEAM_HERO_ROI: tuple[int, int, int, int] = (60, 690, 520, 775)
 MUSEUM_FORM_TEAM_SUPPLIES_ROI: tuple[int, int, int, int] = (140, 1060, 750, 1175)
+MUSEUM_FORM_TEAM_DURATION_ROI: tuple[int, int, int, int] = (120, 1215, 760, 1300)
 MUSEUM_FORM_TEAM_START_BTN_ROI: tuple[int, int, int, int] = (280, 1285, 620, 1430)
+
+# 「组建小队」探宝倍数单选圆钮坐标（894×1674 基准，实机 10_form_team_modal.png 标定）
+# 注：2倍(8小时) / 3倍(12小时) 圆钮落于 Layer C `shortage_modal_buy_diamond` 投影带，
+# 严禁普通点击，必须经 `OpenCVVisionPipeline.issue_museum_form_team_duration_proof` 签发强上下文证明后点击。
+MUSEUM_DURATION_RADIO_PTS: dict[int, tuple[float, float]] = {
+    1: (174.0, 1254.0),
+    2: (378.0, 1254.0),
+    3: (583.0, 1254.0),
+}
+MUSEUM_FACTOR_HOURS: dict[int, int] = {
+    1: 4,
+    2: 8,
+    3: 12,
+}
 
 # 兼容别名（保持导出向后兼容）
 MUSEUM_DETAIL_PRIMARY_BTN_PT: tuple[float, float] = MUSEUM_FORM_TEAM_BTN_PT
@@ -232,7 +247,68 @@ class MuseumExploreResult:
     has_unmet_order: bool = False
     slots_unrecognized: bool = False
     skipped_reason: str = ""
+    target_factor: int = 1
+    effective_factor: int = 1
     notes: tuple[str, ...] = field(default_factory=tuple)
+
+
+def normalize_museum_factor(raw: Any) -> int:
+    """将配置中的探宝倍数规整至有效档位 `1`（4小时）/ `2`（8小时）/ `3`（12小时），异常值回退 1。"""
+    if isinstance(raw, bool) or raw is None:
+        return 1
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 1
+    if val <= 1:
+        return 1
+    if val >= 3:
+        return 3
+    return val
+
+
+def museum_cycle_ms_for_factor(factor: int) -> int:
+    """返回指定探宝倍数对应的整周期毫秒数（1倍=4h，2倍=8h，3倍=12h）。"""
+    eff = normalize_museum_factor(factor)
+    return MUSEUM_FACTOR_HOURS[eff] * 3600 * 1000
+
+
+def observe_form_team_selected_factor(frame: CapturedFrame) -> int | None:
+    """通过单选圆钮内亮绿选中点像素占比判定当前「组建小队」选中的探宝倍数（1/2/3；纯色合成帧返回 None）。"""
+    frame_bgr = frame.frame_bgr
+    if frame_bgr is None or frame_bgr.size == 0:
+        return None
+    all_uniform = True
+    best_factor: int | None = None
+    best_ratio = 0.0
+    for factor, (cx, cy) in MUSEUM_DURATION_RADIO_PTS.items():
+        patch = crop_ref(
+            frame_bgr,
+            int(cx) - 22,
+            int(cy) - 22,
+            int(cx) + 22,
+            int(cy) + 22,
+        )
+        if patch.size == 0:
+            continue
+        if not _is_uniform_synthetic_patch(patch):
+            all_uniform = False
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        green_mask = (
+            (hsv[:, :, 0] >= 35)
+            & (hsv[:, :, 0] <= 85)
+            & (hsv[:, :, 1] >= 100)
+            & (hsv[:, :, 2] >= 100)
+        )
+        ratio = float(np.mean(green_mask))
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_factor = factor
+    if all_uniform:
+        return None
+    if best_factor is not None and best_ratio >= 0.12:
+        return best_factor
+    return None
 
 
 def parse_countdown_seconds(text: str) -> int | None:
@@ -763,9 +839,12 @@ __all__ = [
     "MUSEUM_DETAIL_PRIMARY_BTN_PT",
     "MUSEUM_DISPATCH_AUTO_FILL_PT",
     "MUSEUM_DISPATCH_CONFIRM_PT",
+    "MUSEUM_DURATION_RADIO_PTS",
     "MUSEUM_EXPLORE_TITLE_ROI",
     "MUSEUM_EXPLORE_TRAY_LABEL_ROI",
+    "MUSEUM_FACTOR_HOURS",
     "MUSEUM_FORM_TEAM_BTN_PT",
+    "MUSEUM_FORM_TEAM_DURATION_ROI",
     "MUSEUM_FORM_TEAM_HERO_ROI",
     "MUSEUM_FORM_TEAM_START_BTN_ROI",
     "MUSEUM_FORM_TEAM_SUPPLIES_ROI",
@@ -808,6 +887,9 @@ __all__ = [
     "is_museum_explore_panel_frame",
     "is_museum_hall_frame",
     "locate_museum_building_click_point",
+    "museum_cycle_ms_for_factor",
+    "normalize_museum_factor",
+    "observe_form_team_selected_factor",
     "observe_map_nodes",
     "observe_team_slots",
     "pan_to_museum_building",

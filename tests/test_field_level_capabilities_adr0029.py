@@ -98,8 +98,9 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         # island.cargo (2)
         "island.cargo",
         "island.cargoDailyLoadLimit",
-        # island.museum (2)
+        # island.museum (3)
         "island.museum.enabled",
+        "island.museum.factor",
         "island.museum.maps",
         # island.homeland (10，ADR-0032 家园工坊无钻闭环)
         "island.homeland.enabled",

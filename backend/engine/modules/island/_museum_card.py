@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
@@ -10,7 +11,9 @@ from backend.engine.core.contracts import CardContribution
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.island._museum_vision import (
     MUSEUM_COOLDOWN_KEY,
+    MUSEUM_FACTOR_HOURS,
     MuseumExploreResult,
+    normalize_museum_factor,
     read_museum_retry_interval_ms,
 )
 
@@ -48,7 +51,17 @@ def build_museum_card(
     enabled: bool,
     now_ms: int,
 ) -> CardContribution:
-    """生成「博物馆探宝」卡片投影，呈现探索小队状态、本轮收派回执与下次 4 小时检查时间。"""
+    """生成「博物馆探宝」卡片投影，呈现探索小队状态、本轮收派回执与下次检查时间。"""
+    museum_cfg = ctx.get_config_slice("island", "museum")
+    configured_factor = normalize_museum_factor(
+        museum_cfg.get("factor") if isinstance(museum_cfg, Mapping) else 1
+    )
+    cycle_factor = (
+        normalize_museum_factor(result.effective_factor)
+        if result is not None
+        else configured_factor
+    )
+    cycle_hours = MUSEUM_FACTOR_HOURS[cycle_factor]
     cooldowns = ctx.runtime_state.get("cooldowns")
     stored_due_raw = (
         cooldowns.get(f"{module_id}:{MUSEUM_COOLDOWN_KEY}")
@@ -71,7 +84,7 @@ def build_museum_card(
                 "ts": now_ms,
                 "status": "waiting",
                 "title": "博物馆自动探宝未开启",
-                "desc": "可在「基地 → 博物馆 → 自动探宝」启用 4 小时循环收奖与英雄派遣",
+                "desc": f"可在「基地 → 博物馆 → 自动探宝」启用 {cycle_hours} 小时循环收奖与英雄派遣",
             },
             header_stats=[
                 {"label": "自动探宝", "value": "已关闭", "color": "gray"},
@@ -103,7 +116,7 @@ def build_museum_card(
                     if in_cooldown
                     else "等待本轮进入博物馆巡检探宝小队"
                 ),
-                "desc": "每 4 小时或返航到期后自动进馆收奖并重新委派空闲英雄",
+                "desc": f"每 {cycle_hours} 小时或返航到期后自动进馆收奖并重新委派空闲英雄",
             },
             header_stats=[
                 {
@@ -113,7 +126,7 @@ def build_museum_card(
                 },
             ],
             kv_list=[
-                {"label": "循环周期", "value": "4 小时 / 返航倒计时驱动"},
+                {"label": "循环周期", "value": f"{cycle_hours} 小时 / 返航倒计时驱动"},
                 {"label": "下次检查", "value": _format_hhmmss(next_due_ms)},
             ],
             overview={

@@ -26,8 +26,10 @@ from backend.vision.calibration import (
     REF_WIN_H,
     REF_WIN_W,
     LayerAHazardBoard,
+    StrongContextProof,
     VerifiedAnchorProof,
     VisionCalibration,
+    _issue_strong_context_proof,
     _issue_verified_anchor_proof,
     crop_ref,
 )
@@ -54,6 +56,25 @@ from backend.vision.world_safety import (
 
 SHORTAGE_MODAL_TITLE_ROI: tuple[int, int, int, int] = (290, 390, 605, 470)
 RED_BACK_BUTTON_ROI: tuple[int, int, int, int] = (20, 1515, 130, 1615)
+
+# 博物馆「组建小队」时长单选强上下文证明 ROI 与圆钮坐标（894×1674 基准，实机 10_form_team_modal.png 标定）
+MUSEUM_FORM_TEAM_TITLE_ROI: tuple[int, int, int, int] = (240, 265, 650, 385)
+MUSEUM_FORM_TEAM_DURATION_ROI: tuple[int, int, int, int] = (120, 1215, 760, 1300)
+MUSEUM_FORM_TEAM_START_BTN_ROI: tuple[int, int, int, int] = (280, 1285, 620, 1430)
+MUSEUM_FORM_TEAM_DURATION_PTS: dict[int, tuple[float, float]] = {
+    1: (174.0, 1254.0),
+    2: (378.0, 1254.0),
+    3: (583.0, 1254.0),
+}
+_MUSEUM_DURATION_PAID_KEYWORDS: tuple[str, ...] = (
+    "购买",
+    "钻石",
+    "💎",
+    "充值",
+    "加速",
+    "VIP",
+    "所需产品不足",
+)
 
 # 视觉管线世界安全上下文判定涉及的全部 OCR ROI（roi_name -> 矩形），供离线 OCR 转录复用
 WORLD_SAFETY_OCR_ROIS: dict[str, tuple[int, int, int, int]] = {
@@ -729,6 +750,97 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             )
 
         return None
+
+    def issue_museum_form_team_duration_proof(
+        self,
+        frame_ref: np.ndarray,
+        *,
+        frame_id: str,
+        factor: int,
+    ) -> StrongContextProof | None:
+        """为博物馆「组建小队」弹窗内时长单选钮（4/8/12小时）签发单帧单次强上下文证明（ADR-0013）。
+
+        安全红线：
+        1. 基地 clean_hud 或「所需产品不足」缺货弹窗在场时一律拒签；
+        2. 必须同帧正交验明标题「组建小队」、时长行（「4小时/8小时/12小时」）、底部「开始探险」按钮且零付费关键词；
+        3. 仅放行目标单选圆钮所落入的 Layer C 禁区（`shortage_modal_buy_diamond`），Layer A 永远绝对拦截。
+        """
+        fid = str(frame_id or "").strip()
+        if not fid or factor not in MUSEUM_FORM_TEAM_DURATION_PTS:
+            return None
+        if self.check_clean_hud(frame_ref).is_clean_hud:
+            return None
+        try:
+            shortage, _ = self.detect_shortage_modal(frame_ref, frame_id=fid)
+            if shortage:
+                return None
+            title_lines = self.ocr_roi(
+                frame_ref,
+                MUSEUM_FORM_TEAM_TITLE_ROI,
+                frame_id=fid,
+                roi_name="museum_form_team_title",
+            )
+            duration_lines = self.ocr_roi(
+                frame_ref,
+                MUSEUM_FORM_TEAM_DURATION_ROI,
+                frame_id=fid,
+                roi_name="museum_form_team_duration",
+            )
+            start_lines = self.ocr_roi(
+                frame_ref,
+                MUSEUM_FORM_TEAM_START_BTN_ROI,
+                frame_id=fid,
+                roi_name="museum_form_team_start_btn",
+            )
+        except RuntimeError:
+            return None
+
+        title_text = re.sub(
+            r"\s+", "", "".join(ln.text for ln in title_lines if ln.text and ln.text.strip())
+        )
+        duration_text = re.sub(
+            r"\s+", "", "".join(ln.text for ln in duration_lines if ln.text and ln.text.strip())
+        )
+        start_text = re.sub(
+            r"\s+", "", "".join(ln.text for ln in start_lines if ln.text and ln.text.strip())
+        )
+        combined = f"{title_text} {duration_text} {start_text}"
+
+        if any(bad in combined for bad in _MUSEUM_DURATION_PAID_KEYWORDS):
+            return None
+        if not ("组建小队" in title_text or "组队" in title_text):
+            return None
+        if not ("开始探险" in start_text or "开始探索" in start_text):
+            return None
+
+        hours = int(factor) * 4
+        target_label = f"{hours}小时"
+        has_any_duration = any(lbl in duration_text for lbl in ("4小时", "8小时", "12小时"))
+        if not has_any_duration:
+            return None
+
+        tx, ty = MUSEUM_FORM_TEAM_DURATION_PTS[int(factor)]
+        exempted = self._exempted_zones_for_target(tx, ty)
+        if exempted is None or not exempted.issubset({"shortage_modal_buy_diamond"}):
+            return None
+
+        def _max_conf(lines: Sequence[OcrLine]) -> float:
+            confs = [float(ln.confidence) for ln in lines if ln.text and ln.text.strip()]
+            return round(max(confs), 4) if confs else 0.9
+
+        return _issue_strong_context_proof(
+            context_kind="museum_form_team_duration",
+            frame_id=fid,
+            x=tx,
+            y=ty,
+            anchor_scores={
+                "form_team_title": _max_conf(title_lines),
+                "duration_row": _max_conf(duration_lines),
+                "start_explore_btn": _max_conf(start_lines),
+            },
+            exempted_zones=exempted,
+            action_word=target_label,
+        )
 
     def match_item_in_roi(
         self,

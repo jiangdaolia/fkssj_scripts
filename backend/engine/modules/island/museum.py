@@ -43,6 +43,8 @@ from backend.engine.modules.island._museum_vision import (
     MUSEUM_DETAIL_PRIMARY_BTN_PT,
     MUSEUM_DISPATCH_AUTO_FILL_PT,
     MUSEUM_DISPATCH_CONFIRM_PT,
+    MUSEUM_DURATION_RADIO_PTS,
+    MUSEUM_FACTOR_HOURS,
     MUSEUM_FORM_TEAM_BTN_PT,
     MUSEUM_FORM_TEAM_START_BTN_ROI,
     MUSEUM_FORM_TEAM_SUPPLIES_ROI,
@@ -64,6 +66,9 @@ from backend.engine.modules.island._museum_vision import (
     is_museum_explore_panel_frame,
     is_museum_hall_frame,
     locate_museum_building_click_point,
+    museum_cycle_ms_for_factor,
+    normalize_museum_factor,
+    observe_form_team_selected_factor,
     observe_map_nodes,
     observe_team_slots,
     pan_to_museum_building,
@@ -121,6 +126,13 @@ def _preferred_map_names(cfg_source: Any) -> tuple[str, ...]:
     if not isinstance(raw, (list, tuple)):
         return ()
     return tuple(str(item).strip() for item in raw if str(item).strip())
+
+
+def _configured_explore_factor(cfg_source: Any) -> int:
+    museum_cfg = cfg_source.get_config_slice("island", "museum")
+    if not isinstance(museum_cfg, Mapping):
+        return 1
+    return normalize_museum_factor(museum_cfg.get("factor", 1))
 
 
 def _read_stored_next_due_ms(runtime_state: Mapping[str, Any] | None, module_id: str) -> int | None:
@@ -195,11 +207,13 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         leaves_clean_hud=True,
         watched_config_paths=(
             ("island", "museum", "enabled"),
+            ("island", "museum", "factor"),
             ("island", "museum", "maps"),
             ("basic", "reconnectInterval"),
         ),
         implemented_config_paths=(
             "island.museum.enabled",
+            "island.museum.factor",
             "island.museum.maps",
         ),
     )
@@ -480,14 +494,121 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
             return True, ev, after_claim
         return False, None, after_claim
 
+    def _click_form_team_duration_option(
+        self,
+        ctx: TaskExecutionContext,
+        frame: CapturedFrame,
+        *,
+        factor: int,
+        label: str,
+        wait_s: float,
+    ) -> bool:
+        """安全点击「组建小队」时长单选圆钮（1倍直点；2/3倍落于 Layer C 禁区，须经强上下文证明点击）。"""
+        eff = normalize_museum_factor(factor)
+        if eff == 1:
+            pt = MUSEUM_DURATION_RADIO_PTS[1]
+            safe_click(
+                ctx,
+                pt[0],
+                pt[1],
+                label=label,
+                safe_radius_px=4.0,
+                settle_s=max(0.45, wait_s) if wait_s > 0.0 else 0.0,
+            )
+            return True
+        ports = ctx.ports
+        if ports is None:
+            return False
+        issuer = getattr(ports.vision, "issue_museum_form_team_duration_proof", None)
+        clicker = getattr(ports.input_driver, "click_with_context_proof", None)
+        if not callable(issuer) or not callable(clicker):
+            return False
+        proof = issuer(frame.frame_bgr, frame_id=frame.frame_id, factor=eff)
+        if proof is None:
+            return False
+        raise_if_interrupted(ctx)
+        clicker(proof, safe_radius_px=4.0, label=label)
+        sleep_interruptible(ctx, max(0.45, wait_s) if wait_s > 0.0 else 0.0)
+        return True
+
+    def _select_form_team_duration(
+        self,
+        ctx: TaskExecutionContext,
+        frame: CapturedFrame,
+        *,
+        target_factor: int,
+        map_index: int,
+        wait_s: float,
+    ) -> tuple[int, CapturedFrame, str]:
+        """在「组建小队」弹窗按目标倍数切换 4/8/12 小时，未解锁时逐档回落至当前最高可用倍数。"""
+        desired = normalize_museum_factor(target_factor)
+        cur_frame = frame
+        cur_selected = observe_form_team_selected_factor(cur_frame)
+        was_colored = cur_selected is not None
+
+        if desired == 1:
+            if cur_selected in (None, 1):
+                return 1, cur_frame, ""
+            clicked = self._click_form_team_duration_option(
+                ctx,
+                cur_frame,
+                factor=1,
+                label=f"museum:map_{map_index}_select_4h",
+                wait_s=wait_s,
+            )
+            if not clicked:
+                return cur_selected, cur_frame, "duration_select_failed_4h"
+            cur_frame = capture_frame(ctx)
+            observed = observe_form_team_selected_factor(cur_frame)
+            return (observed if observed in (1, 2, 3) else 1), cur_frame, ""
+
+        if cur_selected == desired:
+            return desired, cur_frame, ""
+
+        proof_missing = False
+        for cand in range(desired, 1, -1):
+            if cur_selected == cand:
+                note = "" if cand == desired else f"factor_fallback_{desired}_to_{cand}"
+                return cand, cur_frame, note
+            raise_if_interrupted(ctx)
+            hours = MUSEUM_FACTOR_HOURS[cand]
+            clicked = self._click_form_team_duration_option(
+                ctx,
+                cur_frame,
+                factor=cand,
+                label=f"museum:map_{map_index}_select_{hours}h",
+                wait_s=wait_s,
+            )
+            if not clicked:
+                proof_missing = True
+                continue
+            cur_frame = capture_frame(ctx)
+            observed = observe_form_team_selected_factor(cur_frame)
+            if observed == cand or (observed is None and not was_colored):
+                note = "" if cand == desired else f"factor_fallback_{desired}_to_{cand}"
+                return cand, cur_frame, note
+            if observed in (1, 2, 3):
+                cur_selected = observed
+
+        fallback = cur_selected if cur_selected in (1, 2, 3) else 1
+        if fallback == desired:
+            return fallback, cur_frame, ""
+        if proof_missing:
+            return fallback, cur_frame, f"factor_proof_unavailable_{desired}_to_{fallback}"
+        return fallback, cur_frame, f"factor_fallback_{desired}_to_{fallback}"
+
     def _try_dispatch_on_map(
         self,
         ctx: TaskExecutionContext,
         *,
         map_node: MuseumMapNodeState,
+        target_factor: int = 1,
         wait_s: float,
-    ) -> tuple[bool, int | None, ActionEvidence | None, CapturedFrame, str]:
-        """打开目标已解锁地图，经「组建小队」→ 缺料预检 →「开始探险」委派空闲英雄出发。"""
+    ) -> tuple[bool, int | None, ActionEvidence | None, CapturedFrame, str, int]:
+        """打开目标已解锁地图，经「组建小队」→ 选择探宝时长 → 缺料预检 →「开始探险」委派空闲英雄出发。"""
+        desired_factor = normalize_museum_factor(target_factor)
+        effective_factor = 1
+        duration_note = ""
         safe_click(
             ctx,
             map_node.center_pt[0],
@@ -516,7 +637,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 label=f"museum:close_exploring_map_{map_node.map_index}",
                 settle_s=max(0.4, wait_s) if wait_s > 0.0 else 0.0,
             )
-            return False, existing_rem, None, after_close, "map_already_exploring"
+            return False, existing_rem, None, after_close, "map_already_exploring", effective_factor
 
         # 实机二段式路径：若地图详情底部为「组建小队」，先点安全下半部进入组队确认弹窗
         raw_form_pt = find_ocr_button_center(
@@ -539,6 +660,14 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
             )
             detail_frame = capture_frame(ctx)
             in_form_team = True
+            # 先按目标倍数切换 4/8/12 小时（未解锁时自动回落至最高可用档位），再按最终倍数核验探险物资
+            effective_factor, detail_frame, duration_note = self._select_form_team_duration(
+                ctx,
+                detail_frame,
+                target_factor=desired_factor,
+                map_index=map_node.map_index,
+                wait_s=wait_s,
+            )
             # 组建小队弹窗：只读校验探险物资 `拥有量/需求量`，若任一物资不足直接安全关闭跳过
             supply_lines = ocr_roi(
                 ctx,
@@ -554,7 +683,14 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     label=f"museum:close_supply_shortage_{map_node.map_index}",
                     settle_s=max(0.4, wait_s) if wait_s > 0.0 else 0.0,
                 )
-                return False, None, None, after_close, f"supply_shortage({shortage_desc})"
+                return (
+                    False,
+                    None,
+                    None,
+                    after_close,
+                    f"supply_shortage({shortage_desc})",
+                    effective_factor,
+                )
 
             action_lines = ocr_roi(
                 ctx,
@@ -616,7 +752,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 label=f"museum:close_no_dispatch_btn_{map_node.map_index}",
                 settle_s=max(0.4, wait_s) if wait_s > 0.0 else 0.0,
             )
-            return False, None, None, after_close, "no_dispatch_button"
+            return False, None, None, after_close, "no_dispatch_button", effective_factor
 
         dispatch_pt = clamp_safe_lower_button_point(raw_dispatch_pt, MUSEUM_START_EXPLORE_BTN_PT)
         raise_if_interrupted(ctx)
@@ -649,7 +785,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     label=f"museum:close_detail_after_shortage_{map_node.map_index}",
                     settle_s=max(0.4, wait_s) if wait_s > 0.0 else 0.0,
                 )
-            return False, None, None, after_close, "shortage_skipped"
+            return False, None, None, after_close, "shortage_skipped", effective_factor
 
         new_rem = parse_countdown_seconds(after_text)
         now_exploring = (new_rem is not None and new_rem > 0) or any(
@@ -670,17 +806,25 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
             )
 
         if now_exploring or returned_to_map or mad_changed:
+            hours_tag = MUSEUM_FACTOR_HOURS[effective_factor]
             ev = ActionEvidence(
                 kind="museum_hero_dispatched",
-                summary=f"委派探宝小队前往 {title_text or map_node.name}",
+                summary=f"委派探宝小队前往 {title_text or map_node.name}（{hours_tag}小时）",
                 before="idle",
-                after=f"exploring({new_rem}s)" if new_rem else "exploring",
+                after=f"exploring({new_rem}s)" if new_rem else f"exploring({hours_tag}h)",
                 delta=1,
                 frame_id=after_dispatch.frame_id,
             )
-            return True, new_rem, ev, final_frame, "dispatched"
+            return (
+                True,
+                new_rem,
+                ev,
+                final_frame,
+                duration_note or "dispatched",
+                effective_factor,
+            )
 
-        return False, None, None, final_frame, "dispatch_no_change"
+        return False, None, None, final_frame, "dispatch_no_change", effective_factor
 
     async def execute(
         self,
@@ -700,6 +844,9 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         )
 
         preferred_maps = _preferred_map_names(ctx)
+        target_factor = _configured_explore_factor(ctx)
+        effective_factor = target_factor
+        dispatched_factors: list[int] = []
         teams = observe_team_slots(ctx, cur_frame)
         maps = observe_map_nodes(ctx, cur_frame, preferred_map_names=preferred_maps)
 
@@ -776,19 +923,28 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     preempted = True
                     notes.append("preempted_during_dispatch")
                     break
-                ok, rem_s, ev, cur_frame, reason = self._try_dispatch_on_map(
-                    ctx, map_node=map_node, wait_s=wait_s
+                ok, rem_s, ev, cur_frame, reason, used_factor = self._try_dispatch_on_map(
+                    ctx,
+                    map_node=map_node,
+                    target_factor=target_factor,
+                    wait_s=wait_s,
                 )
                 if rem_s is not None and rem_s > 0:
                     extra_remaining_s.append(rem_s)
                 if ok and ev is not None:
                     dispatched_count += 1
                     dispatch_budget -= 1
+                    dispatched_factors.append(used_factor)
                     action_evidences.append(ev)
+                    if reason and reason != "dispatched":
+                        notes.append(f"map_{map_node.map_index}:{reason}")
                 elif reason:
                     if reason.startswith("supply_shortage") or reason == "shortage_skipped":
                         has_unmet_order = True
                     notes.append(f"map_{map_node.map_index}:{reason}")
+
+        if dispatched_factors:
+            effective_factor = min(dispatched_factors)
 
         if preempted:
             made_progress = (claimed_count > 0) or (dispatched_count > 0)
@@ -802,6 +958,8 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     teams=teams,
                     maps=maps,
                     skipped_reason="preempted",
+                    target_factor=target_factor,
+                    effective_factor=effective_factor,
                     notes=tuple(notes),
                 ),
             )
@@ -838,6 +996,8 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         now_ms = live_now_ms(ctx)
         retry_interval_ms = read_museum_retry_interval_ms(ctx)
         retry_minutes = max(1, round(retry_interval_ms / 60_000))
+        cycle_ms = museum_cycle_ms_for_factor(effective_factor)
+        cycle_hours = MUSEUM_FACTOR_HOURS[effective_factor]
         next_due_ms: int | None = None
         if (
             has_unmet_order
@@ -852,6 +1012,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 dispatched_count=dispatched_count,
                 use_short_retry=(has_unmet_order or slots_unrecognized),
                 retry_interval_ms=retry_interval_ms,
+                cycle_ms=cycle_ms,
             )
             await _persist_museum_cooldown(
                 ctx,
@@ -899,11 +1060,14 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     )
                 )
             ),
+            target_factor=target_factor,
+            effective_factor=effective_factor,
             notes=tuple(notes),
         )
         ctx.set_module_output(_MUSEUM_OUTPUT_KEY, result)
 
         event: TaskEventContribution | None = None
+        fallback_cycle_s = cycle_hours * 3600
         if made_progress:
             if has_unmet_order:
                 event_desc = (
@@ -913,7 +1077,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 )
             else:
                 event_desc = (
-                    f"探索中 {exploring_count} 队，将在约 {max(1, (min_rem_s or 14400) // 60)} 分钟后再次巡检"
+                    f"探索中 {exploring_count} 队（{cycle_hours}小时档），将在约 {max(1, (min_rem_s or fallback_cycle_s) // 60)} 分钟后再次巡检"
                 )
             event = TaskEventContribution(
                 module=MUSEUM_CARD_NAME,
@@ -925,6 +1089,8 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     "dispatchedCount": dispatched_count,
                     "exploringCount": exploring_count,
                     "hasUnmetOrder": has_unmet_order,
+                    "targetFactor": target_factor,
+                    "effectiveFactor": effective_factor,
                 },
             )
         elif slots_unrecognized:
@@ -954,10 +1120,10 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 wait_summary = f"探险小队槽位状态未识别，将于 {effective_wait_minutes} 分钟后重试"
             elif exploring_count > 0:
                 wait_summary = (
-                    f"探索中 {exploring_count} 队，预计约 {max(1, (min_rem_s or 14400) // 60)} 分钟后返航"
+                    f"探索中 {exploring_count} 队，预计约 {max(1, (min_rem_s or fallback_cycle_s) // 60)} 分钟后返航"
                 )
             else:
-                wait_summary = "等待下一轮 4 小时探宝巡检"
+                wait_summary = f"等待下一轮 {cycle_hours} 小时探宝巡检"
             return TaskExecutionDraft.waiting_schedule(
                 int(next_due_ms),
                 persistent=True,

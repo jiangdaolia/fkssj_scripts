@@ -1629,3 +1629,479 @@ def test_museum_and_homeland_use_strictly_separate_entry_shortcuts() -> None:
     assert MUSEUM_PAN_END_PT[1] < MUSEUM_PAN_START_PT[1]
     assert PAN_TO_COMMAND_CENTER_END[1] > PAN_TO_COMMAND_CENTER_START[1]
 
+
+# ---------------------------------------------------------------------------
+# 探宝倍数（4/8/12 小时）选择、强上下文证明与未解锁降级回退测试
+# ---------------------------------------------------------------------------
+
+
+def _paint_form_team_duration_dots(
+    base_bgr: np.ndarray, *, selected_factor: int
+) -> np.ndarray:
+    """在合成「组建小队」帧上绘制三枚探宝时长单选圆钮（选中项为白边+亮绿实心，其余为灰底）。"""
+    import cv2
+
+    from backend.engine.modules.island._museum_vision import MUSEUM_DURATION_RADIO_PTS
+
+    img = base_bgr.copy()
+    for fac, (cx, cy) in MUSEUM_DURATION_RADIO_PTS.items():
+        center = (int(cx), int(cy))
+        if fac == selected_factor:
+            cv2.circle(img, center, 20, (255, 255, 255), -1)
+            cv2.circle(img, center, 14, (30, 175, 45), -1)
+        else:
+            cv2.circle(img, center, 20, (145, 145, 145), -1)
+            cv2.circle(img, center, 20, (60, 60, 60), 2)
+    return img
+
+
+class _RecordingAuditSink:
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+
+    def record_context_click(self, record: Mapping[str, Any]) -> None:
+        self.records.append(dict(record))
+
+
+def test_museum_factor_normalization_and_radio_dot_observation() -> None:
+    """校验探宝倍数规整、周期毫秒计算与单选圆钮绿点状态观测（含实机 10_form_team_modal 夹具）。"""
+    import cv2
+
+    from backend.engine.modules.island._museum_vision import (
+        museum_cycle_ms_for_factor,
+        normalize_museum_factor,
+        observe_form_team_selected_factor,
+    )
+    from backend.vision.calibration import REF_TITLE_H, REF_WIN_H, REF_WIN_W
+    from tests.helpers.world_radar_fixtures import resolve_world_radar_fixture_root
+
+    assert normalize_museum_factor(None) == 1
+    assert normalize_museum_factor(True) == 1
+    assert normalize_museum_factor(0) == 1
+    assert normalize_museum_factor(1) == 1
+    assert normalize_museum_factor(2) == 2
+    assert normalize_museum_factor("2") == 2
+    assert normalize_museum_factor(3) == 3
+    assert normalize_museum_factor(99) == 3
+    assert normalize_museum_factor("bad") == 1
+
+    assert museum_cycle_ms_for_factor(1) == 4 * 3600 * 1000
+    assert museum_cycle_ms_for_factor(2) == 8 * 3600 * 1000
+    assert museum_cycle_ms_for_factor(3) == 12 * 3600 * 1000
+
+    uniform = np.full((REF_WIN_H, REF_WIN_W, 3), 180, dtype=np.uint8)
+    assert observe_form_team_selected_factor(
+        CapturedFrame(frame_bgr=uniform, timestamp_s=0.0, frame_id="uniform")
+    ) is None
+
+    for expected_fac in (1, 2, 3):
+        painted = _paint_form_team_duration_dots(uniform, selected_factor=expected_fac)
+        assert (
+            observe_form_team_selected_factor(
+                CapturedFrame(frame_bgr=painted, timestamp_s=0.0, frame_id=f"fac_{expected_fac}")
+            )
+            == expected_fac
+        )
+
+    # 本地存在脱敏实机夹具时同步验证 10_form_team_modal.png 准确识出当前选中的 4 小时档（factor=1）
+    fixture_root = resolve_world_radar_fixture_root()
+    fixture_path = (
+        fixture_root / "museum_explore_live" / "10_form_team_modal.png"
+        if fixture_root is not None
+        else None
+    )
+    if fixture_path is not None and fixture_path.is_file():
+        raw = cv2.imread(str(fixture_path))
+        assert raw is not None
+        if raw.shape[0] == REF_WIN_H:
+            ref_img = raw
+        else:
+            ref_img = np.full((REF_WIN_H, REF_WIN_W, 3), 255, dtype=np.uint8)
+            ref_img[REF_TITLE_H : REF_TITLE_H + raw.shape[0], : raw.shape[1]] = raw
+        assert (
+            observe_form_team_selected_factor(
+                CapturedFrame(frame_bgr=ref_img, timestamp_s=0.0, frame_id="live_form_team")
+            )
+            == 1
+        )
+
+
+def test_museum_form_team_duration_proof_safety_matrix() -> None:
+    """强上下文证明 `museum_form_team_duration` 正反例矩阵：合法组建小队放行 8h/12h，缺货/付费/主界面 100% 拒签。"""
+    from backend.vision.calibration import STRONG_CONTEXT_KINDS, StrongContextProof
+    from backend.vision.humanized_input import ForbiddenClickError
+    from backend.vision.testing import build_offline_platform_ports
+
+    assert "museum_form_team_duration" in STRONG_CONTEXT_KINDS
+
+    audit = _RecordingAuditSink()
+    dummy_store = build_offline_platform_ports(frames=[("boot", np.zeros((1674, 894, 3), dtype=np.uint8))])
+    store = dummy_store.template_store
+    hud_img = synthesize_clean_hud_frame(store)
+    modal_img = _paint_form_team_duration_dots(
+        synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(230, 210, 200)),
+        selected_factor=1,
+    )
+
+    bundle = build_offline_platform_ports(
+        frames=[("modal", modal_img)],
+        template_store=store,
+        jitter_scale=0.0,
+        context_audit_sink=audit,
+    )
+
+    # 1. 普通直接点击 8 小时单选圆钮（落在 Layer C shortage_modal_buy_diamond 内）必须 100% 硬拦截
+    with pytest.raises(ForbiddenClickError):
+        bundle.humanized_input.click(378.0, 1254.0, label="unverified_8h_click")
+
+    # 2. 正例：三锚点正交齐备（组建小队 + 4/8/12小时 + 开始探险，无付费词且非缺货弹窗）-> 签发并审计落盘
+    ocr_map: dict[str, list[OcrLine]] = {
+        "shortage_modal_title": [],
+        "museum_form_team_title": [OcrLine("组建小队", 0.99, (350, 300, 540, 355))],
+        "museum_form_team_duration": [
+            OcrLine("4小时", 0.98, (210, 1240, 290, 1274)),
+            OcrLine("8小时", 0.98, (415, 1240, 495, 1274)),
+            OcrLine("12小时", 0.98, (620, 1240, 718, 1274)),
+        ],
+        "museum_form_team_start_btn": [OcrLine("开始探险", 0.99, (345, 1320, 540, 1385))],
+    }
+    for roi_k, lines_v in ocr_map.items():
+        bundle.ocr.register(None, roi_k, lines_v)
+
+    proof_8h = bundle.vision.issue_museum_form_team_duration_proof(
+        modal_img, frame_id="modal_ok", factor=2
+    )
+    assert isinstance(proof_8h, StrongContextProof)
+    assert proof_8h.context_kind == "museum_form_team_duration"
+    assert proof_8h.action_word == "8小时"
+    assert proof_8h.exempted_zones == frozenset({"shortage_modal_buy_diamond"})
+
+    bundle.humanized_input.click_with_context_proof(
+        proof_8h, safe_radius_px=4.0, label="museum:select_8h"
+    )
+    assert len(audit.records) == 1
+    assert audit.records[0]["context_kind"] == "museum_form_team_duration"
+    assert audit.records[0]["action_word"] == "8小时"
+    assert audit.records[0]["exempted_zones"] == ["shortage_modal_buy_diamond"]
+
+    # 3. 反例 A：干净主界面 -> 拒签
+    assert (
+        bundle.vision.issue_museum_form_team_duration_proof(
+            hud_img, frame_id="hud_neg", factor=2
+        )
+        is None
+    )
+
+    # 4. 反例 B：「所需产品不足」缺货弹窗 -> 拒签
+    bundle.ocr.register(
+        None, "shortage_modal_title", [OcrLine("所需产品不足", 0.99, (330, 405, 560, 455))]
+    )
+    assert (
+        bundle.vision.issue_museum_form_team_duration_proof(
+            modal_img, frame_id="shortage_neg", factor=2
+        )
+        is None
+    )
+    bundle.ocr.register(None, "shortage_modal_title", [])
+
+    # 5. 反例 C：包含付费关键词（购买/钻石/加速）-> 拒签
+    bundle.ocr.register(
+        None, "museum_form_team_start_btn", [OcrLine("钻石购买", 0.99, (345, 1320, 540, 1385))]
+    )
+    assert (
+        bundle.vision.issue_museum_form_team_duration_proof(
+            modal_img, frame_id="paid_neg", factor=2
+        )
+        is None
+    )
+    bundle.ocr.register(
+        None, "museum_form_team_start_btn", [OcrLine("开始探险", 0.99, (345, 1320, 540, 1385))]
+    )
+
+    # 6. 反例 D：缺少标题或时长行锚点 -> 拒签
+    bundle.ocr.register(None, "museum_form_team_duration", [])
+    assert (
+        bundle.vision.issue_museum_form_team_duration_proof(
+            modal_img, frame_id="no_duration_neg", factor=2
+        )
+        is None
+    )
+
+
+def _run_form_team_factor_scenario(
+    *,
+    configured_factor: int,
+    max_unlocked_factor: int,
+    supplies_by_factor: Mapping[int, list[OcrLine]],
+    emit_countdown: bool = True,
+) -> tuple[Any, dict[str, Any], _RecordingAuditSink]:
+    """构建支持 4/8/12 小时单选与按档位变更物资需求的博物馆探宝端到端测试台。"""
+    from backend.engine.modules.island._museum_vision import MUSEUM_FACTOR_HOURS
+
+    cfg: dict[str, Any] = {
+        "island": {"museum": {"enabled": True, "factor": configured_factor, "maps": []}}
+    }
+    now_ms = 1_781_500_000_000
+    reg = ModuleRegistry([IslandMuseumModule()])
+    harness = build_contract_offline_context(
+        frames=[synthesize_clean_hud_frame()],
+        registry=reg,
+        desired_config=cfg,
+        start_wall_ms=now_ms,
+    )
+    audit = _RecordingAuditSink()
+    harness.bundle.humanized_input.set_context_click_audit_sink(audit)
+    store = harness.template_store
+
+    form_base = synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(230, 210, 200))
+    frames_map = {
+        "hud": synthesize_clean_hud_frame(store),
+        "panned": synthesize_clean_hud_frame(store, bg_color_bgr=(165, 115, 45)),
+        "equip": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(60, 50, 75)),
+        "hall": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(70, 80, 105)),
+        "explore_idle": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(92, 102, 128)),
+        "map_detail_idle": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(112, 108, 138)),
+        "map_detail_exploring": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(132, 128, 152)),
+        "explore_running": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(98, 108, 134)),
+    }
+    st: dict[str, Any] = {
+        "screen": "hud",
+        "seq": 0,
+        "selected_factor": 1,
+        "dispatched_factor": None,
+        "clicks": [],
+        "supply_checks": [],
+    }
+
+    def _cap() -> CapturedFrame:
+        st["seq"] += 1
+        scr = st["screen"]
+        if scr == "form_team":
+            img = _paint_form_team_duration_dots(
+                form_base, selected_factor=int(st["selected_factor"])
+            )
+        else:
+            img = frames_map[scr].copy()
+        return CapturedFrame(
+            frame_bgr=img,
+            timestamp_s=harness.bundle.clock.monotonic(),
+            frame_id=f"{scr}_{st['selected_factor']}_{st['seq']}",
+        )
+
+    def _countdown_text() -> str:
+        fac = int(st["dispatched_factor"] or 1)
+        hours = MUSEUM_FACTOR_HOURS[fac]
+        return f"{hours - 1:02d}:59:58"
+
+    def _ocr(
+        _img: np.ndarray,
+        _roi: tuple[int, int, int, int],
+        *,
+        roi_name: str = "",
+        **_kw: Any,
+    ) -> list[OcrLine]:
+        scr = st["screen"]
+        if roi_name == "shortage_modal_title":
+            return []
+        if roi_name == "museum_building_sign" and scr == "panned":
+            return [OcrLine("MUSEUM", 0.96, (380, 740, 480, 800))]
+        if roi_name == "museum_hall_footer" and scr == "hall":
+            return [
+                OcrLine("寻宝", 0.98, (656, 1505, 710, 1535)),
+                OcrLine("文物", 0.98, (790, 1505, 844, 1535)),
+            ]
+        if roi_name == "museum_explore_title" and scr.startswith("explore"):
+            return [OcrLine("探险寻宝", 0.98, (10, 100, 220, 165))]
+        if roi_name == "museum_team_slot_1":
+            if scr == "explore_idle":
+                return [OcrLine("空闲", 0.98, (65, 1285, 140, 1325))]
+            if scr == "explore_running":
+                return (
+                    [OcrLine(_countdown_text(), 0.98, (50, 1340, 150, 1375))]
+                    if emit_countdown
+                    else []
+                )
+        if roi_name in ("museum_team_slot_2", "museum_team_slot_3") and scr.startswith("explore"):
+            return [OcrLine("未解锁", 0.95, (10, 10, 60, 35))]
+        if roi_name == "museum_map_node_1" and scr.startswith("explore"):
+            if scr == "explore_running" and emit_countdown:
+                return [OcrLine(_countdown_text(), 0.97, (250, 495, 380, 530))]
+            return []
+        if roi_name.startswith("museum_map_node_") and scr.startswith("explore"):
+            return [OcrLine("未解锁", 0.95, (10, 10, 60, 35))]
+        if roi_name == "museum_map_detail_title" and scr.startswith("map_detail"):
+            return [OcrLine("1.旧灯塔瞭望台", 0.98, (276, 220, 611, 276))]
+        if roi_name == "museum_map_detail_action" and scr == "map_detail_idle":
+            return [OcrLine("组建小队", 0.98, (349, 1300, 540, 1365))]
+        if roi_name == "museum_form_team_title" and scr == "form_team":
+            return [OcrLine("组建小队", 0.98, (352, 300, 540, 355))]
+        if roi_name == "museum_form_team_duration" and scr == "form_team":
+            return [
+                OcrLine("4小时", 0.98, (210, 1240, 290, 1274)),
+                OcrLine("8小时", 0.98, (415, 1240, 495, 1274)),
+                OcrLine("12小时", 0.98, (620, 1240, 718, 1274)),
+            ]
+        if roi_name == "museum_form_team_supplies" and scr == "form_team":
+            cur_fac = int(st["selected_factor"])
+            st["supply_checks"].append(cur_fac)
+            return list(supplies_by_factor.get(cur_fac, supplies_by_factor[1]))
+        if roi_name == "museum_form_team_start_btn" and scr == "form_team":
+            return [OcrLine("开始探险", 0.98, (342, 1320, 539, 1385))]
+        if roi_name == "museum_after_dispatch" and scr == "map_detail_exploring":
+            lines = [OcrLine("英雄探索中", 0.98, (77, 1245, 234, 1285))]
+            if emit_countdown:
+                lines.append(OcrLine(_countdown_text(), 0.98, (674, 1305, 799, 1340)))
+            lines.append(OcrLine("加速", 0.98, (681, 1365, 753, 1405)))
+            return lines
+        return []
+
+    orig_click = harness.bundle.ports.input_driver.click
+    orig_ctx_click = harness.bundle.ports.input_driver.click_with_context_proof
+    orig_drag = harness.bundle.ports.input_driver.drag
+
+    def _clk(x: float, y: float, **kwargs: Any) -> Any:
+        lbl = str(kwargs.get("label") or "")
+        st["clicks"].append((round(x, 1), round(y, 1), lbl))
+        res = orig_click(x, y, **kwargs)
+        if lbl.startswith("stage1:equip_camera_reset"):
+            st["screen"] = "equip"
+        elif lbl.startswith("stage1:equip_reset_back"):
+            st["screen"] = "hud"
+        elif lbl.startswith("museum:open_building"):
+            st["screen"] = "hall"
+        elif lbl == "museum:open_explore_panel":
+            st["screen"] = "explore_idle"
+        elif lbl == "museum:open_map_1":
+            st["screen"] = "map_detail_idle"
+        elif lbl.endswith("_form_team"):
+            st["screen"] = "form_team"
+            st["selected_factor"] = 1
+        elif lbl.endswith("_select_4h"):
+            st["selected_factor"] = 1
+        elif lbl.endswith("_confirm_dispatch"):
+            st["dispatched_factor"] = int(st["selected_factor"])
+            st["screen"] = "map_detail_exploring"
+        elif lbl.startswith("museum:close_supply_shortage_"):
+            st["screen"] = "explore_idle"
+        elif lbl.startswith("museum:close_after_dispatch_"):
+            st["screen"] = "explore_running"
+        elif lbl.startswith("museum:withdraw_red_back_"):
+            st["screen"] = "hall" if st["screen"].startswith("explore") else "hud"
+        return res
+
+    def _ctx_clk(proof: Any, **kwargs: Any) -> Any:
+        lbl = str(kwargs.get("label") or "")
+        st["clicks"].append((round(float(proof.x), 1), round(float(proof.y), 1), lbl))
+        res = orig_ctx_click(proof, **kwargs)
+        if lbl.endswith("_select_8h") and max_unlocked_factor >= 2:
+            st["selected_factor"] = 2
+        elif lbl.endswith("_select_12h") and max_unlocked_factor >= 3:
+            st["selected_factor"] = 3
+        return res
+
+    def _drg(x1: float, y1: float, x2: float, y2: float, **kwargs: Any) -> Any:
+        res = orig_drag(x1, y1, x2, y2, **kwargs)
+        if st["screen"] == "hud":
+            st["screen"] = "panned"
+        return res
+
+    harness.bundle.ports.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.ports.vision.ocr_roi = _ocr  # type: ignore[method-assign]
+    harness.bundle.ports.input_driver.click = _clk  # type: ignore[method-assign]
+    harness.bundle.ports.input_driver.click_with_context_proof = _ctx_clk  # type: ignore[method-assign]
+    harness.bundle.ports.input_driver.drag = _drg  # type: ignore[method-assign]
+    return harness, st, audit
+
+
+@pytest.mark.asyncio
+async def test_museum_explore_dispatches_8h_factor_and_checks_2x_supplies() -> None:
+    """配置 factor=2（8小时）时：经强证明切换至 8 小时后再核验 2 倍物资，派遣成功后按 8 小时档落盘冷却与卡片。"""
+    supplies_ok = {
+        1: [OcrLine("16/1", 0.98, (218, 1105, 284, 1138))],
+        2: [OcrLine("16/2", 0.98, (218, 1105, 284, 1138))],
+    }
+    harness, st, audit = _run_form_team_factor_scenario(
+        configured_factor=2,
+        max_unlocked_factor=2,
+        supplies_by_factor=supplies_ok,
+    )
+    unit = IslandMuseumExploreTask()
+    report = await harness.runner.run_task_unit(unit, harness.ctx)
+
+    assert report.ok is True
+    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert st["supply_checks"] == [2]  # 先切换 8 小时，再按 2 倍物资核验
+    assert len(audit.records) == 1
+    assert audit.records[0]["action_word"] == "8小时"
+
+    out = harness.ctx.get_module_output("island.museum:explore")
+    assert isinstance(out, MuseumExploreResult)
+    assert out.dispatched_count == 1
+    assert out.target_factor == 2
+    assert out.effective_factor == 2
+    assert out.min_remaining_s == 7 * 3600 + 59 * 60 + 58
+    assert any("8小时" in ev.summary for ev in report.pipeline_report.evidence.action_evidences)
+    assert report.pipeline_report.outcome.event is not None
+    assert report.pipeline_report.outcome.event.meta["effectiveFactor"] == 2
+
+    card = build_museum_card(
+        harness.ctx,  # type: ignore[arg-type]
+        module_id=MUSEUM_MODULE_ID,
+        result=None,
+        enabled=True,
+        now_ms=harness.bundle.clock.now_ms(),
+    )
+    assert "8 小时" in card.kv_list[0]["value"]
+
+    # 2 倍物资不足（1 倍足够 1/1，切换 8 小时后变为 1/2）：必须安全跳过绝不点开始探险
+    supplies_short_at_2x = {
+        1: [OcrLine("1/1", 0.98, (218, 1105, 284, 1138))],
+        2: [OcrLine("1/2", 0.98, (218, 1105, 284, 1138))],
+    }
+    harness2, st2, _audit2 = _run_form_team_factor_scenario(
+        configured_factor=2,
+        max_unlocked_factor=2,
+        supplies_by_factor=supplies_short_at_2x,
+    )
+    report2 = await harness2.runner.run_task_unit(unit, harness2.ctx)
+    assert report2.ok is True
+    assert st2["supply_checks"] == [2]
+    assert not any(lbl.endswith("_confirm_dispatch") for _x, _y, lbl in st2["clicks"])
+    out2 = harness2.ctx.get_module_output("island.museum:explore")
+    assert isinstance(out2, MuseumExploreResult)
+    assert out2.dispatched_count == 0
+    assert out2.has_unmet_order is True
+
+
+@pytest.mark.asyncio
+async def test_museum_explore_factor_3_falls_back_to_8h_when_12h_locked() -> None:
+    """配置 factor=3（12小时）但仅解锁至 8 小时时，自动降级至 8 小时并按 8 小时整周期兜底冷却。"""
+    supplies = {
+        1: [OcrLine("16/1", 0.98, (218, 1105, 284, 1138))],
+        2: [OcrLine("16/2", 0.98, (218, 1105, 284, 1138))],
+        3: [OcrLine("16/3", 0.98, (218, 1105, 284, 1138))],
+    }
+    harness, st, audit = _run_form_team_factor_scenario(
+        configured_factor=3,
+        max_unlocked_factor=2,
+        supplies_by_factor=supplies,
+        emit_countdown=False,
+    )
+    unit = IslandMuseumExploreTask()
+    start_ms = harness.bundle.clock.now_ms()
+    report = await harness.runner.run_task_unit(unit, harness.ctx)
+
+    assert report.ok is True
+    assert [rec["action_word"] for rec in audit.records] == ["12小时", "8小时"]
+    assert st["supply_checks"] == [2]
+    out = harness.ctx.get_module_output("island.museum:explore")
+    assert isinstance(out, MuseumExploreResult)
+    assert out.dispatched_count == 1
+    assert out.target_factor == 3
+    assert out.effective_factor == 2
+    assert any("factor_fallback_3_to_2" in n for n in out.notes)
+    # 无精确倒计时时按实际生效的 8 小时整周期兜底（而非旧 4 小时）
+    assert out.next_due_at_ms is not None
+    assert out.next_due_at_ms >= start_ms + 8 * 3600 * 1000
+
+
