@@ -119,7 +119,7 @@ _PAID_SUBCARD_EXCLUSION_KEYWORDS: tuple[str, ...] = (
 )
 _PRICE_DIGITS_RE = re.compile(r"^\d{1,5}$")
 _SCOUT_RING_SIBLINGS: tuple[str, ...] = ("宣战", "守军")
-_CITY_WAR_RING_SIBLINGS: tuple[str, ...] = ("守军", "集结", "宣战", "取消宣战")
+_CITY_WAR_RING_SIBLINGS: tuple[str, ...] = ("守军", "集结", "募兵", "宣战", "取消宣战")
 _CITY_WAR_MODAL_TITLE_ROI: tuple[int, int, int, int] = (100, 265, 380, 345)
 _CITY_WAR_MODAL_HEADER_ROI: tuple[int, int, int, int] = (320, 920, 570, 975)
 CITY_WAR_MODAL_CLOSE_X_PT: tuple[float, float] = (786.0, 219.0)
@@ -677,8 +677,8 @@ class WorldSafetyContextMixin:
                         "paid_feature_absent": 1.0,
                     },
                 )
-            # 城市卡底部圆环（守军 / 宣战 / 探查 / 进攻 / 防守）：同排兄弟圆环标签正向佐证后点击标签上方圆环中心
-            if word == "探查" or (allow_red_button and word in ("进攻", "防守")):
+            # 城市卡底部圆环（守军 / 宣战 / 探查 / 进攻 / 防守 / 前往）：同排兄弟圆环标签正向佐证后点击标签上方圆环中心
+            if word == "探查" or (allow_red_button and word in ("进攻", "防守", "前往")):
                 lx, ly = line.center
                 sibling_words = _SCOUT_RING_SIBLINGS if word == "探查" else _CITY_WAR_RING_SIBLINGS
                 siblings = [
