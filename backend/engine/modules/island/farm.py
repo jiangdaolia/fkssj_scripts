@@ -1415,6 +1415,9 @@ def _reset_and_enter_column_head(
         transit_only=p1_is_transit,
     )
     if state not in ("mature", "empty", "growing"):
+        # 点击 1 号田锚点可能已命中周边建筑/锁田并拉偏镜头，失败返回前必须失效相机复位缓存，
+        # 避免回退到 _enter_farm_panel_common 时跳过装备厂复位而在偏移镜头上叠加平移。
+        _invalidate_farm_camera_state(ctx)
         return state, frame, parsed
 
     if col <= 0:
@@ -1430,6 +1433,7 @@ def _reset_and_enter_column_head(
         hud_frame = capture_frame(ctx)  # type: ignore[arg-type]
         if is_neighbor_target_locked_on_hud(hud_frame.frame_bgr, FARM_NEIGHBOR_NW_PT):
             ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+            _invalidate_farm_camera_state(ctx)
             return "locked", hud_frame, None
 
         nw_is_transit = (nw_idx < col - 1) or target_transit_only
@@ -1451,6 +1455,7 @@ def _reset_and_enter_column_head(
         )
         cur_frame = next_frame
         if state not in ("mature", "empty", "growing"):
+            _invalidate_farm_camera_state(ctx)
             return state, next_frame, parsed
 
     return state, cur_frame, parsed

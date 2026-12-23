@@ -3010,22 +3010,24 @@ class RealExecutionEngine:
                     now_ms=now_ms,
                 )
             )
-        # 兜底清理直接记录在 safety.degradation / modular_ctx.degradation 上的子任务降级记录
+        # 兜底清理直接记录在 safety.degradation / modular_ctx.degradation 上的子任务与关联建筑降级记录
         for tdesc in matched_descs:
-            if tdesc.task_id in cleared_list:
-                continue
+            mod = self._module_registry.module_for_task(tdesc.task_id)
+            target_card = mod.descriptor.target_card if mod is not None else ""
             removed = False
-            if (
-                session.safety is not None
-                and session.safety.degradation.clear_task_degraded(tdesc.task_id) is not None
-            ):
-                removed = True
-            if (
-                session.modular_ctx is not None
-                and session.modular_ctx.degradation.clear_task_degraded(tdesc.task_id) is not None
-            ):
-                removed = True
-            if removed:
+            if session.safety is not None:
+                if session.safety.degradation.clear_task_degraded(tdesc.task_id) is not None:
+                    removed = True
+                if target_card and session.safety.degradation.clear_buildings_for_card(target_card):
+                    removed = True
+            if session.modular_ctx is not None:
+                if session.modular_ctx.degradation.clear_task_degraded(tdesc.task_id) is not None:
+                    removed = True
+                if target_card and session.modular_ctx.degradation.clear_buildings_for_card(
+                    target_card
+                ):
+                    removed = True
+            if removed and tdesc.task_id not in cleared_list:
                 cleared_list.append(tdesc.task_id)
 
         if not cleared_list:

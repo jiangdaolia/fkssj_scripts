@@ -220,6 +220,21 @@ class EpochDegradationRegistry:
     def is_building_degraded(self, building_name: str) -> bool:
         return building_name in self._records
 
+    def clear_building_degraded(self, building_name: str) -> DegradedBuildingRecord | None:
+        return self._records.pop(str(building_name or "").strip(), None)
+
+    def clear_buildings_for_card(self, module_card: str) -> tuple[DegradedBuildingRecord, ...]:
+        """清除指定业务卡片下的全部建筑级局部降级记录，不影响其他卡片。"""
+        clean_card = str(module_card or "").strip()
+        if not clean_card:
+            return ()
+        removed: list[DegradedBuildingRecord] = []
+        for bname, rec in list(self._records.items()):
+            if rec.module_card == clean_card:
+                self._records.pop(bname, None)
+                removed.append(rec)
+        return tuple(removed)
+
     def list_degraded_buildings(self) -> tuple[DegradedBuildingRecord, ...]:
         return tuple(self._records.values())
 
