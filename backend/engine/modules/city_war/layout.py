@@ -36,8 +36,8 @@ CITY_WAR_SHORTCUT_ICON_DY: float = -34.0
 # 城市弹窗（「城市：要塞G3」等）与底部圆环动作区
 # ---------------------------------------------------------------------------
 
-CITY_POPUP_TITLE_ROI: tuple[int, int, int, int] = (240, 320, 660, 400)
-CITY_POPUP_ACTION_RING_ROI: tuple[int, int, int, int] = (120, 960, 770, 1135)
+CITY_POPUP_TITLE_ROI: tuple[int, int, int, int] = (160, 240, 740, 520)
+CITY_POPUP_ACTION_RING_ROI: tuple[int, int, int, int] = (80, 860, 820, 1260)
 # 圆环文字顶边向上偏移至圆环按钮中心
 CITY_POPUP_ACTION_RING_DY: float = -42.0
 

@@ -267,8 +267,12 @@ def find_city_popup_action(
     *,
     preferred_action: Literal["attack", "defend"] | None = None,
 ) -> CityPopupAction | None:
-    """正向验明城市弹窗（`城市：...`）并定位底部 `进攻` 或 `防守` 圆环按钮中心。"""
-    title_line = next((ln for ln in title_lines if "城市" in ln.compact), None)
+    """正向验明城市弹窗（`城市/要塞/堡垒/港口/据点`）并定位底部 `进攻` 或 `防守` 圆环按钮中心。"""
+    _TITLE_KEYWORDS = ("城市", "要塞", "堡垒", "港口", "城池", "据点")
+    title_line = next(
+        (ln for ln in title_lines if any(kw in ln.compact for kw in _TITLE_KEYWORDS)),
+        None,
+    )
     if title_line is None:
         return None
     action_order: tuple[tuple[Literal["attack", "defend"], str], ...] = (
@@ -277,7 +281,10 @@ def find_city_popup_action(
         else (("attack", "进攻"), ("defend", "防守"))
     )
     for act, word in action_order:
-        matched = next((ln for ln in ring_lines if ln.compact == word), None)
+        matched = next(
+            (ln for ln in ring_lines if ln.compact == word or (word in ln.compact and len(ln.compact) <= 4)),
+            None,
+        )
         if matched is None:
             continue
         cx = float(matched.center[0])

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -91,6 +92,8 @@ from backend.vision.world_safety import WORLD_POPUP_SCAN_ROI
 CITY_WAR_MODULE_ID = "cityWar.core"
 CITY_WAR_TASK_ID = "cityWar.core:battle"
 CITY_WAR_TARGET_CARD = "世界"
+
+logger = logging.getLogger(__name__)
 
 CITY_WAR_IMPLEMENTED_CONFIG_PATHS: tuple[str, ...] = (
     "world.cityWar.enabled",
@@ -363,17 +366,38 @@ class CityWarTask(BaseAutonomousTask):
             return 0, 0, False
 
         _io.click(ctx, shortcut.click_pt, label=f"city_war:click_first_shortcut:{shortcut.action}")
-        popup_frame = _io.capture(ctx)
-        title_lines = _io.ocr_lines(ctx, popup_frame, CITY_POPUP_TITLE_ROI, roi_name="city_popup_title")
-        ring_lines = _io.ocr_lines(ctx, popup_frame, CITY_POPUP_ACTION_RING_ROI, roi_name="city_popup_ring")
-        action = find_city_popup_action(title_lines, ring_lines, preferred_action=shortcut.action)
+        action = None
+        title_lines = []
+        ring_lines = []
+        for attempt in range(5):
+            popup_frame = _io.capture(ctx)
+            title_lines = _io.ocr_lines(ctx, popup_frame, CITY_POPUP_TITLE_ROI, roi_name="city_popup_title")
+            ring_lines = _io.ocr_lines(ctx, popup_frame, CITY_POPUP_ACTION_RING_ROI, roi_name="city_popup_ring")
+            action = find_city_popup_action(title_lines, ring_lines, preferred_action=shortcut.action)
+            if action is not None:
+                break
+            if attempt < 4 and _io.settle_s(ctx) > 0.0:
+                _io.sleep_hard_interruptible(ctx, 0.35)
         if action is None:
+            logger.warning(
+                "[cityWar] 点击快捷入口 %s 后未识别城市圆环动作: title=%s ring=%s",
+                shortcut.label,
+                [ln.compact for ln in title_lines],
+                [(ln.compact, ln.bbox) for ln in ring_lines],
+            )
             return 0, 0, True
 
+        logger.warning(
+            "[cityWar] 识别城市动作 %s(%s) click_pt=%s",
+            action.city_title,
+            action.action_word,
+            action.click_pt,
+        )
         _io.click(ctx, action.click_pt, label=f"city_war:click_city_{action.action}")
         fs_frame = _io.capture(ctx)
         snapshot = self._fleet_service.read_fleet_select(ctx, fs_frame)
         if snapshot is None:
+            logger.warning("[cityWar] 点击 %s 后未识别到选择舰队弹窗", action.action_word)
             return 0, 0, True
 
         repaired = 0
@@ -440,6 +464,11 @@ class CityWarTask(BaseAutonomousTask):
                 )
             )
             if can_depart and snapshot.depart_pt is not None:
+                logger.warning(
+                    "[cityWar] 点击出征 depart_pt=%s targets=%s",
+                    snapshot.depart_pt,
+                    [i + 1 for i in healthy_targets],
+                )
                 _io.click(ctx, snapshot.depart_pt, label="city_war:depart")
                 after = _io.capture(ctx)
                 still_open = self._fleet_service.read_fleet_select(ctx, after, refresh_cache=False) is not None
@@ -457,6 +486,15 @@ class CityWarTask(BaseAutonomousTask):
                     )
                     return repaired, dispatched, True
                 fs_frame = after
+            else:
+                logger.warning(
+                    "[cityWar] 未满足出征条件: depart_pt=%s checked=%s healthy=%s gas=%s/%s",
+                    snapshot.depart_pt,
+                    snapshot.checked_indices,
+                    healthy_targets,
+                    snapshot.gasoline_balance,
+                    snapshot.gasoline_cost,
+                )
 
         # 3. 仅维修或未能出征时安全关闭 `选择舰队` 弹窗，继续盯左下倒计时
         _io.click(ctx, FLEET_SELECT_SAFE_CLOSE_PT, label="city_war:close_fleet_select")
