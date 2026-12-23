@@ -625,7 +625,11 @@ def is_reward_overlay(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
         if "喜获" in compact and ln.center[1] < 460.0:
             return True
     footer_lines = _io.ocr_lines(ctx, frame, (180, 1440, 720, 1650), roi_name="modal_footer")
-    return any("点击空白区域关闭" in ln.compact or "空白区域关闭" in ln.compact for ln in footer_lines)
+    return any(
+        kw in ln.compact
+        for ln in footer_lines
+        for kw in ("点击空白区域", "空白区域关闭", "空白区域继续", "点击任意")
+    )
 
 
 def assess_refugee_popup_sufficiency(

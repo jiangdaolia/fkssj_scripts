@@ -283,6 +283,9 @@ class CityWarTask(BaseAutonomousTask):
         )
         if scan.modal_open:
             self._close_chest_modal(ctx, frame)
+            after_close = _io.capture(ctx)
+            if self._scan_chest_modal(ctx, after_close).modal_open:
+                self._close_chest_modal(ctx, after_close)
         return claimed, next_cd, all_non_last_done
 
     @staticmethod
