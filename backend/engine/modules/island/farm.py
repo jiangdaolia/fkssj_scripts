@@ -110,6 +110,8 @@ from backend.engine.modules.island._farm_vision import (
     detect_farm_plot_labels,
     detect_topleft_crop_bar_full_crops,
     farm_plot_body_point,
+    has_farm_seed_plant_tray,
+    has_farm_sickle_harvest_tray,
     has_locked_plot_cost_capsules,
     is_empty_plot_plant_panel,
     is_growing_plot_text,
@@ -1122,6 +1124,21 @@ def _read_farm_panel_ocr(
     is_growing_plot_panel = is_growing_plot_text(combined_hint)
     is_locked_plot_panel = is_locked_farm_plot_text(combined_hint)
 
+    # 兼容游戏取消底部文字提示「收割:拖动镰刀...」/「种植:拖动种子...」的无提示语面板：
+    # 仅在未命中文字提示、非生长中且非锁田时，以底部大镰刀/3×6种子托盘正交视觉特征补认。
+    if (
+        not is_live_harvest_prompt
+        and not is_live_plant_prompt
+        and not is_growing_plot_panel
+        and not is_locked_plot_panel
+        and mature_m is None
+        and empty_m is None
+    ):
+        if has_farm_sickle_harvest_tray(frame.frame_bgr):
+            is_live_harvest_prompt = True
+        elif has_farm_seed_plant_tray(frame.frame_bgr):
+            is_live_plant_prompt = True
+
     if read_crop_bar:
         crop_bar_stock, crop_full_flags = parse_topleft_crop_bar_with_full_flags(
             frame.frame_bgr, crop_bar_lines
@@ -1200,7 +1217,14 @@ def _read_farm_panel_ocr(
         "tray_seed_stock": tray_seed_stock,
         "seed_tray_observed": bool(tray_seed_stock or named_seed_stock),
         "verified": bool(
-            (has_farm_header or has_farm_prompt or has_farm_stock)
+            (
+                has_farm_header
+                or has_farm_prompt
+                or has_farm_stock
+                or is_live_harvest_prompt
+                or is_live_plant_prompt
+                or is_growing_plot_panel
+            )
             and not is_locked_plot_panel
         ),
     }
@@ -2152,7 +2176,7 @@ class FarmHarvestTask(BaseAutonomousTask):
                         _observe_live_stocks_to_ledger(ctx, post_parsed["seed_stock"])
                     if post_parsed.get("crop_full_flags"):
                         crop_full_flags.update(post_parsed["crop_full_flags"])
-                    still_harvest_prompt = any(
+                    still_harvest_prompt = bool(post_parsed.get("is_live_harvest_prompt")) or any(
                         kw in post_prompt_txt for kw in FARM_HARVEST_PROMPT_KEYWORDS
                     )
                     if still_harvest_prompt:
@@ -2180,7 +2204,9 @@ class FarmHarvestTask(BaseAutonomousTask):
                                     _observe_live_stocks_to_ledger(ctx, post_parsed2["seed_stock"])
                                 if post_parsed2.get("crop_full_flags"):
                                     crop_full_flags.update(post_parsed2["crop_full_flags"])
-                                still_harvest_prompt = any(
+                                still_harvest_prompt = bool(
+                                    post_parsed2.get("is_live_harvest_prompt")
+                                ) or any(
                                     kw in post_prompt_txt
                                     for kw in FARM_HARVEST_PROMPT_KEYWORDS
                                 )

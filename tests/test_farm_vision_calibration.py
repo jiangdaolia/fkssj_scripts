@@ -397,3 +397,89 @@ def test_farm_vision_public_surface_re_exported_via_farm() -> None:
     assert set(farm.FARM_SEED_BAG_PTS.keys()) == set(CANONICAL_CROP_ORDER)
     for crop in CANONICAL_CROP_ORDER:
         assert farm.FARM_SEED_BAG_PTS[crop] == seed_tray_slot_position(crop)[:2]
+
+
+# ---------------------------------------------------------------------------
+# 7. 无提示语农田底部托盘视觉正交识别（成熟大镰刀 / 空地 3×6 种子袋）与 verified 契约
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_sickle_tray_frame() -> np.ndarray:
+    frame = np.full((1674, 894, 3), (75, 85, 80), dtype=np.uint8)
+    # 镰刀刀刃区 (440, 1380, 560, 1500) 绘制亮银低饱和弯刀弧（占比约 14%，且有纹理方差）
+    frame[1400:1445, 465:525] = (230, 225, 220)
+    frame[1445:1470, 500:535] = (210, 215, 220)
+    return frame
+
+
+def _make_synthetic_seed_tray_frame() -> np.ndarray:
+    frame = np.full((1674, 894, 3), (75, 85, 80), dtype=np.uint8)
+    # Row 0 前两格 (47..124, 1278..1384) 与 (189..266, 1278..1384) 绘制高亮度种子袋 + 纹理边框
+    for x1, x2 in ((47, 124), (189, 266)):
+        frame[1290:1365, x1 + 8 : x2 - 8] = (200, 210, 220)
+        frame[1315:1345, x1 + 20 : x2 - 20] = (90, 195, 225)
+    return frame
+
+
+def test_visual_farm_tray_detectors_distinguish_sickle_seed_and_modals() -> None:
+    """无提示语时精确区分成熟大镰刀托盘与空地种子托盘，并免疫纯白/纯黑弹窗与离线小图。"""
+    sickle_frame = _make_synthetic_sickle_tray_frame()
+    seed_frame = _make_synthetic_seed_tray_frame()
+    white_modal = np.full((1674, 894, 3), 245, dtype=np.uint8)
+    black_frame = np.zeros((1674, 894, 3), dtype=np.uint8)
+    small_frame = np.full((800, 450, 3), 80, dtype=np.uint8)
+
+    assert _farm_vision.has_farm_sickle_harvest_tray(sickle_frame) is True
+    assert _farm_vision.has_farm_seed_plant_tray(sickle_frame) is False
+
+    assert _farm_vision.has_farm_seed_plant_tray(seed_frame) is True
+    assert _farm_vision.has_farm_sickle_harvest_tray(seed_frame) is False
+
+    for non_farm in (white_modal, black_frame, small_frame, None):
+        assert _farm_vision.has_farm_sickle_harvest_tray(non_farm) is False
+        assert _farm_vision.has_farm_seed_plant_tray(non_farm) is False
+
+
+def test_read_farm_panel_ocr_without_prompt_text_and_without_crop_bar() -> None:
+    """走查第 2~N 块田（read_crop_bar=False）且底部无文字提示时，视觉托盘识别仍须使 verified=True。"""
+    from types import SimpleNamespace
+    from backend.engine.modules.island.farm import _read_farm_panel_ocr
+    from backend.vision.ports import CapturedFrame
+
+    class _EmptyOcr:
+        def recognize(self, _img: np.ndarray) -> list[OcrLine]:
+            return []
+
+    ctx = SimpleNamespace(
+        ports=SimpleNamespace(
+            vision=SimpleNamespace(
+                ocr_backend=_EmptyOcr(),
+                ocr_roi=lambda *_args, **_kwargs: [],
+            )
+        ),
+        runtime_state={},
+        get_module_output=lambda _k: None,
+        set_module_output=lambda _k, _v: None,
+    )
+
+    sickle_parsed = _read_farm_panel_ocr(
+        ctx,  # type: ignore[arg-type]
+        CapturedFrame(frame_id="f_sickle", frame_bgr=_make_synthetic_sickle_tray_frame(), timestamp_s=1.0),
+        read_crop_bar=False,
+        read_seed_tray=False,
+        read_legacy_stock_rois=False,
+    )
+    assert sickle_parsed["is_live_harvest_prompt"] is True
+    assert sickle_parsed["is_live_plant_prompt"] is False
+    assert sickle_parsed["verified"] is True
+
+    seed_parsed = _read_farm_panel_ocr(
+        ctx,  # type: ignore[arg-type]
+        CapturedFrame(frame_id="f_seed", frame_bgr=_make_synthetic_seed_tray_frame(), timestamp_s=2.0),
+        read_crop_bar=False,
+        read_seed_tray=False,
+        read_legacy_stock_rois=False,
+    )
+    assert seed_parsed["is_live_plant_prompt"] is True
+    assert seed_parsed["is_live_harvest_prompt"] is False
+    assert seed_parsed["verified"] is True
