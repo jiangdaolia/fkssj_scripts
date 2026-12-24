@@ -1259,6 +1259,56 @@ def test_estimate_queue_known_remaining_s_and_top_up_short_non_empty_skip_gate()
     )
     assert dec_no_fit.should_skip is True
 
+    # 6b) 若建筑仅解锁 1 个产品（如仅解锁长品 480s），当前剩 500s < 900s（剩余预算 400s < 480s），
+    #     允许进厂续排 1 件刚好覆盖 900s 周期；一旦 >= 900s 或解锁 >= 2 品则 0 点击跳过
+    state.daily.observed_effective_durations_s["长品"] = 480.0
+    state.daily.unlocked_items_by_building["材料厂"] = ("长品",)
+    state.dynamic.buildings["材料厂"] = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("长品",),
+        slot1_remaining_s=500.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=1,
+        next_claim_at_ms=now_ms + 500_000,
+    )
+    dec_single_cover = should_skip_factory_visit(
+        state,
+        now_ms=now_ms,
+        target_items_by_building={"材料厂": ("长品",)},
+        stock_targets={"长品": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=False,
+        top_up_short_non_empty=True,
+        min_batch_seconds=900.0,
+    )
+    assert dec_single_cover.should_skip is False
+    assert dec_single_cover.buildings_needing_visit == ("材料厂",)
+
+    state.daily.unlocked_items_by_building["材料厂"] = ("短品", "长品")
+    dec_multi_still_skip = should_skip_factory_visit(
+        state,
+        now_ms=now_ms,
+        target_items_by_building={"材料厂": ("长品",)},
+        stock_targets={"长品": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=False,
+        top_up_short_non_empty=True,
+        min_batch_seconds=900.0,
+    )
+    assert dec_multi_still_skip.should_skip is True
+    state.daily.observed_effective_durations_s["长品"] = 600.0
+    state.daily.unlocked_items_by_building.pop("材料厂", None)
+    state.dynamic.buildings["材料厂"] = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("短品",),
+        slot1_remaining_s=90.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=3,
+        next_claim_at_ms=now_ms + 90_000,
+    )
+
     # 7) 工厂最低 5 分钟循环下界 min_next_visit_at_ms 未到期 -> 即使某厂 next_claim_at_ms < 5 分钟也 0 点击跳过
     state.dynamic.min_next_visit_at_ms = now_ms + 300_000
     dec_min_cd = should_skip_factory_visit(

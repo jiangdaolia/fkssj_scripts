@@ -39,7 +39,7 @@ RadarOrigin = Literal["base", "world", "radar"]
 # 绿勾角标像素判别（实测：亮绿勾≈ 517 px；无角标基地 / 世界入口≈ 5 px）
 _BADGE_GREEN_HSV = ((35, 100, 120), (85, 255, 255))
 _BADGE_GREEN_MIN_PX = 250
-_ENTRY_POLLS = 3
+_ENTRY_POLLS = 4
 _ENTRY_MAX_ATTEMPTS = 2
 _MAX_RETREAT_STEPS = 8
 _MAX_ATTEMPTS_PER_ACTION = 2
@@ -188,8 +188,8 @@ class WorldNavigator:
                 _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
             attempts += 1
             base_settle = _io.settle_s(ctx)
-            # 真机首次点开全屏海图时图钉存在 ~0.4s 淡入缩放动画；仅当 settle_s > 0（非离线零延迟）时留足稳态等待，不增加截帧次数
-            open_settle = max(base_settle, 0.75) if base_settle > 0.0 else 0.0
+            # 真机首次点开全屏海图时图钉存在淡入动画；按提速 2x 首拍 0.35s + 多拍快轮询兼顾响应与稳定
+            open_settle = max(base_settle, 0.35) if base_settle > 0.0 else 0.0
             _io.click(ctx, RADAR_SHORTCUT_PT, label="world_nav:open_radar_shortcut", settle=open_settle)
             for poll in range(_ENTRY_POLLS):
                 if poll:
@@ -243,11 +243,11 @@ class WorldNavigator:
                 _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
             attempts += 1
             base_settle = _io.settle_s(ctx)
-            open_settle = max(base_settle, 0.85) if base_settle > 0.0 else 0.0
+            open_settle = max(base_settle, 0.40) if base_settle > 0.0 else 0.0
             _io.click(ctx, WORLD_RETURN_TO_BASE_PT, label="world_nav:enter_world_map", settle=open_settle)
-            for poll in range(max(_ENTRY_POLLS, 4)):
+            for poll in range(max(_ENTRY_POLLS, 6)):
                 if poll:
-                    _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.4) if base_settle > 0.0 else 0.0)
+                    _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.20) if base_settle > 0.0 else 0.0)
                 last = _io.capture(ctx)
                 if self.is_world_map(ctx, last):
                     return WorldMapEntry(
@@ -349,12 +349,31 @@ class WorldNavigator:
                 )
             attempts[key] += 1
             label = f"world_nav:withdraw:{key}"
-            _io.click(ctx, pt, label=label)
+            clicked_verified = False
+            if key == "city_war_modal":
+                ports = _io.require_ports(ctx)
+                issuer = getattr(ports.vision, "issue_modal_control_proof", None)
+                click_verified = getattr(ports.input_driver, "click_verified_anchor", None)
+                if callable(issuer) and callable(click_verified):
+                    proof = issuer(
+                        frame.frame_bgr,
+                        frame_id=frame.frame_id,
+                        anchor_name="modal_close_x",
+                        expected_pt=pt,
+                        panel_verified=True,
+                    )
+                    if proof is not None:
+                        _io.raise_if_interrupted(ctx)
+                        click_verified(proof, label=label)
+                        _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+                        clicked_verified = True
+            if not clicked_verified:
+                _io.click(ctx, pt, label=label)
             clicks.append(label)
             steps.append(f"{frame_id}->{key}")
             if key == "world_to_base" and _io.settle_s(ctx) > 0.0:
-                # 实机世界大地图切回主城基地过场动画约 0.8~1.5s，先只读轮询确认切回再决定是否重击
-                for _ in range(3):
+                # 实机世界大地图切回主城基地过场动画约 0.8~1.5s，缩短步长加快命中同时保持总等待窗口
+                for _ in range(6):
                     probe = _io.capture(ctx)
                     if _io.is_clean_hud(ctx, probe):
                         return WithdrawReport(
@@ -363,7 +382,7 @@ class WorldNavigator:
                             last_frame_id=probe.frame_id,
                             steps=tuple(steps),
                         )
-                    _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.4))
+                    _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.20))
         return WithdrawReport(
             clean=False,
             clicks=tuple(clicks),

@@ -119,17 +119,18 @@ _PAID_SUBCARD_EXCLUSION_KEYWORDS: tuple[str, ...] = (
 )
 _PRICE_DIGITS_RE = re.compile(r"^\d{1,5}$")
 _SCOUT_RING_SIBLINGS: tuple[str, ...] = ("宣战", "守军")
-_CITY_WAR_RING_SIBLINGS: tuple[str, ...] = ("守军", "集结", "宣战", "取消宣战")
+_CITY_WAR_RING_SIBLINGS: tuple[str, ...] = ("守军", "集结", "募兵", "宣战", "取消宣战")
 _CITY_WAR_MODAL_TITLE_ROI: tuple[int, int, int, int] = (100, 265, 380, 345)
 _CITY_WAR_MODAL_HEADER_ROI: tuple[int, int, int, int] = (320, 920, 570, 975)
+CITY_WAR_MODAL_CLOSE_X_PT: tuple[float, float] = (786.0, 219.0)
 CITY_WAR_MODAL_SAFE_OUTSIDE_PT: tuple[float, float] = (60.0, 800.0)
 _FLEET_FREE_REPAIR_ROW0_TOP: int = 425
 _FLEET_FREE_REPAIR_ROW_PITCH: int = 260
 _FLEET_FREE_REPAIR_ROW_HEIGHT: int = 240
 _FLEET_FREE_REPAIR_MMSS_RE = re.compile(r"(?<!\d)\d{1,2}[:：]\d{2}(?!\d)")
 _FLEET_FREE_REPAIR_IDLE_RE = re.compile(r"空.{0,2}中|空闲")
-# HudGate 世界目标弹窗清场识别动作词（含野生海盗红色 `进攻` 与城战 `防守`，仅用于关闭弹窗，绝不签发 CTA 证明）
-WORLD_POPUP_DISMISS_ACTION_WORDS: tuple[str, ...] = (*WORLD_CTA_ACTION_WORDS, "进攻", "防守")
+# HudGate 世界目标弹窗清场识别动作词（含野生海盗红色 `进攻` 与城战 `防守`/`前往`，仅用于关闭弹窗，绝不签发 CTA 证明）
+WORLD_POPUP_DISMISS_ACTION_WORDS: tuple[str, ...] = (*WORLD_CTA_ACTION_WORDS, "进攻", "防守", "前往")
 
 # HudGate 世界/海图零付费浮层已实证确定性关闭点
 # 海图展开底卡收起点（正中上方空白海图区，同时避开世界大地图左上角小地图 x<=260,y<=410 与全部付费禁区）
@@ -390,8 +391,11 @@ class WorldSafetyContextMixin:
                 refresh_lines = self._ocr_abs_lines(
                     frame_ref, RADAR_REFRESH_CENTER_ROI, frame_id=fid, roi_name="radar_refresh_center"
                 )
-            rules_lines = self._ocr_abs_lines(
-                frame_ref, RADAR_RULES_CARD_ROI, frame_id=fid, roi_name="radar_rules_card"
+            rules_ratio = _hsv_ratio(frame_ref, RADAR_RULES_CARD_ROI, _RULES_CARD_HSV_LO, _RULES_CARD_HSV_HI)
+            rules_lines = (
+                self._ocr_abs_lines(frame_ref, RADAR_RULES_CARD_ROI, frame_id=fid, roi_name="radar_rules_card")
+                if rules_ratio >= _RADAR_RULES_CARD_MIN_RATIO
+                else []
             )
         except RuntimeError:
             return RadarMapVerification(verified=False, frame_id=fid, reasons=("ocr_unavailable",))
@@ -437,7 +441,6 @@ class WorldSafetyContextMixin:
         if not any(k in scores for k in ("red_back_btn", "bottom_card", "refresh_countdown")):
             reasons.append("strong_anchor_missing")
 
-        rules_ratio = _hsv_ratio(frame_ref, RADAR_RULES_CARD_ROI, _RULES_CARD_HSV_LO, _RULES_CARD_HSV_HI)
         rules_text_hit = any(kw in ln.text for ln in rules_lines for kw in _RULES_CARD_KEYWORDS)
         return RadarMapVerification(
             verified=not reasons,
@@ -674,8 +677,8 @@ class WorldSafetyContextMixin:
                         "paid_feature_absent": 1.0,
                     },
                 )
-            # 城市卡底部圆环（守军 / 宣战 / 探查 / 进攻 / 防守）：同排兄弟圆环标签正向佐证后点击标签上方圆环中心
-            if word == "探查" or (allow_red_button and word in ("进攻", "防守")):
+            # 城市卡底部圆环（守军 / 宣战 / 探查 / 进攻 / 防守 / 前往）：同排兄弟圆环标签正向佐证后点击标签上方圆环中心
+            if word == "探查" or (allow_red_button and word in ("进攻", "防守", "前往")):
                 lx, ly = line.center
                 sibling_words = _SCOUT_RING_SIBLINGS if word == "探查" else _CITY_WAR_RING_SIBLINGS
                 siblings = [
@@ -1035,8 +1038,8 @@ class WorldSafetyContextMixin:
                 return WorldOverlayClassification(
                     kind="city_war_modal",
                     frame_id=fid,
-                    dismiss_pt=CITY_WAR_MODAL_SAFE_OUTSIDE_PT,
-                    detail="城市争夺战在线奖励弹窗（点左侧安全暗区关闭）",
+                    dismiss_pt=CITY_WAR_MODAL_CLOSE_X_PT,
+                    detail="城市争夺战在线奖励弹窗（点右上角红 X 关闭）",
                 )
             return None
 

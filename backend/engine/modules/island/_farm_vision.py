@@ -949,6 +949,78 @@ def parse_seed_tray_composite_ocr_lines(
     return result
 
 
+# 底部大镰刀托盘与空地 3×6 种子托盘视觉正交识别（894×1674 基准坐标系）
+# 用于兼容游戏取消底部文字提示「收割:拖动镰刀...」/「种植:拖动种子...」后的无提示语面板
+_FARM_SICKLE_BLADE_ROI: tuple[int, int, int, int] = (440, 1380, 560, 1500)
+_FARM_TRAY_ROW0_BAG_ROIS: tuple[tuple[int, int, int, int], ...] = (
+    (47, 1278, 124, 1384),
+    (189, 1278, 266, 1384),
+)
+_FARM_TRAY_ROW0_GAP_ROIS: tuple[tuple[int, int, int, int], ...] = (
+    (135, 1290, 178, 1375),
+    (275, 1290, 320, 1375),
+    (416, 1290, 460, 1375),
+)
+
+
+def _mean_tray_gap_v(hsv_full: np.ndarray) -> float:
+    vals = [
+        float(hsv_full[y1:y2, x1:x2, 2].mean())
+        for x1, y1, x2, y2 in _FARM_TRAY_ROW0_GAP_ROIS
+    ]
+    return sum(vals) / float(len(vals)) if vals else 255.0
+
+
+def has_farm_sickle_harvest_tray(frame_bgr: np.ndarray | None) -> bool:
+    """识别成熟农田底部半透明深色大镰刀托盘（兼容无「收割:拖动镰刀」提示语版本）。"""
+    if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.size == 0:
+        return False
+    fh, fw = frame_bgr.shape[:2]
+    if fh < 1600 or fw < 860:
+        return False
+    bx1, by1, bx2, by2 = _FARM_SICKLE_BLADE_ROI
+    blade_bgr = frame_bgr[by1:by2, bx1:bx2]
+    if float(np.std(blade_bgr)) < 15.0:
+        return False
+    hsv_full = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    if _mean_tray_gap_v(hsv_full) > 125.0:
+        return False
+    blade_hsv = hsv_full[by1:by2, bx1:bx2]
+    blade_ratio = float(((blade_hsv[:, :, 2] >= 180) & (blade_hsv[:, :, 1] <= 70)).mean())
+    if blade_ratio < 0.05:
+        return False
+    for sx1, sy1, sx2, sy2 in _FARM_TRAY_ROW0_BAG_ROIS:
+        slot_hsv = hsv_full[sy1:sy2, sx1:sx2]
+        slot_ratio = float(((slot_hsv[:, :, 2] >= 165) & (slot_hsv[:, :, 1] <= 95)).mean())
+        if slot_ratio > 0.05:
+            return False
+    return True
+
+
+def has_farm_seed_plant_tray(frame_bgr: np.ndarray | None) -> bool:
+    """识别空耕地底部 3×6 作物种子托盘（兼容无「种植:拖动种子」提示语版本）。"""
+    if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.size == 0:
+        return False
+    fh, fw = frame_bgr.shape[:2]
+    if fh < 1600 or fw < 860:
+        return False
+    hsv_full = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    gap_v = _mean_tray_gap_v(hsv_full)
+    if gap_v > 125.0:
+        return False
+    for sx1, sy1, sx2, sy2 in _FARM_TRAY_ROW0_BAG_ROIS:
+        bag_bgr = frame_bgr[sy1:sy2, sx1:sx2]
+        if float(np.std(bag_bgr)) < 15.0:
+            return False
+        bag_hsv = hsv_full[sy1:sy2, sx1:sx2]
+        bag_ratio = float(((bag_hsv[:, :, 2] >= 165) & (bag_hsv[:, :, 1] <= 95)).mean())
+        if bag_ratio < 0.15:
+            return False
+        if float(bag_hsv[:, :, 2].mean()) - gap_v < 25.0:
+            return False
+    return True
+
+
 __all__ = [
     "CROP_BAR_ROW0_BY2",
     "CROP_BAR_ROW_STEP_Y",
@@ -992,6 +1064,8 @@ __all__ = [
     "detect_farm_plot_labels",
     "detect_topleft_crop_bar_full_crops",
     "farm_plot_body_point",
+    "has_farm_seed_plant_tray",
+    "has_farm_sickle_harvest_tray",
     "has_locked_plot_cost_capsules",
     "is_empty_plot_plant_panel",
     "is_locked_farm_plot_body",

@@ -36,8 +36,8 @@ CITY_WAR_SHORTCUT_ICON_DY: float = -34.0
 # 城市弹窗（「城市：要塞G3」等）与底部圆环动作区
 # ---------------------------------------------------------------------------
 
-CITY_POPUP_TITLE_ROI: tuple[int, int, int, int] = (240, 320, 660, 400)
-CITY_POPUP_ACTION_RING_ROI: tuple[int, int, int, int] = (120, 960, 770, 1135)
+CITY_POPUP_TITLE_ROI: tuple[int, int, int, int] = (160, 240, 740, 520)
+CITY_POPUP_ACTION_RING_ROI: tuple[int, int, int, int] = (80, 860, 820, 1260)
 # 圆环文字顶边向上偏移至圆环按钮中心
 CITY_POPUP_ACTION_RING_DY: float = -42.0
 
@@ -69,7 +69,9 @@ CITY_WAR_CHEST_SWIPE_LEFT_START: tuple[float, float] = (640.0, 1032.0)
 CITY_WAR_CHEST_SWIPE_LEFT_END: tuple[float, float] = (260.0, 1032.0)
 CITY_WAR_CHEST_SWIPE_RIGHT_START: tuple[float, float] = (260.0, 1032.0)
 CITY_WAR_CHEST_SWIPE_RIGHT_END: tuple[float, float] = (640.0, 1032.0)
-# 弹窗左侧模态外安全关闭点（严禁碰右侧商城列）
+# 弹窗右上角红色关闭按钮 `X`（实测 2026-12-23 城战实机截图，弹窗外部暗区无法关闭，必须经 modal_close_x 证明点击红 X）
+CITY_WAR_MODAL_CLOSE_X_PT: tuple[float, float] = (786.0, 219.0)
+# 兼容旧名：弹窗左侧模态外安全点（保留导出，但关窗主路径使用 CITY_WAR_MODAL_CLOSE_X_PT）
 CITY_WAR_MODAL_SAFE_CLOSE_PT: tuple[float, float] = (60.0, 800.0)
 
 
@@ -106,6 +108,7 @@ __all__ = [
     "CITY_WAR_CHEST_SWIPE_RIGHT_END",
     "CITY_WAR_CHEST_SWIPE_RIGHT_START",
     "CITY_WAR_CHEST_TRACK_ROI",
+    "CITY_WAR_MODAL_CLOSE_X_PT",
     "CITY_WAR_MODAL_ONLINE_HEADER_ROI",
     "CITY_WAR_MODAL_SAFE_CLOSE_PT",
     "CITY_WAR_MODAL_STATUS_ROI",

@@ -34,6 +34,7 @@ from backend.engine.factory_progress_ledger import (
     DEFAULT_MIN_BATCH_DURATION_S as DEFAULT_MIN_BATCH_DURATION_S,
     EntryQueueClassification as EntryQueueClassification,
     classify_entry_queue_snapshot as classify_entry_queue_snapshot,
+    is_single_unlocked_item_building as is_single_unlocked_item_building,
 )
 from backend.engine.factory_wave2_planner import (
     Wave2BuildingPlan as Wave2BuildingPlan,
@@ -1096,6 +1097,7 @@ def select_next_item_for_empty_building(
     daily_non_instant_items: Collection[str] | None = None,
     strict_max_known_duration_s: float | None = None,
     max_known_duration_s: float | None = None,
+    require_known_duration: bool = False,
 ) -> NextItemDecision | None:
     """在单座生产建筑当前实时物理库存与在产状态下，按统一优先级选出最优先的 1 个可排非秒产或未知项。
 
@@ -1152,6 +1154,7 @@ def select_next_item_for_empty_building(
         non_instant_set is not None
         and max_known_duration_s is None
         and strict_max_known_duration_s is None
+        and not require_known_duration
     )
     depths = compute_crafted_depths(recipes)
     rows_tuple = tuple(demand_rows or ())
@@ -1269,6 +1272,8 @@ def select_next_item_for_empty_building(
             continue
 
         known_dur = known_durations.get(item)
+        if require_known_duration and known_dur is None:
+            continue
         if max_known_duration_s is not None:
             if known_dur is None or known_dur > float(max_known_duration_s) + 1e-9:
                 continue
@@ -1321,18 +1326,11 @@ def plan_empty_building_cycle(
     initial_accumulated_s: float = 0.0,
     initial_has_unknown_slot: bool = False,
 ) -> EmptyBuildingCyclePlan:
-    """完整规划/模拟单座常规厂统一 `<= 5 分钟` 封顶排产循环及跨厂空队列秒产回补。
+    """完整规划/模拟单座常规厂排产循环及跨厂空队列秒产回补（ADR-0024 / ADR-0027）。
 
-    规则（ADR-0024 统一空厂与短剩余非空厂封顶口径 + ADR-0027 模块需求表驱动与按表礼让）：
-    - 已有队列 `>= min_batch_seconds`、含未知耗时槽（`initial_has_unknown_slot=True`）或满 `6/6`
-      的非空厂不补；
-    - 空厂第 1 槽（`occupied_slots == 0`）无时长上限，严格按统一优先级选品（保障「非满库存必在产」）：
-      - 耗时未知 -> 立即停止并返回 `probe_slot1_item`（交由执行层探测 5 秒）；
-      - 已知耗时 `> min_batch_seconds` -> 排入这 1 件即停；
-      - 已知耗时 `<= min_batch_seconds` -> 累加时长并进入后续槽位；
-    - 空厂第 2~6 槽及短剩余非空厂空槽（`occupied_slots > 0`）：
-      - 仅挑选已知正耗时且满足 `accumulated_s + dur <= min_batch_seconds`（含等号）的最高优候选，
-        自动跳过超预算长耗时项与未知耗时项，凑近但不超过 5 分钟，直至满 `6/6`、达封顶或无放得下的候选。
+    空厂第 1 槽无时长上限（耗时未知返回 `probe_slot1_item` 探测，已知超周期排 1 件即停）；
+    第 2~6 槽及短剩余非空厂空槽：多品厂严守 `accumulated_s + dur <= min_batch_seconds`，
+    仅解锁 1 个 1 级产品的单品厂允许再排 1 件刚好覆盖 `min_batch_seconds` 即停（仍要求已知正耗时）。
     """
     norm_bldg = normalize_factory_to_official(building)
     work_raw = _normalize_item_int_map(raw_inventory)
@@ -1381,13 +1379,22 @@ def plan_empty_building_cycle(
     elif occupied_slots > 0 and accumulated_s >= threshold_s - 1e-9:
         stop_reason = "duration_threshold_reached"
 
+    allow_overshoot_cycle = is_single_unlocked_item_building(
+        norm_bldg,
+        unlocked_items_by_building=unlocked_items_by_building,
+        recipes=recipes,
+    )
+
     while occupied_slots < cap_slots and not stopped_on_unknown_slot:
         if occupied_slots > 0 and accumulated_s >= threshold_s - 1e-9:
             stop_reason = "duration_threshold_reached"
             break
         slot_budget_s = (
-            max(0.0, threshold_s - accumulated_s) if occupied_slots > 0 else None
+            None
+            if (occupied_slots == 0 or allow_overshoot_cycle)
+            else max(0.0, threshold_s - accumulated_s)
         )
+        req_known_dur = occupied_slots > 0 and allow_overshoot_cycle
         decision = select_next_item_for_empty_building(
             norm_bldg,
             recipes=recipes,
@@ -1404,6 +1411,7 @@ def plan_empty_building_cycle(
             daily_known_durations_s=daily_known_durations_s,
             daily_non_instant_items=daily_non_instant_items,
             max_known_duration_s=slot_budget_s,
+            require_known_duration=req_known_dur,
         )
         if decision is None:
             stop_reason = "no_more_candidates"

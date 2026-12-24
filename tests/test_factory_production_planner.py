@@ -858,6 +858,119 @@ def test_non_empty_under_5min_cycle_caps_at_or_under_5min_and_blocks_unknown_or_
     assert dec_strict is None
 
 
+def test_single_unlocked_item_building_covers_cycle_with_one_overshoot_slot() -> None:
+    """仅解锁 1 个产品的工厂允许刚好覆盖周期（多排 1 件跨过 min_batch_seconds 即停），多品/未知解锁仍严守 <= 周期。"""
+    inv = _abundant_external_inventory()
+    inv.update({"木板": 0, "墙纸": 50})
+
+    # 1. 空厂单解锁品（木板 480s，周期 900s）：排 2 件 = 960s >= 900s 刚好覆盖周期即停
+    single_plan = plan_empty_building_cycle(
+        "建材厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"建材厂": ["木板"]},
+        keep_stock=50,
+        raw_inventory=inv,
+        daily_known_durations_s={"木板": 480.0},
+        min_batch_seconds=900.0,
+    )
+    assert [s.item for s in single_plan.steps] == ["木板", "木板"]
+    assert single_plan.estimated_claim_duration_s == 960.0
+    assert single_plan.stop_reason == "duration_threshold_reached"
+
+    # 2. 短剩余非空厂（已剩 500s < 900s）：允许续排 1 件（980s >= 900s）刚好覆盖周期
+    short_non_empty = plan_empty_building_cycle(
+        "建材厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"建材厂": ["木板"]},
+        keep_stock=50,
+        raw_inventory=inv,
+        daily_known_durations_s={"木板": 480.0},
+        initial_occupied_slots=1,
+        initial_accumulated_s=500.0,
+        min_batch_seconds=900.0,
+    )
+    assert [s.item for s in short_non_empty.steps] == ["木板"]
+    assert short_non_empty.estimated_claim_duration_s == 980.0
+    assert short_non_empty.stop_reason == "duration_threshold_reached"
+
+    # 3. 单件本身已超过周期（1200s > 900s）：仍只排 1 件即停
+    over_cap_unit = plan_empty_building_cycle(
+        "建材厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"建材厂": ["木板"]},
+        keep_stock=50,
+        raw_inventory=inv,
+        daily_known_durations_s={"木板": 1200.0},
+        min_batch_seconds=900.0,
+    )
+    assert [s.item for s in over_cap_unit.steps] == ["木板"]
+    assert over_cap_unit.stop_reason == "duration_threshold_reached"
+
+    # 4. 库存只缺 1 件（49/50）：绝不超目标水位/库存上限
+    near_cap_inv = dict(inv, 木板=49)
+    near_cap_plan = plan_empty_building_cycle(
+        "建材厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"建材厂": ["木板"]},
+        keep_stock=50,
+        raw_inventory=near_cap_inv,
+        daily_known_durations_s={"木板": 480.0},
+        min_batch_seconds=900.0,
+    )
+    assert [s.item for s in near_cap_plan.steps] == ["木板"]
+
+    # 5. 解锁了 2 个产品（即使第 2 品墙纸已 50/50 满仓）：仍严格 <= 900s 只排 1 件木板
+    two_unlocked_plan = plan_empty_building_cycle(
+        "建材厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"建材厂": ["木板", "墙纸"]},
+        keep_stock=50,
+        raw_inventory=inv,
+        daily_known_durations_s={"木板": 480.0, "墙纸": 480.0},
+        min_batch_seconds=900.0,
+    )
+    assert [s.item for s in two_unlocked_plan.steps] == ["木板"]
+    assert two_unlocked_plan.estimated_claim_duration_s == 480.0
+
+    # 6. 未提供该厂解锁表（未知是否单品）：仍严格 <= 900s 不盲目放开
+    unknown_unlock_plan = plan_empty_building_cycle(
+        "建材厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=None,
+        keep_stock=50,
+        raw_inventory=inv,
+        daily_known_durations_s={"木板": 480.0},
+        min_batch_seconds=900.0,
+    )
+    assert [s.item for s in unknown_unlock_plan.steps] == ["木板"]
+
+    # 7. 单解锁品但耗时未知且非空（initial_occupied_slots=1）：仍拒绝在非第 1 槽盲排未知耗时项
+    unknown_dur_non_empty = plan_empty_building_cycle(
+        "建材厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"建材厂": ["木板"]},
+        keep_stock=50,
+        raw_inventory=inv,
+        daily_known_durations_s={},
+        initial_occupied_slots=1,
+        initial_accumulated_s=300.0,
+        min_batch_seconds=900.0,
+    )
+    assert unknown_dur_non_empty.steps == ()
+
+    # 8. 局部不完整单品子集（unlock_level > 1，例如仅写 2 级「墙纸」）：不误判为单解锁品厂
+    partial_high_level = plan_empty_building_cycle(
+        "建材厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"建材厂": ["墙纸"]},
+        keep_stock=50,
+        raw_inventory=dict(inv, 墙纸=0, 粗纸=50),
+        daily_known_durations_s={"墙纸": 480.0},
+        min_batch_seconds=900.0,
+    )
+    assert [s.item for s in partial_high_level.steps] == ["墙纸"]
+
+
 def test_cycle_multi_priority_deduction_math_and_no_reserved_inventory_parameter() -> None:
     """核心数学边界（Issue #204）：实有木板 3、在产 0，高优需 5、低优需 3 -> 需造 5；合计达 8 停产，且无数字预留参数。"""
     import inspect

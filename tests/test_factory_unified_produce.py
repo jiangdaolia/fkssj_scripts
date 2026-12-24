@@ -1581,9 +1581,9 @@ def test_seed_factory_and_arsenal_empty_slot1_daily_5s_probe_refresh() -> None:
     sf_dyn = fp_sf.dynamic.buildings.get("选种厂")
     assert sf_dyn is not None and sf_dyn.slot1_remaining_s is not None
     assert 110.0 <= sf_dyn.slot1_remaining_s <= 120.0
-    # 探测出 120s <= 5 分钟后，当轮立即原地重算续排第 2 槽（115s + 120s = 235s <= 300s，3 槽超 300s 止步）
-    assert sf_dyn.queue_slots == ("小麦种子", "小麦种子")
-    assert [it for _, it, _ in sim_sf["produce_events"]] == ["小麦种子", "小麦种子"]
+    # 选种厂仅解锁 1 种 1 级种子，探测出 120s <= 5 分钟后，当轮原地重算续排至刚好覆盖 300s 周期（115+120+120=355s >= 300s 即停）
+    assert sf_dyn.queue_slots == ("小麦种子", "小麦种子", "小麦种子")
+    assert [it for _, it, _ in sim_sf["produce_events"]] == ["小麦种子", "小麦种子", "小麦种子"]
 
     # 同日第 2 次清空选种厂队列重跑 -> 今日已刷新，不再等 5 秒
     sim_sf["queues"]["选种厂"].clear()

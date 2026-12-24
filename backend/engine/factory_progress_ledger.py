@@ -20,6 +20,7 @@ from backend.engine.recipe_dag import (
     DEFAULT_NATIVE_STOCK_CAP,
     DEFAULT_RECIPE_CATALOG,
     RecipeNode,
+    normalize_factory_to_official,
 )
 
 
@@ -30,6 +31,51 @@ DEFAULT_MIN_BATCH_DURATION_S: float = float(DEFAULT_FACTORY_CYCLE_MINUTES * 60)
 DEFAULT_ENTRY_EMPTY_THRESHOLD_S: float = 5.0
 DEFAULT_MISSING_COUNTDOWN_FALLBACK_S: float = 300.0
 DEFAULT_NON_INSTANT_REFRESH_DAYS: int = 7
+
+
+def is_single_unlocked_item_building(
+    building: str,
+    *,
+    unlocked_items_by_building: Mapping[str, Collection[str]] | None,
+    recipes: Mapping[str, RecipeNode] | None = None,
+) -> bool:
+    """判断生产建筑是否已明确实测为「仅解锁 1 个常驻制作产品」。
+
+    仅当 `unlocked_items_by_building` 显式收录了该建筑（支持官方名与短名）且其下合法 `crafted`
+    产品去重后恰为 1 个时返回 `True`；未知解锁状态或解锁 >= 2 个产品时返回 `False`。
+    """
+    norm_bldg = normalize_factory_to_official(str(building))
+    if not norm_bldg or not unlocked_items_by_building:
+        return False
+    catalog = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
+    matched_items: set[str] | None = None
+    for raw_bldg, items in unlocked_items_by_building.items():
+        if normalize_factory_to_official(str(raw_bldg)) != norm_bldg:
+            continue
+        if matched_items is None:
+            matched_items = set()
+        for raw_item in items:
+            item_name = str(raw_item).strip()
+            if not item_name:
+                continue
+            node = catalog.get(item_name)
+            if (
+                node is not None
+                and node.category == "crafted"
+                and normalize_factory_to_official(node.building_official) == norm_bldg
+            ):
+                matched_items.add(item_name)
+    if matched_items is None or len(matched_items) != 1:
+        return False
+    only_item = next(iter(matched_items))
+    only_node = catalog.get(only_item)
+    if (
+        only_node is not None
+        and only_node.unlock_level is not None
+        and int(only_node.unlock_level) > 1
+    ):
+        return False
+    return True
 
 
 def clamp_factory_cycle_minutes(
@@ -1106,12 +1152,20 @@ def should_skip_factory_visit(
                         and rem_known_s < batch_cap_s - 1e-9
                     ):
                         remaining_budget_s = batch_cap_s - rem_known_s
+                        allow_overshoot_cycle = is_single_unlocked_item_building(
+                            building,
+                            unlocked_items_by_building=state.daily.unlocked_items_by_building,
+                            recipes=catalog,
+                        )
                         can_fit_under_budget = any(
                             (
                                 (dur := state.daily.observed_effective_durations_s.get(cand))
                                 is not None
                                 and float(dur) > 0.0
-                                and float(dur) <= remaining_budget_s + 1e-9
+                                and (
+                                    allow_overshoot_cycle
+                                    or float(dur) <= remaining_budget_s + 1e-9
+                                )
                             )
                             for cand in long_gap_items
                         )

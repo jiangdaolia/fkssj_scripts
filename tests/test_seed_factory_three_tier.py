@@ -881,6 +881,28 @@ def test_191_planner_long_seed_5min_cap_rules() -> None:
     )
     assert plan_non_empty_unknown.entries == ()
 
+    # 7. 选种厂仅解锁 1 种种子（单件 480s，周期 900s）：允许排 2 颗（960s >= 900s）刚好覆盖周期；
+    #    若解锁 2 种种子则仍严守 <= 900s 仅排 1 颗
+    plan_single_seed_cover = plan_seed_factory_three_tier(
+        proj,
+        seed_inventory={"小麦种子": 0},
+        unlocked_seeds=["小麦种子"],
+        daily_known_durations_s={"小麦种子": 480.0},
+        max_batch_seconds=900.0,
+        available_oasis=100_000,
+    )
+    assert plan_single_seed_cover.quantities_by_seed() == {"小麦种子": 2}
+
+    plan_two_seeds_strict = plan_seed_factory_three_tier(
+        proj,
+        seed_inventory={"小麦种子": 0, "玉米种子": 50},
+        unlocked_seeds=["小麦种子", "玉米种子"],
+        daily_known_durations_s={"小麦种子": 480.0, "玉米种子": 480.0},
+        max_batch_seconds=900.0,
+        available_oasis=100_000,
+    )
+    assert plan_two_seeds_strict.quantities_by_seed() == {"小麦种子": 1}
+
 
 def test_191_planner_tier3_relative_level_exact_fraction_ordering() -> None:
     """第 3 层不同目标水位种子按精确有理数 Fraction(current_total, target) 升序拉齐。"""

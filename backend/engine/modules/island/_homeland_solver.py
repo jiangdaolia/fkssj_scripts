@@ -17,6 +17,7 @@ from backend.engine.modules.island._homeland_chains import (
 )
 
 Coord = tuple[int, int]
+DEFAULT_BURST_EMPTY_RESERVE: int = 2
 CellKind = Literal[
     "EMPTY",
     "WOOD",
@@ -75,6 +76,7 @@ class WorkshopSolverConfig:
     stamina_use_threshold: int = 200
     byproduct_keep_limit: int = 2
     tight_empty_threshold: int = 4
+    burst_empty_reserve: int = DEFAULT_BURST_EMPTY_RESERVE
     default_max_burst: int = 18
     consumable_producer_max_burst: int = 10
     max_visible_orders: int = 3
@@ -169,6 +171,7 @@ class DeadlockAction:
 class NoopAction:
     reason: str
     stamina_reserved: bool = False
+    empty_cells_reserved: bool = False
     all_producers_on_cooldown: bool = False
 
 
@@ -421,7 +424,7 @@ def _compute_active_merge_targets(
         if have_exact < req_count:
             targets[ch] = max(targets.get(ch, 0), lv)
 
-    # 2. 已露出可解锁网状格（盘面已有足够材料或存在对应生成器且非副产物）
+    # 2. 已露出可解锁网状格（盘面已有足够材料或存在对应生成器，主产与副产均允许）
     for cell in state.cells.values():
         if cell.kind != "COBWEB" or not cell.name or cell.level <= 0:
             continue
@@ -440,9 +443,7 @@ def _compute_active_merge_targets(
             reserved_by_level=order_exact_demand,
             include_cobweb_halving=False,
         )
-        reachable = (board_deficit == 0) or (
-            not chain_def.is_byproduct and _chain_has_producer_on_board(ch, state.cells, catalog)
-        )
+        reachable = (board_deficit == 0) or _chain_has_producer_on_board(ch, state.cells, catalog)
         if reachable:
             targets[ch] = max(targets.get(ch, 0), lv)
 
@@ -562,18 +563,20 @@ def plan_disjoint_merge_wave(
     for (ch, lv) in order_exact_demand:
         max_order_level_by_chain[ch] = max(max_order_level_by_chain.get(ch, 0), lv)
 
-    # 统计每条链路当前未受订单精确预留保护的普通棋子数量（供非目标/副产物「每链路保留 2 个」判定）
-    non_target_remaining: dict[str, int] = {}
-    for (ch, lv), cells in movable_by_key.items():
-        chain_def = cat.get_chain(ch)
-        if chain_def is None or chain_def.role in ("consumable_stamina", "consumable_coin"):
-            continue
-        unprotected = [
-            c
-            for c in _filter_unprotected_cells(cells, ch, lv, order_exact_demand)
-            if c.coord not in used
-        ]
-        non_target_remaining[ch] = non_target_remaining.get(ch, 0) + len(unprotected)
+    # 统计水系次级生成器组件链（filter）当前未受订单精确预留保护的棋子数量（该链不参与每级超额沿链合至满级）
+    filter_non_target_remaining: dict[str, int] = {}
+    if sec_spec is not None:
+        for (ch, lv), cells in movable_by_key.items():
+            if ch != sec_spec.chain_id:
+                continue
+            unprotected = [
+                c
+                for c in _filter_unprotected_cells(cells, ch, lv, order_exact_demand)
+                if c.coord not in used
+            ]
+            filter_non_target_remaining[ch] = filter_non_target_remaining.get(ch, 0) + len(
+                unprotected
+            )
 
     # 阶段 2：按最低阶优先规划同级互不重叠配对
     for (ch, lv), cells in sorted(movable_by_key.items(), key=lambda kv: (kv[0][1], kv[0][0])):
@@ -587,22 +590,24 @@ def plan_disjoint_merge_wave(
         if nxt is None:
             continue
 
+        avail_at_lv = [c for c in cells if c.coord not in used]
+
         # 2a. 消耗品道具（家园币 / 体力瓶）
         if chain_def.role == "consumable_coin":
             merge_cap = config.coin_level if config.use_coins else chain_def.max_level
             if lv >= merge_cap:
                 continue
-            eligible = sorted((c for c in cells if c.coord not in used), key=lambda c: (c.row, c.col))
+            eligible = sorted(avail_at_lv, key=lambda c: (c.row, c.col))
             pairs = _pair_disjoint_cells(eligible, used, state.failed_merges)
             reason = "merge_consumable_coin"
         elif chain_def.role == "consumable_stamina":
             merge_cap = config.bottle_level if config.use_stamina_bottles else chain_def.max_level
             if lv >= merge_cap:
                 continue
-            eligible = sorted((c for c in cells if c.coord not in used), key=lambda c: (c.row, c.col))
+            eligible = sorted(avail_at_lv, key=lambda c: (c.row, c.col))
             pairs = _pair_disjoint_cells(eligible, used, state.failed_merges)
             reason = "merge_consumable_stamina"
-        # 2b. 二级次级生成器组件链（海水过滤器：最多保留 1 个满级 5 级）
+        # 2b. 二级次级生成器组件链（海水过滤器：水系次级生成器链除外，最多保留 1 个满级 5 级）
         elif sec_spec is not None and ch == sec_spec.chain_id:
             target_lv = active_targets.get(ch, 0)
             if lv >= sec_spec.level:
@@ -611,52 +616,58 @@ def plan_disjoint_merge_wave(
                 remaining_filter_slots = max_lv5_filters - (existing_lv5_filters + planned_lv5_filters)
                 if remaining_filter_slots <= 0:
                     continue
-                eligible = _filter_unprotected_cells(cells, ch, lv, order_exact_demand)
+                eligible = _filter_unprotected_cells(avail_at_lv, ch, lv, order_exact_demand)
                 pairs = _pair_disjoint_cells(
                     eligible, used, state.failed_merges, max_pairs=remaining_filter_slots
                 )
                 reason = "build_secondary_producer"
             elif existing_lv5_filters + planned_lv5_filters < max_lv5_filters or target_lv > lv:
-                eligible = _filter_unprotected_cells(cells, ch, lv, order_exact_demand)
+                eligible = _filter_unprotected_cells(avail_at_lv, ch, lv, order_exact_demand)
                 pairs = _pair_disjoint_cells(eligible, used, state.failed_merges)
                 reason = "build_secondary_producer" if target_lv <= lv else "goal_merge"
             else:
                 # 盘面已有 1 个满级过滤器且无过滤器订单需求 -> 按非目标链路归并腾格，严禁越过 3 级安全封顶
                 if lv >= 3:
                     continue
-                rem = non_target_remaining.get(ch, 0)
+                rem = filter_non_target_remaining.get(ch, 0)
                 if not tight_board and rem <= config.byproduct_keep_limit:
                     continue
-                eligible = _filter_unprotected_cells(cells, ch, lv, order_exact_demand)
+                eligible = _filter_unprotected_cells(avail_at_lv, ch, lv, order_exact_demand)
                 max_pairs = None if tight_board else max(0, rem - config.byproduct_keep_limit)
                 pairs = _pair_disjoint_cells(eligible, used, state.failed_merges, max_pairs=max_pairs)
-                non_target_remaining[ch] = max(0, rem - len(pairs))
+                filter_non_target_remaining[ch] = max(0, rem - len(pairs))
                 reason = "cleanup_non_target"
-        # 2c. 当前目标链路（前 3 订单未满足项或可达网状格）
-        elif active_targets.get(ch, 0) > 0:
-            target_lv = active_targets[ch]
-            # 严禁将任何棋子合并到高于目标所需的等级
-            if lv >= target_lv:
-                continue
-            eligible = _filter_unprotected_cells(cells, ch, lv, order_exact_demand)
+        # 2c. 当前目标链路中严格低于目标等级的棋子（前 3 订单未满足项或可达网状格）
+        elif active_targets.get(ch, 0) > lv:
+            eligible = _filter_unprotected_cells(avail_at_lv, ch, lv, order_exact_demand)
             pairs = _pair_disjoint_cells(eligible, used, state.failed_merges)
             reason = "goal_merge"
-        # 2d. 副产物 / 非目标链路：每链路保留 2 个，超额或空位 <= 4 时按最低阶归并且严守安全封顶
+        # 2d. 非目标链路或目标链中 >= 目标等级的富余棋子（主产链与副产链一视同仁）：
+        #     - 整条合成链上每个未满级等级最多保留 byproduct_keep_limit（默认 2，即 < 3）个，
+        #       单级总数 >= 3 个时忽略安全封顶直接沿链向上合并（保护订单成品与绿勾）；
+        #     - 单级总数 <= 2 个时宽裕盘面保留不合，仅在空位 <= 4 且非目标低阶（< effective_cap）时腾格。
         else:
-            effective_cap = chain_def.safety_cap_level
-            order_cap = max_order_level_by_chain.get(ch, 0)
-            if order_cap > 0:
-                effective_cap = min(effective_cap, order_cap)
-            if lv >= effective_cap:
+            total_at_lv = len(avail_at_lv)
+            keep_limit = max(0, int(config.byproduct_keep_limit))
+            if total_at_lv > keep_limit:
+                needed_pairs = (total_at_lv - keep_limit + 1) // 2
+                eligible = _filter_unprotected_cells(avail_at_lv, ch, lv, order_exact_demand)
+                pairs = _pair_disjoint_cells(
+                    eligible, used, state.failed_merges, max_pairs=needed_pairs
+                )
+                reason = "cleanup_over_keep_limit"
+            elif tight_board and active_targets.get(ch, 0) == 0:
+                effective_cap = chain_def.safety_cap_level
+                order_cap = max_order_level_by_chain.get(ch, 0)
+                if order_cap > 0:
+                    effective_cap = min(effective_cap, order_cap)
+                if lv >= effective_cap:
+                    continue
+                eligible = _filter_unprotected_cells(avail_at_lv, ch, lv, order_exact_demand)
+                pairs = _pair_disjoint_cells(eligible, used, state.failed_merges)
+                reason = "cleanup_tight_board"
+            else:
                 continue
-            rem = non_target_remaining.get(ch, 0)
-            if not tight_board and rem <= config.byproduct_keep_limit:
-                continue
-            eligible = _filter_unprotected_cells(cells, ch, lv, order_exact_demand)
-            max_pairs = None if tight_board else max(0, rem - config.byproduct_keep_limit)
-            pairs = _pair_disjoint_cells(eligible, used, state.failed_merges, max_pairs=max_pairs)
-            non_target_remaining[ch] = max(0, rem - len(pairs))
-            reason = "cleanup_tight_board" if tight_board else "cleanup_over_keep_limit"
 
         for src, dst in pairs:
             wave.append(
@@ -764,7 +775,7 @@ def _collect_spawn_goals(
     goals: list[_SpawnGoal] = []
 
     # 1. 前 3 条可见订单未满足项：按「整单总合成成本」排序（必须完成订单内全部未满足项才能交单变现）
-    #    - 未打勾副产物净缺口计入整单成本，但严禁主动为副产物消耗体力产出；
+    #    - 主产与副产未打勾净缺口均计入整单成本，并均允许触发对应生成器主动产出；
     #    - 订单内需重建次级生成器（如 5 级海水过滤器）时，将重建缺口计入整单成本一次；
     #    - 订单存在未识别槽位（unmatched_count）或库外未知链物品时，附加保守高位惩罚。
     for order in visible_orders:
@@ -799,8 +810,7 @@ def _collect_spawn_goals(
                 order_total_cost += deficit
 
             if (
-                chain_def.is_byproduct
-                or chain_def.role in ("consumable_stamina", "consumable_coin")
+                chain_def.role in ("consumable_stamina", "consumable_coin")
                 or deficit <= 0
             ):
                 continue
@@ -845,7 +855,7 @@ def _collect_spawn_goals(
                 sort_cost_override=order_total_cost,
             )
 
-    # 2. 已露出可解锁的非副产网状格（优先级次于可见订单）
+    # 2. 已露出可解锁网状格（优先级次于可见订单，主产与副产均允许主动产出）
     for cell in sorted(
         (c for c in state.cells.values() if c.kind == "COBWEB" and c.name and c.level > 0),
         key=lambda c: (c.level, c.row, c.col),
@@ -856,7 +866,6 @@ def _collect_spawn_goals(
         chain_def = catalog.get_chain(ch)
         if (
             chain_def is None
-            or chain_def.is_byproduct
             or chain_def.role in ("consumable_stamina", "consumable_coin")
         ):
             continue
@@ -892,13 +901,27 @@ def _collect_spawn_goals(
     return goals
 
 
+def compute_burst_empty_budget(
+    empty_count: int,
+    *,
+    empty_reserve: int = DEFAULT_BURST_EMPTY_RESERVE,
+) -> int:
+    """按当前棋盘空位数与安全预留空位数计算本批点击生成器最多可消耗的空位预算。
+
+    - 预留至少 `empty_reserve`（默认 2）个安全空位，避免将棋盘彻底塞满；
+    - 当 `empty_count <= empty_reserve` 时返回 `0`（应先合成腾格或安全收尾）。
+    """
+    reserve = max(0, int(empty_reserve))
+    return max(0, int(empty_count) - reserve)
+
+
 def plan_burst_tap(
     state: WorkshopBoardState,
     config: WorkshopSolverConfig,
     *,
     catalog: HomelandChainCatalog | None = None,
 ) -> BurstTapAction | None:
-    """结合目标 1 级缺口、空位数、可用工坊体力余额与单批上限，规划一次性批量连点生成器动作。"""
+    """结合目标 1 级缺口、空位数（扣除安全预留）、可用工坊体力余额与单批上限，规划一次性批量连点生成器动作。"""
     if not config.auto_compose:
         return None
     if state.stamina is None:
@@ -909,7 +932,10 @@ def plan_burst_tap(
         return None
 
     empty_count = sum(1 for c in state.cells.values() if c.kind == "EMPTY")
-    if empty_count <= 0:
+    empty_budget = compute_burst_empty_budget(
+        empty_count, empty_reserve=config.burst_empty_reserve
+    )
+    if empty_budget <= 0:
         return None
 
     cat = catalog or get_default_homeland_chains()
@@ -940,7 +966,7 @@ def plan_burst_tap(
                 config.consumable_producer_max_burst if is_consumable else config.default_max_burst
             )
             max_burst = max(1, min(chain_cap, cfg_cap))
-            taps = min(goal.deficit, empty_count, spendable_stamina, max_burst)
+            taps = min(goal.deficit, empty_budget, spendable_stamina, max_burst)
             if taps <= 0:
                 continue
             return BurstTapAction(
@@ -1104,6 +1130,14 @@ def plan_next_action(
         return WorkshopPlan(
             kind="noop",
             noop=NoopAction(reason="stamina_reserved", stamina_reserved=True),
+        )
+    if (
+        compute_burst_empty_budget(empty_count, empty_reserve=config.burst_empty_reserve) <= 0
+        and _collect_spawn_goals(state, config, cat)
+    ):
+        return WorkshopPlan(
+            kind="noop",
+            noop=NoopAction(reason="empty_cells_reserved", empty_cells_reserved=True),
         )
     if _has_cooldown_blocked_goal(state, config, cat):
         return WorkshopPlan(

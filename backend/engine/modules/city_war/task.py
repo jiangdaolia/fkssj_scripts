@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -46,8 +47,8 @@ from backend.engine.modules.city_war.layout import (
     CITY_WAR_CHEST_SWIPE_LEFT_END,
     CITY_WAR_CHEST_SWIPE_LEFT_START,
     CITY_WAR_CHEST_TRACK_ROI,
+    CITY_WAR_MODAL_CLOSE_X_PT,
     CITY_WAR_MODAL_ONLINE_HEADER_ROI,
-    CITY_WAR_MODAL_SAFE_CLOSE_PT,
     CITY_WAR_MODAL_STATUS_ROI,
     CITY_WAR_MODAL_TITLE_ROI,
     CITY_WAR_SHORTCUT_ROI,
@@ -77,18 +78,20 @@ from backend.engine.modules.world.fleet_service import WorldFleetService
 from backend.engine.modules.world.fleet_state import CheckboxState
 from backend.engine.modules.world.layout import (
     FLEET_SELECT_SAFE_CLOSE_PT,
-    RADAR_REWARD_DISMISS_PT,
     WORLD_FLEET_BAR_ROI,
     fleet_select_checkbox_pt,
 )
 from backend.engine.modules.world.navigator import WorldNavigator
 from backend.engine.modules.world.radar_vision import is_reward_overlay
+from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
 from backend.vision.ports import CapturedFrame
 from backend.vision.world_safety import WORLD_POPUP_SCAN_ROI
 
 CITY_WAR_MODULE_ID = "cityWar.core"
 CITY_WAR_TASK_ID = "cityWar.core:battle"
 CITY_WAR_TARGET_CARD = "世界"
+
+logger = logging.getLogger(__name__)
 
 CITY_WAR_IMPLEMENTED_CONFIG_PATHS: tuple[str, ...] = (
     "world.cityWar.enabled",
@@ -206,7 +209,7 @@ class CityWarTask(BaseAutonomousTask):
         for _ in range(MAX_REWARD_DISMISS_CLICKS):
             if not is_reward_overlay(ctx, cur):
                 return cur
-            _io.click(ctx, RADAR_REWARD_DISMISS_PT, label="city_war:dismiss_chest_reward")
+            _io.click(ctx, CONGRATS_SAFE_BLANK_PT, label="city_war:dismiss_chest_reward")
             cur = _io.capture(ctx)
         return cur
 
@@ -250,7 +253,12 @@ class CityWarTask(BaseAutonomousTask):
                 frame = after
                 scan = self._scan_chest_modal(ctx, frame)
                 if not scan.modal_open:
-                    break
+                    # 宝箱领奖后可能因动画延迟导致恭喜获得遮罩稍晚渲染，补点底部安全空白一次再复扫
+                    _io.click(ctx, CONGRATS_SAFE_BLANK_PT, label="city_war:dismiss_chest_reward_fallback")
+                    frame = _io.capture(ctx)
+                    scan = self._scan_chest_modal(ctx, frame)
+                    if not scan.modal_open:
+                        break
                 continue
             if scan.has_unverified_right_claimable and not swiped_left:
                 swiped_left = True
@@ -281,8 +289,33 @@ class CityWarTask(BaseAutonomousTask):
             and any(s.is_last_chest for s in scan.slots)
         )
         if scan.modal_open:
-            _io.click(ctx, CITY_WAR_MODAL_SAFE_CLOSE_PT, label="city_war:close_chest_modal")
+            self._close_chest_modal(ctx, frame)
+            after_close = _io.capture(ctx)
+            if self._scan_chest_modal(ctx, after_close).modal_open:
+                self._close_chest_modal(ctx, after_close)
         return claimed, next_cd, all_non_last_done
+
+    @staticmethod
+    def _close_chest_modal(ctx: TaskExecutionContext, frame: CapturedFrame) -> None:
+        """通过 `modal_close_x` 强上下文证明点击右上角红 `X` 关闭 `城市争夺战` 弹窗。"""
+        ports = _io.require_ports(ctx)
+        issuer = getattr(ports.vision, "issue_modal_control_proof", None)
+        driver = ports.input_driver
+        click_verified = getattr(driver, "click_verified_anchor", None)
+        if callable(issuer) and callable(click_verified):
+            proof = issuer(
+                frame.frame_bgr,
+                frame_id=frame.frame_id,
+                anchor_name="modal_close_x",
+                expected_pt=CITY_WAR_MODAL_CLOSE_X_PT,
+                panel_verified=True,
+            )
+            if proof is not None:
+                _io.raise_if_interrupted(ctx)
+                click_verified(proof, label="city_war:close_chest_modal")
+                _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+                return
+        _io.click(ctx, CITY_WAR_MODAL_CLOSE_X_PT, label="city_war:close_chest_modal")
 
     # ------------------------------------------------------------------
     # 空闲舰队处理：首条攻防入口 -> 城市进攻/防守 -> 免费维修 / 勾选出征 -> 关窗
@@ -331,17 +364,38 @@ class CityWarTask(BaseAutonomousTask):
             return 0, 0, False
 
         _io.click(ctx, shortcut.click_pt, label=f"city_war:click_first_shortcut:{shortcut.action}")
-        popup_frame = _io.capture(ctx)
-        title_lines = _io.ocr_lines(ctx, popup_frame, CITY_POPUP_TITLE_ROI, roi_name="city_popup_title")
-        ring_lines = _io.ocr_lines(ctx, popup_frame, CITY_POPUP_ACTION_RING_ROI, roi_name="city_popup_ring")
-        action = find_city_popup_action(title_lines, ring_lines, preferred_action=shortcut.action)
+        action = None
+        title_lines = []
+        ring_lines = []
+        for attempt in range(5):
+            popup_frame = _io.capture(ctx)
+            title_lines = _io.ocr_lines(ctx, popup_frame, CITY_POPUP_TITLE_ROI, roi_name="city_popup_title")
+            ring_lines = _io.ocr_lines(ctx, popup_frame, CITY_POPUP_ACTION_RING_ROI, roi_name="city_popup_ring")
+            action = find_city_popup_action(title_lines, ring_lines, preferred_action=shortcut.action)
+            if action is not None:
+                break
+            if attempt < 4 and _io.settle_s(ctx) > 0.0:
+                _io.sleep_hard_interruptible(ctx, 0.35)
         if action is None:
+            logger.warning(
+                "[cityWar] 点击快捷入口 %s 后未识别城市圆环动作: title=%s ring=%s",
+                shortcut.label,
+                [ln.compact for ln in title_lines],
+                [(ln.compact, ln.bbox) for ln in ring_lines],
+            )
             return 0, 0, True
 
+        logger.warning(
+            "[cityWar] 识别城市动作 %s(%s) click_pt=%s",
+            action.city_title,
+            action.action_word,
+            action.click_pt,
+        )
         _io.click(ctx, action.click_pt, label=f"city_war:click_city_{action.action}")
         fs_frame = _io.capture(ctx)
         snapshot = self._fleet_service.read_fleet_select(ctx, fs_frame)
         if snapshot is None:
+            logger.warning("[cityWar] 点击 %s 后未识别到选择舰队弹窗", action.action_word)
             return 0, 0, True
 
         repaired = 0
@@ -408,6 +462,11 @@ class CityWarTask(BaseAutonomousTask):
                 )
             )
             if can_depart and snapshot.depart_pt is not None:
+                logger.warning(
+                    "[cityWar] 点击出征 depart_pt=%s targets=%s",
+                    snapshot.depart_pt,
+                    [i + 1 for i in healthy_targets],
+                )
                 _io.click(ctx, snapshot.depart_pt, label="city_war:depart")
                 after = _io.capture(ctx)
                 still_open = self._fleet_service.read_fleet_select(ctx, after, refresh_cache=False) is not None
@@ -425,6 +484,15 @@ class CityWarTask(BaseAutonomousTask):
                     )
                     return repaired, dispatched, True
                 fs_frame = after
+            else:
+                logger.warning(
+                    "[cityWar] 未满足出征条件: depart_pt=%s checked=%s healthy=%s gas=%s/%s",
+                    snapshot.depart_pt,
+                    snapshot.checked_indices,
+                    healthy_targets,
+                    snapshot.gasoline_balance,
+                    snapshot.gasoline_cost,
+                )
 
         # 3. 仅维修或未能出征时安全关闭 `选择舰队` 弹窗，继续盯左下倒计时
         _io.click(ctx, FLEET_SELECT_SAFE_CLOSE_PT, label="city_war:close_fleet_select")

@@ -1381,3 +1381,457 @@ def test_observe_building_panel_queue_parses_zero_countdown_as_zero_not_none_and
         )
         assert res_unr[6] is None
 
+
+def test_wave1_warm_known_blocked_ocrs_live_countdown_and_enables_wave2_topup() -> None:
+    """方案 1（零额外切厂）：warm_known_blocked 命中时仍实机 OCR 第 1 槽倒计时；
+    若游戏内已加速至 < cycleMinutes，Wave 1 立即刷新真实剩余时间与 next_claim_at_ms，
+    并在 Wave 2 中顺利对该非空厂续排。
+    """
+    from backend.engine.factory_progress_ledger import BuildingQueueState
+
+    ring = [("材料厂", 3), ("建材厂", 1)]
+    init_stock = {
+        "碎布": 5000,
+        "海藻": 5000,
+        "木材": 5000,
+        "废金属": 5000,
+        "塑料": 5000,
+        "布匹": 50,
+        "长绳": 10,
+        "粗纸": 10,
+        "木板": 10,
+    }
+    # 实机中材料厂队列第 1 槽实际只剩 60s（如玩家加速），但账本以为还剩 500s
+    unit, _reg, harness, sim = _build_atomic_factory_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={"布匹": 0.0, "长绳": 600.0, "粗纸": 120.0, "木板": 600.0},
+        initial_queues={
+            "材料厂": [("长绳", 60.0)],
+            "建材厂": [],
+        },
+        keep_stock=50,
+    )
+    t0_ms = harness.ctx.now_ms()
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+    fp.daily.unlocked_items_by_building = {
+        "材料厂": ("布匹", "长绳", "粗纸"),
+        "建材厂": ("木板",),
+    }
+    fp.daily.daily_non_instant_items.update({"长绳", "粗纸", "木板"})
+    fp.daily.observed_effective_durations_s.update(
+        {"长绳": 600.0, "粗纸": 120.0, "木板": 600.0}
+    )
+    fp.dynamic.calibrated = True
+    fp.dynamic.dirty_reason = None
+    fp.dynamic.stock = dict(init_stock)
+    fp.dynamic.buildings = {
+        "材料厂": BuildingQueueState(
+            "材料厂",
+            ("长绳",),
+            slot1_remaining_s=500.0,
+            recorded_at_ms=t0_ms,
+            next_claim_at_ms=t0_ms + 500_000,
+        ),
+        "建材厂": BuildingQueueState(
+            "建材厂",
+            (),
+            slot1_remaining_s=None,
+            recorded_at_ms=t0_ms,
+            next_claim_at_ms=None,
+        ),
+    }
+
+    countdown_ocrs: list[str] = []
+    orig_ocr = harness.bundle.ocr._resolver
+
+    def _spy_ocr(
+        roi: Any, fid: str | None, roi_name: str | None, bbox: Any
+    ) -> list[OcrLine]:
+        if roi_name == "factory_slot1_countdown" and sim["screen"] == "factory":
+            countdown_ocrs.append(ring[sim["ring_idx"]][0])
+        return orig_ocr(roi, fid, roi_name, bbox)
+
+    harness.bundle.ocr._resolver = _spy_ocr
+
+    rep = _run_produce_unit(harness, unit, inject_stock=init_stock)
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    # Wave 1 经过材料厂时必须真实读取第 1 槽倒计时 OCR
+    assert "材料厂" in countdown_ocrs
+    # 材料厂被 Wave 2 识别为剩余 ~60s < 300s，并在空槽续排粗纸（60 + 120 + 120 = 300s）
+    mat_produced = [it for b, it, _ in sim["produce_events"] if b == "材料厂"]
+    assert "粗纸" in mat_produced
+    a_state = fp.dynamic.buildings["材料厂"]
+    assert a_state.next_claim_at_ms is not None
+    assert a_state.next_claim_at_ms < t0_ms + 400_000
+
+
+def test_wave1_warm_known_blocked_exits_fast_path_when_live_countdown_under_5s() -> None:
+    """warm_known_blocked 命中但实机倒计时已加速到 < 5s 时，退出快速路径并按空厂补秒产与排产。"""
+    from backend.engine.factory_progress_ledger import BuildingQueueState
+
+    ring = [("材料厂", 3), ("建材厂", 1)]
+    init_stock = {
+        "碎布": 5000,
+        "海藻": 5000,
+        "木材": 5000,
+        "废金属": 5000,
+        "塑料": 5000,
+        "布匹": 45,  # 秒产未满，转空厂后应原地补满至 50
+        "长绳": 10,
+        "木板": 10,
+    }
+    unit, _reg, harness, sim = _build_atomic_factory_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={"布匹": 0.0, "长绳": 600.0, "木板": 600.0},
+        initial_queues={
+            "材料厂": [("长绳", 3.0)],  # 实机仅剩 3s < 5s
+            "建材厂": [],
+        },
+        keep_stock=50,
+    )
+    t0_ms = harness.ctx.now_ms()
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+    fp.daily.unlocked_items_by_building = {
+        "材料厂": ("布匹", "长绳"),
+        "建材厂": ("木板",),
+    }
+    fp.daily.daily_non_instant_items.update({"长绳", "木板"})
+    fp.daily.observed_effective_durations_s.update({"长绳": 600.0, "木板": 600.0})
+    fp.dynamic.calibrated = True
+    fp.dynamic.dirty_reason = None
+    fp.dynamic.stock = dict(init_stock)
+    fp.dynamic.buildings = {
+        "材料厂": BuildingQueueState(
+            "材料厂",
+            ("长绳",),
+            slot1_remaining_s=500.0,
+            recorded_at_ms=t0_ms,
+            next_claim_at_ms=t0_ms + 500_000,
+        ),
+        "建材厂": BuildingQueueState(
+            "建材厂",
+            (),
+            slot1_remaining_s=None,
+            recorded_at_ms=t0_ms,
+            next_claim_at_ms=None,
+        ),
+    }
+
+    rep = _run_produce_unit(harness, unit, inject_stock=init_stock)
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    # 实机 < 5s 清空后已原地补满秒产布匹，并重新排入长绳
+    assert sim["stock"]["布匹"] == 50
+    mat_produced = [it for b, it, _ in sim["produce_events"] if b == "材料厂"]
+    assert "布匹" in mat_produced
+    assert "长绳" in mat_produced
+
+
+def test_wave1_warm_known_blocked_unreadable_countdown_falls_back_to_decayed_ledger() -> None:
+    """warm_known_blocked 命中且当前帧第 1 槽倒计时 OCR 偶发为空时，安全回退账本衰减值不误判空厂。"""
+    from backend.engine.factory_progress_ledger import BuildingQueueState
+
+    ring = [("材料厂", 2), ("建材厂", 1)]
+    init_stock = {
+        "碎布": 5000,
+        "海藻": 5000,
+        "木材": 5000,
+        "废金属": 5000,
+        "塑料": 5000,
+        "布匹": 50,
+        "长绳": 10,
+        "木板": 10,
+    }
+    unit, _reg, harness, sim = _build_atomic_factory_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={"布匹": 0.0, "长绳": 600.0, "木板": 600.0},
+        initial_queues={
+            "材料厂": [("长绳", 600.0)],
+            "建材厂": [],
+        },
+        unreadable_countdown_buildings={"材料厂"},
+        keep_stock=50,
+    )
+    t0_ms = harness.ctx.now_ms()
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+    fp.daily.unlocked_items_by_building = {
+        "材料厂": ("布匹", "长绳"),
+        "建材厂": ("木板",),
+    }
+    fp.daily.daily_non_instant_items.update({"长绳", "木板"})
+    fp.daily.observed_effective_durations_s.update({"长绳": 600.0, "木板": 600.0})
+    fp.dynamic.calibrated = True
+    fp.dynamic.dirty_reason = None
+    fp.dynamic.stock = dict(init_stock)
+    fp.dynamic.buildings = {
+        "材料厂": BuildingQueueState(
+            "材料厂",
+            ("长绳",),
+            slot1_remaining_s=600.0,
+            recorded_at_ms=t0_ms,
+            next_claim_at_ms=t0_ms + 600_000,
+        ),
+        "建材厂": BuildingQueueState(
+            "建材厂",
+            (),
+            slot1_remaining_s=None,
+            recorded_at_ms=t0_ms,
+            next_claim_at_ms=None,
+        ),
+    }
+
+    harness.bundle.clock.advance(200.0)
+    rep = _run_produce_unit(harness, unit, inject_stock=init_stock)
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    a_state = fp.dynamic.buildings["材料厂"]
+    assert a_state.next_claim_at_ms == t0_ms + 600_000
+    assert a_state.slot1_remaining_s is not None
+    assert 395.0 <= a_state.slot1_remaining_s <= 405.0
+    assert [it for b, it, _ in sim["produce_events"] if b == "材料厂"] == []
+
+
+def test_wave1_warm_known_blocked_within_2s_tolerance_preserves_next_claim() -> None:
+    """warm_known_blocked 实机 OCR 与账本衰减在 2 秒整秒取整容差内时，保留原 next_claim_at_ms 不后推。"""
+    from backend.engine.factory_progress_ledger import BuildingQueueState
+
+    ring = [("材料厂", 2), ("建材厂", 1)]
+    init_stock = {
+        "碎布": 5000,
+        "海藻": 5000,
+        "木材": 5000,
+        "废金属": 5000,
+        "塑料": 5000,
+        "布匹": 50,
+        "长绳": 10,
+        "木板": 10,
+    }
+    unit, _reg, harness, sim = _build_atomic_factory_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={"布匹": 0.0, "长绳": 600.0, "木板": 600.0},
+        initial_queues={
+            "材料厂": [("长绳", 600.0)],
+            "建材厂": [],
+        },
+        keep_stock=50,
+    )
+    t0_ms = harness.ctx.now_ms()
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+    fp.daily.unlocked_items_by_building = {
+        "材料厂": ("布匹", "长绳"),
+        "建材厂": ("木板",),
+    }
+    fp.daily.daily_non_instant_items.update({"长绳", "木板"})
+    fp.daily.observed_effective_durations_s.update({"长绳": 600.0, "木板": 600.0})
+    fp.dynamic.calibrated = True
+    fp.dynamic.dirty_reason = None
+    fp.dynamic.stock = dict(init_stock)
+    fp.dynamic.buildings = {
+        "材料厂": BuildingQueueState(
+            "材料厂",
+            ("长绳",),
+            slot1_remaining_s=600.0,
+            recorded_at_ms=t0_ms,
+            next_claim_at_ms=t0_ms + 600_000,
+        ),
+        "建材厂": BuildingQueueState(
+            "建材厂",
+            (),
+            slot1_remaining_s=None,
+            recorded_at_ms=t0_ms,
+            next_claim_at_ms=None,
+        ),
+    }
+
+    countdown_ocrs: list[str] = []
+    orig_ocr = harness.bundle.ocr._resolver
+
+    def _spy_ocr(
+        roi: Any, fid: str | None, roi_name: str | None, bbox: Any
+    ) -> list[OcrLine]:
+        if roi_name == "factory_slot1_countdown" and sim["screen"] == "factory":
+            countdown_ocrs.append(ring[sim["ring_idx"]][0])
+        return orig_ocr(roi, fid, roi_name, bbox)
+
+    harness.bundle.ocr._resolver = _spy_ocr
+
+    # 推进 200.4s，实机 OCR 与账本衰减处于 2 秒整秒取整容差内，保留原 next_claim_at_ms
+    harness.bundle.clock.advance(200.4)
+    rep = _run_produce_unit(harness, unit, inject_stock=init_stock)
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert "材料厂" in countdown_ocrs
+    a_state = fp.dynamic.buildings["材料厂"]
+    assert a_state.next_claim_at_ms == t0_ms + 600_000
+    assert a_state.slot1_remaining_s is not None
+    assert 395.0 <= a_state.slot1_remaining_s <= 402.0
+    # 0 额外切厂：仅 Wave 1 绕环经过材料厂时做 1 次倒计时 OCR，Wave 2 不再访问材料厂
+    assert countdown_ocrs.count("材料厂") == 1
+    assert [it for b, it, _ in sim["produce_events"] if b == "材料厂"] == []
+    assert sim["visited_steps"] == ["材料厂", "建材厂", "材料厂", "建材厂"]
+
+
+def test_wave1_special_building_with_snap1_prefers_live_countdown_ocr_over_stale_ledger() -> None:
+    """选种厂已有同波 snap1 且账本误以为还剩 500s 时，Wave 1 仍优先实机 OCR 第 1 槽倒计时；
+    若实机只剩 3s（< 5s），立即等清空转空厂逻辑并原地补产，而非沿用过期账本跳过。
+    """
+    from backend.engine.core.contracts import FactScope
+    from backend.engine.factory_progress_ledger import BuildingQueueState
+    from backend.engine.pipeline_types import FactoryBuildingSnapshot
+
+    ring = [("选种厂", 1), ("建材厂", 1)]
+    init_stock = {
+        "绿洲原种": 50000,
+        "小麦种子": 2,
+        "木材": 5000,
+        "废金属": 5000,
+        "塑料": 5000,
+        "木板": 10,
+    }
+    unit, _reg, harness, sim = _build_atomic_factory_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={"小麦种子": 120.0, "木板": 600.0},
+        initial_queues={"选种厂": [("小麦种子", 3.0)], "建材厂": []},  # 实机仅剩 3s < 5s
+        disabled_factories=["军工厂"],
+        seed_restock=True,
+        keep_stock=50,
+        inject_pre_snapshot=False,
+    )
+    t0_ms = harness.ctx.now_ms()
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.daily.unlocked_items_by_building = {
+        "选种厂": ("小麦种子",),
+        "建材厂": ("木板",),
+    }
+    fp.daily.daily_non_instant_items.update({"小麦种子", "木板"})
+    fp.daily.observed_effective_durations_s.update({"小麦种子": 120.0, "木板": 600.0})
+    fp.dynamic.calibrated = True
+    fp.dynamic.dirty_reason = None
+    fp.dynamic.stock = dict(init_stock)
+    fp.dynamic.buildings = {
+        "选种厂": BuildingQueueState(
+            "选种厂",
+            ("小麦种子",),
+            slot1_remaining_s=500.0,
+            recorded_at_ms=t0_ms,
+            next_claim_at_ms=t0_ms + 500_000,
+        ),
+        "建材厂": BuildingQueueState(
+            "建材厂",
+            (),
+            slot1_remaining_s=None,
+            recorded_at_ms=t0_ms,
+            next_claim_at_ms=None,
+        ),
+    }
+    harness.ctx.fact_store.set_fact(
+        FACT_FACTORY_SNAPSHOT,
+        {
+            "factories": {
+                "选种厂": FactoryBuildingSnapshot(
+                    official_name="选种厂",
+                    short_name="种子厂",
+                    level=1,
+                    claimed_finished=False,
+                    stock={"小麦种子": 2},
+                    in_progress={"小麦种子": 1},
+                    queue_occupied=1,
+                    queue_capacity=6,
+                    free_slots=5,
+                )
+            },
+            "visited_buildings": ("选种厂", "建材厂"),
+            "unlocked_items_by_building": {
+                "选种厂": frozenset({"小麦种子"}),
+                "建材厂": frozenset({"木板"}),
+            },
+            "free_slots_by_building": {"选种厂": 5, "建材厂": 6},
+        },
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:produce",
+        observed_at_ms=t0_ms,
+        day_key=harness.ctx.day_key,
+        epoch=harness.ctx.epoch,
+    )
+
+    countdown_ocrs: list[str] = []
+    orig_ocr = harness.bundle.ocr._resolver
+
+    def _spy_ocr(
+        roi: Any, fid: str | None, roi_name: str | None, bbox: Any
+    ) -> list[OcrLine]:
+        if roi_name == "factory_slot1_countdown" and sim["screen"] == "factory":
+            countdown_ocrs.append(ring[sim["ring_idx"]][0])
+        return orig_ocr(roi, fid, roi_name, bbox)
+
+    harness.bundle.ocr._resolver = _spy_ocr
+
+    harness.demand_table.set_demands(
+        "island.farm:plant", {"小麦种子": 10}, demand_source="farm"
+    )
+    rep = _run_produce_unit(
+        harness,
+        unit,
+        inject_stock=init_stock,
+    )
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert "选种厂" in countdown_ocrs
+    # 3s 实机倒计时自然清空后应继续排入小麦种子，且 next_claim_at_ms 按新入队重算（远小于 t0+500s）
+    assert any(b == "选种厂" and it == "小麦种子" for b, it, _ in sim["produce_events"])
+    sf_state = fp.dynamic.buildings["选种厂"]
+    assert sf_state.next_claim_at_ms is not None
+    assert sf_state.next_claim_at_ms < t0_ms + 400_000
+
+
+def test_wave2_single_unlocked_item_building_covers_cycle_while_multi_item_stays_capped() -> None:
+    """端到端：仅解锁 1 个产品的建材厂（木板 200s，周期 300s）允许排 2 件（400s >= 300s）刚好覆盖周期；
+    同环解锁 2 个产品的材料厂（布匹秒产已满 + 长绳 200s）仍严格 <= 300s 只排 1 件长绳。
+    """
+    ring = [("建材厂", 1), ("材料厂", 2)]
+    init_stock = {
+        "碎布": 5000,
+        "海藻": 5000,
+        "木材": 5000,
+        "废金属": 5000,
+        "塑料": 5000,
+        "布匹": 50,
+        "长绳": 10,
+        "木板": 10,
+    }
+    unit, _reg, harness, sim = _build_atomic_factory_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={"布匹": 0.0, "长绳": 200.0, "木板": 200.0},
+        keep_stock=50,
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+    fp.daily.unlocked_items_by_building = {
+        "建材厂": ("木板",),
+        "材料厂": ("布匹", "长绳"),
+    }
+    fp.daily.daily_non_instant_items.update({"长绳", "木板"})
+    fp.daily.observed_effective_durations_s.update({"长绳": 200.0, "木板": 200.0})
+    fp.daily.duration_refreshed_day_by_item.update(
+        {"长绳": fp.daily.day_key, "木板": fp.daily.day_key}
+    )
+
+    rep = _run_produce_unit(harness, unit, inject_stock=init_stock)
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+
+    bm_produced = [it for b, it, _ in sim["produce_events"] if b == "建材厂"]
+    mat_produced = [it for b, it, _ in sim["produce_events"] if b == "材料厂"]
+    # 建材厂仅解锁 1 个产品木板（200s，周期 300s）-> 排 2 件（400s）刚好覆盖周期即停
+    assert bm_produced == ["木板", "木板"]
+    # 材料厂解锁 2 个产品（布匹+长绳），即使布匹满仓也严守 <= 300s 仅排 1 件长绳
+    assert mat_produced == ["长绳"]
+
+
+
+
