@@ -2349,5 +2349,73 @@ async def test_startup_and_resume_foreground_grace_sync_and_cleanup(
                     await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+async def test_default_startup_delay_is_three_seconds_for_real_clock(tmp_path: Path) -> None:
+    """未显式覆盖 startup_delay_s 时，真实时钟默认启动缓冲为 3 秒，虚拟时钟保持 0 秒。"""
+    import httpx
+    from backend.app import create_app
+    from backend.engine.real_engine import (
+        DEFAULT_STARTUP_DELAY_S,
+        RealExecutionEngine,
+        RealSchedulerConfig,
+    )
+
+    assert DEFAULT_STARTUP_DELAY_S == 3.0
+
+    start_ms = _ts_ms(2026, 12, 13, 14, 0, 0)
+    bundle, _state = _build_offline_full_cycle_harness(start_wall_ms=start_ms, busy_mode=False)
+    bundle.clock.is_virtual = False
+
+    db_path = tmp_path / "data" / "console.db"
+    artifacts_dir = tmp_path / "data" / "runtime-artifacts"
+
+    app = create_app(
+        db_path=db_path,
+        runtime_artifacts_dir=artifacts_dir,
+        clock=bundle.clock.now_ms,
+        enable_mock_background_loop=False,
+    )
+    real_engine = RealExecutionEngine(
+        app.state.sink,
+        clock=bundle.clock.now_ms,
+        platform_ports=bundle.ports,
+        runtime_artifacts_dir=artifacts_dir,
+        scheduler_config=RealSchedulerConfig(
+            ship_depart_settle_s=0.0,
+            floater_scan_frames=2,
+            post_click_settle_s=0.01,
+            idle_poll_s=0.01,
+        ),
+        enable_background_loop=False,
+    )
+    app.state.engines["wechat_vision"] = real_engine
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            acc = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={
+                        "nickname": "默认3秒缓冲测试号",
+                        "channel": "微信小游戏",
+                        "serverName": "301服",
+                        "engineBinding": {
+                            "engineType": "wechat_vision",
+                            "windowTitle": "疯狂水世界",
+                        },
+                    },
+                )
+            ).json()["data"]
+            aid = acc["id"]
+            started = (await client.post(f"/api/game-accounts/{aid}/start")).json()["data"]
+            assert started["startupReadyAtMs"] == start_ms + 3_000
+            assert started["serverNowMs"] == start_ms
+            await client.post(f"/api/game-accounts/{aid}/stop")
+            await app.state.lifecycle.drain()
+
+
+
 
 

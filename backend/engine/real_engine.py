@@ -149,6 +149,8 @@ def default_platform_ports_factory() -> PlatformPorts:
 
 _FACTORY_PRODUCE_TASK_ID = "island.factory:produce"
 _FARM_REPLANT_TASK_ID = "island.farm:replant"
+DEFAULT_STARTUP_DELAY_S: float = 3.0
+DEFAULT_RESUME_DELAY_S: float = 3.0
 
 
 def _default_clock_ms() -> int:
@@ -165,7 +167,7 @@ class RealSchedulerConfig:
     window_open_jitter_min_s: float = 60.0  # 1 分钟
     window_open_jitter_max_s: float = 300.0  # 5 分钟
     idle_poll_s: float = 0.25
-    # 启动缓冲（秒）：真实时钟默认启动 10 秒、Web 继续 3 秒。虚拟时钟默认 0 秒。
+    # 启动缓冲（秒）：真实时钟默认启动 3 秒、Web 继续 3 秒。虚拟时钟默认 0 秒。
     startup_delay_s: float | None = None
     resume_delay_s: float | None = None
     ship_depart_settle_s: float = 2.0
@@ -2089,7 +2091,7 @@ class RealExecutionEngine:
         else:
             session.pending_window_open_jitter_until_ms = None
 
-        delay_s = self._buffer_delay(self._scheduler_config.resume_delay_s, 3.0) if (
+        delay_s = self._buffer_delay(self._scheduler_config.resume_delay_s, DEFAULT_RESUME_DELAY_S) if (
             in_window and source == "web"
         ) else 0.0
         self._set_startup_buffer(session, now_ms=now_ms, delay_s=delay_s)
@@ -2548,7 +2550,10 @@ class RealExecutionEngine:
                     next_wake_at=wake_at,
                 )
 
-            effective_startup_delay_s = self._buffer_delay(self._scheduler_config.startup_delay_s, 10.0)
+            effective_startup_delay_s = self._buffer_delay(
+                self._scheduler_config.startup_delay_s,
+                DEFAULT_STARTUP_DELAY_S,
+            )
             if in_window:
                 self._set_startup_buffer(session, now_ms=self._now_ms(), delay_s=effective_startup_delay_s)
 
