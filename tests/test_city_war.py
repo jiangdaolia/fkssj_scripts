@@ -16,9 +16,10 @@ from zoneinfo import ZoneInfo
 import cv2
 import numpy as np
 
-from backend.engine.core.context import ExecutionTuningConfig, TaskExecutionContext
-from backend.engine.core.contracts import EligibilityView, TaskEligibilityStatus
-from backend.engine.core.registry import build_default_module_registry
+from backend.engine.core.card_assembler import CardAssembler
+from backend.engine.core.context import CycleContext, ExecutionTuningConfig, TaskExecutionContext
+from backend.engine.core.contracts import CardContribution, EligibilityView, TaskEligibilityStatus
+from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.modules.city_war.layout import (
     CITY_WAR_BUTTON_PT,
@@ -35,10 +36,13 @@ from backend.engine.modules.city_war.loop_logic import (
 )
 from backend.engine.modules.city_war.task import (
     CITY_WAR_MODULE_ID,
+    CITY_WAR_TARGET_CARD,
     CITY_WAR_TASK_ID,
     CityWarModule,
+    CityWarRunStats,
     CityWarTask,
 )
+from backend.engine.modules.world.radar import WorldRadarModule
 from backend.engine.modules.city_war.vision import (
     ChestState,
     CityWarFleetSlot,
@@ -629,17 +633,66 @@ def test_city_war_task_e2e_chest_repair_dispatch_and_countdown() -> None:
     assert any(pt == CITY_WAR_MODAL_CLOSE_X_PT for _, pt in harness.clicks)
     assert FLEET_SELECT_SAFE_CLOSE_PT or FLEET_SELECT_DEPART_PT
 
-    # 验证 build_card 正常构造 CardContribution（不抛出 TypeError）
-    from backend.engine.core.context import CycleContext
-    cycle_ctx = CycleContext(
-        account_id=1,
-        epoch="ep-1",
-        day_key="2026-12-22",
+
+def test_city_war_build_card_and_composite_world_card_assembly() -> None:
+    """回归：城战 build_card 严禁传入非法字段触发 TypeError 降级，并与联盟情报共用「世界」卡片无损合并。"""
+    now_ms = _shanghai_ms(2026, 12, 23, 20, 15, 0)
+    desired: dict[str, Any] = {
+        "world": {
+            "cityWar": {
+                "enabled": True,
+                "online": True,
+                "fleets": [{"enabled": True}, {"enabled": False}, {"enabled": False}],
+            }
+        }
+    }
+    ctx = CycleContext(
+        account_id=2,
+        epoch="ep-card",
+        day_key="2026-12-23",
         desired_config=desired,
         projection=project_scheduling_config(desired),
-        sink=ctx.sink,
-        clock_fn=lambda: clock.now_ms,
+        sink=None,
+        clock_fn=lambda: now_ms,
     )
-    contrib = mod.build_card(cycle_ctx)
-    assert contrib.card_name == "世界"
-    assert contrib.module_id == "cityWar.core"
+    registry = ModuleRegistry([WorldRadarModule(), CityWarModule()])
+    assembler = CardAssembler(registry)
+
+    # 1. 未产出城战统计时：返回 None，经 CardAssembler 组装绝不触发降级
+    mod = CityWarModule()
+    assert mod.build_card(ctx) is None
+    cards_idle = assembler.assemble_cards(ctx)
+    assert CITY_WAR_TARGET_CARD in cards_idle
+    assert ctx.degradation.is_module_degraded(CITY_WAR_MODULE_ID) is False
+    assert cards_idle[CITY_WAR_TARGET_CARD]["layout"]["projection"]["world"]["radar"]["known"] is False
+
+    # 2. 产出 CityWarRunStats 后：生成合规 CardContribution 并合并进世界投影 cityWar 字段
+    stats = CityWarRunStats(
+        war_active=True,
+        dispatched_count=3,
+        repaired_count=1,
+        chests_claimed=2,
+        next_wake_at_ms=now_ms + 300_000,
+        last_summary="城战巡检完成：出征 3 次、免费维修 1 次、领取在线宝箱 2 个",
+        observed_at_ms=now_ms,
+    )
+    ctx.set_module_output(CITY_WAR_MODULE_ID, stats)
+
+    contrib = mod.build_card(ctx)
+    assert isinstance(contrib, CardContribution)
+    assert contrib.card_name == CITY_WAR_TARGET_CARD
+    assert contrib.module_id == CITY_WAR_MODULE_ID
+    assert contrib.latest is not None
+    assert contrib.latest["status"] == "success"
+    assert "出征 3 次" in contrib.latest["title"]
+
+    cards_active = assembler.assemble_cards(ctx)
+    assert ctx.degradation.is_module_degraded(CITY_WAR_MODULE_ID) is False
+    world_proj = cards_active[CITY_WAR_TARGET_CARD]["layout"]["projection"]["world"]
+    assert "radar" in world_proj
+    assert world_proj["cityWar"]["known"] is True
+    assert world_proj["cityWar"]["data"]["phase"] == "active"
+    assert world_proj["cityWar"]["data"]["dispatchedCount"] == 3
+    assert world_proj["cityWar"]["data"]["repairedCount"] == 1
+    assert world_proj["cityWar"]["data"]["chestsClaimed"] == 2
+    assert world_proj["cityWar"]["data"]["nextOpenAt"] == now_ms + 300_000
