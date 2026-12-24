@@ -49,7 +49,6 @@ from backend.engine.modules.city_war.layout import (
     CITY_WAR_CHEST_TRACK_ROI,
     CITY_WAR_MODAL_CLOSE_X_PT,
     CITY_WAR_MODAL_ONLINE_HEADER_ROI,
-    CITY_WAR_MODAL_SAFE_CLOSE_PT,
     CITY_WAR_MODAL_STATUS_ROI,
     CITY_WAR_MODAL_TITLE_ROI,
     CITY_WAR_SHORTCUT_ROI,
@@ -79,7 +78,6 @@ from backend.engine.modules.world.fleet_service import WorldFleetService
 from backend.engine.modules.world.fleet_state import CheckboxState
 from backend.engine.modules.world.layout import (
     FLEET_SELECT_SAFE_CLOSE_PT,
-    RADAR_REWARD_DISMISS_PT,
     WORLD_FLEET_BAR_ROI,
     fleet_select_checkbox_pt,
 )
