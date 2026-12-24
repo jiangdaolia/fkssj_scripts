@@ -1710,11 +1710,17 @@ def _execute_burst_tap(
         return False, True
     empty_after = count_empty_board_cells(after_frame.frame_bgr)
     producer_emptied = is_empty_cell(after_frame.frame_bgr, pr, pc)
+    cells_filled = max(0, empty_before - empty_after)
 
     if hit_buy_stamina_modal:
         stamina_after = 0
         state.latest_stamina = 0
     elif stamina_after is not None:
+        state.latest_stamina = stamina_after
+    elif stamina_before is not None and (cells_filled > 0 or producer_emptied):
+        # 连点已确认产出落位或生成器耗尽，但顶部体力 OCR 漏读时，按保守下界扣减 latest_stamina，
+        # 防止下轮沿用陈旧体力值继续连点击穿 staminaReserve 保留线。
+        stamina_after = max(0, stamina_before - max(taps_sent, cells_filled))
         state.latest_stamina = stamina_after
     state.empty_cells = empty_after
 
@@ -1723,7 +1729,6 @@ def _execute_burst_tap(
         if stamina_before is not None and stamina_after is not None
         else 0
     )
-    cells_filled = max(0, empty_before - empty_after)
 
     if producer_emptied:
         # 次级生成器（如 5 级海水过滤器）耗尽消失：立即移除盘面记录以便求解器切换打捞网补造
@@ -1828,7 +1833,11 @@ def _execute_burst_tap(
                 return False, True
             empty_after = count_empty_board_cells(after_frame.frame_bgr)
             producer_emptied = is_empty_cell(after_frame.frame_bgr, pr, pc)
+            cells_filled = max(0, empty_before - empty_after)
             if stamina_after is not None:
+                state.latest_stamina = stamina_after
+            elif stamina_before is not None and (cells_filled > 0 or producer_emptied):
+                stamina_after = max(0, stamina_before - max(1, cells_filled))
                 state.latest_stamina = stamina_after
             state.empty_cells = empty_after
             stamina_spent = (
@@ -1836,7 +1845,6 @@ def _execute_burst_tap(
                 if stamina_before is not None and stamina_after is not None
                 else 0
             )
-            cells_filled = max(0, empty_before - empty_after)
             if producer_emptied:
                 state.prev_board.pop((pr, pc), None)
                 state.invalidate_coord((pr, pc))
@@ -1884,7 +1892,7 @@ def _execute_burst_tap(
 def _build_solver_config(settings: Any) -> WorkshopSolverConfig:
     return WorkshopSolverConfig(
         auto_compose=bool(getattr(settings, "auto_compose", False)),
-        stamina_reserve=int(getattr(settings, "stamina_reserve", 0)),
+        stamina_reserve=int(getattr(settings, "stamina_reserve", 10)),
         submit_orders=bool(getattr(settings, "submit_orders", False)),
         use_stamina_bottles=bool(getattr(settings, "use_stamina_bottles", False)),
         bottle_level=int(getattr(settings, "bottle_level", 5)),

@@ -75,13 +75,16 @@ HOMELAND_STAMINA_REGEN_MS_PER_POINT: int = HOMELAND_STAMINA_REGEN_MINUTES_PER_PO
 HOMELAND_WORKSHOP_MIN_COOLDOWN_MS: int = 15 * 60 * 1000
 
 
+DEFAULT_HOMELAND_STAMINA_RESERVE: int = 10
+
+
 @dataclass(frozen=True)
 class HomelandWorkshopSettings:
     """消费自既有 `基地 › 家园` 期望配置的一期无钻家园工坊运行参数（严禁消费钻石购买项）。"""
 
     enabled: bool = False
     auto_compose: bool = False
-    stamina_reserve: int = 0
+    stamina_reserve: int = DEFAULT_HOMELAND_STAMINA_RESERVE
     submit_orders: bool = False
     use_stamina_bottles: bool = False
     bottle_level: int = 5
@@ -146,7 +149,10 @@ def resolve_homeland_workshop_settings(cfg_source: Any) -> HomelandWorkshopSetti
         enabled=enabled,
         auto_compose=bool(workshop_cfg.get("autoCompose", False)),
         stamina_reserve=_clamp_int(
-            workshop_cfg.get("staminaReserve"), default=0, lo=0, hi=199
+            workshop_cfg.get("staminaReserve"),
+            default=DEFAULT_HOMELAND_STAMINA_RESERVE,
+            lo=0,
+            hi=199,
         ),
         submit_orders=bool(workshop_cfg.get("submitOrders", False)),
         use_stamina_bottles=bool(workshop_cfg.get("useStaminaBottles", False)),

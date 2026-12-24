@@ -1976,7 +1976,9 @@ def test_homeland_diamond_bubble_live_layer_a_hazard_premarks_and_blocks_clicks_
         run_homeland_workshop_batch_phase(
             harness.ctx,
             frame=init_frame,
-            settings=HomelandWorkshopSettings(enabled=True, auto_compose=True, submit_orders=True),
+            settings=HomelandWorkshopSettings(
+                enabled=True, auto_compose=True, submit_orders=True, stamina_reserve=0
+            ),
             icon_store=sim.icon_store,
             timings=HomelandBatchTimings(
                 burst_tap_interval_s=0.0,
@@ -3418,7 +3420,9 @@ def test_homeland_batch_no_progress_cap_marks_completed_cleanly_false_without_10
         run_homeland_workshop_batch_phase(
             harness.ctx,
             frame=start_frame,
-            settings=HomelandWorkshopSettings(enabled=True, auto_compose=True, submit_orders=True),
+            settings=HomelandWorkshopSettings(
+                enabled=True, auto_compose=True, submit_orders=True, stamina_reserve=0
+            ),
             icon_store=icon_store,
             timings=HomelandBatchTimings(
                 max_iterations=10,
@@ -3588,7 +3592,9 @@ def test_homeland_burst_tap_buy_stamina_modal_marks_exhausted_and_exits_cleanly(
         run_homeland_workshop_batch_phase(
             harness.ctx,
             frame=start_frame,
-            settings=HomelandWorkshopSettings(enabled=True, auto_compose=True, submit_orders=True),
+            settings=HomelandWorkshopSettings(
+                enabled=True, auto_compose=True, submit_orders=True, stamina_reserve=0
+            ),
             icon_store=icon_store,
             timings=HomelandBatchTimings(
                 max_iterations=20,
@@ -4391,6 +4397,79 @@ def test_homeland_stamina_ocr_drop_and_reserve_exit_recheck_prevents_false_early
     assert res4.completed_cleanly is True
     assert res4.metrics.get("stopReason") == "stamina_reserved"
     assert res4.metrics.get("latestStamina") == 4
+
+
+def test_homeland_stamina_reserve_not_breached_when_post_burst_ocr_misses(
+    tmp_path: Path,
+) -> None:
+    """回归：连点消耗至 staminaReserve 后若顶部体力 OCR 连续漏读，不得沿用过期 latest_stamina 击穿保留线。"""
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        run_homeland_workshop_batch_phase,
+    )
+    from backend.engine.modules.island.homeland import HomelandWorkshopSettings
+
+    icon_store = HomelandIconStore(override_dir=tmp_path / "stamina_miss_icons")
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "stamina_miss_tpl")
+
+    sim = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={(4, 3): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main")},
+        orders=[SimOrder(tray_index=0, items=[("烤鱼", 6)], reward=90)],
+        stamina=15,
+        coins=100,
+    )
+    sim.screen = "workshop"
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    orig_resolver = harness.bundle.ocr._resolver
+
+    def _miss_once_at_reserve(
+        roi_bgr: np.ndarray,
+        frame_id: str | None,
+        roi_name: str | None,
+        roi: tuple[int, int, int, int] | None,
+    ) -> list[OcrLine]:
+        if roi_name in ("homeland_stamina", "homeland_stamina_2x") and sim.stamina <= 10:
+            return []
+        return orig_resolver(roi_bgr, frame_id, roi_name, roi)
+
+    harness.bundle.ocr._resolver = _miss_once_at_reserve
+
+    res = asyncio.run(
+        run_homeland_workshop_batch_phase(
+            harness.ctx,
+            frame=harness.bundle.ports.window.capture_frame(),
+            settings=HomelandWorkshopSettings(
+                enabled=True,
+                auto_compose=True,
+                submit_orders=True,
+                stamina_reserve=10,
+            ),
+            icon_store=icon_store,
+            timings=HomelandBatchTimings(
+                burst_tap_interval_s=0.0,
+                burst_settle_s=0.0,
+                drag_duration_s=0.0,
+                drag_gap_s=0.0,
+                merge_wave_settle_s=0.0,
+                order_submit_settle_s=0.0,
+                flying_coins_retry_s=0.0,
+                stamina_retry_delay_s=0.0,
+                max_iterations=20,
+            ),
+        )
+    )
+    assert res.completed_cleanly is True
+    assert res.metrics.get("stopReason") == "stamina_reserved"
+    assert sim.stamina == 10, f"体力不应跌破保留线 10，实际={sim.stamina}"
+    assert res.metrics.get("latestStamina") == 10
 
 
 def test_homeland_e2e_test_module_has_zero_skip_or_xfail_markers() -> None:

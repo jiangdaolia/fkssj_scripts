@@ -1048,6 +1048,15 @@ def test_homeland_module_descriptor_config_gate_and_card_projection() -> None:
     assert settings.auto_compose is True
     assert settings.buy_free is True
 
+    # 缺省 staminaReserve 应默认为 10，且 schema.json 默认值同步为 10
+    import json
+    from pathlib import Path
+
+    cfg_default = {"island": {"homeland": {"enabled": True, "workshop": {"enabled": True}}}}
+    assert resolve_homeland_workshop_settings(cfg_default).stamina_reserve == 10
+    schema_data = json.loads(Path("backend/assets/schema.json").read_text(encoding="utf-8"))
+    assert schema_data["defaults"]["island"]["homeland"]["workshop"]["staminaReserve"] == 10
+
     # 开关关闭 -> DISABLED
     for cfg in (
         _make_homeland_desired_config(enabled=False, workshop_enabled=True),

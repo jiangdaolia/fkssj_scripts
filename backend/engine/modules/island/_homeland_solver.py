@@ -67,7 +67,7 @@ class WorkshopOrder:
 @dataclass(frozen=True)
 class WorkshopSolverConfig:
     auto_compose: bool = True
-    stamina_reserve: int = 0
+    stamina_reserve: int = 10
     submit_orders: bool = True
     use_stamina_bottles: bool = False
     bottle_level: int = 5
@@ -98,7 +98,7 @@ class WorkshopSolverConfig:
 
         return cls(
             auto_compose=bool(workshop.get("autoCompose", False)),
-            stamina_reserve=_clamp_int("staminaReserve", 0, 0, 199),
+            stamina_reserve=_clamp_int("staminaReserve", 10, 0, 199),
             submit_orders=bool(workshop.get("submitOrders", False)),
             use_stamina_bottles=bool(workshop.get("useStaminaBottles", False)),
             bottle_level=_clamp_int("bottleLevel", 5, 1, 5),

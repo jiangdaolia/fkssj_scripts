@@ -314,7 +314,7 @@
             "piggyBank": 1,
             "stamina": 1
           },
-          "staminaReserve": 0
+          "staminaReserve": 10
         },
         "upgrade": false,
         "decorate": false,
@@ -5764,7 +5764,7 @@
                   }
                 ]
               },
-              "default": 0,
+              "default": 10,
               "search": {
                 "label": "保留体力",
                 "breadcrumb": "基地 › 家园",
