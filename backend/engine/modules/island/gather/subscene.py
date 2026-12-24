@@ -1443,11 +1443,15 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             if last_fid is not None and cur_fid == last_fid:
                 hud_for_sample = None
 
+        # 主动补采先零点击读取左栏水位：若判定即将进场，则直接交由 _navigate_for_unit_entry Step 1 + Step 1.5
+        # 一次性打开「资源储量」完成 7 行上限缓存与门槛复核，彻底杜绝「点库存 -> 关闭 -> 再点库存」(#145)；
+        # 仅当本任务因左栏已满仓跳过进场、且当前会话尚未缓存任何材料上限时，才执行会话唯一一次独立探测。
         statuses = ensure_basic_material_statuses(
             ctx,
             hud_frame=hud_for_sample,
             force=force_refresh,
             label_prefix=f"gather:{self.nav_spec.config_key}",
+            allow_modal_cap_probe=False,
         )
         if not force_refresh:
             statuses = _sync_statuses_with_ledger(ctx, statuses)
@@ -1460,6 +1464,25 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             statuses,
             trigger_ratio_threshold=threshold,
         )
+        if not should_run:
+            cap_cache = ctx.material_cap_cache
+            if (
+                not cap_cache.get_caps(epoch=ctx.epoch)
+                and not cap_cache.is_probed(epoch=ctx.epoch)
+                and any(st.cap is None for st in statuses.values())
+            ):
+                statuses = ensure_basic_material_statuses(
+                    ctx,
+                    hud_frame=hud_for_sample,
+                    force=True,
+                    label_prefix=f"gather:{self.nav_spec.config_key}",
+                    allow_modal_cap_probe=True,
+                )
+                should_run, skip_reason = should_trigger_gather_for_spec(
+                    self.nav_spec,
+                    statuses,
+                    trigger_ratio_threshold=threshold,
+                )
         if not should_run:
             return self._build_skip_entry_result(
                 ctx, skip_reason, anchor_prefix="hud_basic_materials"

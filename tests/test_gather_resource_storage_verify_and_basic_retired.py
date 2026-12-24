@@ -342,6 +342,130 @@ async def test_193_gather_step1_storage_modal_proceeds_with_crisp_before_owned_w
     assert not any("close_storage_verified_skip" in lb for lb in click_labels)
 
 
+@pytest.mark.asyncio
+async def test_145_fresh_session_gather_opens_resource_storage_only_once_without_close_and_reopen() -> None:
+    """回归 #145：新会话首次无上限缓存进入基础资源补采时，严禁先点开资源储量再关闭退出后二次重开。"""
+    tpl_store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(tpl_store)
+    f_modal = synthesize_non_hud_frame(tpl_store, with_red_back=False, bg_color_bgr=(35, 55, 75))
+    f_go_get = synthesize_non_hud_frame(tpl_store, with_red_back=False, bg_color_bgr=(45, 55, 85))
+    f_centered = synthesize_clean_hud_frame(tpl_store, bg_color_bgr=(25, 40, 55))
+    f_salvage_1 = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(60, 70, 80))
+    f_salvage_2 = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(120, 140, 160))
+
+    salvage_mod = IslandSalvageModule()
+    reg = ModuleRegistry([salvage_mod])
+    harness = build_contract_offline_context(
+        frames=[("hud_init", f_hud)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config={"gather": {"salvage": True}},
+        repeat_last=True,
+    )
+    # 故意不预填 material_cap_cache，模拟新会话首次读到无上限纯数字左栏
+    assert harness.ctx.material_cap_cache.get_caps(epoch=harness.ctx.epoch) == {}
+    assert harness.ctx.material_cap_cache.is_probed(epoch=harness.ctx.epoch) is False
+    harness.ctx.gather_trigger_ratio_threshold = 0.80
+
+    phase = {"state": "hud_before", "salvage_caps": 0}
+    orig_click = harness.bundle.raw_input.click
+
+    def _dyn_click(x: float, y: float, **kwargs: Any) -> None:
+        orig_click(x, y, **kwargs)
+        label = str(kwargs.get("label") or "")
+        if "open_resource_storage" in label:
+            phase["state"] = "storage_modal"
+        elif "close_resource_storage" in label:
+            phase["state"] = "hud_before"
+        elif "click_storage_get" in label:
+            phase["state"] = "go_get"
+        elif "click_go_get" in label:
+            phase["state"] = "centered"
+        elif "enter_subscene_right_btn" in label:
+            phase["state"] = "salvage"
+        elif "exit_red_back" in label or "red_back" in label:
+            phase["state"] = "hud_after"
+
+    def _dyn_capture():
+        st = phase["state"]
+        if st == "storage_modal":
+            return harness.bundle.window._coerce(("storage_modal", f_modal), 10)
+        if st == "go_get":
+            return harness.bundle.window._coerce(("go_get", f_go_get), 20)
+        if st == "centered":
+            return harness.bundle.window._coerce(("centered", f_centered), 30)
+        if st == "salvage":
+            phase["salvage_caps"] += 1
+            n = phase["salvage_caps"]
+            if n == 1:
+                return harness.bundle.window._coerce(("salvage_entry", f_salvage_1), 40 + n)
+            if n == 2:
+                return harness.bundle.window._coerce(("salvage_mad_2", f_salvage_2), 40 + n)
+            return harness.bundle.window._coerce(("salvage_poll_full", f_salvage_2), 40 + n)
+        if st == "hud_after":
+            return harness.bundle.window._coerce(("hud_exit", f_hud), 90)
+        return harness.bundle.window._coerce(("hud_before", f_hud), 1)
+
+    harness.bundle.raw_input.click = _dyn_click  # type: ignore[method-assign]
+    harness.bundle.window.capture_frame = _dyn_capture  # type: ignore[method-assign]
+
+    def _ocr(_roi: Any, fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if roi_name == "basic_materials_bar":
+            if fid in ("hud_exit", "withdraw_hud"):
+                return [
+                    OcrLine("3937", 0.99, bbox=(14, 18, 60, 34)),
+                    OcrLine("4200", 0.99, bbox=(14, 58, 60, 74)),
+                    OcrLine("4200", 0.99, bbox=(14, 98, 60, 114)),
+                    OcrLine("4200", 0.99, bbox=(14, 138, 60, 154)),
+                    OcrLine("3922", 0.99, bbox=(14, 178, 60, 194)),
+                    OcrLine("4194", 0.99, bbox=(14, 218, 60, 234)),
+                    OcrLine("4200", 0.99, bbox=(14, 258, 60, 274)),
+                ]
+            return [
+                OcrLine("3937", 0.99, bbox=(14, 18, 60, 34)),
+                OcrLine("2000", 0.99, bbox=(14, 58, 60, 74)),
+                OcrLine("4000", 0.99, bbox=(14, 98, 60, 114)),
+                OcrLine("4000", 0.99, bbox=(14, 138, 60, 154)),
+                OcrLine("3922", 0.99, bbox=(14, 178, 60, 194)),
+                OcrLine("4194", 0.99, bbox=(14, 218, 60, 234)),
+                OcrLine("4200", 0.99, bbox=(14, 258, 60, 274)),
+            ]
+        if roi_name == "resource_storage_title" and fid == "storage_modal":
+            return [OcrLine("资源储量", 0.99)]
+        if roi_name == "resource_storage_list" and fid == "storage_modal":
+            return [
+                OcrLine("鱼 3937/4200", 0.99, bbox=(20, 20, 500, 50)),
+                OcrLine("塑料 2000/4200", 0.99, bbox=(20, 160, 500, 190)),
+                OcrLine("木材 4000/4200", 0.99, bbox=(20, 300, 500, 330)),
+                OcrLine("碎布 4000/4200", 0.99, bbox=(20, 440, 500, 470)),
+                OcrLine("废金属 3922/4200", 0.99, bbox=(20, 580, 500, 610)),
+                OcrLine("玻璃 4194/4200", 0.99, bbox=(20, 720, 500, 750)),
+                OcrLine("海藻 4200/4200", 0.99, bbox=(20, 860, 500, 890)),
+            ]
+        if roi_name == "go_get_modal_title":
+            return [OcrLine("获取途径", 0.99)]
+        if roi_name == "salvage_header":
+            return [OcrLine("拾荒收获", 0.99)]
+        if roi_name == "salvage_center" and fid == "salvage_poll_full":
+            return [OcrLine("全部满仓", 0.99)]
+        return []
+
+    harness.bundle.ocr._resolver = _ocr
+
+    salvage_unit = salvage_mod.task_units()[0]
+    res = await TaskPipelineExecutor().run_task_unit(salvage_unit, harness.ctx)
+    assert res.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert res.outcome.made_progress is True
+
+    click_labels = [c.label for c in harness.bundle.raw_input.clicks]
+    open_clicks = [lb for lb in click_labels if "open_resource_storage" in lb]
+    close_probe_clicks = [lb for lb in click_labels if "close_resource_storage" in lb]
+    assert len(open_clicks) == 1, f"新会话进入补采应只点开 1 次资源储量弹窗，实际: {click_labels}"
+    assert len(close_probe_clicks) == 0, f"严禁先关掉再重开资源储量弹窗，实际: {click_labels}"
+    assert harness.ctx.material_cap_cache.get_caps(epoch=harness.ctx.epoch).get("塑料") == 4200
+    assert harness.ctx.material_cap_cache.is_probed(epoch=harness.ctx.epoch) is True
+
+
 def test_193_island_basic_calibration_is_disabled_by_default() -> None:
     """每日固定减时校准已停用，不再进入调度队列。"""
     mod = IslandBasicModule()

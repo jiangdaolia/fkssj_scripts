@@ -579,6 +579,7 @@ def read_and_sync_resource_storage_modal(
     }
     if probed_caps:
         ctx.material_cap_cache.set_caps(probed_caps, epoch=ctx.epoch)
+        ctx.material_cap_cache.mark_probed(epoch=ctx.epoch)
 
     existing = get_basic_material_statuses(ctx)
     physical_fallback = _build_physical_stock_fallback(ctx)
@@ -710,11 +711,20 @@ def ensure_basic_material_statuses(
     hud_frame: CapturedFrame | None = None,
     force: bool = False,
     label_prefix: str = "gather",
+    allow_modal_cap_probe: bool = True,
 ) -> dict[str, BasicMaterialStatus]:
-    """单轮幂等懒加载基地主界面 7 行基础原料水位（同轮仅首次采样，会话级 epoch 缓存上限）。"""
+    """单轮幂等懒加载基地主界面 7 行基础原料水位（同轮仅首次采样，会话级 epoch 缓存上限）。
+
+    当 `allow_modal_cap_probe=False` 时（如主动补采任务即将自行打开「资源储量」导航并在 Step 1.5
+    一次性复用弹窗同步上限与复核门槛），跳过独立的「打开资源储量 → 关闭 ×」探测，避免重复点库存。
+    """
     cache = ctx.material_cap_cache
     cached_caps = cache.get_caps(epoch=ctx.epoch)
-    cap_probe_pending = (not cached_caps) and (not cache.is_probed(epoch=ctx.epoch))
+    cap_probe_pending = (
+        bool(allow_modal_cap_probe)
+        and (not cached_caps)
+        and (not cache.is_probed(epoch=ctx.epoch))
+    )
 
     existing = get_basic_material_statuses(ctx)
     if not force and len(existing) >= len(LIVE_BASIC_MATERIAL_ORDER):
@@ -751,12 +761,13 @@ def ensure_basic_material_statuses(
         return existing
 
     probed_modal_rows: dict[str, tuple[int, int]] = {}
-    cached_caps = probe_session_material_caps_if_needed(
-        ctx,
-        bar_lines,
-        label_prefix=label_prefix,
-        modal_rows_out=probed_modal_rows,
-    )
+    if allow_modal_cap_probe:
+        cached_caps = probe_session_material_caps_if_needed(
+            ctx,
+            bar_lines,
+            label_prefix=label_prefix,
+            modal_rows_out=probed_modal_rows,
+        )
     statuses = parse_basic_material_bar(
         bar_lines,
         fallback_stock=physical_fallback,
