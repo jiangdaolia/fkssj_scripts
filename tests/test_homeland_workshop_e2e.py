@@ -4472,6 +4472,95 @@ def test_homeland_stamina_reserve_not_breached_when_post_burst_ocr_misses(
     assert res.metrics.get("latestStamina") == 10
 
 
+def test_homeland_three_unmergeable_cells_triangle_does_not_abort_with_no_progress_cap(
+    tmp_path: Path,
+) -> None:
+    """实机回归：盘面 3 格被识别为同级可合棋子但实际无法两两合并时，不得在 3 次三角拖拽后触发 no_progress_cap 锁死整盘体力。"""
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        run_homeland_workshop_batch_phase,
+    )
+    from backend.engine.modules.island.homeland import HomelandWorkshopSettings
+
+    icon_store = HomelandIconStore(override_dir=tmp_path / "triangle_icons")
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "triangle_tpl")
+
+    # 3 个被视觉识别为同级（隔热棉 Lv4）但游戏内无法合并的格子 + 1 个正常生成器 + 充足体力
+    sim = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={
+            (3, 2): SimCell(kind="ITEM", name="隔热棉", level=4),
+            (4, 1): SimCell(kind="ITEM", name="隔热棉", level=4),
+            (4, 3): SimCell(kind="ITEM", name="隔热棉", level=4),
+            (6, 2): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main"),
+        },
+        orders=[SimOrder(tray_index=0, items=[("烤鱼", 6)], reward=90)],
+        stamina=18,
+        coins=85,
+    )
+    sim.screen = "workshop"
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    # 模拟游戏内 (3,2)/(4,1)/(4,3) 三格两两拖拽均不发生合并（如模板混淆或不可合并，仅弹回/互换）
+    blocked_coords = {(3, 2), (4, 1), (4, 3)}
+    orig_drag = harness.bundle.raw_input.drag
+
+    def _reject_triangle_merge(
+        x1: float, y1: float, x2: float, y2: float, *args: Any, **kwargs: Any
+    ) -> None:
+        from backend.engine.modules.island._homeland_vision import cell_center
+
+        def _hit(x: float, y: float) -> tuple[int, int] | None:
+            for rc in blocked_coords:
+                cx, cy = cell_center(*rc)
+                if abs(x - cx) < 35 and abs(y - cy) < 35:
+                    return rc
+            return None
+
+        if _hit(x1, y1) is not None and _hit(x2, y2) is not None:
+            return  # 模拟合并失败（源格不清空）
+        orig_drag(x1, y1, x2, y2, *args, **kwargs)
+
+    harness.bundle.raw_input.drag = _reject_triangle_merge  # type: ignore[method-assign]
+
+    res = asyncio.run(
+        run_homeland_workshop_batch_phase(
+            harness.ctx,
+            frame=harness.bundle.ports.window.capture_frame(),
+            settings=HomelandWorkshopSettings(
+                enabled=True,
+                auto_compose=True,
+                submit_orders=True,
+                stamina_reserve=10,
+            ),
+            icon_store=icon_store,
+            timings=HomelandBatchTimings(
+                burst_tap_interval_s=0.0,
+                burst_settle_s=0.0,
+                drag_duration_s=0.0,
+                drag_gap_s=0.0,
+                merge_wave_settle_s=0.0,
+                order_submit_settle_s=0.0,
+                flying_coins_retry_s=0.0,
+                stamina_retry_delay_s=0.0,
+                learn_tap_settle_s=0.0,
+                max_iterations=30,
+                max_no_progress_rounds=3,
+            ),
+        )
+    )
+    assert res.completed_cleanly is True, f"不应因 3 格三角失败对提前中止，stopReason={res.metrics.get('stopReason')}"
+    assert res.metrics.get("stopReason") == "stamina_reserved"
+    assert sim.stamina == 10, f"避让失败三角后应正常消耗体力至保留线 10，实际={sim.stamina}"
+    assert res.metrics.get("burstTapsTotal", 0) >= 8
+
+
 def test_homeland_e2e_test_module_has_zero_skip_or_xfail_markers() -> None:
     """AST 守护：工坊端到端离线回放与契约测试文件严禁使用 skip / skipif / xfail 豁免。"""
     import ast

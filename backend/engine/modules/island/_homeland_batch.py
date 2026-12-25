@@ -66,6 +66,7 @@ from backend.engine.modules.island._homeland_vision import (
     WorkshopFrameSnapshot,
     WorkshopOrder as VisionWorkshopOrder,
     cell_center,
+    cell_crop,
     count_empty_board_cells,
     detect_modal,
     detect_ready_order_button,
@@ -125,6 +126,7 @@ class HomelandBatchTimings:
     modal_close_settle_s: float = 0.40
     max_iterations: int = 160
     max_no_progress_rounds: int = 3
+    max_failed_merge_blacklists: int = 12
     max_unknown_learns_per_round: int = 8
     max_flying_coin_waits: int = 4
     enable_order_bar_scroll: bool = True
@@ -141,9 +143,13 @@ class _BatchRunState:
     prev_board: dict[Coord, VisionBoardCell] = field(default_factory=dict)
     last_selected: Coord | None = None
     failed_merges: set[tuple[Coord, Coord]] = field(default_factory=set)
+    failed_merge_blacklists_count: int = 0
     cooldown_generators: set[Coord] = field(default_factory=set)
     bubble_coords: set[Coord] = field(default_factory=set)
     learned_cells: dict[Coord, VisionBoardCell] = field(default_factory=dict)
+    reverified_cells: dict[Coord, tuple[VisionBoardCell, np.ndarray | None]] = field(
+        default_factory=dict
+    )
     learned_unknown_attempted: dict[Coord, np.ndarray | None] = field(default_factory=dict)
     learned_order_slots: dict[tuple[int, int, int], Any] = field(default_factory=dict)
     learned_order_empty_clicks: dict[tuple[int, int, int], int] = field(default_factory=dict)
@@ -187,6 +193,7 @@ class _BatchRunState:
                 pair for pair in self.failed_merges if pair[0] != coord and pair[1] != coord
             }
         self.learned_cells.pop(coord, None)
+        self.reverified_cells.pop(coord, None)
         self.learned_unknown_attempted.pop(coord, None)
 
     def invalidate_after_order_submit(self) -> None:
@@ -199,6 +206,7 @@ class _BatchRunState:
         self.order_bar_scanned_right = False
         self.failed_merges.clear()
         self.learned_cells.clear()
+        self.reverified_cells.clear()
         self.learned_unknown_attempted.clear()
 
     def to_metrics(self) -> dict[str, Any]:
@@ -747,8 +755,39 @@ def _apply_learned_cells_fallback(
     board: Any,
     state: _BatchRunState,
 ) -> None:
-    """对本轮已通过详情栏确认身份且未发生盘面变动的棋子（如带闪光/选中框的生成器）复用身份，防止同格无限重学。"""
-    if board is None or not state.learned_cells:
+    """复用本轮已通过详情栏确认身份的棋子（含未知格学习与合并失败校真），防止模板混淆与同格无限重学。"""
+    if board is None:
+        return
+    if state.reverified_cells:
+        for rc, (verified_cell, verified_sig) in list(state.reverified_cells.items()):
+            cur_cell = board.cells.get(rc)
+            if cur_cell is None or cur_cell.kind in ("EMPTY", "WOOD", "COBWEB", "BUBBLE"):
+                state.reverified_cells.pop(rc, None)
+                continue
+            if (
+                verified_sig is not None
+                and cur_cell.patch_sig is not None
+                and patch_diff_score(verified_sig, cur_cell.patch_sig) >= 12.0
+            ):
+                state.reverified_cells.pop(rc, None)
+                continue
+            board.cells[rc] = VisionBoardCell(
+                row=rc[0],
+                col=rc[1],
+                kind=verified_cell.kind,
+                name=verified_cell.name,
+                level=verified_cell.level,
+                has_check=cur_cell.has_check,
+                has_lightning=cur_cell.has_lightning or verified_cell.has_lightning,
+                match_score=verified_cell.match_score,
+                via="reverified_detail_bar",
+                patch_sig=cur_cell.patch_sig,
+            )
+            if rc in board.unknown_coords:
+                board.unknown_coords = [c for c in board.unknown_coords if c != rc]
+        board.stats.unknown_count = len(board.unknown_coords)
+
+    if not state.learned_cells:
         return
     remaining_unknowns: list[Coord] = []
     for rc in board.unknown_coords:
@@ -1399,6 +1438,82 @@ def _execute_use_consumable(
     return True, False
 
 
+def _reverify_failed_merge_cell(
+    ctx: TaskExecutionContext,
+    rc: Coord,
+    state: _BatchRunState,
+    *,
+    timings: HomelandBatchTimings,
+) -> bool:
+    """合并失败后单点棋子读取底部详情栏，纠正模板误匹配身份。返回 `preempted`。"""
+    raise_if_interrupted(ctx)
+    if ctx.should_preempt():
+        return True
+    if rc in state.reverified_cells or rc in state.bubble_coords:
+        return False
+
+    r, c = rc
+    cur_bgr = state.cur_frame.frame_bgr
+    if is_empty_cell(cur_bgr, r, c) or has_cobweb_visual(cur_bgr, r, c):
+        return False
+
+    patch_sig = cell_crop(cur_bgr, r, c, pad=18).copy()
+    px, py = cell_center(r, c)
+    try:
+        clicked = homeland_context_click(
+            ctx,
+            state.cur_frame,
+            px,
+            py,
+            label=f"homeland:batch:reverify_merge_{r}_{c}",
+            safe_radius_px=4.0,
+            settle_s=timings.learn_tap_settle_s,
+            action_word="校真棋子",
+        )
+    except ForbiddenClickError:
+        return False
+    if not clicked:
+        return False
+
+    after = capture_frame(ctx)
+    state.cur_frame = after
+    state.last_selected = rc
+    detail = read_detail_bar(after.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, after))
+    if not detail.name or detail.level <= 0:
+        return False
+
+    cat = get_default_homeland_chains()
+    lookup = cat.lookup_item(detail.name)
+    canon_name = lookup.canonical_name if lookup is not None else detail.name
+    level = lookup.level if lookup is not None else detail.level
+    lightning = has_lightning_bolt(after.frame_bgr, r, c)
+    kind: str = "NORMAL"
+    if (
+        lightning
+        or cat.is_known_producer_name(canon_name)
+        or cat.is_consumable_producer_name(canon_name)
+    ):
+        kind = "PRODUCER"
+    elif lookup is not None and lookup.role in ("consumable_stamina", "consumable_coin"):
+        kind = "CONSUMABLE"
+
+    state.reverified_cells[rc] = (
+        VisionBoardCell(
+            row=r,
+            col=c,
+            kind=kind,  # type: ignore[arg-type]
+            name=canon_name,
+            level=level,
+            has_lightning=lightning,
+            match_score=1.0,
+            via="reverified_detail_bar",
+            patch_sig=patch_sig,
+        ),
+        patch_sig,
+    )
+    return False
+
+
 def _execute_merge_wave(
     ctx: TaskExecutionContext,
     action: MergeWaveAction,
@@ -1407,7 +1522,7 @@ def _execute_merge_wave(
     cobweb_cache: HomelandCobwebCache,
     timings: HomelandBatchTimings,
 ) -> tuple[bool, bool]:
-    """执行单波次严格互不重叠高速拖拽，并正交验真每个源格清空（未清空失败对拉入本轮黑名单）。"""
+    """执行单波次严格互不重叠高速拖拽，并正交验真每个源格清空（未清空失败对拉入本轮黑名单并校真身份）。"""
     executed_steps = []
     for step in action.steps:
         raise_if_interrupted(ctx)
@@ -1447,6 +1562,8 @@ def _execute_merge_wave(
 
     ok_merges = 0
     ok_unlocks = 0
+    newly_blacklisted = 0
+    failed_endpoints: list[Coord] = []
     for step in executed_steps:
         src_emptied = is_empty_cell(after_frame.frame_bgr, step.src[0], step.src[1])
         if src_emptied:
@@ -1463,12 +1580,31 @@ def _execute_merge_wave(
                     ok_unlocks += 1
                 cobweb_cache.remove(*step.dst)
         else:
-            # 源格未清空 -> 合并失败，拉入本轮失败黑名单避免无限重复拖拽
+            # 源格未清空 -> 合并失败，拉入本轮失败黑名单并清除可能互换位置的旧缓存
+            if (step.src, step.dst) not in state.failed_merges:
+                newly_blacklisted += 1
             state.failed_merges.add((step.src, step.dst))
             if not step.unlocks_cobweb:
                 state.failed_merges.add((step.dst, step.src))
+                failed_endpoints.extend((step.src, step.dst))
+            state.prev_board.pop(step.src, None)
+            state.prev_board.pop(step.dst, None)
+            state.learned_cells.pop(step.src, None)
+            state.learned_cells.pop(step.dst, None)
+
+    for rc in dict.fromkeys(failed_endpoints):
+        if _reverify_failed_merge_cell(ctx, rc, state, timings=timings):
+            return False, True
 
     if ok_merges <= 0:
+        if (
+            newly_blacklisted > 0
+            and state.failed_merge_blacklists_count < timings.max_failed_merge_blacklists
+        ):
+            # 新增失败合并对黑名单（及详情栏校真）属于状态收敛避让，不计入致命 no_progress_cap，
+            # 避免盘面 3 格冲突三角在拉黑完成前就中止整轮工坊并锁死剩余体力。
+            state.failed_merge_blacklists_count += newly_blacklisted
+            return True, False
         return False, False
 
     state.merges_completed += ok_merges
