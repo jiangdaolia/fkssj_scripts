@@ -318,3 +318,18 @@ def test_live_fixtures_treasure_loot_replay_and_entry_proof() -> None:
     assert tgt.level_code == LOOT_LEVEL_SMALL
     assert tgt.occupying_fleets == 0
     assert tgt.total_progress_pct == 0
+
+
+def test_overview_close_pt_is_blacklist_free() -> None:
+    import yaml
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_OVERVIEW_CLOSE_PT,
+    )
+
+    cal_path = Path("backend/assets/vision/calibration/calibration.yaml")
+    cal = yaml.safe_load(cal_path.read_text(encoding="utf-8"))
+    x, y = LOOT_OVERVIEW_CLOSE_PT
+    for z in cal.get("forbidden_click_zones", []):
+        assert not (z["x1"] <= x <= z["x2"] and z["y1"] <= y <= z["y2"]), (
+            f"LOOT_OVERVIEW_CLOSE_PT {LOOT_OVERVIEW_CLOSE_PT} hits blacklist zone {z['name']}"
+        )

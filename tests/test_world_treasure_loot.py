@@ -261,6 +261,10 @@ def _build_loot_contract_harness(
         elif label.startswith("treasure_loot:depart_"):
             state["dispatched"] = True
             state["screen"] = "world_map"
+        elif label.startswith("treasure_loot:withdraw_dismiss_list_"):
+            state["screen"] = "overview"
+        elif label.startswith("treasure_loot:withdraw_close_overview_"):
+            state["screen"] = "hud"
         elif label.startswith(
             "treasure_loot:withdraw_return_base_"
         ) or label.startswith("treasure_loot:withdraw_dismiss_"):
@@ -545,3 +549,38 @@ def test_treasure_loot_row2_nudge_does_not_permanently_prune_target() -> None:
     assert state["dispatched"] is True
     assert rep.pipeline_report is not None
     assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+
+
+def test_treasure_loot_withdraw_clicks_overview_red_x_and_list_dismiss() -> None:
+    """实机回归：总览弹窗不支持点空白关闭，withdraw 须点右上角红 X (778, 196)；列表页先退总览再关红 X。"""
+    from backend.engine.core.contracts import WithdrawReason
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_MODAL_SAFE_DISMISS_PT,
+        LOOT_OVERVIEW_CLOSE_PT,
+    )
+
+    unit, _reg, h, state = _build_loot_contract_harness(mode="noop_empty")
+    state["screen"] = "list"
+    clicks: list[tuple[float, float, str]] = []
+
+    def _strict_click(x: float, y: float, **kwargs: Any) -> None:
+        label = str(kwargs.get("label", ""))
+        clicks.append((float(x), float(y), label))
+        if state["screen"] == "list" and abs(x - LOOT_MODAL_SAFE_DISMISS_PT[0]) < 15:
+            state["screen"] = "overview"
+        elif (
+            state["screen"] == "overview"
+            and abs(x - LOOT_OVERVIEW_CLOSE_PT[0]) < 15
+            and abs(y - LOOT_OVERVIEW_CLOSE_PT[1]) < 15
+        ):
+            state["screen"] = "hud"
+        # 点左侧空白 (32, 800) 在总览页上故意不关闭，复现实机行为
+
+    h.bundle.ports.input_driver.click = _strict_click  # type: ignore[method-assign]
+    asyncio.run(unit.withdraw(h.ctx, reason=WithdrawReason.COMPLETED))
+    assert state["screen"] == "hud"
+    assert len(clicks) == 2
+    assert clicks[0][2].startswith("treasure_loot:withdraw_dismiss_list_")
+    assert clicks[1][2].startswith("treasure_loot:withdraw_close_overview_")
+    assert abs(clicks[1][0] - LOOT_OVERVIEW_CLOSE_PT[0]) < 1.0
+    assert abs(clicks[1][1] - LOOT_OVERVIEW_CLOSE_PT[1]) < 1.0
