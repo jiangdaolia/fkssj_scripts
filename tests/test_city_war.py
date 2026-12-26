@@ -17,8 +17,16 @@ import cv2
 import numpy as np
 
 from backend.engine.core.card_assembler import CardAssembler
-from backend.engine.core.context import CycleContext, ExecutionTuningConfig, TaskExecutionContext
-from backend.engine.core.contracts import CardContribution, EligibilityView, TaskEligibilityStatus
+from backend.engine.core.context import (
+    CycleContext,
+    ExecutionTuningConfig,
+    TaskExecutionContext,
+)
+from backend.engine.core.contracts import (
+    CardContribution,
+    EligibilityView,
+    TaskEligibilityStatus,
+)
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.modules.city_war.layout import (
@@ -71,11 +79,18 @@ from backend.vision.templates import VisionTemplateStore
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
-def _shanghai_ms(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> int:
-    return int(datetime(year, month, day, hour, minute, second, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+def _shanghai_ms(
+    year: int, month: int, day: int, hour: int, minute: int, second: int = 0
+) -> int:
+    return int(
+        datetime(year, month, day, hour, minute, second, tzinfo=SHANGHAI_TZ).timestamp()
+        * 1000
+    )
 
 
-def _line(text: str, x1: int, y1: int, x2: int, y2: int, conf: float = 0.99) -> WorldOcrLine:
+def _line(
+    text: str, x1: int, y1: int, x2: int, y2: int, conf: float = 0.99
+) -> WorldOcrLine:
     return WorldOcrLine(text=text, confidence=conf, bbox=(x1, y1, x2, y2))
 
 
@@ -210,7 +225,10 @@ def test_find_city_popup_action_supports_attack_and_defend() -> None:
     assert act.action == "attack"
     assert act.click_pt == (629.5, 1026.0)
 
-    ring_def = [_line("守军", 476, 1071, 539, 1107), _line("防守", 598, 1068, 661, 1107)]
+    ring_def = [
+        _line("守军", 476, 1071, 539, 1107),
+        _line("防守", 598, 1068, 661, 1107),
+    ]
     act_def = find_city_popup_action(title, ring_def, preferred_action="defend")
     assert act_def is not None
     assert act_def.action == "defend"
@@ -238,7 +256,9 @@ def test_chest_modal_parser_skips_7th_last_chest_strictly() -> None:
     assert len(scan.slots) == 4
     assert scan.slots[0].state is ChestState.CLAIMED
     assert scan.slots[1].state is ChestState.CLAIMABLE and scan.slots[1].safe_to_claim
-    assert scan.slots[2].state is ChestState.COUNTDOWN and scan.slots[2].countdown_s == 136
+    assert (
+        scan.slots[2].state is ChestState.COUNTDOWN and scan.slots[2].countdown_s == 136
+    )
     # 第 7 个宝箱即便处于可领态，也必须被判定为 is_last_chest 且 safe_to_claim=False！
     assert scan.slots[3].is_last_chest
     assert not scan.slots[3].safe_to_claim
@@ -277,12 +297,17 @@ def _make_fleet_select_frame_with_blue_repair(row_index: int) -> np.ndarray:
     cv2.rectangle(frame, (100, 320), (800, 1380), (245, 225, 225), -1)
     top = 425 + 260 * row_index
     # 蓝色 `维修` 按钮（HSV≈(113, 180, 240) -> BGR）
-    blue_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[113, 180, 240]]]), cv2.COLOR_HSV2BGR)[0, 0])
+    blue_bgr = tuple(
+        int(c)
+        for c in cv2.cvtColor(np.uint8([[[113, 180, 240]]]), cv2.COLOR_HSV2BGR)[0, 0]
+    )
     cv2.rectangle(frame, (730, top + 28), (820, top + 82), blue_bgr, -1)
     return frame
 
 
-def test_free_repair_proof_allows_verified_idle_low_durability_and_blocks_speedup() -> None:
+def test_free_repair_proof_allows_verified_idle_low_durability_and_blocks_speedup() -> (
+    None
+):
     store = VisionTemplateStore()
     board = LayerAHazardBoard()
     pipeline = OpenCVVisionPipeline(template_store=store, hazard_board=board)
@@ -306,7 +331,9 @@ def test_free_repair_proof_allows_verified_idle_low_durability_and_blocks_speedu
     pipeline.detect_shortage_modal = lambda img, **kw: (False, "")  # type: ignore[method-assign]
 
     # Row 1 (空闲 + 耐久不足 + 蓝色维修钮) -> 签发成功，且其余行（如 Row 0 的 >> 加速位）保留 Layer A 硬阻断
-    proof = pipeline.issue_fleet_free_repair_proof(frame, frame_id="f-rep-1", row_index=1)
+    proof = pipeline.issue_fleet_free_repair_proof(
+        frame, frame_id="f-rep-1", row_index=1
+    )
     assert isinstance(proof, StrongContextProof)
     assert proof.context_kind == "world_fleet_free_repair"
     assert proof.action_word == "维修"
@@ -314,11 +341,17 @@ def test_free_repair_proof_allows_verified_idle_low_durability_and_blocks_speedu
     assert board.check(proof.x, proof.y) is None  # Row 1 仅本次验证通过放行
 
     # Row 0 (倒计时 00:07，绝非免费维修) -> 严拒签发
-    assert pipeline.issue_fleet_free_repair_proof(frame, frame_id="f-rep-2", row_index=0) is None
+    assert (
+        pipeline.issue_fleet_free_repair_proof(frame, frame_id="f-rep-2", row_index=0)
+        is None
+    )
 
     # 若界面混入 `加速` 或 `💎` -> 严拒签发
     ocr_data.append(OcrLine("加速", 0.99, (500, 500, 560, 530)))
-    assert pipeline.issue_fleet_free_repair_proof(frame, frame_id="f-rep-3", row_index=1) is None
+    assert (
+        pipeline.issue_fleet_free_repair_proof(frame, frame_id="f-rep-3", row_index=1)
+        is None
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -352,7 +385,9 @@ def test_city_war_module_registered_in_default_registry_and_eligibility() -> Non
             account_id=1,
             day_key="2026-12-22",
             now_ms=now_in,
-            desired_config={"world": {"cityWar": {"enabled": True, "online": False, "fleets": []}}},
+            desired_config={
+                "world": {"cityWar": {"enabled": True, "online": False, "fleets": []}}
+            },
         )
     )
     assert e_empty.status is TaskEligibilityStatus.DISABLED
@@ -368,14 +403,18 @@ def test_city_war_module_registered_in_default_registry_and_eligibility() -> Non
         }
     }
     e_wait = task.evaluate_eligibility(
-        EligibilityView(account_id=1, day_key="2026-12-22", now_ms=now_out, desired_config=cfg_on)
+        EligibilityView(
+            account_id=1, day_key="2026-12-22", now_ms=now_out, desired_config=cfg_on
+        )
     )
     assert e_wait.status is TaskEligibilityStatus.WAITING_SCHEDULE
     assert e_wait.wake_at_ms == _shanghai_ms(2026, 12, 22, 19, 59, 30)
 
     # 20:20 活跃时间窗 -> RUNNABLE
     e_run = task.evaluate_eligibility(
-        EligibilityView(account_id=1, day_key="2026-12-22", now_ms=now_in, desired_config=cfg_on)
+        EligibilityView(
+            account_id=1, day_key="2026-12-22", now_ms=now_in, desired_config=cfg_on
+        )
     )
     assert e_run.status is TaskEligibilityStatus.RUNNABLE
     assert resolve_enabled_fleet_indices(cfg_on["world"]["cityWar"]) == (0, 1, 2)
@@ -424,14 +463,24 @@ class _StubCityWarHarness:
             img = _make_fleet_select_frame_with_blue_repair(1)
             # 第 2 行修完后无勾选框；第 3 行初始未勾选，点击切换后变绿色勾选框
             if not self.fleet2_repaired:
-                cv2.rectangle(img, (36, 425 + 260 * 1 + 10), (92, 425 + 260 * 1 + 64), (50, 230, 60), -1)
+                cv2.rectangle(
+                    img,
+                    (36, 425 + 260 * 1 + 10),
+                    (92, 425 + 260 * 1 + 64),
+                    (50, 230, 60),
+                    -1,
+                )
             f3_color = (50, 230, 60) if self.fleet3_checked else (20, 20, 20)
-            cv2.rectangle(img, (36, 425 + 260 * 2 + 10), (92, 425 + 260 * 2 + 64), f3_color, -1)
+            cv2.rectangle(
+                img, (36, 425 + 260 * 2 + 10), (92, 425 + 260 * 2 + 64), f3_color, -1
+            )
             if self.fleet3_dispatched:
                 img = np.full((REF_WIN_H, REF_WIN_W, 3), 20, dtype=np.uint8)
         else:
             img = np.full((REF_WIN_H, REF_WIN_W, 3), 20, dtype=np.uint8)
-        return CapturedFrame(frame_id=fid, frame_bgr=img, timestamp_s=self.clock.now_ms / 1000.0)
+        return CapturedFrame(
+            frame_id=fid, frame_bgr=img, timestamp_s=self.clock.now_ms / 1000.0
+        )
 
     def check_clean_hud(self, frame_bgr: np.ndarray) -> Any:
         _ = frame_bgr
@@ -445,10 +494,25 @@ class _StubCityWarHarness:
     def classify_world_overlay(self, frame_bgr: np.ndarray, *, frame_id: str) -> Any:
         _ = (frame_bgr, frame_id)
         if self.screen == "chest_modal":
-            return type("O", (), {"kind": "city_war_modal", "dismiss_pt": CITY_WAR_MODAL_CLOSE_X_PT, "detail": ""})()
+            return type(
+                "O",
+                (),
+                {
+                    "kind": "city_war_modal",
+                    "dismiss_pt": CITY_WAR_MODAL_CLOSE_X_PT,
+                    "detail": "",
+                },
+            )()
         return None
 
-    def ocr_roi(self, frame_bgr: np.ndarray, roi: tuple[int, int, int, int], *, roi_name: str = "", **kw: Any) -> list[OcrLine]:
+    def ocr_roi(
+        self,
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        *,
+        roi_name: str = "",
+        **kw: Any,
+    ) -> list[OcrLine]:
         _ = (frame_bgr, kw)
         rx1, ry1 = roi[0], roi[1]
 
@@ -497,7 +561,10 @@ class _StubCityWarHarness:
             if roi_name == "city_popup_title":
                 return [_rel("城市:要塞G3", 338, 338, 554, 383)]
             if roi_name == "city_popup_ring":
-                return [_rel("守军", 476, 1071, 539, 1107), _rel("进攻", 598, 1068, 661, 1107)]
+                return [
+                    _rel("守军", 476, 1071, 539, 1107),
+                    _rel("进攻", 598, 1068, 661, 1107),
+                ]
             return []
 
         if self.screen == "fleet_select":
@@ -529,9 +596,15 @@ class _StubCityWarHarness:
                 return [_rel("943917/6110", 560, 1235, 700, 1270)]
         return []
 
-    def issue_fleet_free_repair_proof(self, frame_bgr: np.ndarray, *, frame_id: str, row_index: int) -> Any:
+    def issue_fleet_free_repair_proof(
+        self, frame_bgr: np.ndarray, *, frame_id: str, row_index: int
+    ) -> Any:
         _ = (frame_bgr, frame_id)
-        if self.screen == "fleet_select" and row_index == 1 and not self.fleet2_repaired:
+        if (
+            self.screen == "fleet_select"
+            and row_index == 1
+            and not self.fleet2_repaired
+        ):
             return {"kind": "world_fleet_free_repair", "row": row_index}
         return None
 
@@ -563,7 +636,9 @@ class _StubCityWarHarness:
         elif label == "world_nav:withdraw:world_to_base":
             self.screen = "base"
 
-    def sleep_interruptible(self, seconds: float, *, interrupt_check: Any = None, slice_s: float = 0.05) -> None:
+    def sleep_interruptible(
+        self, seconds: float, *, interrupt_check: Any = None, slice_s: float = 0.05
+    ) -> None:
         _ = (interrupt_check, slice_s)
         self.sleeps.append(float(seconds))
         self.clock.advance_s(float(seconds))
@@ -664,7 +739,12 @@ def test_city_war_build_card_and_composite_world_card_assembly() -> None:
     cards_idle = assembler.assemble_cards(ctx)
     assert CITY_WAR_TARGET_CARD in cards_idle
     assert ctx.degradation.is_module_degraded(CITY_WAR_MODULE_ID) is False
-    assert cards_idle[CITY_WAR_TARGET_CARD]["layout"]["projection"]["world"]["radar"]["known"] is False
+    assert (
+        cards_idle[CITY_WAR_TARGET_CARD]["layout"]["projection"]["world"]["radar"][
+            "known"
+        ]
+        is False
+    )
 
     # 2. 产出 CityWarRunStats 后：生成合规 CardContribution 并合并进世界投影 cityWar 字段
     stats = CityWarRunStats(
@@ -696,3 +776,71 @@ def test_city_war_build_card_and_composite_world_card_assembly() -> None:
     assert world_proj["cityWar"]["data"]["repairedCount"] == 1
     assert world_proj["cityWar"]["data"]["chestsClaimed"] == 2
     assert world_proj["cityWar"]["data"]["nextOpenAt"] == now_ms + 300_000
+
+
+def test_city_war_withdraw_dismisses_lingering_congrats_and_chest_modal(
+    monkeypatch: Any,
+) -> None:
+    """实机回归：领宝箱后若滞留「恭喜获得」+「城市争夺战」弹窗，withdraw 须自行关净再回基地，绝不触发降级。"""
+    from types import SimpleNamespace
+    from backend.engine.core.contracts import WithdrawReason
+    from backend.engine.modules.city_war import task as cw_task_mod
+
+    stage = {"screen": "congrats", "nav_withdrawn": False}
+    actions: list[str] = []
+
+    task = cw_task_mod.CityWarTask()
+    monkeypatch.setattr(
+        cw_task_mod._io,
+        "capture",
+        lambda ctx: SimpleNamespace(frame_id=stage["screen"], frame_bgr=None),
+    )
+    monkeypatch.setattr(
+        cw_task_mod,
+        "is_reward_overlay",
+        lambda ctx, frame: stage["screen"] == "congrats",
+    )
+
+    def _fake_click(ctx, pt, *, label=""):
+        actions.append(label)
+        if label == "city_war:dismiss_chest_reward":
+            stage["screen"] = "chest_modal"
+
+    monkeypatch.setattr(cw_task_mod._io, "click", _fake_click)
+    monkeypatch.setattr(
+        cw_task_mod.CityWarTask,
+        "_scan_chest_modal",
+        staticmethod(
+            lambda ctx, frame: SimpleNamespace(
+                modal_open=(stage["screen"] == "chest_modal"),
+            )
+        ),
+    )
+
+    def _fake_close_modal(ctx, frame):
+        actions.append("close_chest_modal")
+        stage["screen"] = "world_map"
+
+    monkeypatch.setattr(
+        cw_task_mod.CityWarTask,
+        "_close_chest_modal",
+        staticmethod(_fake_close_modal),
+    )
+    monkeypatch.setattr(
+        task._nav,
+        "withdraw",
+        lambda ctx: (
+            actions.append("nav_withdraw"),
+            stage.__setitem__("nav_withdrawn", True),
+        ),
+    )
+
+    ctx = SimpleNamespace()
+    task.withdraw(ctx, reason=WithdrawReason.COMPLETED)  # type: ignore[arg-type]
+    assert stage["screen"] == "world_map"
+    assert stage["nav_withdrawn"] is True
+    assert actions == [
+        "city_war:dismiss_chest_reward",
+        "close_chest_modal",
+        "nav_withdraw",
+    ]
