@@ -100,6 +100,7 @@ CITY_WAR_IMPLEMENTED_CONFIG_PATHS: tuple[str, ...] = (
     "world.cityWar.fleets.0.enabled",
     "world.cityWar.fleets.1.enabled",
     "world.cityWar.fleets.2.enabled",
+    "world.fleet.repair",
 )
 
 MAX_LOOP_ITERATIONS: int = 720
@@ -586,6 +587,41 @@ class CityWarTask(BaseAutonomousTask):
         _io.click(ctx, FLEET_SELECT_SAFE_CLOSE_PT, label="city_war:close_fleet_select")
         return repaired, dispatched, True
 
+    @staticmethod
+    def _publish_live_stats(
+        ctx: TaskExecutionContext,
+        stats: CityWarRunStats,
+        *,
+        emit_event: bool = False,
+    ) -> None:
+        """城战进行中实时刷新模块输出与里程碑事件，便于控制台实时查看出征/维修/领箱进度。"""
+        now_ms = ctx.now_ms()
+        stats.observed_at_ms = now_ms
+        stats.last_summary = (
+            f"城战进行中：已出征 {stats.dispatched_count} 次、免费维修 {stats.repaired_count} 次、"
+            f"领取在线宝箱 {stats.chests_claimed} 个"
+        )
+        ctx.set_module_output(CITY_WAR_MODULE_ID, stats)
+        if not emit_event:
+            return
+        sink = getattr(ctx, "sink", None)
+        store = getattr(sink, "store", None) if sink is not None else None
+        insert_event = getattr(store, "insert_event", None)
+        if callable(insert_event):
+            try:
+                insert_event(
+                    int(ctx.account_id),
+                    epoch=str(ctx.epoch),
+                    ts=int(now_ms),
+                    module=CITY_WAR_TARGET_CARD,
+                    status="info",
+                    title="城战实时战报",
+                    desc=stats.last_summary,
+                    payload={"kv": [], "gains": [], "meta": {"liveProgress": True}},
+                )
+            except Exception:
+                logger.debug("[cityWar] 写入实时进度事件失败，忽略", exc_info=True)
+
     # ------------------------------------------------------------------
     # 主执行循环
     # ------------------------------------------------------------------
@@ -639,6 +675,8 @@ class CityWarTask(BaseAutonomousTask):
                         ctx, evidences=evidences
                     )
                     stats.chests_claimed += claimed
+                    if claimed > 0:
+                        self._publish_live_stats(ctx, stats, emit_event=True)
                     if done:
                         chests_done_today = True
                         next_chest_check_ms = None
@@ -671,8 +709,16 @@ class CityWarTask(BaseAutonomousTask):
                     repaired, dispatched, had_shortcut = self._handle_idle_fleets(
                         ctx, frame, enabled_fleets, evidences=evidences
                     )
+                    prev_dispatched = stats.dispatched_count
                     stats.repaired_count += repaired
                     stats.dispatched_count += dispatched
+                    if repaired > 0 or dispatched > 0:
+                        crossed_milestone = (stats.dispatched_count // 5) > (
+                            prev_dispatched // 5
+                        )
+                        self._publish_live_stats(
+                            ctx, stats, emit_event=crossed_milestone or repaired > 0
+                        )
                     if had_shortcut:
                         inactive_streak = 0
                         if repaired > 0 or dispatched > 0:
@@ -763,6 +809,10 @@ class CityWarModule(BaseGameplayModule):
         fleet_service: WorldFleetService | None = None,
         max_iterations: int = MAX_LOOP_ITERATIONS,
     ) -> None:
+        from backend.engine.modules.city_war.prewar_repair import (
+            CityWarPrewarRepairTask,
+        )
+
         self._nav = navigator or WorldNavigator()
         self._fleet_service = fleet_service or WorldFleetService()
         self.units: tuple[AutonomousTaskUnit, ...] = (
@@ -771,6 +821,7 @@ class CityWarModule(BaseGameplayModule):
                 fleet_service=self._fleet_service,
                 max_iterations=max_iterations,
             ),
+            CityWarPrewarRepairTask(navigator=self._nav),
         )
 
     def build_card(self, ctx: CycleContext) -> CardContribution | None:

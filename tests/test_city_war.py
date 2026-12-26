@@ -844,3 +844,95 @@ def test_city_war_withdraw_dismisses_lingering_congrats_and_chest_modal(
         "close_chest_modal",
         "nav_withdraw",
     ]
+
+
+def test_city_war_window_ends_sharply_at_2100_and_broadcast_banner_filtered() -> None:
+    """P0/P1 回归：城战独占窗 21:00:00 准时结束放行 21:00 抢货轮，且系统广播横幅不污染城市标题。"""
+    from backend.engine.modules.city_war.loop_logic import (
+        current_city_war_window_end_ms,
+        is_within_city_war_window,
+        is_within_prewar_repair_window,
+    )
+    from backend.engine.modules.world._io import WorldOcrLine
+
+    # 1. 20:59:59 仍在城战窗内；21:00:00 准时退出释放独占权
+    assert is_within_city_war_window(_shanghai_ms(2026, 12, 26, 20, 59, 59)) is True
+    assert is_within_city_war_window(_shanghai_ms(2026, 12, 26, 21, 0, 0)) is False
+    assert current_city_war_window_end_ms(
+        _shanghai_ms(2026, 12, 26, 20, 30, 0)
+    ) == _shanghai_ms(2026, 12, 26, 21, 0, 0)
+
+    # 2. 19:45–19:57 为城战前满血维修窗
+    assert (
+        is_within_prewar_repair_window(_shanghai_ms(2026, 12, 26, 19, 44, 59)) is False
+    )
+    assert is_within_prewar_repair_window(_shanghai_ms(2026, 12, 26, 19, 45, 0)) is True
+    assert (
+        is_within_prewar_repair_window(_shanghai_ms(2026, 12, 26, 19, 57, 59)) is True
+    )
+    assert (
+        is_within_prewar_repair_window(_shanghai_ms(2026, 12, 26, 19, 58, 0)) is False
+    )
+
+    # 3. 过滤系统广播横幅，精准选中纯净「城市:堡垒E2」
+    title_lines = [
+        WorldOcrLine(
+            "又谋)小森6705在要塞F3城战中斩获5连胜", 0.99, (100, 120, 700, 150)
+        ),
+        WorldOcrLine("城市:堡垒E2", 0.99, (340, 420, 540, 460)),
+    ]
+    ring_lines = [WorldOcrLine("进攻", 0.99, (610, 1030, 675, 1060))]
+    act = find_city_popup_action(title_lines, ring_lines, preferred_action="attack")
+    assert act is not None
+    assert act.city_title == "城市:堡垒E2"
+
+
+def test_city_war_prewar_repair_coords_blacklist_free_and_live_stats() -> None:
+    """校验 19:45 预维修全部坐标零命中黑名单，且 _publish_live_stats 实时刷新输出与里程碑事件。"""
+    from pathlib import Path
+    from types import SimpleNamespace
+    import yaml
+    from backend.engine.modules.city_war.prewar_repair import (
+        FLEET_DETAIL_REPAIR_SAFE_PT,
+        FLEET_DETAIL_SAFE_DISMISS_PT,
+        WORLD_FLEET_PORTRAIT_PTS,
+        WORLD_FLEET_VIEW_BTN_PT,
+    )
+
+    cal = yaml.safe_load(
+        Path("backend/assets/vision/calibration/calibration.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    pts = [
+        *WORLD_FLEET_PORTRAIT_PTS,
+        WORLD_FLEET_VIEW_BTN_PT,
+        FLEET_DETAIL_REPAIR_SAFE_PT,
+        FLEET_DETAIL_SAFE_DISMISS_PT,
+    ]
+    for x, y in pts:
+        for z in cal.get("forbidden_click_zones", []):
+            assert not (z["x1"] <= x <= z["x2"] and z["y1"] <= y <= z["y2"]), (
+                f"Point {(x, y)} hits blacklist zone {z['name']}"
+            )
+
+    events: list[dict[str, Any]] = []
+    outputs: dict[str, Any] = {}
+    ctx = SimpleNamespace(
+        account_id=2,
+        epoch="ep-live",
+        now_ms=lambda: 1_798_287_800_000,
+        set_module_output=lambda mid, val: outputs.__setitem__(mid, val),
+        sink=SimpleNamespace(
+            store=SimpleNamespace(
+                insert_event=lambda acc, **kw: events.append({"acc": acc, **kw})
+            )
+        ),
+    )
+    stats = CityWarRunStats(
+        observed_at_ms=0, dispatched_count=5, repaired_count=1, chests_claimed=2
+    )
+    CityWarTask._publish_live_stats(ctx, stats, emit_event=True)  # type: ignore[arg-type]
+    assert outputs[CITY_WAR_MODULE_ID] is stats
+    assert len(events) == 1
+    assert "已出征 5 次" in events[0]["desc"]

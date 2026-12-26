@@ -140,7 +140,9 @@ class ChestModalScan:
 
     @property
     def has_unverified_right_claimable(self) -> bool:
-        return any(s.state is ChestState.CLAIMABLE and s.right_edge_clipped for s in self.slots)
+        return any(
+            s.state is ChestState.CLAIMABLE and s.right_edge_clipped for s in self.slots
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +159,9 @@ def parse_fleet_bar_state(text: str) -> tuple[CityWarFleetState, int | None] | N
         return CityWarFleetState.IDLE, None
     match = _MMSS_RE.search(compact)
     if match is not None:
-        return CityWarFleetState.COUNTDOWN, int(match.group(1)) * 60 + int(match.group(2))
+        return CityWarFleetState.COUNTDOWN, int(match.group(1)) * 60 + int(
+            match.group(2)
+        )
     if any(kw in compact for kw in ("备战", "交战", "战斗", "驻防", "行军", "维修")):
         return CityWarFleetState.ACTIVE_BUSY, None
     return None
@@ -207,7 +211,9 @@ def parse_city_war_fleet_bar(
         idx = int(round((cx - slot0_x) / WORLD_FLEET_BAR_SLOT_PITCH))
         if idx < 0 or idx >= max_fleets or idx in slots:
             continue
-        slots[idx] = CityWarFleetSlot(index=idx, state=st, countdown_s=sec, raw_text=raw)
+        slots[idx] = CityWarFleetSlot(
+            index=idx, state=st, countdown_s=sec, raw_text=raw
+        )
     if not slots:
         return None
     count = max(max(slots) + 1, min(max_fleets, len(slots)))
@@ -228,7 +234,9 @@ def parse_city_war_status_active(lines: Sequence[_io.WorldOcrLine]) -> bool:
     return "城战进行" in joined or "城战进" in joined
 
 
-def find_first_city_war_shortcut(lines: Sequence[_io.WorldOcrLine]) -> CityWarShortcut | None:
+def find_first_city_war_shortcut(
+    lines: Sequence[_io.WorldOcrLine],
+) -> CityWarShortcut | None:
     """从左上扫描区找出全部「进攻* / 防守*」快捷入口，按 (y, x) 排序仅返回第一个。"""
     candidates: list[CityWarShortcut] = []
     for ln in lines:
@@ -236,9 +244,19 @@ def find_first_city_war_shortcut(lines: Sequence[_io.WorldOcrLine]) -> CityWarSh
         if not text:
             continue
         action: Literal["attack", "defend"] | None = None
-        if text.startswith("进攻") or "进攻要塞" in text or "进攻堡垒" in text or "进攻城市" in text:
+        if (
+            text.startswith("进攻")
+            or "进攻要塞" in text
+            or "进攻堡垒" in text
+            or "进攻城市" in text
+        ):
             action = "attack"
-        elif text.startswith("防守") or "防守要塞" in text or "防守堡垒" in text or "防守城市" in text:
+        elif (
+            text.startswith("防守")
+            or "防守要塞" in text
+            or "防守堡垒" in text
+            or "防守城市" in text
+        ):
             action = "defend"
         if action is None:
             continue
@@ -269,11 +287,38 @@ def find_city_popup_action(
     *,
     preferred_action: Literal["attack", "defend"] | None = None,
 ) -> CityPopupAction | None:
-    """正向验明城市弹窗（`城市/要塞/堡垒/港口/据点`）并定位底部 `进攻` 或 `防守` 圆环按钮中心。"""
+    """正向验明城市弹窗（`城市/要塞/堡垒/港口/据点`）并定位底部 `进攻` 或 `防守` 圆环按钮中心。
+
+    过滤大世界顶部飘过的系统/联盟广播横幅（如 `斩获/连胜/宣战/宣占/集结/下令/恭喜/系统`），
+    优先提取纯净的 `城市:xxx` 弹窗标题。
+    """
     _TITLE_KEYWORDS = ("城市", "要塞", "堡垒", "港口", "城池", "据点")
-    title_line = next(
-        (ln for ln in title_lines if any(kw in ln.compact for kw in _TITLE_KEYWORDS)),
-        None,
+    _BROADCAST_NOISE = (
+        "斩获",
+        "连胜",
+        "宣战",
+        "宣占",
+        "集结",
+        "下令",
+        "副盟主",
+        "盟主",
+        "恭喜",
+        "成功占领",
+        "系统",
+    )
+    candidates = [
+        ln for ln in title_lines if any(kw in ln.compact for kw in _TITLE_KEYWORDS)
+    ]
+    clean_candidates = [
+        ln
+        for ln in candidates
+        if not any(noise in ln.compact for noise in _BROADCAST_NOISE)
+    ]
+    pool = clean_candidates or candidates
+    title_line = min(
+        pool,
+        key=lambda ln: (0 if ln.compact.startswith("城市") else 1, len(ln.compact)),
+        default=None,
     )
     if title_line is None:
         return None
@@ -284,7 +329,11 @@ def find_city_popup_action(
     )
     for act, word in action_order:
         matched = next(
-            (ln for ln in ring_lines if ln.compact == word or (word in ln.compact and len(ln.compact) <= 4)),
+            (
+                ln
+                for ln in ring_lines
+                if ln.compact == word or (word in ln.compact and len(ln.compact) <= 4)
+            ),
             None,
         )
         if matched is None:
@@ -320,9 +369,15 @@ def inspect_fleet_select_durability(
             continue
         is_idle = any(_IDLE_TEXT_RE.search(ln.compact) for ln in row_lines)
         has_countdown = any(_MMSS_RE.search(ln.compact) for ln in row_lines)
-        low_dur = any("耐久不足" in ln.compact or "耐久" in ln.compact for ln in row_lines)
+        low_dur = any(
+            "耐久不足" in ln.compact or "耐久" in ln.compact for ln in row_lines
+        )
         repair_line = next(
-            (ln for ln in row_lines if ln.compact == "维修" and 710.0 <= ln.center[0] <= 855.0),
+            (
+                ln
+                for ln in row_lines
+                if ln.compact == "维修" and 710.0 <= ln.center[0] <= 855.0
+            ),
             None,
         )
         result[idx] = FleetDurabilityRow(
@@ -396,7 +451,9 @@ def _has_right_chevron(frame_bgr: np.ndarray, cx: int, cy: int) -> bool:
         return False
     patch = frame_bgr[ry1:ry2, rx1:rx2]
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-    white = cv2.inRange(hsv, np.array(_CHEVRON_WHITE_HSV[0]), np.array(_CHEVRON_WHITE_HSV[1]))
+    white = cv2.inRange(
+        hsv, np.array(_CHEVRON_WHITE_HSV[0]), np.array(_CHEVRON_WHITE_HSV[1])
+    )
     return int(cv2.countNonZero(white)) >= _CHEVRON_WHITE_MIN_PX
 
 
@@ -418,7 +475,11 @@ def _classify_chest_circle(
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     green_px = int(
         cv2.countNonZero(
-            cv2.inRange(hsv, np.array(_CHEST_GREEN_CHECK_HSV[0]), np.array(_CHEST_GREEN_CHECK_HSV[1]))
+            cv2.inRange(
+                hsv,
+                np.array(_CHEST_GREEN_CHECK_HSV[0]),
+                np.array(_CHEST_GREEN_CHECK_HSV[1]),
+            )
         )
     )
     if green_px >= _CHEST_GREEN_CHECK_MIN_PX:
@@ -427,7 +488,11 @@ def _classify_chest_circle(
         return ChestState.COUNTDOWN
     gold_px = int(
         cv2.countNonZero(
-            cv2.inRange(hsv, np.array(_CHEST_GOLD_RING_HSV[0]), np.array(_CHEST_GOLD_RING_HSV[1]))
+            cv2.inRange(
+                hsv,
+                np.array(_CHEST_GOLD_RING_HSV[0]),
+                np.array(_CHEST_GOLD_RING_HSV[1]),
+            )
         )
     )
     mean_sat = float(hsv[:, :, 1].mean())
@@ -444,15 +509,23 @@ def parse_city_war_chest_modal(
     track_lines: Sequence[_io.WorldOcrLine],
 ) -> ChestModalScan:
     """解析 `城市争夺战` 弹窗：识别在线奖励宝箱、倒计时与右侧 `>` 箭头，严格排除第 7 个宝箱。"""
-    title_hit = any("城市争" in ln.compact or "争夺战" in ln.compact for ln in title_lines)
-    header_hit = any("城战在线奖励" in ln.compact or "在线奖励" in ln.compact for ln in header_lines)
+    title_hit = any(
+        "城市争" in ln.compact or "争夺战" in ln.compact for ln in title_lines
+    )
+    header_hit = any(
+        "城战在线奖励" in ln.compact or "在线奖励" in ln.compact for ln in header_lines
+    )
     if not (title_hit or header_hit):
         return ChestModalScan(modal_open=False, war_active=False)
 
     war_active = any("城战进行" in ln.compact for ln in status_lines)
     countdown_entries: list[tuple[float, int]] = []
     for ln in track_lines:
-        if CITY_WAR_CHEST_COUNTDOWN_Y[0] <= ln.center[1] <= CITY_WAR_CHEST_COUNTDOWN_Y[1]:
+        if (
+            CITY_WAR_CHEST_COUNTDOWN_Y[0]
+            <= ln.center[1]
+            <= CITY_WAR_CHEST_COUNTDOWN_Y[1]
+        ):
             sec = _parse_hhmmss(ln.compact)
             if sec is not None:
                 countdown_entries.append((float(ln.center[0]), sec))
@@ -465,7 +538,9 @@ def parse_city_war_chest_modal(
             (sec for tx, sec in countdown_entries if abs(tx - float(cx)) <= 65.0),
             None,
         )
-        state = _classify_chest_circle(frame_bgr, cx, CITY_WAR_CHEST_CIRCLE_Y, countdown_s=matched_cd)
+        state = _classify_chest_circle(
+            frame_bgr, cx, CITY_WAR_CHEST_CIRCLE_Y, countdown_s=matched_cd
+        )
         clipped = cx >= _CHEST_RIGHT_CLIPPED_X
         has_chev = _has_right_chevron(frame_bgr, cx, CITY_WAR_CHEST_CIRCLE_Y)
         slot = ChestSlot(
@@ -478,7 +553,11 @@ def parse_city_war_chest_modal(
         )
         slots.append(slot)
         # 仅统计前 6 个宝箱（右侧存在 `>` 箭头或未确认末尾）的倒计时，第 7 个不领也不为它唤醒
-        if state is ChestState.COUNTDOWN and matched_cd is not None and not slot.is_last_chest:
+        if (
+            state is ChestState.COUNTDOWN
+            and matched_cd is not None
+            and not slot.is_last_chest
+        ):
             if next_cd is None or matched_cd < next_cd:
                 next_cd = matched_cd
 

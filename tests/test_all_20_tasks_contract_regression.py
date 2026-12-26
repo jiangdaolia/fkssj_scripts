@@ -141,6 +141,7 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "world.radar",
         "world.treasureLoot:loot",
         "cityWar.core:battle",
+        "cityWar.core:prewar_repair",
     }
 )
 
@@ -265,12 +266,12 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     expected_default_modules = EXPECTED_13_MODULE_IDS
     expected_default_tasks = EXPECTED_20_TASK_IDS
     assert len(expected_default_modules) == 29
-    assert len(expected_default_tasks) == 35
+    assert len(expected_default_tasks) == 36
     assert frozenset(reg.module_ids) == expected_default_modules
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 35
-    assert len(all_units) == 35
+    assert len(all_descs) == 36
+    assert len(all_units) == 36
     assert {t.task_id for t in all_descs} == expected_default_tasks
     assert {u.descriptor.task_id for u in all_units} == expected_default_tasks
 
@@ -288,8 +289,12 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     for unit in all_units:
         td = unit.descriptor
         assert isinstance(unit, AutonomousTaskUnit)
-        assert not getattr(unit, "is_legacy_adapter", False), f"{td.task_id} 禁止使用兼容桥"
-        assert not hasattr(td, "requires_fresh_ledger"), f"{td.task_id} 残留旧 requires_fresh_ledger"
+        assert not getattr(unit, "is_legacy_adapter", False), (
+            f"{td.task_id} 禁止使用兼容桥"
+        )
+        assert not hasattr(td, "requires_fresh_ledger"), (
+            f"{td.task_id} 残留旧 requires_fresh_ledger"
+        )
         assert type(unit).execute is not BaseAutonomousTask.execute
         if td.leaves_clean_hud:
             assert type(unit).enter is not BaseAutonomousTask.enter
@@ -368,13 +373,14 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         free_recruit_contract._build_contract_scenario("antique"),
         # World (Spec #101 / Issue #105)
         world_radar_contract._build_world_radar_scenario(),
-        # City War (城战自动出征与宝箱)
+        # City War (城战自动出征与宝箱 + 19:45 城战前满血维修)
         city_war_contract._build_city_war_scenario(),
+        city_war_contract._build_city_war_prewar_repair_scenario(),
     ]
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
-    assert len(scenarios) == 35
+    assert len(scenarios) == 36
     assert len(scenarios) == len(EXPECTED_20_TASK_IDS)
     assert covered_ids == EXPECTED_20_TASK_IDS
 
@@ -396,7 +402,11 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         src_path = Path(mod.__file__)
         tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
         for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr in ("skip", "skipif", "xfail"):
+            if isinstance(node, ast.Attribute) and node.attr in (
+                "skip",
+                "skipif",
+                "xfail",
+            ):
                 pytest.fail(
                     f"{src_path.name}:{node.lineno} 禁止对契约矩阵用例使用 pytest.mark.{node.attr} 豁免"
                 )
@@ -407,7 +417,9 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
 # ---------------------------------------------------------------------------
 
 
-def test_ast_guard_zero_hardcoded_gameplay_tables_and_retired_symbols_in_kernel() -> None:
+def test_ast_guard_zero_hardcoded_gameplay_tables_and_retired_symbols_in_kernel() -> (
+    None
+):
     """AST 防回退守护：调度内核零玩法模块/任务名硬编码表、零旧桥接/反射符号、零真实引擎旧旁路。"""
     kernel_files = [
         REPO_ROOT / "backend/engine/core/scheduler.py",
@@ -436,7 +448,9 @@ def test_ast_guard_zero_hardcoded_gameplay_tables_and_retired_symbols_in_kernel(
                 candidates.append(node.id)
             elif isinstance(node, ast.Attribute):
                 candidates.append(node.attr)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            elif isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
                 candidates.append(node.name)
             elif isinstance(node, ast.arg):
                 candidates.append(node.arg)
@@ -616,7 +630,9 @@ class _CustomExpeditionExploreTask(BaseAutonomousTask):
             if ctx.demand_table is not None:
                 ctx.demand_table.clear_source(self.descriptor.task_id)
 
-        ctx.set_output("custom.expedition:explore", {"explored": True, "cost": need_cloth})
+        ctx.set_output(
+            "custom.expedition:explore", {"explored": True, "cost": need_cloth}
+        )
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
             claimed_made_progress=True,
@@ -750,9 +766,7 @@ def test_14th_custom_gameplay_module_zero_kernel_edits_e2e(
         registry=reg,
         now_ms=1_765_872_000_000,
     )
-    assert any(
-        t["taskId"] == "custom.expedition:explore" for t in snap_on["tasks"]
-    )
+    assert any(t["taskId"] == "custom.expedition:explore" for t in snap_on["tasks"])
     assert any(
         t["taskId"] == "custom.expedition:scout" for t in snap_on["bootstrapTasks"]
     )
@@ -923,7 +937,9 @@ def test_14th_custom_gameplay_module_zero_kernel_edits_e2e(
 # ---------------------------------------------------------------------------
 
 
-def test_module_registry_startup_hard_validation_rejects_legacy_and_incomplete_modules() -> None:
+def test_module_registry_startup_hard_validation_rejects_legacy_and_incomplete_modules() -> (
+    None
+):
     """启动期硬校验：任何未实现完整原生 AutonomousTaskUnit 契约的旧形态/半成品模块必须立即报错拒注册。"""
 
     # (a) 旧形态：声明 tasks + execute_task 但未实现 task_units()
@@ -991,7 +1007,9 @@ def test_module_registry_startup_hard_validation_rejects_legacy_and_incomplete_m
             session: Any = None,
         ) -> TaskExecutionDraft:
             _ = (ctx, entry, session)
-            return TaskExecutionDraft.completed(verified_noop=True, verified_noop_reason="noop")
+            return TaskExecutionDraft.completed(
+                verified_noop=True, verified_noop_reason="noop"
+            )
 
     class _BrokenEnterModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="broken.enter", target_card="测试")
@@ -1019,7 +1037,9 @@ def test_module_registry_startup_hard_validation_rejects_legacy_and_incomplete_m
             session: Any = None,
         ) -> TaskExecutionDraft:
             _ = (ctx, entry, session)
-            return TaskExecutionDraft.completed(verified_noop=True, verified_noop_reason="noop")
+            return TaskExecutionDraft.completed(
+                verified_noop=True, verified_noop_reason="noop"
+            )
 
     class _FakeLegacyBridgeModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="broken.bridge", target_card="测试")
@@ -1046,7 +1066,9 @@ def test_module_registry_startup_hard_validation_rejects_legacy_and_incomplete_m
             session: Any = None,
         ) -> TaskExecutionDraft:
             _ = (ctx, entry, session)
-            return TaskExecutionDraft.completed(verified_noop=True, verified_noop_reason="noop")
+            return TaskExecutionDraft.completed(
+                verified_noop=True, verified_noop_reason="noop"
+            )
 
     class _MismatchModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="broken.mismatch", target_card="测试")
@@ -1123,7 +1145,9 @@ def test_module_registry_startup_hard_validation_rejects_legacy_and_incomplete_m
             "world.radar",
             {
                 "radar_title": [OcrLine("联盟情报7级", 0.99, (4, 4, 220, 50))],
-                "radar_refresh_top": [OcrLine("下次刷新时间 00:40:30", 0.99, (4, 4, 300, 36))],
+                "radar_refresh_top": [
+                    OcrLine("下次刷新时间 00:40:30", 0.99, (4, 4, 300, 36))
+                ],
             },
             ["--no-deps"],
         ),
