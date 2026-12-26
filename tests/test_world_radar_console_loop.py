@@ -141,6 +141,13 @@ def test_app_default_single_module_policy_includes_world_radar(tmp_path: Path) -
     assert isinstance(real_eng, RealExecutionEngine)
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
+    from backend.engine.three_module_loop import (
+        BUILDING_BUBBLES_ALLOWED_TASK_IDS,
+        DAILY_TASKS_ALLOWED_TASK_IDS,
+        ORDER_MODULES_ALLOWED_MODULE_IDS,
+        TRIAL_ALLOWED_MODULE_IDS,
+    )
+
     assert policy.allowed_module_ids == (
         *THREE_MODULE_ALLOWED_MODULE_IDS,
         *REWARDED_AD_ALLOWED_MODULE_IDS,
@@ -152,8 +159,14 @@ def test_app_default_single_module_policy_includes_world_radar(tmp_path: Path) -
         *RADAR_ALLOWED_MODULE_IDS,
         *FLOATER_ALLOWED_MODULE_IDS,
         *CITY_WAR_ALLOWED_MODULE_IDS,
+        *TRIAL_ALLOWED_MODULE_IDS,
+        *ORDER_MODULES_ALLOWED_MODULE_IDS,
     )
-    assert policy.allowed_task_ids == STAGE_AFK_ALLOWED_TASK_IDS
+    assert policy.allowed_task_ids == (
+        *STAGE_AFK_ALLOWED_TASK_IDS,
+        *DAILY_TASKS_ALLOWED_TASK_IDS,
+        *BUILDING_BUBBLES_ALLOWED_TASK_IDS,
+    )
     assert policy.is_task_allowed(WORLD_RADAR_MODULE_ID, WORLD_RADAR_TASK_ID) is True
 
     reg = build_default_module_registry()

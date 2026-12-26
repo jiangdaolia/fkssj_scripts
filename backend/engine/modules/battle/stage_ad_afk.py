@@ -390,6 +390,30 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
                 settle_s=wait_s,
             )
             free_claim_reset_done = True
+            # 联动刷新主界面免费挂机宝箱（welfare.daily:idle_chest）5h±20% 冷却，避免随后重复空进同一弹窗
+            try:
+                from backend.engine.modules.welfare.daily import _sample_5h_cooldown_ms
+
+                reset_now_ms = ctx.now_ms()
+                next_idle_due_ms = reset_now_ms + _sample_5h_cooldown_ms(ctx)
+                if ctx.sink is not None:
+                    updated_rt = await ctx.sink.update_runtime_state(
+                        ctx.account_id,
+                        now_ms=reset_now_ms,
+                        idle_chest_last_claimed_at=reset_now_ms,
+                        idle_chest_next_due_at=next_idle_due_ms,
+                    )
+                    ctx.runtime_state = dict(updated_rt)
+                else:
+                    rt_copy = dict(ctx.runtime_state)
+                    rt_copy["idleChestLastClaimedAt"] = reset_now_ms
+                    rt_copy["idleChestNextDueAt"] = next_idle_due_ms
+                    ctx.runtime_state = rt_copy
+                legacy_ctx = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
+                if legacy_ctx is not None:
+                    legacy_ctx.runtime_state = dict(ctx.runtime_state)
+            except Exception:
+                pass
 
             # 消解「恭喜获得」模态层
             for dismiss_idx in range(2):

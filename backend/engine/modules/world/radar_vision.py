@@ -97,7 +97,9 @@ _REFUGEE_ICON_OCCUPIED_MIN_RATIO = 0.25
 _RADAR_LEVEL_RE = re.compile(r"情报\s*([0-9]{1,2})\s*级")
 _PROGRESS_SLASH_RE = re.compile(r"(?<!\d)(\d{1,3})\s*[/／]\s*(\d{1,3})(?!\d)")
 _PROGRESS_DIGITS_RE = re.compile(r"(?<!\d)(\d{4,6})(?!\d)")
-_COUNTDOWN_RE = re.compile(r"([0-9Oo]{1,2})\s*[:：]\s*([0-9Oo]{2})\s*[:：]\s*([0-9Oo]{2})")
+_COUNTDOWN_RE = re.compile(
+    r"(?<![0-9])([0-9Oo]{1,2})(?:\s*[:：]\s*([0-9Oo]{2})\s*[:：.\s]\s*|\s+([0-9Oo]{2})\s*[:：]\s*)([0-9Oo]{2})(?![0-9])"
+)
 _KNOWN_PROGRESS_MAXIMA: tuple[int, ...] = (10, 20, 30, 40, 50, 60, 80, 100, 120, 150, 200)
 
 
@@ -290,8 +292,9 @@ def parse_refresh_countdown_s(text: str) -> int | None:
     if m is None:
         return None
     h = int(m.group(1).replace("O", "0").replace("o", "0"))
-    minute = int(m.group(2).replace("O", "0").replace("o", "0"))
-    sec = int(m.group(3).replace("O", "0").replace("o", "0"))
+    raw_min = m.group(2) if m.group(2) is not None else m.group(3)
+    minute = int(raw_min.replace("O", "0").replace("o", "0"))
+    sec = int(m.group(4).replace("O", "0").replace("o", "0"))
     if minute >= 60 or sec >= 60 or h > 24:
         return None
     return h * 3600 + minute * 60 + sec
@@ -673,7 +676,10 @@ def assess_refugee_popup_sufficiency(
             cv2.countNonZero(cv2.inRange(dhsv, np.array(_REFUGEE_RED_HSV_1[0]), np.array(_REFUGEE_RED_HSV_1[1])))
             + cv2.countNonZero(cv2.inRange(dhsv, np.array(_REFUGEE_RED_HSV_2[0]), np.array(_REFUGEE_RED_HSV_2[1])))
         )
-        ok = green_px >= _REFUGEE_GREEN_MIN_PX and red_px == 0
+        # 允许红色物品图标边缘极小像素渗入（<= 15px 且绿字占压倒多数），避免误判库存不足
+        ok = green_px >= _REFUGEE_GREEN_MIN_PX and (
+            red_px == 0 or (red_px <= 15 and green_px >= red_px * 5)
+        )
         detail = f"green={green_px},red={red_px}"
         verdicts.append((slot_idx, ok, detail))
 

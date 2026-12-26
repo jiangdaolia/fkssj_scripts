@@ -185,14 +185,24 @@ def parse_duration_seconds_optional(text: str) -> int | None:
     if not cleaned:
         return None
 
-    colon_match = re.search(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", cleaned)
-    if colon_match:
-        g1 = int(colon_match.group(1))
-        g2 = int(colon_match.group(2))
-        g3 = colon_match.group(3)
-        if g3 is not None:
-            return g1 * 3600 + g2 * 60 + int(g3)
-        return g1 * 60 + g2
+    # 优先匹配 HH:MM:SS（兼容全角冒号与实机 OCR 任一冒号丢为空格，如 `00:10 24` / `02 28:20`）
+    hms_match = re.search(
+        r"(?<!\d)(\d{1,2})(?:\s*[:：]\s*(\d{2})\s*[:：.\s]\s*|\s+(\d{2})\s*[:：]\s*)(\d{2})(?!\d)",
+        cleaned,
+    )
+    if hms_match:
+        g1 = int(hms_match.group(1))
+        g2 = int(hms_match.group(2) if hms_match.group(2) is not None else hms_match.group(3))
+        g3 = int(hms_match.group(4))
+        if g2 < 60 and g3 < 60:
+            return g1 * 3600 + g2 * 60 + g3
+
+    mmss_match = re.search(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)", cleaned)
+    if mmss_match:
+        g1 = int(mmss_match.group(1))
+        g2 = int(mmss_match.group(2))
+        if g2 < 60:
+            return g1 * 60 + g2
 
     total = 0
     matched_any = False

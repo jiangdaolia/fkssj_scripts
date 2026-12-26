@@ -70,7 +70,7 @@ RESIDENT_SUBMIT_BTN_ROI: tuple[int, int, int, int] = (342, 1515, 542, 1600)
 RESIDENT_SUBMIT_BTN_PT: tuple[float, float] = (505.0, 1557.0)
 RESIDENT_TEMPLATE_CCOEFF_MIN: float = 0.45
 
-_FRACTION_TOKEN_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
+_FRACTION_TOKEN_RE = re.compile(r"(\d[\d,，]*)\s*[/／]\s*(\d[\d,，]*)")
 
 
 def _identify_verified_resident_item(
@@ -248,7 +248,12 @@ def read_resident_order_snapshot(
         if bbox is not None and len(matches) == 1:
             x_center_ref = float(RESIDENT_FRACTION_ROW_ROI[0]) + (float(bbox[0]) + float(bbox[2])) / 2.0
             row_tokens.append(
-                (x_center_ref, int(round(x_center_ref)), int(matches[0].group(1)), int(matches[0].group(2)))
+                (
+                    x_center_ref,
+                    int(round(x_center_ref)),
+                    int(matches[0].group(1).replace(",", "").replace("，", "")),
+                    int(matches[0].group(2).replace(",", "").replace("，", "")),
+                )
             )
         else:
             base_x = (
@@ -258,7 +263,12 @@ def read_resident_order_snapshot(
             )
             for m_idx, m in enumerate(matches):
                 row_tokens.append(
-                    (base_x + m_idx * 50.0, None, int(m.group(1)), int(m.group(2)))
+                    (
+                        base_x + m_idx * 50.0,
+                        None,
+                        int(m.group(1).replace(",", "").replace("，", "")),
+                        int(m.group(2).replace(",", "").replace("，", "")),
+                    )
                 )
 
     if 1 <= len(row_tokens) <= 3:

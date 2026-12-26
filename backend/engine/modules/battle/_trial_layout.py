@@ -98,6 +98,8 @@ TRIAL_FREE_GREEN_MIN_PX: int = 6_000
 TRIAL_FREE_BLUE_MAX_PX: int = 3_000
 TRIAL_FREE_GREEN_TO_BLUE_MIN_RATIO: int = 3
 TRIAL_BLUE_BTN_MIN_PX: int = 8_000
+TRIAL_BLUE_GREEN_NOISE_MAX_PX: int = 300
+TRIAL_BLUE_TO_GREEN_MIN_RATIO: int = 10
 TRIAL_PURPLE_READY_MIN_PX: int = 900
 TRIAL_PURPLE_ABSENT_MAX_PX: int = 200
 
@@ -170,7 +172,11 @@ def classify_trial_top_row(
         and purple_px < TRIAL_PURPLE_ABSENT_MAX_PX
     ):
         state = TrialTopRowState.FREE_GREEN
-    elif green_px == 0 and blue_px >= TRIAL_BLUE_BTN_MIN_PX:
+    elif (
+        green_px <= TRIAL_BLUE_GREEN_NOISE_MAX_PX
+        and blue_px >= TRIAL_BLUE_BTN_MIN_PX
+        and blue_px >= green_px * TRIAL_BLUE_TO_GREEN_MIN_RATIO
+    ):
         if purple_px >= TRIAL_PURPLE_READY_MIN_PX or bubble_has_free:
             state = TrialTopRowState.AD_PURPLE_READY
         elif purple_px < TRIAL_PURPLE_ABSENT_MAX_PX and not bubble_has_free:

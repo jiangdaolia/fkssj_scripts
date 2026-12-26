@@ -89,8 +89,27 @@ ARENA_ALLOWED_MODULE_IDS: tuple[str, ...] = ("battle.arena",)
 # 跨服积分赛挂机奖励（5h±20% 固定周期冷却）：受 `battle.league.enabled && battle.league.hangupReward` 门控
 LEAGUE_ALLOWED_MODULE_IDS: tuple[str, ...] = ("battle.league",)
 
-# 主线闯关免费挂机奖励（5h±20% 固定周期冷却）：精准按任务级白名单放行，绝不顺带放开晚间任务或兑换码
+# 主线闯关免费挂机奖励（5h±20% 固定周期冷却）：按任务级白名单放行
 STAGE_AFK_ALLOWED_TASK_IDS: tuple[str, ...] = ("welfare.daily:idle_chest",)
+
+# 试炼副本纯免费扫荡模块：受 `battle.trial.enabled` 与每日 `FinishScope.DAILY` 持久化门控
+TRIAL_ALLOWED_MODULE_IDS: tuple[str, ...] = ("battle.trial",)
+
+# 订单/消费类独立循环模块（贸易港口、居民订单、联盟募兵）：均受各自控制台开关门控，缺料时写模块需求表协同工厂/农田
+ORDER_MODULES_ALLOWED_MODULE_IDS: tuple[str, ...] = (
+    "island.cargo",
+    "island.resident",
+    "guild.order",
+)
+
+# 基地设施经验气泡模块（任务级白名单）：受 `island.building.enabled` 门控（绝不连带放行硬编码坐标的 collector）
+BUILDING_BUBBLES_ALLOWED_TASK_IDS: tuple[str, ...] = ("island.building:facility_bubbles",)
+
+# 晚间任务领奖与兑换码核销（任务级白名单）：分别受任务开关与待核销兑换码门控
+DAILY_TASKS_ALLOWED_TASK_IDS: tuple[str, ...] = (
+    "welfare.daily:evening_tasks",
+    "welfare.daily:redeem_codes",
+)
 
 THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     *THREE_MODULE_ALLOWED_MODULE_IDS,
@@ -1020,6 +1039,9 @@ def resolve_default_independent_group_wake_ms(
 
 __all__ = [
     "ARENA_ALLOWED_MODULE_IDS",
+    "BUILDING_BUBBLES_ALLOWED_TASK_IDS",
+    "CITY_WAR_ALLOWED_MODULE_IDS",
+    "DAILY_TASKS_ALLOWED_TASK_IDS",
     "DEFAULT_FARM_WAKEUP_DELAY_S",
     "DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD",
     "DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S",
@@ -1027,12 +1049,12 @@ __all__ = [
     "FACTORY_LOOP_GROUP_ID",
     "FACTORY_POST_COMPLETION_TRIGGERS",
     "FARM_LOOP_GROUP_ID",
-    "CITY_WAR_ALLOWED_MODULE_IDS",
     "FLOATER_ALLOWED_MODULE_IDS",
     "FREE_RECRUIT_ALLOWED_MODULE_IDS",
     "HOMELAND_ALLOWED_MODULE_IDS",
     "LEAGUE_ALLOWED_MODULE_IDS",
     "MUSEUM_ALLOWED_MODULE_IDS",
+    "ORDER_MODULES_ALLOWED_MODULE_IDS",
     "RADAR_ALLOWED_MODULE_IDS",
     "REWARDED_AD_ALLOWED_MODULE_IDS",
     "SINGLE_MODULE_LOOP_GROUPS",
@@ -1040,6 +1062,7 @@ __all__ = [
     "THREE_MODULE_ALLOWED_MODULE_IDS",
     "THREE_MODULE_ORDERED_STAGES",
     "THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS",
+    "TRIAL_ALLOWED_MODULE_IDS",
     "build_single_module_loop_policy",
     "build_three_module_loop_policy",
     "compute_factory_independent_wake_at_ms",

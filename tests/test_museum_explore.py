@@ -708,6 +708,11 @@ async def test_museum_explore_runs_after_three_module_loop_and_respects_cooldown
     assert isinstance(real_eng, RealExecutionEngine)
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
+    from backend.engine.three_module_loop import (
+        ORDER_MODULES_ALLOWED_MODULE_IDS,
+        TRIAL_ALLOWED_MODULE_IDS,
+    )
+
     assert policy.allowed_module_ids == (
         *THREE_MODULE_ALLOWED_MODULE_IDS,
         *REWARDED_AD_ALLOWED_MODULE_IDS,
@@ -719,6 +724,8 @@ async def test_museum_explore_runs_after_three_module_loop_and_respects_cooldown
         *RADAR_ALLOWED_MODULE_IDS,
         *FLOATER_ALLOWED_MODULE_IDS,
         *CITY_WAR_ALLOWED_MODULE_IDS,
+        *TRIAL_ALLOWED_MODULE_IDS,
+        *ORDER_MODULES_ALLOWED_MODULE_IDS,
     )
 
     # 默认注册表与能力投影已点亮 island.museum（partial：实现自动探宝派遣，不含工厂需求源）

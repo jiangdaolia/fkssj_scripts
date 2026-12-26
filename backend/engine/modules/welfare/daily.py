@@ -496,51 +496,76 @@ class WelfareEveningTasksTask(BaseAutonomousTask):
                     was_preempted = True
                     break
 
-        # 2. 日常任务领取（严禁点击「前往」；行间软抢占 + 领奖前后正交变化验证）
-        if not was_preempted:
-            for idx, line in enumerate(daily_lines[: len(TASK_CLAIM_ROW_PTS)]):
-                txt = line.text.strip()
-                if ("领取" in txt) and ("前往" not in txt) and ("已领" not in txt):
-                    pt = TASK_CLAIM_ROW_PTS[idx]
-                    before_text = txt
-                    before_img = cur_frame.frame_bgr
-                    safe_click(
-                        ctx,
-                        pt[0],
-                        pt[1],
-                        label=f"stage6:tasks:claim_daily_{idx}",
-                        safe_radius_px=6.0,
-                        settle_s=wait_s,
-                    )
-                    after_frame = capture_frame(ctx)
-                    after_daily = ocr_roi(
-                        ctx, after_frame, TASK_LIST_ROI, roi_name="daily_task_list"
-                    )
-                    after_text = (
-                        after_daily[idx].text.strip() if idx < len(after_daily) else ""
-                    )
-                    after_mad = _frame_mad(before_img, after_frame.frame_bgr)
-                    if after_mad >= 3.0 or (after_text != before_text):
-                        daily_claimed += 1
-                        action_evidences.append(
-                            ActionEvidence(
-                                kind="evening_daily_task_claimed",
-                                summary=f"领取日常任务 #{idx}",
-                                before=before_text,
-                                after=after_text or f"mad={after_mad:.1f}",
-                                delta=1,
-                                verified=True,
-                                frame_id=after_frame.frame_id,
-                            )
-                        )
-                        cur_frame = after_frame
-                    else:
-                        no_change_attempts += 1
-                    if ctx.should_preempt():
-                        was_preempted = True
-                        break
+        def _resolve_task_claim_pt(line: Any, fallback_idx: int) -> tuple[float, float]:
+            """优先使用「领取」OCR 行的实际 bbox 中心坐标，缺失 bbox（合成帧）时回退固定行坐标。"""
+            bbox = getattr(line, "bbox", None)
+            if isinstance(bbox, (tuple, list)) and len(bbox) == 4:
+                x1, y1, x2, y2 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+                if x2 > x1 and y2 > y1:
+                    cx = max(float(TASK_LIST_ROI[0]) + 10.0, min(float(TASK_LIST_ROI[2]) - 10.0, (x1 + x2) / 2.0))
+                    cy = max(float(TASK_LIST_ROI[1]) + 10.0, min(float(TASK_LIST_ROI[3]) - 10.0, (y1 + y2) / 2.0))
+                    # 若 OCR bbox 落在整行而非右侧按钮，右侧按钮固定在 x=745，仅复用精确 cy
+                    if cx < 650.0:
+                        cx = TASK_CLAIM_ROW_PTS[0][0]
+                    return (cx, cy)
+            return TASK_CLAIM_ROW_PTS[min(fallback_idx, len(TASK_CLAIM_ROW_PTS) - 1)]
 
-        # 3. 切入成长任务页领取（页签切换前/行间软抢占 + 领奖前后正交变化验证）
+        # 2. 日常任务领取（严禁点击「前往」；基于「领取」bbox 精准点击 + 每次领奖后重扫防列表上移错位）
+        if not was_preempted:
+            cur_daily_lines = list(daily_lines)
+            for claim_step in range(8):
+                target_pair: tuple[int, Any] | None = None
+                for idx, line in enumerate(cur_daily_lines):
+                    txt = line.text.strip()
+                    if ("领取" in txt) and ("前往" not in txt) and ("已领" not in txt):
+                        target_pair = (idx, line)
+                        break
+                if target_pair is None:
+                    break
+                idx, line = target_pair
+                txt = line.text.strip()
+                pt = _resolve_task_claim_pt(line, idx)
+                before_text = txt
+                before_img = cur_frame.frame_bgr
+                safe_click(
+                    ctx,
+                    pt[0],
+                    pt[1],
+                    label=f"stage6:tasks:claim_daily_{claim_step}",
+                    safe_radius_px=6.0,
+                    settle_s=wait_s,
+                )
+                after_frame = capture_frame(ctx)
+                after_daily = ocr_roi(
+                    ctx, after_frame, TASK_LIST_ROI, roi_name="daily_task_list"
+                )
+                after_text = (
+                    after_daily[idx].text.strip() if idx < len(after_daily) else ""
+                )
+                after_mad = _frame_mad(before_img, after_frame.frame_bgr)
+                if after_mad >= 3.0 or (after_text != before_text):
+                    daily_claimed += 1
+                    action_evidences.append(
+                        ActionEvidence(
+                            kind="evening_daily_task_claimed",
+                            summary=f"领取日常任务 #{claim_step}",
+                            before=before_text,
+                            after=after_text or f"mad={after_mad:.1f}",
+                            delta=1,
+                            verified=True,
+                            frame_id=after_frame.frame_id,
+                        )
+                    )
+                    cur_frame = after_frame
+                    cur_daily_lines = list(after_daily)
+                else:
+                    no_change_attempts += 1
+                    break
+                if ctx.should_preempt():
+                    was_preempted = True
+                    break
+
+        # 3. 切入成长任务页领取（基于「领取」bbox 精准点击 + 领奖后重扫防列表上移错位）
         if not was_preempted:
             safe_click(
                 ctx,
@@ -557,47 +582,58 @@ class WelfareEveningTasksTask(BaseAutonomousTask):
                 line.text.strip() for line in growth_lines if line.text.strip()
             )
             cur_g_frame = growth_frame
-            for idx, line in enumerate(growth_lines[: len(TASK_CLAIM_ROW_PTS)]):
-                txt = line.text.strip()
-                if ("领取" in txt) and ("前往" not in txt) and ("已领" not in txt):
-                    pt = TASK_CLAIM_ROW_PTS[idx]
-                    before_text = txt
-                    before_img = cur_g_frame.frame_bgr
-                    safe_click(
-                        ctx,
-                        pt[0],
-                        pt[1],
-                        label=f"stage6:tasks:claim_growth_{idx}",
-                        safe_radius_px=6.0,
-                        settle_s=wait_s,
-                    )
-                    after_frame = capture_frame(ctx)
-                    after_growth = ocr_roi(
-                        ctx, after_frame, TASK_LIST_ROI, roi_name="growth_task_list"
-                    )
-                    after_text = (
-                        after_growth[idx].text.strip() if idx < len(after_growth) else ""
-                    )
-                    after_mad = _frame_mad(before_img, after_frame.frame_bgr)
-                    if after_mad >= 3.0 or (after_text != before_text):
-                        growth_claimed += 1
-                        action_evidences.append(
-                            ActionEvidence(
-                                kind="evening_growth_task_claimed",
-                                summary=f"领取成长任务 #{idx}",
-                                before=before_text,
-                                after=after_text or f"mad={after_mad:.1f}",
-                                delta=1,
-                                verified=True,
-                                frame_id=after_frame.frame_id,
-                            )
-                        )
-                        cur_g_frame = after_frame
-                    else:
-                        no_change_attempts += 1
-                    if ctx.should_preempt():
-                        was_preempted = True
+            cur_growth_lines = list(growth_lines)
+            for claim_step in range(8):
+                target_pair_g: tuple[int, Any] | None = None
+                for idx, line in enumerate(cur_growth_lines):
+                    txt = line.text.strip()
+                    if ("领取" in txt) and ("前往" not in txt) and ("已领" not in txt):
+                        target_pair_g = (idx, line)
                         break
+                if target_pair_g is None:
+                    break
+                idx, line = target_pair_g
+                txt = line.text.strip()
+                pt = _resolve_task_claim_pt(line, idx)
+                before_text = txt
+                before_img = cur_g_frame.frame_bgr
+                safe_click(
+                    ctx,
+                    pt[0],
+                    pt[1],
+                    label=f"stage6:tasks:claim_growth_{claim_step}",
+                    safe_radius_px=6.0,
+                    settle_s=wait_s,
+                )
+                after_frame = capture_frame(ctx)
+                after_growth = ocr_roi(
+                    ctx, after_frame, TASK_LIST_ROI, roi_name="growth_task_list"
+                )
+                after_text = (
+                    after_growth[idx].text.strip() if idx < len(after_growth) else ""
+                )
+                after_mad = _frame_mad(before_img, after_frame.frame_bgr)
+                if after_mad >= 3.0 or (after_text != before_text):
+                    growth_claimed += 1
+                    action_evidences.append(
+                        ActionEvidence(
+                            kind="evening_growth_task_claimed",
+                            summary=f"领取成长任务 #{claim_step}",
+                            before=before_text,
+                            after=after_text or f"mad={after_mad:.1f}",
+                            delta=1,
+                            verified=True,
+                            frame_id=after_frame.frame_id,
+                        )
+                    )
+                    cur_g_frame = after_frame
+                    cur_growth_lines = list(after_growth)
+                else:
+                    no_change_attempts += 1
+                    break
+                if ctx.should_preempt():
+                    was_preempted = True
+                    break
 
         total_claimed = daily_claimed + activity_claimed + growth_claimed
         res = EveningTasksResult(
@@ -1257,6 +1293,13 @@ class WelfareRedeemCodesTask(BaseAutonomousTask):
                 label=f"stage6:redeem:focus_{code_id}",
                 settle_s=wait_s,
             )
+            # 连兑多码前先清空残留输入，防止上一条失败未清空导致字符串拼接
+            if idx > 0 and hasattr(ports.input_driver, "press_key"):
+                try:
+                    ports.input_driver.press_key("cmd+a")
+                    ports.input_driver.press_key("backspace")
+                except Exception:
+                    pass
             ports.input_driver.type_text(code_str)
             sleep_interruptible(ctx, wait_s)
             safe_click(

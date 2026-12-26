@@ -159,6 +159,8 @@ def evaluate_rewarded_ad_eligibility(
     wait_candidates: list[tuple[int, str, bool]] = []
     ad_ledger = getattr(view, "rewarded_ad_ledger", None)
     if isinstance(ad_ledger, RewardedAdSessionLedger):
+        if ad_ledger.is_wave_budget_exhausted(view.desired_config):
+            return TaskEligibility.finished_cycle("wave_ad_budget_exhausted")
         ledger_elig = ad_ledger.check_task_eligibility(
             task_id,
             now_ms=view.now_ms,
@@ -266,6 +268,21 @@ def build_non_success_ad_draft(
         )
 
     if ad_result.status is RewardedAdStatus.FAILED_TIMEOUT:
+        is_load_timeout = "广告加载超时" in str(ad_result.detail or "")
+        if is_load_timeout and decision is not None and not decision.should_degrade:
+            wake_ms = (
+                decision.effective_wake_at_ms
+                if decision.effective_wake_at_ms is not None
+                else now_ms + AD_UNAVAILABLE_TASK_COOLDOWN_MS
+            )
+            return TaskExecutionDraft.waiting_schedule(
+                wake_ms,
+                persistent=False,
+                wait_summary=f"{ad_result.detail}（已退避 15 分钟自动复试）",
+                claimed_made_progress=claimed_made_progress,
+                action_evidences=evidences_tuple,
+                event=_ev("广告加载超时退避"),
+            )
         return TaskExecutionDraft.degraded(
             ad_result.detail or timeout_fallback_reason,
             claimed_made_progress=claimed_made_progress,

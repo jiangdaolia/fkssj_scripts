@@ -778,8 +778,8 @@ def _build_floater_scan_scenario() -> TaskContractScenario:
             harness=harness,
             registry=reg,
             inject_facts={FACT_HUD_BASIC_MATERIALS: _make_raw_statuses(all_full=False)},
-            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-            expected_finish_scope=FinishScope.CYCLE,
+            expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+            expected_finish_scope=None,
             expect_made_progress=False,
         )
 

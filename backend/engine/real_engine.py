@@ -92,7 +92,9 @@ from backend.engine.scheduling_projector import (
 )
 from backend.engine.three_module_loop import (
     ARENA_ALLOWED_MODULE_IDS,
+    BUILDING_BUBBLES_ALLOWED_TASK_IDS,
     CITY_WAR_ALLOWED_MODULE_IDS,
+    DAILY_TASKS_ALLOWED_TASK_IDS,
     DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
     DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     FACTORY_LOOP_GROUP_ID,
@@ -102,9 +104,11 @@ from backend.engine.three_module_loop import (
     HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
+    ORDER_MODULES_ALLOWED_MODULE_IDS,
     RADAR_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
     STAGE_AFK_ALLOWED_TASK_IDS,
+    TRIAL_ALLOWED_MODULE_IDS,
     build_single_module_loop_policy,
     compute_factory_independent_wake_at_ms,
     compute_farm_independent_wake_at_ms,
@@ -198,6 +202,10 @@ class RealSchedulerConfig:
         include_radar: bool = False,
         include_floater: bool = False,
         include_city_war: bool = False,
+        include_trial: bool = False,
+        include_order_modules: bool = False,
+        include_building: bool = False,
+        include_daily_tasks: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -208,11 +216,12 @@ class RealSchedulerConfig:
         其执行受控制台开关 `welfare.rewardedAd.enabled` 与每日 `FinishScope.DAILY` 持久化门控；
         当 `include_museum=True` 时，额外放行博物馆 4 小时探宝派遣模块（受 `island.museum.enabled` 与冷却门控）；
         当 `include_free_recruit=True` 时，额外放行英雄/藏品纯免费倒计时模块（受各自纯免费开关与实测倒计时冷却门控）；
-        当 `include_stage_afk=True` 时，按任务级白名单精准放行 `welfare.daily:idle_chest`（主线闯关 5h±20% 免费挂机奖励，
-        绝不连带放开晚间任务或兑换码）；
+        当 `include_stage_afk=True` 时，按任务级白名单精准放行 `welfare.daily:idle_chest`（主线闯关 5h±20% 免费挂机奖励）；
         当 `include_league=True` 时，额外放行跨服积分赛 5h±20% 挂机奖励模块（受 `battle.league.enabled && hangupReward` 门控）；
         当 `include_arena=True` 时，额外放行竞技场每 9 小时定时扫荡模块（受 `battle.arena.enabled && sweep` 门控）；
-        当 `include_floater=True` 时，额外放行基地外海漂浮物 1 小时巡海打捞模块（受 `gather.floater` 与 1h 持久化冷却门控）。
+        当 `include_floater=True` 时，额外放行基地外海漂浮物 1 小时巡海打捞模块（受 `gather.floater` 与 1h 持久化冷却门控）；
+        当 `include_trial=True` / `include_order_modules=True` / `include_building=True` / `include_daily_tasks=True` 时，
+        分别按各自控制台开关放行试炼免费扫荡、贸易/居民/联盟订单、基地建筑气泡与晚间任务/兑换码。
         """
         extra_allowed: list[str] = []
         if include_rewarded_ad:
@@ -233,9 +242,17 @@ class RealSchedulerConfig:
             extra_allowed.extend(FLOATER_ALLOWED_MODULE_IDS)
         if include_city_war:
             extra_allowed.extend(CITY_WAR_ALLOWED_MODULE_IDS)
+        if include_trial:
+            extra_allowed.extend(TRIAL_ALLOWED_MODULE_IDS)
+        if include_order_modules:
+            extra_allowed.extend(ORDER_MODULES_ALLOWED_MODULE_IDS)
         extra_tasks: list[str] = []
         if include_stage_afk:
             extra_tasks.extend(STAGE_AFK_ALLOWED_TASK_IDS)
+        if include_daily_tasks:
+            extra_tasks.extend(DAILY_TASKS_ALLOWED_TASK_IDS)
+        if include_building:
+            extra_tasks.extend(BUILDING_BUBBLES_ALLOWED_TASK_IDS)
         return cls(
             cycle_loop_policy=build_single_module_loop_policy(
                 fallback_cooldown_s=fallback_cooldown_s,
@@ -264,6 +281,10 @@ class RealSchedulerConfig:
         include_radar: bool = False,
         include_floater: bool = False,
         include_city_war: bool = False,
+        include_trial: bool = False,
+        include_order_modules: bool = False,
+        include_building: bool = False,
+        include_daily_tasks: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -282,6 +303,10 @@ class RealSchedulerConfig:
             include_radar=include_radar,
             include_floater=include_floater,
             include_city_war=include_city_war,
+            include_trial=include_trial,
+            include_order_modules=include_order_modules,
+            include_building=include_building,
+            include_daily_tasks=include_daily_tasks,
             gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
             independent_module_loops=independent_module_loops,
             **kwargs,

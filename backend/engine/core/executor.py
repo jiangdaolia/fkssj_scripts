@@ -442,6 +442,48 @@ class TaskPipelineExecutor:
             title=jump_fault.title,
         )
 
+    async def _capture_degraded_snapshot(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        stage: str,
+        frame_bgr: Any = None,
+    ) -> str | None:
+        """在 withdraw 关闭异常页面前立即保存脱敏现场帧，为局部降级提供第一现场证据。"""
+        safety = ctx.safety
+        if safety is None or getattr(safety, "snapshot_store", None) is None:
+            return None
+        save_fn = getattr(safety, "_save_sanitized_snapshot", None)
+        if not callable(save_fn):
+            return None
+        live_bgr = frame_bgr
+        if live_bgr is None and ctx.ports is not None:
+            window = ctx.ports.window
+            peek_fn = getattr(window, "peek_last_frame", None)
+            if callable(peek_fn):
+                try:
+                    peeked = peek_fn()
+                    live_bgr = getattr(peeked, "frame_bgr", None)
+                except Exception:
+                    live_bgr = None
+            else:
+                try:
+                    captured = await self._run_sync(ctx, window.capture_frame)
+                    live_bgr = getattr(captured, "frame_bgr", None)
+                except Exception:
+                    live_bgr = None
+        if live_bgr is None:
+            return None
+        try:
+            saved = save_fn(
+                fault_code="TASK_RECOVERABLE_DEGRADED",
+                stage=stage,
+                frame_bgr=live_bgr,
+            )
+            return str(saved) if saved else None
+        except Exception:
+            return None
+
     async def _record_degraded(
         self,
         ctx: TaskExecutionContext,
@@ -451,6 +493,8 @@ class TaskPipelineExecutor:
         stage: str,
         module_card: str = "",
         exception_type: str = "",
+        frame_bgr: Any = None,
+        snapshot_path: str | None = None,
     ) -> None:
         if not self.config.record_degradation_on_safety:
             return
@@ -464,6 +508,8 @@ class TaskPipelineExecutor:
                 reason=reason,
                 stage=stage,
                 exception_type=exception_type,
+                frame_bgr=frame_bgr,
+                snapshot_path=snapshot_path,
             )
         else:
             ctx.degradation.mark_task_degraded(
@@ -476,6 +522,7 @@ class TaskPipelineExecutor:
                 recorded_at_ms=ctx.now_ms(),
                 day_key=ctx.day_key,
                 exception_type=exception_type,
+                snapshot_path=snapshot_path,
             )
 
     def _resolve_withdraw_reason(
@@ -890,10 +937,18 @@ class TaskPipelineExecutor:
             degraded_reason_to_report: str | None = None
             degraded_stage_to_report = "judge"
             degraded_exc_type = ""
+            degraded_snapshot_path: str | None = None
 
             if recoverable_exc is not None:
                 err_msg = str(recoverable_exc) or type(recoverable_exc).__name__
-                outcome = TaskExecutionOutcome.degraded(err_msg)
+                degraded_snapshot_path = await self._capture_degraded_snapshot(
+                    task_ctx,
+                    stage=f"{recoverable_stage}:{task_id}",
+                )
+                outcome = TaskExecutionOutcome.degraded(
+                    err_msg,
+                    snapshot_path=degraded_snapshot_path,
+                )
                 evidence_report = TaskEvidenceReport(
                     entry_verified=entry_result.verified,
                     entry_target=entry_result.target_name,
@@ -912,7 +967,14 @@ class TaskPipelineExecutor:
                 )
             elif not entry_result.verified:
                 err_msg = entry_result.reason or f"任务 {task_id} 目标界面进场正交验真失败"
-                outcome = TaskExecutionOutcome.degraded(err_msg)
+                degraded_snapshot_path = await self._capture_degraded_snapshot(
+                    task_ctx,
+                    stage=f"enter:{task_id}",
+                )
+                outcome = TaskExecutionOutcome.degraded(
+                    err_msg,
+                    snapshot_path=degraded_snapshot_path,
+                )
                 evidence_report = TaskEvidenceReport(
                     entry_verified=False,
                     entry_target=entry_result.target_name,
@@ -943,6 +1005,21 @@ class TaskPipelineExecutor:
                 if outcome.status is TaskOutcomeStatus.DEGRADED:
                     degraded_reason_to_report = outcome.error_reason or "证据裁决降级"
                     degraded_stage_to_report = "judge"
+                    if outcome.snapshot_path is None:
+                        degraded_snapshot_path = await self._capture_degraded_snapshot(
+                            task_ctx,
+                            stage=f"judge:{task_id}",
+                        )
+                        if degraded_snapshot_path is not None:
+                            outcome = TaskExecutionOutcome.degraded(
+                                degraded_reason_to_report,
+                                made_progress=outcome.made_progress,
+                                snapshot_path=degraded_snapshot_path,
+                                event=outcome.event,
+                                peer_outcomes=outcome.peer_outcomes,
+                            )
+                    else:
+                        degraded_snapshot_path = outcome.snapshot_path
 
                 # 同 panel_group 兄弟任务逐个独立走 judge 裁决（单个兄弟假阳性不影响其他兄弟）
                 for peer in active_peers:
@@ -1100,6 +1177,11 @@ class TaskPipelineExecutor:
                 is_clean_after, after_frame = await self.capture_and_check_clean_hud(task_ctx)
                 if not is_clean_after:
                     exit_gate_fallback_used = True
+                    exit_gate_dirty_snapshot = await self._capture_degraded_snapshot(
+                        task_ctx,
+                        stage=f"exit_gate:{task_id}",
+                        frame_bgr=getattr(after_frame, "frame_bgr", None),
+                    )
                     gate_res = await self.ensure_clean_hud_with_gate(
                         task_ctx,
                         stage=f"exit_gate:{task_id}",
@@ -1112,11 +1194,14 @@ class TaskPipelineExecutor:
                         )
                         warnings.append(warn_msg)
                         logger.warning(warn_msg)
+                        resolved_snap = exit_gate_dirty_snapshot or degraded_snapshot_path
+                        degraded_snapshot_path = resolved_snap
                         outcome = TaskExecutionOutcome(
                             status=TaskOutcomeStatus.DEGRADED,
                             finish_scope=None,
                             made_progress=outcome.made_progress,
                             error_reason=warn_msg,
+                            snapshot_path=resolved_snap,
                             event=outcome.event,
                             peer_outcomes=dict(outcome.peer_outcomes),
                         )
@@ -1274,6 +1359,7 @@ class TaskPipelineExecutor:
                     stage=degraded_stage_to_report,
                     module_card=module_card,
                     exception_type=degraded_exc_type,
+                    snapshot_path=degraded_snapshot_path,
                 )
 
             return TaskPipelineReport(

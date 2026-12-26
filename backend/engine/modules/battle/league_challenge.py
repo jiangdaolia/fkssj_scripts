@@ -533,6 +533,11 @@ def select_lowest_power_opponent(
     )
     if not pool:
         return None
+    # 同屏量级防呆：当存在 >= 10万 战力对手时，剔除疑似 OCR 漏识「万」字的 < 1万 异常低值（如 "489.73万" 误识为 490）
+    if any(opp.power >= 100_000 for opp in pool):
+        sane_pool = [opp for opp in pool if opp.power >= 10_000]
+        if sane_pool:
+            pool = sane_pool
     return min(
         pool,
         key=lambda opp: (opp.power, -(opp.score if opp.score is not None else -1), opp.row_index),

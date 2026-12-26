@@ -227,9 +227,17 @@ def _evaluate_order_snapshot(
     - 物理齐备时逐项核验 `owned - need > stock_threshold`（`stock_threshold > 0` 严格大于；`0` 为 `owned >= need`）；
       未达标者判 `below_stock_threshold`，留待手动提交且不写需求表。
     """
+    has_item_guard_rules = bool(
+        res_cfg["blocked_materials"]
+        or res_cfg["skip_crop_orders"]
+        or res_cfg["skip_metal_orders"]
+        or forbidden_items
+    )
     items = snap.items
     for item_name, _owned, _need, _red in items:
         if not item_name:
+            if has_item_guard_rules:
+                return False, "unidentified_item_filter_guard", False, {}
             continue
         f_reason = _match_item_filter(ctx, item_name, res_cfg)
         if f_reason:

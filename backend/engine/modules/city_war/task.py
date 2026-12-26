@@ -59,6 +59,7 @@ from backend.engine.modules.city_war.loop_logic import (
     CITY_WAR_POLL_INTERVAL_S,
     compute_fleet_wait_s,
     compute_next_step_wait_s,
+    is_city_war_pre_open_grace,
     is_within_city_war_window,
     next_city_war_window_start_ms,
     resolve_enabled_fleet_indices,
@@ -575,14 +576,18 @@ class CityWarTask(BaseAutonomousTask):
                     stats.dispatched_count += dispatched
                     if had_shortcut:
                         inactive_streak = 0
-                        continue
-                    if not war_active:
-                        inactive_streak += 1
-                        if inactive_streak >= MAX_INACTIVE_CONSECUTIVE:
-                            break
-                    fleet_wait_s = CITY_WAR_POLL_INTERVAL_S
+                        if repaired > 0 or dispatched > 0:
+                            continue
+                        # 识别到快捷入口但因油量不足/校验未过未能出征时强制退避，严禁零休眠热循环
+                        fleet_wait_s = CITY_WAR_POLL_INTERVAL_S
+                    else:
+                        if not war_active and not is_city_war_pre_open_grace(ctx.now_ms()):
+                            inactive_streak += 1
+                            if inactive_streak >= MAX_INACTIVE_CONSECUTIVE:
+                                break
+                        fleet_wait_s = CITY_WAR_POLL_INTERVAL_S
                 else:
-                    if not war_active:
+                    if not war_active and not is_city_war_pre_open_grace(ctx.now_ms()):
                         inactive_streak += 1
                         if inactive_streak >= MAX_INACTIVE_CONSECUTIVE:
                             break
@@ -624,10 +629,10 @@ class CityWarTask(BaseAutonomousTask):
             verified_noop=not made_progress,
             verified_noop_reason="" if made_progress else "本轮城战无可操作空闲舰队或可领宝箱",
             event=TaskEventContribution(
-                module=CITY_WAR_MODULE_ID,
+                module=CITY_WAR_TARGET_CARD,
                 title="城战自动出征与宝箱",
                 desc=stats.last_summary,
-                status="ok",
+                status="success" if made_progress else "info",
             ),
         )
 

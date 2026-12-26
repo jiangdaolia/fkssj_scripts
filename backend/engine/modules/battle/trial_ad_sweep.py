@@ -393,7 +393,16 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
                 break
 
             if ad_res.status is RewardedAdStatus.FAILED_TIMEOUT:
-                fatal_issue = f"试炼 {label} 激励广告超时：{ad_res.detail}"
+                is_load_timeout = "广告加载超时" in str(ad_res.detail or "")
+                if is_load_timeout and decision is not None and not decision.should_degrade:
+                    unavailable_wake_ms = (
+                        decision.effective_wake_at_ms
+                        if decision.effective_wake_at_ms is not None
+                        else (ctx.now_ms() + AD_UNAVAILABLE_TASK_COOLDOWN_MS)
+                    )
+                    unavailable_reason = f"试炼 {label} {ad_res.detail}（已退避 15 分钟自动复试）"
+                else:
+                    fatal_issue = f"试炼 {label} 激励广告超时：{ad_res.detail}"
                 break
 
             # ABORTED_EARLY

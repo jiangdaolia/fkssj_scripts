@@ -62,7 +62,9 @@ DIVING_CAPSULE_MID_MAX_X: float = 570.0
 # 水底开箱/过场幕布瞬时遮挡复拍等待时长（秒，经 50 ms 可中断虚拟时钟分片睡眠）
 DIVING_TRANSITION_RETRY_WAIT_S: float = 2.5
 
-_HHMMSS_RE = re.compile(r"(\d{2})\s*[:：]\s*(\d{2})\s*[:：]\s*(\d{2})")
+_HHMMSS_RE = re.compile(
+    r"(?<!\d)(\d{1,2})(?:\s*[:：]\s*(\d{2})\s*[:：.\s]\s*|\s+(\d{2})\s*[:：]\s*)(\d{2})(?!\d)"
+)
 
 
 @dataclass(frozen=True)
@@ -94,7 +96,8 @@ def parse_diving_top_anchor(lines: list[OcrLine]) -> tuple[bool, int | None, boo
         m = _HHMMSS_RE.search(txt)
         if m:
             anchor_present = True
-            secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            raw_min = m.group(2) if m.group(2) is not None else m.group(3)
+            secs = int(m.group(1)) * 3600 + int(raw_min) * 60 + int(m.group(4))
             oxygen_seconds = secs
             if secs == 0:
                 oxygen_explicit_zero = True

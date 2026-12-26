@@ -101,7 +101,7 @@ _PAID_OR_COUNTDOWN_BTN_KEYWORDS: tuple[str, ...] = (
     "后免费",
 )
 _HMS_COUNTDOWN_RE = re.compile(
-    r"([0-9Il|Oo]{1,3})\s*[:：]\s*([0-9Il|Oo]{2})\s*[:：]\s*([0-9Il|Oo]{2})"
+    r"(?<![0-9])([0-9Il|Oo]{1,3})(?:\s*[:：]\s*([0-9Il|Oo]{2})\s*[:：.\s]\s*|\s+([0-9Il|Oo]{2})\s*[:：]\s*)([0-9Il|Oo]{2})(?![0-9])"
 )
 _MS_COUNTDOWN_RE = re.compile(r"([0-9Il|Oo]{1,2})\s*[:：]\s*([0-9Il|Oo]{2})\s*(?:后\s*免费|免费)")
 _MAX_REASONABLE_COUNTDOWN_S: int = 168 * 3600  # 最多 7 天，拦截无关大数字误识
@@ -154,8 +154,9 @@ def parse_free_recruit_countdown_s(ocr_text: str) -> int | None:
     m = _HMS_COUNTDOWN_RE.search(text)
     if m is not None:
         hours = _clean_ocr_digits(m.group(1))
-        minutes = _clean_ocr_digits(m.group(2))
-        seconds = _clean_ocr_digits(m.group(3))
+        raw_min = m.group(2) if m.group(2) is not None else m.group(3)
+        minutes = _clean_ocr_digits(raw_min)
+        seconds = _clean_ocr_digits(m.group(4))
         if minutes >= 60 or seconds >= 60:
             return None
         total = hours * 3600 + minutes * 60 + seconds
@@ -338,7 +339,7 @@ def read_free_recruit_next_due_ms(
                 except (TypeError, ValueError):
                     pass
 
-    return min(candidates) if candidates else None
+    return max(candidates) if candidates else None
 
 
 async def persist_free_recruit_cooldown(

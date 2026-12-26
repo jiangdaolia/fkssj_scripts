@@ -13,9 +13,20 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 # 城战开放时间窗（北京时间 20:00–21:00，前后各留小幅缓冲以便提前就位与收尾）
 CITY_WAR_WINDOW_START_MIN: int = 19 * 60 + 58
 CITY_WAR_WINDOW_END_MIN: int = 21 * 60 + 5
+CITY_WAR_PRE_OPEN_GRACE_END_MIN: int = 20 * 60 + 2
 CITY_WAR_WAKE_HOUR: int = 19
 CITY_WAR_WAKE_MINUTE: int = 59
 CITY_WAR_WAKE_SECOND: int = 30
+
+
+def is_city_war_pre_open_grace(now_ms: int) -> bool:
+    """判断当前是否处于开战前热身宽限期（北京时间 19:58:00 ~ 20:02:00）。
+
+    19:59:30 提前唤醒进场时城战尚未正式开打，宽限期内禁止因未检测到攻防进行中而提前结束本轮。
+    """
+    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
+    minute_of_day = dt.hour * 60 + dt.minute
+    return CITY_WAR_WINDOW_START_MIN <= minute_of_day < CITY_WAR_PRE_OPEN_GRACE_END_MIN
 
 # 非空闲且非倒计时（如备战中 / 交战中）固定 5 秒轮询间隔
 CITY_WAR_POLL_INTERVAL_S: float = 5.0

@@ -3738,9 +3738,9 @@ class FactoryProduceTask(BaseAutonomousTask):
                 f"工厂排产进场点击后未能识别合法常驻工厂标题（OCR={raw_title!r}），"
                 "进场正交验真失败"
             )
-            # CODING_STANDARDS #1：仅当 OCR 读出非空未收录标题时上报降级留证；
-            # 面板未打开或过渡帧空标题仅按当步进场验真失败处理，严禁构造伪名上报降级。
-            if raw_clean and ctx.safety is not None:
+            # CODING_STANDARDS #1：仅当 OCR 读出含至少 2 个汉字的未收录中文建筑标题时才上报建筑降级；
+            # 面板未打开、空标题或数字进度条乱码（如 '0/3200 21'）仅按进场验真失败处理，严禁构造伪建筑名。
+            if raw_clean and re.search(r"[\u4e00-\u9fff]{2,}", raw_clean) and ctx.safety is not None:
                 await ctx.safety.report_building_degraded(
                     raw_clean,
                     module_card="工厂",

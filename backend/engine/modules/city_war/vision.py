@@ -27,8 +27,10 @@ from backend.engine.modules.world.layout import (
     fleet_select_row_top,
 )
 
-_MMSS_RE = re.compile(r"(?<!\d)(\d{1,2})[:：](\d{2})(?!\d)")
-_HHMMSS_RE = re.compile(r"(?<!\d)(\d{1,2})[:：](\d{2})[:：](\d{2})(?!\d)")
+_MMSS_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)")
+_HHMMSS_RE = re.compile(
+    r"(?<!\d)(\d{1,2})(?:\s*[:：]\s*(\d{2})\s*[:：.\s]\s*|\s+(\d{2})\s*[:：]\s*)(\d{2})(?!\d)"
+)
 _IDLE_TEXT_RE = re.compile(r"空.{0,2}中|空闲")
 
 # 宝箱视觉判别阈值（实测自 2026-12-22 城市争夺战弹窗实机帧）
@@ -343,7 +345,8 @@ def _parse_hhmmss(text: str) -> int | None:
     match = _HHMMSS_RE.search(str(text or ""))
     if match is None:
         return None
-    h, m, s = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    raw_m = match.group(2) if match.group(2) is not None else match.group(3)
+    h, m, s = int(match.group(1)), int(raw_m), int(match.group(4))
     return h * 3600 + m * 60 + s
 
 

@@ -233,6 +233,13 @@ class FrameSequenceWindowSession:
     def push_frame(self, frame: FrameSpec) -> None:
         self._frames.append(self._coerce(frame, len(self._frames)))
 
+    def peek_last_frame(self) -> CapturedFrame | None:
+        """只读返回最近一次已捕获帧（未捕获过时返回首帧），绝不推进离线帧序列游标。"""
+        if not self._frames:
+            return None
+        idx = max(0, min(self._cursor - 1, len(self._frames) - 1))
+        return self._frames[idx]
+
     def locate_window(self, title_keyword: str = "疯狂水世界") -> WindowGeometry | None:
         if not self.window_present:
             return None

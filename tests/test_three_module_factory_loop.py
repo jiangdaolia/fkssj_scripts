@@ -732,6 +732,10 @@ def test_create_app_defaults_to_three_module_loop_while_preserving_full_capabili
         "world.radar",
         "island.floater",
         "cityWar.core",
+        "battle.trial",
+        "island.cargo",
+        "island.resident",
+        "guild.order",
     )
     assert set(REWARDED_AD_ALLOWED_MODULE_IDS).issubset(set(policy.allowed_module_ids))
     assert set(THREE_MODULE_ALLOWED_MODULE_IDS).issubset(set(policy.allowed_module_ids))

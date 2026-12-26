@@ -568,10 +568,17 @@ def resolve_stored_farm_wake_at_ms(
     return min(candidates, key=lambda item: item[0])
 
 
-def _format_farm_wait_summary(wake_at_ms: int, wake_tag: str) -> str:
+def _format_farm_wait_summary(
+    wake_at_ms: int,
+    wake_tag: str,
+    *,
+    has_planted_crops: bool = False,
+) -> str:
     hhmm = format_shanghai_hhmmss(int(wake_at_ms))
     if wake_tag == "farm_shortest":
         return f"等待作物成熟（{hhmm} 启动）"
+    if has_planted_crops:
+        return f"已补种作物待采样成熟时长，5 分钟后复检（{hhmm}）"
     return f"农田暂无在田作物，5 分钟后复检（{hhmm}）"
 
 
@@ -3868,6 +3875,7 @@ class FarmReplantTask(BaseAutonomousTask):
         event: TaskEventContribution | None,
         explicit_mature_ms: int | None = None,
         skip_stale_runtime_mature: bool = False,
+        has_planted_crops: bool = False,
     ) -> TaskExecutionDraft:
         from backend.engine.three_module_loop import (
             compute_farm_independent_wake_at_ms,
@@ -3890,7 +3898,18 @@ class FarmReplantTask(BaseAutonomousTask):
             now_ms=end_ms,
             earliest_farm_ms=earliest_mature_ms,
         )
-        wait_summary = _format_farm_wait_summary(wake_at_ms, wake_tag)
+        effective_has_crops = bool(has_planted_crops)
+        if not effective_has_crops:
+            replant_out = ctx.get_module_output("island.farm:replant")
+            if isinstance(replant_out, FarmReplantResult) and (
+                replant_out.planted_records or replant_out.persisted_farm_plots
+            ):
+                effective_has_crops = True
+        wait_summary = _format_farm_wait_summary(
+            wake_at_ms,
+            wake_tag,
+            has_planted_crops=effective_has_crops,
+        )
         persisted_mature_ms = earliest_mature_ms if wake_tag == "farm_shortest" else None
         cfg_sig = _compute_farm_cfg_sig(farm_cfg)
 

@@ -1778,6 +1778,7 @@ class SafetyRuntime:
         stage: str = "task_execution",
         exception_type: str = "",
         frame_bgr: np.ndarray | None = None,
+        snapshot_path: str | None = None,
     ) -> DegradedTaskRecord:
         """单子任务可恢复异常局部降级：按 task_id 独立隔离记录并上报 warning 事件，不连坐同模块兄弟任务，绝不触发全局熔断。"""
         from backend.engine.mock_engine import format_shanghai_day
@@ -1786,24 +1787,25 @@ class SafetyRuntime:
         day_key = format_shanghai_day(now_ms)
         clean_tid = str(task_id or "").strip()
         resolved_mod = str(module_id or "").strip() or clean_tid.split(":", 1)[0]
-        fallback_frame = (
-            frame_bgr
-            if frame_bgr is not None
-            else (
-                self.last_clean_hud_frame.frame_bgr
-                if self.last_clean_hud_frame is not None
+        resolved_snapshot_path = snapshot_path
+        if resolved_snapshot_path is None:
+            live_frame = frame_bgr
+            if live_frame is None:
+                try:
+                    captured = await self._run_sync(self.ports.window.capture_frame)
+                    live_frame = getattr(captured, "frame_bgr", None)
+                except Exception:
+                    live_frame = None
+            resolved_snapshot_path = (
+                self._save_sanitized_snapshot(
+                    fault_code="TASK_RECOVERABLE_DEGRADED",
+                    stage=stage,
+                    frame_bgr=live_frame,
+                )
+                if live_frame is not None
                 else None
             )
-        )
-        snapshot_path = (
-            self._save_sanitized_snapshot(
-                fault_code="TASK_RECOVERABLE_DEGRADED",
-                stage=stage,
-                frame_bgr=fallback_frame,
-            )
-            if fallback_frame is not None
-            else None
-        )
+        snapshot_path = resolved_snapshot_path
         record = self.degradation.mark_task_degraded(
             clean_tid,
             module_id=resolved_mod,

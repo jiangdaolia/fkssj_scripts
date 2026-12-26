@@ -187,7 +187,9 @@ MUSEUM_COOLDOWN_KEY: str = "explore_next_due_at"
 
 _IDLE_SLOT_KEYWORDS: tuple[str, ...] = ("空闲", "派遣", "可派遣", "待命", "+")
 
-_COUNTDOWN_RE = re.compile(r"(\d{1,2})\s*[:：]\s*(\d{2})\s*[:：]\s*(\d{2})")
+_COUNTDOWN_RE = re.compile(
+    r"(?<!\d)(\d{1,2})(?:\s*[:：]\s*(\d{2})\s*[:：.\s]\s*|\s+(\d{2})\s*[:：]\s*)(\d{2})(?!\d)"
+)
 _CN_DURATION_RE = re.compile(r"(?:(\d+)\s*[小时时hH])?\s*(?:(\d+)\s*[分钟分mM])?")
 _SUPPLY_RATIO_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
 
@@ -319,8 +321,9 @@ def parse_countdown_seconds(text: str) -> int | None:
     m = _COUNTDOWN_RE.search(cleaned)
     if m:
         hours = int(m.group(1))
-        minutes = int(m.group(2))
-        seconds = int(m.group(3))
+        raw_min = m.group(2) if m.group(2) is not None else m.group(3)
+        minutes = int(raw_min)
+        seconds = int(m.group(4))
         if minutes < 60 and seconds < 60:
             return hours * 3600 + minutes * 60 + seconds
     m_cn = _CN_DURATION_RE.search(cleaned)

@@ -109,6 +109,13 @@ def test_app_default_single_module_policy_allows_only_idle_chest_task_from_welfa
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
 
+    from backend.engine.three_module_loop import (
+        BUILDING_BUBBLES_ALLOWED_TASK_IDS,
+        DAILY_TASKS_ALLOWED_TASK_IDS,
+        ORDER_MODULES_ALLOWED_MODULE_IDS,
+        TRIAL_ALLOWED_MODULE_IDS,
+    )
+
     assert policy.allowed_module_ids == (
         *THREE_MODULE_ALLOWED_MODULE_IDS,
         *REWARDED_AD_ALLOWED_MODULE_IDS,
@@ -120,13 +127,21 @@ def test_app_default_single_module_policy_allows_only_idle_chest_task_from_welfa
         *RADAR_ALLOWED_MODULE_IDS,
         *FLOATER_ALLOWED_MODULE_IDS,
         *CITY_WAR_ALLOWED_MODULE_IDS,
+        *TRIAL_ALLOWED_MODULE_IDS,
+        *ORDER_MODULES_ALLOWED_MODULE_IDS,
     )
     assert "welfare.daily" not in policy.allowed_module_ids
-    assert policy.allowed_task_ids == STAGE_AFK_ALLOWED_TASK_IDS == ("welfare.daily:idle_chest",)
+    assert policy.allowed_task_ids == (
+        *STAGE_AFK_ALLOWED_TASK_IDS,
+        *DAILY_TASKS_ALLOWED_TASK_IDS,
+        *BUILDING_BUBBLES_ALLOWED_TASK_IDS,
+    )
 
     assert policy.is_task_allowed("welfare.daily", "welfare.daily:idle_chest") is True
-    assert policy.is_task_allowed("welfare.daily", "welfare.daily:evening_tasks") is False
-    assert policy.is_task_allowed("welfare.daily", "welfare.daily:redeem_codes") is False
+    assert policy.is_task_allowed("welfare.daily", "welfare.daily:evening_tasks") is True
+    assert policy.is_task_allowed("welfare.daily", "welfare.daily:redeem_codes") is True
+    assert policy.is_task_allowed("island.building", "island.building:facility_bubbles") is True
+    assert policy.is_task_allowed("island.building", "island.building:collector") is False
 
     # 未显式传入 include_stage_afk 时严格保持纯净三模块白名单
     pure_cfg = RealSchedulerConfig.for_single_module_loop()

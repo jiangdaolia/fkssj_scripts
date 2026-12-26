@@ -556,6 +556,7 @@ class TaskExecutionOutcome:
     persistent_schedule: bool = True
     wait_summary: str = ""
     error_reason: str = ""
+    snapshot_path: str | None = None
     event: TaskEventContribution | Mapping[str, Any] | None = None
     resume_context: dict[str, Any] = field(default_factory=dict)
     peer_outcomes: dict[str, TaskExecutionOutcome] = field(default_factory=dict)
@@ -652,13 +653,17 @@ class TaskExecutionOutcome:
         reason: str,
         *,
         made_progress: bool = False,
+        snapshot_path: str | None = None,
         event: TaskEventContribution | Mapping[str, Any] | None = None,
+        peer_outcomes: Mapping[str, TaskExecutionOutcome] | None = None,
     ) -> TaskExecutionOutcome:
         return cls(
             status=TaskOutcomeStatus.DEGRADED,
             error_reason=str(reason or "子任务执行异常"),
             made_progress=bool(made_progress),
+            snapshot_path=snapshot_path,
             event=event,
+            peer_outcomes=dict(peer_outcomes or {}),
         )
 
 
@@ -1238,6 +1243,7 @@ class TaskExecutionDraft:
     persistent_schedule: bool = True
     wait_summary: str = ""
     error_reason: str = ""
+    snapshot_path: str | None = None
     event: TaskEventContribution | Mapping[str, Any] | None = None
     resume_context: dict[str, Any] = field(default_factory=dict)
     daily_commit_fn: DailyCommitCallback | None = field(default=None, repr=False)

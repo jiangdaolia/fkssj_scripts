@@ -1018,6 +1018,8 @@ class TaskScheduler:
                 ):
                     slot.wake_at_ms = elig.wake_at_ms
                     slot.persistent_schedule = elig.persistent_schedule
+                    if elig.reason and not slot.wait_summary:
+                        slot.wait_summary = elig.reason
                 self._slots[tdesc.task_id] = slot
             else:
                 existing.manual_paused = self._is_target_paused(tdesc)
@@ -1059,6 +1061,8 @@ class TaskScheduler:
                         existing.finish_scope = None
                     existing.wake_at_ms = elig.wake_at_ms
                     existing.persistent_schedule = elig.persistent_schedule
+                    if elig.reason and not existing.wait_summary:
+                        existing.wait_summary = elig.reason
 
         if demand_table is not None:
             for mod_id, has_enabled in module_has_enabled.items():
@@ -1445,6 +1449,7 @@ class TaskScheduler:
         now_ms: int | None = None,
         stage: str = "task_execution",
         exception_type: str = "",
+        snapshot_path: str | None = None,
     ) -> None:
         """将单个子任务（按 task_id 隔离）标记为任务降级并立即清空对应模块需求表行。"""
         clean_id = str(task_id or "").strip()
@@ -1470,6 +1475,7 @@ class TaskScheduler:
                 recorded_at_ms=ts,
                 day_key=day_key,
                 exception_type=exception_type,
+                snapshot_path=snapshot_path,
             )
 
         slot = self._slots.get(clean_id)
@@ -2452,6 +2458,7 @@ class TaskScheduler:
                 reason=outcome.error_reason or "子任务执行异常",
                 ctx=ctx,
                 now_ms=now_ms,
+                snapshot_path=outcome.snapshot_path,
             )
             return
 
@@ -2542,6 +2549,12 @@ class TaskScheduler:
                 return timeout_rec
             if outcome.status is TaskOutcomeStatus.DEGRADED:
                 deg_reason = outcome.error_reason or slot.degraded_reason or "子任务可恢复异常"
+                deg_meta: dict[str, Any] = {
+                    "faultCode": "TASK_RECOVERABLE_DEGRADED",
+                    "taskId": slot.descriptor.task_id,
+                }
+                if outcome.snapshot_path:
+                    deg_meta["snapshotPath"] = outcome.snapshot_path
                 return {
                     "ts": now_ms,
                     "module": card_name,
@@ -2550,10 +2563,7 @@ class TaskScheduler:
                     "desc": deg_reason,
                     "waitReason": "",
                     "errorReason": deg_reason,
-                    "meta": {
-                        "faultCode": "TASK_RECOVERABLE_DEGRADED",
-                        "taskId": slot.descriptor.task_id,
-                    },
+                    "meta": deg_meta,
                 }
             return None
         if (
@@ -2607,6 +2617,10 @@ class TaskScheduler:
                 **dict(normalized.get("meta") or {}),
                 "withdrawalMs": withdrawal_ms,
             }
+        if normalized is not None and outcome.snapshot_path:
+            existing_meta = dict(normalized.get("meta") or {})
+            existing_meta.setdefault("snapshotPath", outcome.snapshot_path)
+            normalized["meta"] = existing_meta
         return normalized
 
     async def _finalize_bootstrap_if_ready(self, ctx: CycleContext, now_ms: int) -> bool:

@@ -320,9 +320,11 @@ class IslandFloaterScanTask(BaseAutonomousTask):
         self._record_result(ctx, res)
 
         if patrol.floaters_clicked == 0:
-            # 已实帧巡海验真外海当前无未标记漂浮物 -> 合法静默完结并写入 1 小时冷却
-            return TaskExecutionDraft.completed(
-                finish_scope=FinishScope.CYCLE,
+            # 已实帧巡海验真外海当前无未标记漂浮物 -> 合法静默完结并暴露 1 小时持久化冷却
+            return TaskExecutionDraft.waiting_schedule(
+                new_next_due,
+                persistent=True,
+                wait_summary=f"外海巡扫无漂浮物，下次 {_format_shanghai_hhmmss(new_next_due)}",
                 claimed_made_progress=False,
                 verified_noop=True,
                 verified_noop_reason="no_floater_detected",
