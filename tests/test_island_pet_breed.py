@@ -641,3 +641,127 @@ def test_pet_breed_persist_state_works_against_real_engine_sink(tmp_path: Path) 
     ds = asyncio.run(sink.get_module_daily_state(acc_id, PET_BREED_MODULE_ID, now_ms=now_ms))
     assert ds["dailyBreedDone"] is True
     assert ds["lastBredSpecies"] == "声波海豚"
+
+
+def test_pet_breed_multi_wait_sources_take_min_when_empty_slot_unfilled(monkeypatch: Any) -> None:
+    """回归（Rule 5）：槽1培育中 12h 且槽2空闲因缺料未育时，唤醒时刻须取 min(12h, retry=15m)=15m。"""
+    now_ms = 1_766_736_000_000
+
+    def _fake_observe(ctx: Any, frame: Any) -> PetBreedPanelObservation:
+        _ = (ctx, frame)
+        return PetBreedPanelObservation(
+            is_pet_breed_panel=True,
+            has_claimable=False,
+            view_mode="empty_slot",
+            gold=100_000,
+            slots=(
+                PetBreedSlotState(1, "breeding", 43_200, (155.0, 868.0)),
+                PetBreedSlotState(2, "empty", None, (348.0, 868.0)),
+                PetBreedSlotState(3, "locked", None, (541.0, 868.0)),
+            ),
+            visible_species_tabs={"声波海豚": (710.0, 1025.0)},
+            active_species="声波海豚",
+            active_quality="BLUE",
+            dedicated_stock=10,
+            progress_stock=10,
+            material_need=80,
+            universal_stock=0,
+            universal_checked=False,
+            gold_cost=4_000,
+        )
+
+    monkeypatch.setattr(
+        "backend.engine.modules.island.pet_breed.observe_pet_breed_panel",
+        _fake_observe,
+    )
+    ctx, _driver, sink = _make_ctx(
+        pet_cfg={
+            "enabled": True,
+            "claim": True,
+            "breed": True,
+            "breedSpecies": ["声波海豚"],
+            "breedMinQuality": "稀有",
+            "universal": False,
+        },
+        now_ms=now_ms,
+    )
+    task = IslandPetBreedTask()
+    asyncio.run(task.enter(ctx))
+    draft = asyncio.run(task.execute(ctx))
+    assert draft.status.value == "waiting_schedule"
+    expected_retry_due = now_ms + 15 * 60 * 1000
+    assert draft.wake_at_ms == expected_retry_due
+    assert sink.cooldown_calls == [(PET_BREED_MODULE_ID, {PET_BREED_COOLDOWN_KEY: expected_retry_due})]
+
+
+def test_pet_breed_aborts_when_selected_species_or_quality_mismatch(monkeypatch: Any) -> None:
+    """回归（Spec）：切换品种/品质卡未生效（当前仍停留非目标品种或更高品质）时严禁点击培育按钮。"""
+    now_ms = 1_766_736_000_000
+
+    def _fake_observe(ctx: Any, frame: Any) -> PetBreedPanelObservation:
+        _ = (ctx, frame)
+        # 始终停留在装甲鳌蟹史诗档，同时卡面显示蓝档够料，模拟切换品种/品质卡点击被吞
+        return PetBreedPanelObservation(
+            is_pet_breed_panel=True,
+            has_claimable=False,
+            view_mode="empty_slot",
+            gold=1_000_000,
+            slots=(
+                PetBreedSlotState(1, "empty", None, (155.0, 868.0)),
+                PetBreedSlotState(2, "locked", None, (348.0, 868.0)),
+                PetBreedSlotState(3, "locked", None, (541.0, 868.0)),
+            ),
+            visible_species_tabs={"声波海豚": (710.0, 1025.0), "装甲鳌蟹": (135.0, 1025.0)},
+            active_species="装甲鳌蟹",
+            active_quality="PURPLE",
+            card_fractions={"BLUE": (200, 80, (275.0, 1175.0))},
+            dedicated_stock=200,
+            progress_stock=200,
+            material_need=400,
+            universal_stock=0,
+            universal_checked=False,
+            gold_cost=20_000,
+        )
+
+    monkeypatch.setattr(
+        "backend.engine.modules.island.pet_breed.observe_pet_breed_panel",
+        _fake_observe,
+    )
+    ctx, driver, _sink = _make_ctx(
+        pet_cfg={
+            "enabled": True,
+            "claim": True,
+            "breed": True,
+            "breedSpecies": ["装甲鳌蟹"],
+            "breedMinQuality": "稀有",
+            "universal": False,
+        },
+        now_ms=now_ms,
+    )
+    task = IslandPetBreedTask()
+    asyncio.run(task.enter(ctx))
+    draft = asyncio.run(task.execute(ctx))
+    assert draft.status.value == "waiting_schedule"
+    assert not any((x, y) == PET_START_BREED_SAFE_PT for x, y, _ in driver.clicks)
+
+
+def test_pet_breed_card_resets_cached_daily_breed_across_shanghai_midnight() -> None:
+    """回归：跨 Asia/Shanghai 零点后缓存昨日 dailyBreedDone 自动归零，不误报今日已完成。"""
+    ctx, _, _ = _make_ctx(
+        pet_cfg={"enabled": True, "dailyBreed": True},
+        runtime_state={
+            "petBreedSnapshot": {
+                "dailyBreedDate": "2026-12-25",
+                "dailyBreedDone": True,
+            }
+        },
+        now_ms=1_798_243_200_000,  # 2026-12-26 08:00:00+08:00
+    )
+    card = build_pet_breed_card(
+        ctx.as_legacy_cycle_context(),
+        module_id=PET_BREED_MODULE_ID,
+        result=None,
+        enabled=True,
+        now_ms=1_798_243_200_000,
+    )
+    assert card.meta["dailyBreedDone"] is False

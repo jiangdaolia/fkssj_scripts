@@ -62,6 +62,10 @@ PET_PRIMARY_BTN_ROI: tuple[int, int, int, int] = (310, 1515, 585, 1640)
 PET_START_BREED_SAFE_PT: tuple[float, float] = (525.0, 1575.0)
 
 PET_SPECIES_SAFE_MAX_X: float = 730.0
+PET_SPECIES_SAFE_MIN_Y: float = 1015.0
+PET_CARD_SAFE_MAX_X: float = 730.0
+PET_CARD_SAFE_MIN_Y: float = 1140.0
+PET_CARD_SAFE_MAX_Y: float = 1185.0
 
 PET_SLOT_SPECS: tuple[dict[str, Any], ...] = (
     {
@@ -518,7 +522,16 @@ def _roi_center(line: OcrLine, roi: tuple[int, int, int, int]) -> tuple[float, f
 
 
 def _clamp_species_click_pt(x: float, y: float) -> tuple[float, float]:
-    return (min(float(x), PET_SPECIES_SAFE_MAX_X), float(y))
+    """夹紧动态品种标签点击点，严格避开 `right_shop_and_packs_col` (x>=755) 与 `material_selectable_pack_use` (y<=1005)。"""
+    return (min(float(x), PET_SPECIES_SAFE_MAX_X), max(PET_SPECIES_SAFE_MIN_Y, float(y)))
+
+
+def _clamp_card_click_pt(x: float, y: float) -> tuple[float, float]:
+    """夹紧动态品质卡点击点，严格避开 `right_shop_and_packs_col` / `farm_auto_plant_vip` / `shortage_modal_buy_diamond`。"""
+    return (
+        min(float(x), PET_CARD_SAFE_MAX_X),
+        min(PET_CARD_SAFE_MAX_Y, max(PET_CARD_SAFE_MIN_Y, float(y) - 35.0)),
+    )
 
 
 def resolve_pet_card_center(
@@ -664,7 +677,7 @@ def observe_pet_breed_panel(
         if qspec is None:
             continue
         cx, cy = _roi_center(line, PET_CARD_ROW_ROI)
-        card_fractions[qspec.code] = (cur_val, need_val, (cx, max(1140.0, cy - 35.0)))
+        card_fractions[qspec.code] = (cur_val, need_val, _clamp_card_click_pt(cx, cy))
 
     detail_name_lines = ocr_roi(ctx, frame, PET_DETAIL_NAME_ROI, roi_name="pet_breed_detail_name")
     material_name = " ".join(line.text.strip() for line in detail_name_lines if line.text.strip())

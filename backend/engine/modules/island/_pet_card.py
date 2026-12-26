@@ -172,10 +172,14 @@ def build_pet_breed_card(
         if (result is not None and result.gold is not None)
         else cached_meta.get("gold")
     )
+    today_str = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%Y-%m-%d")
     daily_done = (
         result.daily_breed_done
         if result is not None
-        else bool(cached_meta.get("dailyBreedDone", False))
+        else (
+            cached_meta.get("dailyBreedDate") == today_str
+            and bool(cached_meta.get("dailyBreedDone", False))
+        )
     )
 
     raw_slots: tuple[PetBreedSlotState, ...] = ()

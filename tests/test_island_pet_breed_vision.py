@@ -11,15 +11,19 @@ import cv2
 import numpy as np
 
 from backend.engine.modules.island._pet_breed_vision import (
+    PET_CARD_ROW_ROI,
     PET_CLAIM_CARD_SAFE_PT,
     PET_DEFAULT_SPECIES_TABS,
     PET_SHORTCUT_BADGE_ROI,
     PET_SHORTCUT_PT,
     PET_SLOT_SPECS,
+    PET_SPECIES_TABS_ROI,
     PET_START_BREED_SAFE_PT,
     PET_UNIVERSAL_CHECKBOX_PT,
     PET_UNIVERSAL_CHECKBOX_ROI,
     PetGeneStockSlot,
+    _clamp_card_click_pt,
+    _clamp_species_click_pt,
     choose_pet_breed_candidate,
     classify_pet_slot_visual,
     has_pet_shortcut_ready_badge,
@@ -101,6 +105,27 @@ def test_pet_breed_all_safe_click_points_avoid_forbidden_zones() -> None:
             assert not zone.contains(px, py), (
                 f"{name} ({px}, {py}) hit forbidden zone {zone.name}"
             )
+
+
+def test_dynamic_ocr_clamped_points_avoid_all_forbidden_zones() -> None:
+    """回归：品种标签与品质卡极端 ROI 边界 OCR 坐标经夹紧后 0 命中全部付费硬黑名单。"""
+    sx1, sy1, sx2, sy2 = PET_SPECIES_TABS_ROI
+    for raw_x in (sx1, 660, 755, sx2):
+        for raw_y in (sy1, 995, 1005, sy2):
+            px, py = _clamp_species_click_pt(raw_x, raw_y)
+            for zone in DEFAULT_FORBIDDEN_CLICK_ZONES:
+                assert not zone.contains(px, py), (
+                    f"clamped species ({raw_x},{raw_y})->({px},{py}) hit {zone.name}"
+                )
+
+    cx1, cy1, cx2, cy2 = PET_CARD_ROW_ROI
+    for raw_x in (cx1, 450, 745, cx2):
+        for raw_y in (cy1, 1215, 1230, cy2):
+            px, py = _clamp_card_click_pt(raw_x, raw_y)
+            for zone in DEFAULT_FORBIDDEN_CLICK_ZONES:
+                assert not zone.contains(px, py), (
+                    f"clamped card ({raw_x},{raw_y})->({px},{py}) hit {zone.name}"
+                )
 
 
 # ---------------------------------------------------------------------------
