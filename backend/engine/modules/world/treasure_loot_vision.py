@@ -8,7 +8,7 @@
 - 「货轮列表」弹窗：每行高度 252px（行 0/1/3 的「前往」安全左偏点击点 `x=720` 严格 0 命中黑名单；
   行 2 落在 `material_selectable_pack_use` 时先向上轻滑列表将目标移出该区再点击）；
 - 世界大地图货轮详情弹窗：标题 `(280, 320, 620, 385)`、占领舰队数、占领总进度 `N%`，
-  底部三圆环按钮「排行 `(342, 1200)` / 守军 `(488, 1200)` / 前往 `(645, 1200)`」全部零命中黑名单。
+  底部三圆环按钮「排行 `(306, 1200)` / 守军 `(444, 1200)` / 前往 `(580, 1200)`」全部零命中黑名单。
 """
 
 from __future__ import annotations
@@ -72,9 +72,9 @@ LOOT_LIST_SWIPE_UP_END: tuple[float, float] = (447.0, 780.0)
 LOOT_TARGET_TITLE_ROI: tuple[int, int, int, int] = (260, 320, 640, 385)
 LOOT_TARGET_FLEETS_ROI: tuple[int, int, int, int] = (310, 382, 580, 435)
 LOOT_TARGET_PROGRESS_ROI: tuple[int, int, int, int] = (150, 435, 640, 485)
-LOOT_TARGET_RANK_BTN_PT: tuple[float, float] = (342.0, 1200.0)
-LOOT_TARGET_GARRISON_BTN_PT: tuple[float, float] = (488.0, 1200.0)
-LOOT_TARGET_GO_BTN_PT: tuple[float, float] = (645.0, 1200.0)
+LOOT_TARGET_RANK_BTN_PT: tuple[float, float] = (306.0, 1200.0)
+LOOT_TARGET_GARRISON_BTN_PT: tuple[float, float] = (444.0, 1200.0)
+LOOT_TARGET_GO_BTN_PT: tuple[float, float] = (580.0, 1200.0)
 
 # 占领进度排行弹窗
 LOOT_RANK_TITLE_ROI: tuple[int, int, int, int] = (260, 350, 640, 430)

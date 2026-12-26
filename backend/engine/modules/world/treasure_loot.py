@@ -796,10 +796,15 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             LOOT_TARGET_GO_BTN_PT[0],
             LOOT_TARGET_GO_BTN_PT[1],
             label=f"treasure_loot:open_fleet_select_{target_name}",
-            settle_s=settle,
+            settle_s=max(1.0, settle) if settle > 0.0 else settle,
         )
         frame = capture_frame(ctx)
         obs = self._fleet_service.read_fleet_select(ctx, frame)
+        if (obs is None or not obs.rows) and settle > 0.0:
+            ports = getattr(ctx, "ports", None)
+            if ports is not None:
+                ports.clock.sleep_interruptible(0.5)
+            obs = self._fleet_service.read_fleet_select(ctx, capture_frame(ctx))
         if obs is None or not obs.rows:
             return (), "未检测到「选择舰队」弹窗"
 
