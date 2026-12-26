@@ -158,7 +158,9 @@ class EquipMaterialSlot:
             material_need=_opt_int(data.get("materialNeed")) or spec.material_need,
             universal_stock=_opt_int(data.get("universalStock")),
             gold_cost=_opt_int(data.get("goldCost")) or spec.gold_cost,
-            duration_text=str(data.get("durationText") or spec.default_duration_text).strip(),
+            duration_text=str(
+                data.get("durationText") or spec.default_duration_text
+            ).strip(),
             unlocked=bool(data.get("unlocked", True)),
             unlock_text=str(data.get("unlockText") or "").strip(),
         )
@@ -224,7 +226,9 @@ class EquipForgeResult:
     forge_exp_current: int | None = None
     forge_exp_total: int | None = None
     gold: int | None = None
-    material_slots: dict[tuple[str, str], EquipMaterialSlot] = field(default_factory=dict)
+    material_slots: dict[tuple[str, str], EquipMaterialSlot] = field(
+        default_factory=dict
+    )
     skipped_reason: str = ""
     reward_text: str = ""
     recent_ops: tuple[dict[str, Any], ...] = ()
@@ -328,8 +332,15 @@ def parse_equip_countdown_s(text: str | None) -> int | None:
     return None
 
 
+_EQUIP_TYPE_OCR_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("枪械", ("枪械", "枪机", "枪城")),
+    ("防具", ("防具", "防弹")),
+    ("兵刃", ("兵刃", "兵刀", "兵力", "兵羽")),
+)
+
+
 def parse_equip_material_label(text: str | None) -> tuple[str | None, str | None]:
-    """从材料标题（如 `稀有枪械材料` / `超凡防弹纤维`）解析 `(equip_type, quality_code)`。"""
+    """从材料标题（如 `稀有枪械材料` / `超凡防弹纤维` / OCR 误读 `稀有兵刀材料`）解析 `(equip_type, quality_code)`。"""
     clean = str(text or "").strip()
     if not clean:
         return None, None
@@ -339,13 +350,39 @@ def parse_equip_material_label(text: str | None) -> tuple[str | None, str | None
             quality_code = spec.code
             break
     equip_type: str | None = None
-    for et in EQUIP_TYPES:
-        if et in clean:
-            equip_type = et
+    for canonical, aliases in _EQUIP_TYPE_OCR_ALIASES:
+        if any(alias in clean for alias in aliases):
+            equip_type = canonical
             break
-    if equip_type is None and "防弹" in clean:
-        equip_type = "防具"
     return equip_type, quality_code
+
+
+def detect_active_equip_tab_by_brightness(frame_bgr: Any) -> str | None:
+    """正交视觉兜底：按三页签背景亮度差识别当前激活页签（激活白底约 190 vs 未激活灰底约 95）。"""
+    if frame_bgr is None or not hasattr(frame_bgr, "shape"):
+        return None
+    h, w = frame_bgr.shape[:2]
+    if h < 900 or w < 850:
+        return None
+    sx = w / 894.0
+    sy = h / 1674.0
+    y1, y2 = int(round(810 * sy)), int(round(868 * sy))
+    scores: list[tuple[float, str]] = []
+    for tab_name, (cx, _cy) in EQUIP_TYPE_TABS:
+        x1 = max(0, int(round((cx - 90.0) * sx)))
+        x2 = min(w, int(round((cx + 90.0) * sx)))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        patch = frame_bgr[y1:y2, x1:x2]
+        scores.append((float(patch.mean()), tab_name))
+    if len(scores) < 2:
+        return None
+    scores.sort(key=lambda item: item[0], reverse=True)
+    top_lum, top_name = scores[0]
+    second_lum, _ = scores[1]
+    if top_lum >= 150.0 and (top_lum - second_lum) >= 45.0:
+        return top_name
+    return None
 
 
 def _count_bright_green_px(
@@ -479,6 +516,8 @@ def observe_equip_panel(
             active_type = et
             active_quality = qc
             break
+    if active_type is None:
+        active_type = detect_active_equip_tab_by_brightness(frame.frame_bgr)
 
     # 品质卡片行（识别已解锁档位与坐标）
     card_lines = ocr_roi(ctx, frame, EQUIP_CARD_ROW_ROI, roi_name="equip_card_row")
@@ -499,7 +538,9 @@ def observe_equip_panel(
     forging_timer_lines = ocr_roi(
         ctx, frame, EQUIP_FORGING_TIMER_ROI, roi_name="equip_forging_timer"
     )
-    remaining_s = parse_equip_countdown_s(" ".join(line.text for line in forging_timer_lines))
+    remaining_s = parse_equip_countdown_s(
+        " ".join(line.text for line in forging_timer_lines)
+    )
     is_forging = ("加速" in primary_text) or (
         remaining_s is not None and "开始锻造" not in primary_text
     )
@@ -575,7 +616,10 @@ def observe_equip_panel(
             and universal_stock is not None
         ):
             dedicated_stock = max(0, progress_stock - universal_stock)
-        elif active_quality in card_fractions and card_fractions[active_quality][0] is not None:
+        elif (
+            active_quality in card_fractions
+            and card_fractions[active_quality][0] is not None
+        ):
             dedicated_stock = card_fractions[active_quality][0]
 
     duration_s = parse_equip_countdown_s(" ".join(line.text for line in duration_lines))

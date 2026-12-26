@@ -118,10 +118,38 @@ def test_equip_start_forge_safe_point_avoids_all_forbidden_zones() -> None:
 
 def test_choose_equip_forge_candidate_rotation_quality_universal_and_gold() -> None:
     slots: dict[tuple[str, str], EquipMaterialSlot] = {
-        ("枪械", "BLUE"): EquipMaterialSlot("枪械", "BLUE", material_stock=80, material_need=40, universal_stock=500, gold_cost=2_000),
-        ("防具", "BLUE"): EquipMaterialSlot("防具", "BLUE", material_stock=10, material_need=40, universal_stock=500, gold_cost=2_000),
-        ("防具", "PURPLE"): EquipMaterialSlot("防具", "PURPLE", material_stock=200, material_need=160, universal_stock=100, gold_cost=10_000),
-        ("兵刃", "BLUE"): EquipMaterialSlot("兵刃", "BLUE", material_stock=120, material_need=40, universal_stock=500, gold_cost=2_000),
+        ("枪械", "BLUE"): EquipMaterialSlot(
+            "枪械",
+            "BLUE",
+            material_stock=80,
+            material_need=40,
+            universal_stock=500,
+            gold_cost=2_000,
+        ),
+        ("防具", "BLUE"): EquipMaterialSlot(
+            "防具",
+            "BLUE",
+            material_stock=10,
+            material_need=40,
+            universal_stock=500,
+            gold_cost=2_000,
+        ),
+        ("防具", "PURPLE"): EquipMaterialSlot(
+            "防具",
+            "PURPLE",
+            material_stock=200,
+            material_need=160,
+            universal_stock=100,
+            gold_cost=10_000,
+        ),
+        ("兵刃", "BLUE"): EquipMaterialSlot(
+            "兵刃",
+            "BLUE",
+            material_stock=120,
+            material_need=40,
+            universal_stock=500,
+            gold_cost=2_000,
+        ),
     }
 
     # 上轮造了枪械，不选 makeTypes 时轮到防具；不开万能图纸跳过防具蓝，选中防具紫
@@ -134,7 +162,11 @@ def test_choose_equip_forge_candidate_rotation_quality_universal_and_gold() -> N
         last_forged_type="枪械",
     )
     assert cand is not None
-    assert (cand.equip_type, cand.quality_code, cand.needs_universal) == ("防具", "PURPLE", False)
+    assert (cand.equip_type, cand.quality_code, cand.needs_universal) == (
+        "防具",
+        "PURPLE",
+        False,
+    )
 
     # 开启万能图纸时，防具蓝可由万能图纸补齐（低品质优先）
     cand_univ = choose_equip_forge_candidate(
@@ -146,7 +178,11 @@ def test_choose_equip_forge_candidate_rotation_quality_universal_and_gold() -> N
         last_forged_type="枪械",
     )
     assert cand_univ is not None
-    assert (cand_univ.equip_type, cand_univ.quality_code, cand_univ.needs_universal) == ("防具", "BLUE", True)
+    assert (
+        cand_univ.equip_type,
+        cand_univ.quality_code,
+        cand_univ.needs_universal,
+    ) == ("防具", "BLUE", True)
 
     # 金币不足 10_000 时，关闭万能图纸会跳过防具紫，顺延至兵刃蓝（2_000 金币）
     cand_low_gold = choose_equip_forge_candidate(
@@ -161,7 +197,9 @@ def test_choose_equip_forge_candidate_rotation_quality_universal_and_gold() -> N
     assert (cand_low_gold.equip_type, cand_low_gold.quality_code) == ("兵刃", "BLUE")
 
 
-def test_green_badge_and_universal_checkbox_detectors_on_synthetic_and_live_fixtures() -> None:
+def test_green_badge_and_universal_checkbox_detectors_on_synthetic_and_live_fixtures() -> (
+    None
+):
     blank = np.zeros((1674, 894, 3), dtype=np.uint8)
     assert not is_universal_checkbox_checked(blank)
     assert not has_equip_shortcut_ready_badge(blank)
@@ -183,7 +221,9 @@ def test_green_badge_and_universal_checkbox_detectors_on_synthetic_and_live_fixt
         img_unchecked = cv2.imread(str(fixture_dir / "02_after_shortcut.png"))
         img_checked = cv2.imread(str(fixture_dir / "07_universal_checked.png"))
         img_hud = cv2.imread(str(fixture_dir / "09_hud_while_forging.png"))
-        assert img_unchecked is not None and not is_universal_checkbox_checked(img_unchecked)
+        assert img_unchecked is not None and not is_universal_checkbox_checked(
+            img_unchecked
+        )
         assert img_checked is not None and is_universal_checkbox_checked(img_checked)
         assert img_hud is not None and not has_equip_shortcut_ready_badge(img_hud)
 
@@ -261,7 +301,9 @@ class _FakeVision:
         return out
 
 
-def _tagged_frame(tag: int, *, universal_checked: bool = False, ready_badge: bool = False) -> np.ndarray:
+def _tagged_frame(
+    tag: int, *, universal_checked: bool = False, ready_badge: bool = False
+) -> np.ndarray:
     img = np.zeros((1674, 894, 3), dtype=np.uint8)
     img[0, 0, 0] = tag
     if universal_checked:
@@ -294,27 +336,71 @@ def _build_panel_ocr(
         OcrLine(text="枪械材料", confidence=0.99, bbox=(90.0, 818.0, 245.0, 859.0)),
         OcrLine(text="防具材料", confidence=0.99, bbox=(376.0, 817.0, 518.0, 857.0)),
         OcrLine(text="兵刃材料", confidence=0.99, bbox=(653.0, 817.0, 797.0, 857.0)),
-        OcrLine(text=f"{stock}/40" if need == 40 else "10/40", confidence=0.98, bbox=(262.0, 1006.0, 350.0, 1036.0)),
-        OcrLine(text=f"{stock}/160" if need == 160 else "48/160", confidence=0.98, bbox=(428.0, 1007.0, 510.0, 1034.0)),
-        OcrLine(text=f"{stock}/400" if need == 400 else "43/400", confidence=0.98, bbox=(595.0, 1007.0, 671.0, 1034.0)),
-        OcrLine(text=f"{quality_label}{equip_type}材料", confidence=0.99, bbox=(206.0, 1348.0, 394.0, 1382.0)),
+        OcrLine(
+            text=f"{stock}/40" if need == 40 else "10/40",
+            confidence=0.98,
+            bbox=(262.0, 1006.0, 350.0, 1036.0),
+        ),
+        OcrLine(
+            text=f"{stock}/160" if need == 160 else "48/160",
+            confidence=0.98,
+            bbox=(428.0, 1007.0, 510.0, 1034.0),
+        ),
+        OcrLine(
+            text=f"{stock}/400" if need == 400 else "43/400",
+            confidence=0.98,
+            bbox=(595.0, 1007.0, 671.0, 1034.0),
+        ),
+        OcrLine(
+            text=f"{quality_label}{equip_type}材料",
+            confidence=0.99,
+            bbox=(206.0, 1348.0, 394.0, 1382.0),
+        ),
     ]
     if forging_timer is not None:
         lines.extend(
             [
-                OcrLine(text=forging_timer, confidence=0.99, bbox=(636.0, 1347.0, 775.0, 1383.0)),
-                OcrLine(text="加速", confidence=0.99, bbox=(396.0, 1540.0, 496.0, 1594.0)),
+                OcrLine(
+                    text=forging_timer,
+                    confidence=0.99,
+                    bbox=(636.0, 1347.0, 775.0, 1383.0),
+                ),
+                OcrLine(
+                    text="加速", confidence=0.99, bbox=(396.0, 1540.0, 496.0, 1594.0)
+                ),
             ]
         )
     else:
         lines.extend(
             [
-                OcrLine(text=str(stock), confidence=0.99, bbox=(146.0, 1399.0, 194.0, 1423.0)),
-                OcrLine(text=f"{stock}/{need}", confidence=0.99, bbox=(396.0, 1399.0, 493.0, 1428.0)),
-                OcrLine(text=str(universal_stock), confidence=0.99, bbox=(739.0, 1367.0, 800.0, 1394.0)),
-                OcrLine(text=duration_text, confidence=0.99, bbox=(401.0, 1474.0, 537.0, 1509.0)),
-                OcrLine(text="开始锻造", confidence=0.99, bbox=(369.0, 1530.0, 518.0, 1574.0)),
-                OcrLine(text=gold_cost, confidence=0.99, bbox=(432.0, 1588.0, 508.0, 1623.0)),
+                OcrLine(
+                    text=str(stock),
+                    confidence=0.99,
+                    bbox=(146.0, 1399.0, 194.0, 1423.0),
+                ),
+                OcrLine(
+                    text=f"{stock}/{need}",
+                    confidence=0.99,
+                    bbox=(396.0, 1399.0, 493.0, 1428.0),
+                ),
+                OcrLine(
+                    text=str(universal_stock),
+                    confidence=0.99,
+                    bbox=(739.0, 1367.0, 800.0, 1394.0),
+                ),
+                OcrLine(
+                    text=duration_text,
+                    confidence=0.99,
+                    bbox=(401.0, 1474.0, 537.0, 1509.0),
+                ),
+                OcrLine(
+                    text="开始锻造",
+                    confidence=0.99,
+                    bbox=(369.0, 1530.0, 518.0, 1574.0),
+                ),
+                OcrLine(
+                    text=gold_cost, confidence=0.99, bbox=(432.0, 1588.0, 508.0, 1623.0)
+                ),
             ]
         )
     return lines
@@ -346,7 +432,9 @@ def _make_ctx(
     return h.ctx, driver
 
 
-def test_equip_task_collects_reward_rotates_type_and_starts_forge_with_exact_timer() -> None:
+def test_equip_task_collects_reward_rotates_type_and_starts_forge_with_exact_timer() -> (
+    None
+):
     now_ms = 1_750_000_000_000
     # Frame sequence:
     # 1: clean HUD (ready badge)
@@ -381,10 +469,34 @@ def test_equip_task_collects_reward_rotates_type_and_starts_forge_with_exact_tim
         9: (True, False),
     }
     ocr_by_tag = {
-        4: _build_panel_ocr(equip_type="枪械", quality_label="稀有", stock=758, need=40, universal_stock=3815),
-        5: _build_panel_ocr(equip_type="防具", quality_label="稀有", stock=823, need=40, universal_stock=3815),
-        6: _build_panel_ocr(equip_type="兵刃", quality_label="稀有", stock=860, need=40, universal_stock=3815),
-        7: _build_panel_ocr(equip_type="防具", quality_label="稀有", stock=823, need=40, universal_stock=3815),
+        4: _build_panel_ocr(
+            equip_type="枪械",
+            quality_label="稀有",
+            stock=758,
+            need=40,
+            universal_stock=3815,
+        ),
+        5: _build_panel_ocr(
+            equip_type="防具",
+            quality_label="稀有",
+            stock=823,
+            need=40,
+            universal_stock=3815,
+        ),
+        6: _build_panel_ocr(
+            equip_type="兵刃",
+            quality_label="稀有",
+            stock=860,
+            need=40,
+            universal_stock=3815,
+        ),
+        7: _build_panel_ocr(
+            equip_type="防具",
+            quality_label="稀有",
+            stock=823,
+            need=40,
+            universal_stock=3815,
+        ),
         8: _build_panel_ocr(
             equip_type="防具",
             quality_label="稀有",
@@ -401,7 +513,14 @@ def test_equip_task_collects_reward_rotates_type_and_starts_forge_with_exact_tim
         frames,
         hud_flags=hud_flags,
         ocr_by_tag=ocr_by_tag,
-        equip_cfg={"enabled": True, "collect": True, "make": True, "makeTypes": [], "makeQualities": [], "universal": False},
+        equip_cfg={
+            "enabled": True,
+            "collect": True,
+            "make": True,
+            "makeTypes": [],
+            "makeQualities": [],
+            "universal": False,
+        },
         runtime_state=rt_state,
         now_ms=now_ms,
     )
@@ -464,7 +583,9 @@ def test_equip_task_collect_disabled_with_ready_badge_does_zero_clicks() -> None
     assert draft.wake_at_ms is not None and draft.wake_at_ms > now_ms
 
 
-def test_equip_task_forging_in_progress_schedules_exact_countdown_without_clicking_speedup() -> None:
+def test_equip_task_forging_in_progress_schedules_exact_countdown_without_clicking_speedup() -> (
+    None
+):
     now_ms = 1_750_000_000_000
     frames = [_tagged_frame(1), _tagged_frame(2)]
     hud_flags = {1: (True, False), 2: (False, True)}
@@ -508,8 +629,21 @@ def test_equip_registry_single_module_loop_and_wake_resolver() -> None:
     due_ms = now_ms + 420_000
     rt = {"cooldowns": {f"{EQUIP_MODULE_ID}:{EQUIP_COOLDOWN_KEY}": due_ms}}
     desired = {"island": {"equip": {"enabled": True, "collect": True, "make": True}}}
-    assert resolve_earliest_equip_due_ms(None, runtime_state=rt, desired_config=desired, now_ms=now_ms) == due_ms
-    assert resolve_earliest_equip_due_ms(None, runtime_state=rt, desired_config={"island": {"equip": {"enabled": False}}}, now_ms=now_ms) is None
+    assert (
+        resolve_earliest_equip_due_ms(
+            None, runtime_state=rt, desired_config=desired, now_ms=now_ms
+        )
+        == due_ms
+    )
+    assert (
+        resolve_earliest_equip_due_ms(
+            None,
+            runtime_state=rt,
+            desired_config={"island": {"equip": {"enabled": False}}},
+            now_ms=now_ms,
+        )
+        is None
+    )
 
     wake_ms, tag = compute_shortest_production_wake_at_ms(
         now_ms=now_ms,
@@ -572,7 +706,11 @@ def _build_equip_contract_harness(
         preempt_check_fn=(lambda: preempt_flag[0]) if preempt_after_tab else None,
     )
 
-    state: dict[str, Any] = {"screen": "hud", "tab": "枪械", "forging": mode == "noop_forging"}
+    state: dict[str, Any] = {
+        "screen": "hud",
+        "tab": "枪械",
+        "forging": mode == "noop_forging",
+    }
     hud_img = synthesize_clean_hud_frame()
     panel_img = synthesize_non_hud_frame(with_red_back=True)
     orig_click = h.bundle.ports.input_driver.click
@@ -715,7 +853,9 @@ def test_equip_persist_state_works_against_real_engine_sink(tmp_path: Path) -> N
         server_no="1",
         account_code="equip_test_01",
         sort_order=1,
-        default_desired_config={"island": {"equip": {"enabled": True, "collect": True, "make": True}}},
+        default_desired_config={
+            "island": {"equip": {"enabled": True, "collect": True, "make": True}}
+        },
         default_card_prefs={"version": 1, "order": [], "hidden": []},
         engine_binding={"engineType": "wechat_vision"},
     )
@@ -729,7 +869,9 @@ def test_equip_persist_state_works_against_real_engine_sink(tmp_path: Path) -> N
     h = build_contract_offline_context(
         frames=frames,
         registry=reg,
-        desired_config={"island": {"equip": {"enabled": True, "collect": True, "make": True}}},
+        desired_config={
+            "island": {"equip": {"enabled": True, "collect": True, "make": True}}
+        },
         runtime_state={},
         start_wall_ms=now_ms,
         account_id=acc_id,
@@ -759,3 +901,26 @@ def test_equip_persist_state_works_against_real_engine_sink(tmp_path: Path) -> N
 
     persisted_cd = store.get_module_cooldowns(acc_id, EQUIP_MODULE_ID)
     assert persisted_cd.get(EQUIP_COOLDOWN_KEY) == draft.wake_at_ms
+
+
+def test_parse_equip_material_label_tolerates_blade_ocr_confusion_and_tab_brightness() -> (
+    None
+):
+    """实机回归：Apple Vision OCR 将「兵刃」误读为「兵刀」时仍可解析为兵刃，且页签亮度可正交兜底。"""
+    from backend.engine.modules.island._equip_vision import (
+        detect_active_equip_tab_by_brightness,
+        parse_equip_material_label,
+    )
+
+    assert parse_equip_material_label("稀有兵刀材料") == ("兵刃", "BLUE")
+    assert parse_equip_material_label("史诗兵力材料") == ("兵刃", "PURPLE")
+    assert parse_equip_material_label("超凡防弹纤维") == ("防具", "RED")
+
+    # 合成 894x1674 帧：仅右侧「兵刃」页签高亮为白底 (~195)，其余两页签为暗灰 (~95)
+    img = np.full((1674, 894, 3), 95, dtype=np.uint8)
+    img[810:868, 635:815] = 195
+    assert detect_active_equip_tab_by_brightness(img) == "兵刃"
+
+    # 纯黑帧不可误判
+    blank = np.zeros((1674, 894, 3), dtype=np.uint8)
+    assert detect_active_equip_tab_by_brightness(blank) is None
