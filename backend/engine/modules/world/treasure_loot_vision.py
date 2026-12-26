@@ -91,7 +91,7 @@ LOOT_MODAL_SAFE_DISMISS_PT: tuple[float, float] = (32.0, 800.0)
 LOOT_COOLDOWN_KEY = "loot_next_due_at"
 LOOT_DEFAULT_RETRY_COOLDOWN_S = 600
 LOOT_REFRESH_BUFFER_MS = 5_000
-LOOT_REPEAT_RECHECK_S = 180
+LOOT_REPEAT_RECHECK_S = 60
 
 # 档位标准编码（与 schema.json `lootLevels` 对齐）
 LOOT_LEVEL_SMALL = "small"
