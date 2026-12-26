@@ -85,6 +85,7 @@ from backend.engine.modules.world.treasure_loot_vision import (
     LOOT_LIST_SWIPE_UP_START,
     LOOT_MODAL_SAFE_DISMISS_PT,
     LOOT_OPEN_LIST_BTN_PT,
+    LOOT_OVERVIEW_CLOSE_PT,
     LOOT_RANK_BODY_ROI,
     LOOT_RANK_TITLE_ROI,
     LOOT_REFRESH_BUFFER_MS,
@@ -921,11 +922,33 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     label=f"treasure_loot:withdraw_return_base_{step + 1}",
                     settle_s=settle,
                 )
-            else:
+            elif observe_treasure_loot_list(ctx, frame).is_list_panel:
                 safe_click(
                     ctx,
                     LOOT_MODAL_SAFE_DISMISS_PT[0],
                     LOOT_MODAL_SAFE_DISMISS_PT[1],
+                    label=f"treasure_loot:withdraw_dismiss_list_{step + 1}",
+                    settle_s=settle,
+                )
+            elif observe_treasure_loot_overview(ctx, frame).is_overview_panel:
+                # 「搁浅的货轮」总览弹窗不支持点空白关闭，须点击右上角红 X 上半安全区 (778, 196)
+                safe_click(
+                    ctx,
+                    LOOT_OVERVIEW_CLOSE_PT[0],
+                    LOOT_OVERVIEW_CLOSE_PT[1],
+                    label=f"treasure_loot:withdraw_close_overview_{step + 1}",
+                    settle_s=settle,
+                )
+            else:
+                pt = (
+                    LOOT_OVERVIEW_CLOSE_PT
+                    if step % 2 == 1
+                    else LOOT_MODAL_SAFE_DISMISS_PT
+                )
+                safe_click(
+                    ctx,
+                    pt[0],
+                    pt[1],
                     label=f"treasure_loot:withdraw_dismiss_{step + 1}",
                     settle_s=settle,
                 )

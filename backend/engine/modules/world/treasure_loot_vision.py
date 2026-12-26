@@ -80,7 +80,10 @@ LOOT_TARGET_GO_BTN_PT: tuple[float, float] = (645.0, 1200.0)
 LOOT_RANK_TITLE_ROI: tuple[int, int, int, int] = (260, 350, 640, 430)
 LOOT_RANK_BODY_ROI: tuple[int, int, int, int] = (140, 440, 760, 1260)
 
-# 弹窗外部安全关闭区（严格左侧零黑名单）
+# 「搁浅的货轮」总览弹窗右上角红 X（实机 bbox x=[753..801], y=[177..230]；取上半区 y=196 严格避开 right_shop_and_packs_col y1=210）
+LOOT_OVERVIEW_CLOSE_PT: tuple[float, float] = (778.0, 196.0)
+
+# 弹窗外部安全关闭区（严格左侧零黑名单，用于关闭货轮列表/排行等次级弹窗）
 LOOT_MODAL_SAFE_DISMISS_PT: tuple[float, float] = (32.0, 800.0)
 
 LOOT_COOLDOWN_KEY = "loot_next_due_at"
