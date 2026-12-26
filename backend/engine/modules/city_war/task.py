@@ -175,7 +175,9 @@ class CityWarTask(BaseAutonomousTask):
             )
         return TaskEligibility.runnable()
 
-    def enter(self, ctx: TaskExecutionContext, *, session: Any = None) -> EntryVerificationResult:
+    def enter(
+        self, ctx: TaskExecutionContext, *, session: Any = None
+    ) -> EntryVerificationResult:
         _ = session
         self._entry_frame = None
         entry = self._nav.enter_world_map(ctx)
@@ -190,6 +192,15 @@ class CityWarTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
+        # 先消解可能滞留的「恭喜获得」遮罩与「城市争夺战」在线奖励弹窗，再安全退回基地主界面
+        for _ in range(2):
+            cur = _io.capture(ctx)
+            cur = self._dismiss_reward_overlay(ctx, cur)
+            scan = self._scan_chest_modal(ctx, cur)
+            if scan.modal_open:
+                self._close_chest_modal(ctx, cur)
+                continue
+            break
         self._nav.withdraw(ctx)
 
     # ------------------------------------------------------------------
@@ -197,20 +208,37 @@ class CityWarTask(BaseAutonomousTask):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _scan_chest_modal(ctx: TaskExecutionContext, frame: CapturedFrame) -> ChestModalScan:
-        title = _io.ocr_lines(ctx, frame, CITY_WAR_MODAL_TITLE_ROI, roi_name="city_war_modal_title")
-        status = _io.ocr_lines(ctx, frame, CITY_WAR_MODAL_STATUS_ROI, roi_name="city_war_modal_status")
-        header = _io.ocr_lines(ctx, frame, CITY_WAR_MODAL_ONLINE_HEADER_ROI, roi_name="city_war_modal_header")
-        track = _io.ocr_lines(ctx, frame, CITY_WAR_CHEST_TRACK_ROI, roi_name="city_war_chest_track")
+    def _scan_chest_modal(
+        ctx: TaskExecutionContext, frame: CapturedFrame
+    ) -> ChestModalScan:
+        title = _io.ocr_lines(
+            ctx, frame, CITY_WAR_MODAL_TITLE_ROI, roi_name="city_war_modal_title"
+        )
+        status = _io.ocr_lines(
+            ctx, frame, CITY_WAR_MODAL_STATUS_ROI, roi_name="city_war_modal_status"
+        )
+        header = _io.ocr_lines(
+            ctx,
+            frame,
+            CITY_WAR_MODAL_ONLINE_HEADER_ROI,
+            roi_name="city_war_modal_header",
+        )
+        track = _io.ocr_lines(
+            ctx, frame, CITY_WAR_CHEST_TRACK_ROI, roi_name="city_war_chest_track"
+        )
         return parse_city_war_chest_modal(frame.frame_bgr, title, status, header, track)
 
     @staticmethod
-    def _dismiss_reward_overlay(ctx: TaskExecutionContext, frame: CapturedFrame) -> CapturedFrame:
+    def _dismiss_reward_overlay(
+        ctx: TaskExecutionContext, frame: CapturedFrame
+    ) -> CapturedFrame:
         cur = frame
         for _ in range(MAX_REWARD_DISMISS_CLICKS):
             if not is_reward_overlay(ctx, cur):
                 return cur
-            _io.click(ctx, CONGRATS_SAFE_BLANK_PT, label="city_war:dismiss_chest_reward")
+            _io.click(
+                ctx, CONGRATS_SAFE_BLANK_PT, label="city_war:dismiss_chest_reward"
+            )
             cur = _io.capture(ctx)
         return cur
 
@@ -240,6 +268,8 @@ class CityWarTask(BaseAutonomousTask):
                     label=f"city_war:claim_chest_{slot.center_x}",
                 )
                 claimed += 1
+                if _io.settle_s(ctx) > 0.0:
+                    _io.sleep_hard_interruptible(ctx, 0.4)
                 after = self._dismiss_reward_overlay(ctx, _io.capture(ctx))
                 evidences.append(
                     ActionEvidence(
@@ -255,7 +285,11 @@ class CityWarTask(BaseAutonomousTask):
                 scan = self._scan_chest_modal(ctx, frame)
                 if not scan.modal_open:
                     # 宝箱领奖后可能因动画延迟导致恭喜获得遮罩稍晚渲染，补点底部安全空白一次再复扫
-                    _io.click(ctx, CONGRATS_SAFE_BLANK_PT, label="city_war:dismiss_chest_reward_fallback")
+                    _io.click(
+                        ctx,
+                        CONGRATS_SAFE_BLANK_PT,
+                        label="city_war:dismiss_chest_reward_fallback",
+                    )
                     frame = _io.capture(ctx)
                     scan = self._scan_chest_modal(ctx, frame)
                     if not scan.modal_open:
@@ -292,8 +326,24 @@ class CityWarTask(BaseAutonomousTask):
         if scan.modal_open:
             self._close_chest_modal(ctx, frame)
             after_close = _io.capture(ctx)
+            after_close = self._dismiss_reward_overlay(ctx, after_close)
             if self._scan_chest_modal(ctx, after_close).modal_open:
                 self._close_chest_modal(ctx, after_close)
+        else:
+            # 若因恭喜获得遮罩延迟渲染导致提前跳出，务必先清净遮罩再关掉底层的城市争夺战弹窗
+            for _ in range(2):
+                cur = self._dismiss_reward_overlay(ctx, _io.capture(ctx))
+                if self._scan_chest_modal(ctx, cur).modal_open:
+                    self._close_chest_modal(ctx, cur)
+                    continue
+                if is_reward_overlay(ctx, cur):
+                    _io.click(
+                        ctx,
+                        CONGRATS_SAFE_BLANK_PT,
+                        label="city_war:dismiss_chest_reward_tail",
+                    )
+                    continue
+                break
         return claimed, next_cd, all_non_last_done
 
     @staticmethod
@@ -342,8 +392,12 @@ class CityWarTask(BaseAutonomousTask):
         _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
         return True
 
-    def _republish_layer_a_hazards(self, ctx: TaskExecutionContext, frame: CapturedFrame) -> None:
-        detector = getattr(_io.require_ports(ctx).vision, "detect_layer_a_hazards", None)
+    def _republish_layer_a_hazards(
+        self, ctx: TaskExecutionContext, frame: CapturedFrame
+    ) -> None:
+        detector = getattr(
+            _io.require_ports(ctx).vision, "detect_layer_a_hazards", None
+        )
         if callable(detector):
             try:
                 detector(frame.frame_bgr, frame_id=frame.frame_id)
@@ -359,20 +413,32 @@ class CityWarTask(BaseAutonomousTask):
         evidences: list[ActionEvidence],
     ) -> tuple[int, int, bool]:
         """处理空闲舰队，返回 `(维修数, 出征数, 是否命中攻防快捷入口)`。"""
-        shortcut_lines = _io.ocr_lines(ctx, world_frame, CITY_WAR_SHORTCUT_ROI, roi_name="city_war_shortcut")
+        shortcut_lines = _io.ocr_lines(
+            ctx, world_frame, CITY_WAR_SHORTCUT_ROI, roi_name="city_war_shortcut"
+        )
         shortcut = find_first_city_war_shortcut(shortcut_lines)
         if shortcut is None:
             return 0, 0, False
 
-        _io.click(ctx, shortcut.click_pt, label=f"city_war:click_first_shortcut:{shortcut.action}")
+        _io.click(
+            ctx,
+            shortcut.click_pt,
+            label=f"city_war:click_first_shortcut:{shortcut.action}",
+        )
         action = None
         title_lines = []
         ring_lines = []
         for attempt in range(5):
             popup_frame = _io.capture(ctx)
-            title_lines = _io.ocr_lines(ctx, popup_frame, CITY_POPUP_TITLE_ROI, roi_name="city_popup_title")
-            ring_lines = _io.ocr_lines(ctx, popup_frame, CITY_POPUP_ACTION_RING_ROI, roi_name="city_popup_ring")
-            action = find_city_popup_action(title_lines, ring_lines, preferred_action=shortcut.action)
+            title_lines = _io.ocr_lines(
+                ctx, popup_frame, CITY_POPUP_TITLE_ROI, roi_name="city_popup_title"
+            )
+            ring_lines = _io.ocr_lines(
+                ctx, popup_frame, CITY_POPUP_ACTION_RING_ROI, roi_name="city_popup_ring"
+            )
+            action = find_city_popup_action(
+                title_lines, ring_lines, preferred_action=shortcut.action
+            )
             if action is not None:
                 break
             if attempt < 4 and _io.settle_s(ctx) > 0.0:
@@ -396,7 +462,9 @@ class CityWarTask(BaseAutonomousTask):
         fs_frame = _io.capture(ctx)
         snapshot = self._fleet_service.read_fleet_select(ctx, fs_frame)
         if snapshot is None:
-            logger.warning("[cityWar] 点击 %s 后未识别到选择舰队弹窗", action.action_word)
+            logger.warning(
+                "[cityWar] 点击 %s 后未识别到选择舰队弹窗", action.action_word
+            )
             return 0, 0, True
 
         repaired = 0
@@ -404,11 +472,15 @@ class CityWarTask(BaseAutonomousTask):
         enabled_set = set(int(i) for i in enabled_fleets)
 
         # 1. 先检查所有启用且空闲的舰队：显示耐久不足 -> 点击免费维修
-        popup_lines = _io.ocr_lines(ctx, fs_frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
+        popup_lines = _io.ocr_lines(
+            ctx, fs_frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan"
+        )
         dur_map = inspect_fleet_select_durability(popup_lines)
         for idx in sorted(enabled_set):
             info = dur_map.get(idx)
-            if info is None or not (info.is_idle and info.low_durability and info.has_repair_button):
+            if info is None or not (
+                info.is_idle and info.low_durability and info.has_repair_button
+            ):
                 continue
             if self._try_free_repair_row(ctx, fs_frame, idx):
                 repaired += 1
@@ -427,7 +499,9 @@ class CityWarTask(BaseAutonomousTask):
                 snapshot = self._fleet_service.read_fleet_select(ctx, fs_frame)
                 if snapshot is None:
                     return repaired, dispatched, True
-                popup_lines = _io.ocr_lines(ctx, fs_frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
+                popup_lines = _io.ocr_lines(
+                    ctx, fs_frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan"
+                )
                 dur_map = inspect_fleet_select_durability(popup_lines)
 
         # 2. 对健康（非耐久不足）且空闲的启用舰队勾选并出征
@@ -443,9 +517,17 @@ class CityWarTask(BaseAutonomousTask):
         ]
         if healthy_targets:
             toggles = [i for i in snapshot.checked_indices if i not in healthy_targets]
-            toggles += [i for i in healthy_targets if rows_by_idx[i].checkbox is CheckboxState.UNCHECKED]
+            toggles += [
+                i
+                for i in healthy_targets
+                if rows_by_idx[i].checkbox is CheckboxState.UNCHECKED
+            ]
             for idx in toggles:
-                _io.click(ctx, fleet_select_checkbox_pt(idx), label=f"city_war:toggle_fleet_{idx + 1}")
+                _io.click(
+                    ctx,
+                    fleet_select_checkbox_pt(idx),
+                    label=f"city_war:toggle_fleet_{idx + 1}",
+                )
             if toggles:
                 fs_frame = _io.capture(ctx)
                 snapshot = self._fleet_service.read_fleet_select(ctx, fs_frame)
@@ -470,7 +552,12 @@ class CityWarTask(BaseAutonomousTask):
                 )
                 _io.click(ctx, snapshot.depart_pt, label="city_war:depart")
                 after = _io.capture(ctx)
-                still_open = self._fleet_service.read_fleet_select(ctx, after, refresh_cache=False) is not None
+                still_open = (
+                    self._fleet_service.read_fleet_select(
+                        ctx, after, refresh_cache=False
+                    )
+                    is not None
+                )
                 if not still_open:
                     dispatched = len(healthy_targets)
                     evidences.append(
@@ -535,7 +622,11 @@ class CityWarTask(BaseAutonomousTask):
                     f"领取在线宝箱 {stats.chests_claimed} 个"
                 )
                 ctx.set_module_output(CITY_WAR_MODULE_ID, stats)
-                made_progress = bool(stats.dispatched_count or stats.repaired_count or stats.chests_claimed)
+                made_progress = bool(
+                    stats.dispatched_count
+                    or stats.repaired_count
+                    or stats.chests_claimed
+                )
                 return TaskExecutionDraft.preempted(
                     claimed_made_progress=made_progress,
                     action_evidences=tuple(evidences),
@@ -544,13 +635,17 @@ class CityWarTask(BaseAutonomousTask):
             # 1. 在线宝箱领取（前 6 个可领则领，严格跳过第 7 个）
             if online_enabled and not chests_done_today:
                 if next_chest_check_ms is None or now_ms >= next_chest_check_ms:
-                    claimed, next_cd, done = self._run_chest_claim(ctx, evidences=evidences)
+                    claimed, next_cd, done = self._run_chest_claim(
+                        ctx, evidences=evidences
+                    )
                     stats.chests_claimed += claimed
                     if done:
                         chests_done_today = True
                         next_chest_check_ms = None
                     elif next_cd is not None:
-                        next_chest_check_ms = ctx.now_ms() + int((next_cd + CITY_WAR_CHEST_BUFFER_S) * 1000)
+                        next_chest_check_ms = ctx.now_ms() + int(
+                            (next_cd + CITY_WAR_CHEST_BUFFER_S) * 1000
+                        )
                     else:
                         next_chest_check_ms = ctx.now_ms() + int(60 * 1000)
                     current_frame = None
@@ -560,11 +655,15 @@ class CityWarTask(BaseAutonomousTask):
             if enabled_fleets:
                 frame = current_frame if current_frame is not None else _io.capture(ctx)
                 current_frame = None
-                status_lines = _io.ocr_lines(ctx, frame, CITY_WAR_STATUS_ROI, roi_name="city_war_status")
+                status_lines = _io.ocr_lines(
+                    ctx, frame, CITY_WAR_STATUS_ROI, roi_name="city_war_status"
+                )
                 war_active = parse_city_war_status_active(status_lines)
                 stats.war_active = war_active
 
-                bar_lines = _io.ocr_lines(ctx, frame, WORLD_FLEET_BAR_ROI, roi_name="world_fleet_bar")
+                bar_lines = _io.ocr_lines(
+                    ctx, frame, WORLD_FLEET_BAR_ROI, roi_name="world_fleet_bar"
+                )
                 slots = parse_city_war_fleet_bar(bar_lines) or ()
                 fleet_wait_s = compute_fleet_wait_s(slots, enabled_fleets)
 
@@ -581,7 +680,9 @@ class CityWarTask(BaseAutonomousTask):
                         # 识别到快捷入口但因油量不足/校验未过未能出征时强制退避，严禁零休眠热循环
                         fleet_wait_s = CITY_WAR_POLL_INTERVAL_S
                     else:
-                        if not war_active and not is_city_war_pre_open_grace(ctx.now_ms()):
+                        if not war_active and not is_city_war_pre_open_grace(
+                            ctx.now_ms()
+                        ):
                             inactive_streak += 1
                             if inactive_streak >= MAX_INACTIVE_CONSECUTIVE:
                                 break
@@ -599,7 +700,11 @@ class CityWarTask(BaseAutonomousTask):
                 break
 
             chest_wait_s: float | None = None
-            if online_enabled and not chests_done_today and next_chest_check_ms is not None:
+            if (
+                online_enabled
+                and not chests_done_today
+                and next_chest_check_ms is not None
+            ):
                 chest_wait_s = max(0.0, (next_chest_check_ms - ctx.now_ms()) / 1000.0)
 
             wait_s = compute_next_step_wait_s(
@@ -619,7 +724,9 @@ class CityWarTask(BaseAutonomousTask):
             f"领取在线宝箱 {stats.chests_claimed} 个"
         )
         ctx.set_module_output(CITY_WAR_MODULE_ID, stats)
-        made_progress = bool(stats.dispatched_count or stats.repaired_count or stats.chests_claimed)
+        made_progress = bool(
+            stats.dispatched_count or stats.repaired_count or stats.chests_claimed
+        )
         return TaskExecutionDraft.waiting_schedule(
             wake_ms,
             persistent=True,
@@ -627,7 +734,9 @@ class CityWarTask(BaseAutonomousTask):
             claimed_made_progress=made_progress,
             action_evidences=tuple(evidences),
             verified_noop=not made_progress,
-            verified_noop_reason="" if made_progress else "本轮城战无可操作空闲舰队或可领宝箱",
+            verified_noop_reason=""
+            if made_progress
+            else "本轮城战无可操作空闲舰队或可领宝箱",
             event=TaskEventContribution(
                 module=CITY_WAR_TARGET_CARD,
                 title="城战自动出征与宝箱",
@@ -670,7 +779,9 @@ class CityWarModule(BaseGameplayModule):
             return None
         now_ms = stats.observed_at_ms or ctx.now_ms()
         summary = stats.last_summary or "城战已就绪"
-        has_action = bool(stats.dispatched_count or stats.repaired_count or stats.chests_claimed)
+        has_action = bool(
+            stats.dispatched_count or stats.repaired_count or stats.chests_claimed
+        )
         return CardContribution(
             card_name=CITY_WAR_TARGET_CARD,
             module_id=CITY_WAR_MODULE_ID,
