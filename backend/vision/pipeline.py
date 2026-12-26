@@ -861,6 +861,118 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             action_word=target_label,
         )
 
+    def verify_world_treasure_loot_entry(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        frame_id: str | None = None,
+        min_score: float = 0.72,
+    ) -> StrongContextProof | None:
+        """正向视觉识别右侧活动栏内动态位移的「搁浅的货轮」小船图标并签发单帧 `StrongContextProof`。"""
+        if frame_bgr is None or frame_bgr.size == 0:
+            return None
+        fid = str(frame_id or f"treasure_loot_entry_{int(time.time() * 1000)}")
+        frame_ref = frame_bgr
+
+        from pathlib import Path
+
+        tpl_path = (
+            Path(__file__).resolve().parents[1]
+            / "assets"
+            / "vision"
+            / "treasure_loot"
+            / "ship_icon.png"
+        )
+        if not tpl_path.is_file():
+            return None
+        tpl = cv2.imread(str(tpl_path))
+        if tpl is None or tpl.size == 0:
+            return None
+
+        # 右侧活动栏有效区（避开顶部商城 y<340 与底部邮件/道具 y>1160）
+        rx1, ry1, rx2, ry2 = 760, 340, 894, 1160
+        h, w = frame_ref.shape[:2]
+        x1, y1, x2, y2 = max(0, rx1), max(0, ry1), min(w, rx2), min(h, ry2)
+        roi = frame_ref[y1:y2, x1:x2]
+        th, tw = tpl.shape[:2]
+        if roi.shape[0] < th or roi.shape[1] < tw:
+            return None
+
+        # 边缘模板匹配（屏蔽透明图标在基地建筑 vs 世界海面上的背景色差异）
+        roi_edges = cv2.Canny(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), 60, 150)
+        tpl_edges = cv2.Canny(cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY), 60, 150)
+        res_bgr = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
+        res_edge = cv2.matchTemplate(roi_edges, tpl_edges, cv2.TM_CCOEFF_NORMED)
+        _min_b, max_b, _ml_b, loc_b = cv2.minMaxLoc(res_bgr)
+        _min_e, max_e, _ml_e, loc_e = cv2.minMaxLoc(res_edge)
+        if float(max_b) >= float(min_score):
+            best_score, best_loc = float(max_b), loc_b
+        elif float(max_e) >= 0.32:
+            best_score, best_loc = float(max_e), loc_e
+        else:
+            return None
+
+        tx = float(max(832.0, min(875.0, x1 + best_loc[0] + tw * 0.5)))
+        ty = float(y1 + best_loc[1] + th * 0.5)
+        exempted = self._exempted_zones_for_target(tx, ty)
+        if exempted is None or not exempted.issubset({"right_shop_and_packs_col"}):
+            return None
+
+        return _issue_strong_context_proof(
+            context_kind="world_treasure_loot_entry",
+            frame_id=fid,
+            x=tx,
+            y=ty,
+            anchor_scores={"treasure_loot_ship_icon": round(best_score, 4)},
+            exempted_zones=exempted,
+            action_word="搁浅的货轮",
+        )
+
+    def verify_world_right_col_scroll(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        start_y: float = 980.0,
+        end_y: float = 680.0,
+        frame_id: str | None = None,
+    ) -> StrongContextProof | None:
+        """在右侧活动栏内签发有界上下滚动 `StrongContextProof`（用于动态活动增减时查找货轮入口）。"""
+        if frame_bgr is None or frame_bgr.size == 0:
+            return None
+        fid = str(frame_id or f"treasure_loot_scroll_{int(time.time() * 1000)}")
+        frame_ref = frame_bgr
+
+        # 确认处于基地或世界主界面（底部存在「世界」或「基地」或「联盟」导航）
+        bottom_lines = self._ocr_abs_lines(
+            frame_ref, (580, 1590, 890, 1674), frame_id=fid, roi_name="right_col_scroll_bottom"
+        )
+        bottom_text = " ".join(ln.text for ln in bottom_lines)
+        if not any(tok in bottom_text for tok in ("世界", "基地", "联盟")):
+            return None
+
+        sx, ex = 845.0, 845.0
+        sy = max(420.0, min(1050.0, float(start_y)))
+        ey = max(420.0, min(1050.0, float(end_y)))
+        ex_start = self._exempted_zones_for_target(sx, sy)
+        ex_end = self._exempted_zones_for_target(ex, ey)
+        if ex_start is None or ex_end is None:
+            return None
+        exempted = ex_start | ex_end
+        if not exempted.issubset({"right_shop_and_packs_col"}):
+            return None
+
+        return _issue_strong_context_proof(
+            context_kind="world_treasure_loot_entry",
+            frame_id=fid,
+            x=sx,
+            y=sy,
+            end_x=ex,
+            end_y=ey,
+            anchor_scores={"main_bottom_nav": 1.0},
+            exempted_zones=exempted,
+            action_word="滚动活动栏",
+        )
+
     def match_item_in_roi(
         self,
         frame_ref: np.ndarray,
