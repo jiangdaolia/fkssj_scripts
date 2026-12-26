@@ -51,6 +51,7 @@ from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.three_module_loop import (
     ARENA_ALLOWED_MODULE_IDS,
     CITY_WAR_ALLOWED_MODULE_IDS,
+    EQUIP_ALLOWED_MODULE_IDS,
     FLOATER_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
     HOMELAND_ALLOWED_MODULE_IDS,
@@ -717,6 +718,7 @@ async def test_museum_explore_runs_after_three_module_loop_and_respects_cooldown
         *THREE_MODULE_ALLOWED_MODULE_IDS,
         *REWARDED_AD_ALLOWED_MODULE_IDS,
         *MUSEUM_ALLOWED_MODULE_IDS,
+        *EQUIP_ALLOWED_MODULE_IDS,
         *FREE_RECRUIT_ALLOWED_MODULE_IDS,
         *LEAGUE_ALLOWED_MODULE_IDS,
         *ARENA_ALLOWED_MODULE_IDS,

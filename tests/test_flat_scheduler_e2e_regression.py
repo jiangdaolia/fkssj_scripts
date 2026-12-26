@@ -180,8 +180,8 @@ def test_legacy_7_stage_orchestration_contract_completely_retired() -> None:
 
     # 全量默认注册表（26 模块 / 32 任务，含城战自动出征与宝箱 cityWar.core:battle）均严格遵循扁平化任务契约，零 execute_stage / stage_slots 残留
     registry = build_default_module_registry()
-    assert len(registry.modules) == 26
-    assert len(registry.all_tasks()) == 32
+    assert len(registry.modules) == 27
+    assert len(registry.all_tasks()) == 33
     for module in registry.modules:
         assert not hasattr(module.descriptor, "stage_slots")
         assert not hasattr(module, "execute_stage")

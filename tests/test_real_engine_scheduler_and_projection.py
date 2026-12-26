@@ -66,6 +66,7 @@ EXPECTED_10_CONNECTED_CARDS = frozenset(
         "居民需求",
         "贸易港口",
         "博物馆探宝",
+        "装备厂",
         "英雄",
         "藏品",
         "联盟",
@@ -530,7 +531,7 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
     active_cards = set(assembler.active_card_capabilities().keys())
     assert set(modules.keys()) == EXPECTED_10_CONNECTED_CARDS == active_cards
     unimplemented_cards = set(DEFAULT_25_CARD_MODULES) - EXPECTED_10_CONNECTED_CARDS
-    assert len(unimplemented_cards) == 9
+    assert len(unimplemented_cards) == 8
     for u in unimplemented_cards:
         assert u not in modules
 

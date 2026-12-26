@@ -138,7 +138,7 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             assert real_cap["logCards"]["福利"] == "partial"
             assert real_cap["tabs"]["welfare"]["status"] == "partial"
             assert real_cap["tabs"]["welfare"]["label"] == "部分实现 2/2"
-            assert real_cap["tabs"]["island"]["label"] == "部分实现 9/17"
+            assert real_cap["tabs"]["island"]["label"] == "部分实现 10/17"
             assert real_cap["tabs"]["world"]["label"] == "部分实现 2/14"
             assert real_cap["tabs"]["activity"]["label"] == "尚未实现"
 

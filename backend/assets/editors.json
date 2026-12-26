@@ -755,6 +755,13 @@
           "description": "按 10 小时冷却周期执行家园工坊纯无钻领体力、合成、解格与交单闭环"
         },
         {
+          "id": "island.equip:forge",
+          "label": "装备厂自动锻造",
+          "defaultTier": "P3",
+          "defaultOrder": 59,
+          "description": "按实测锻造倒计时自动领取完工装备并按配置类型、品质与万能图纸规则续造下一件装备"
+        },
+        {
           "id": "island.floater:scan",
           "label": "漂浮物打捞",
           "defaultTier": "P3",
@@ -860,6 +867,7 @@
           "hero.recruit:free",
           "antique.recruit:free",
           "island.homeland:workshop",
+          "island.equip:forge",
           "island.floater:scan",
           "island.gather.salvage:collect",
           "island.gather.fishing:collect",

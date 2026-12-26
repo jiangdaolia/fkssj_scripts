@@ -102,6 +102,13 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "island.museum.enabled",
         "island.museum.factor",
         "island.museum.maps",
+        # island.equip (6，装备厂自动领取与自动打造核心闭环)
+        "island.equip.enabled",
+        "island.equip.collect",
+        "island.equip.make",
+        "island.equip.makeTypes",
+        "island.equip.makeQualities",
+        "island.equip.universal",
         # island.homeland (10，ADR-0032 家园工坊无钻闭环)
         "island.homeland.enabled",
         "island.homeland.workshop.enabled",
@@ -184,7 +191,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
                     visible_regular_fields[fpath] = fld
 
     reg = build_default_module_registry()
-    assert len(reg) == 26
+    assert len(reg) == 27
 
     for mod in reg:
         mod_id = mod.descriptor.module_id
@@ -202,7 +209,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 66
+    assert len(implemented_switches) == 70
 
     # 契约反例校验：禁止元组前缀、虚拟开关与非法空白/点分路径
     with pytest.raises(TypeError):
@@ -496,12 +503,12 @@ async def test_mock_and_real_capabilities_http_api_truth_source_and_log_cards_al
                 "海商王",
                 "联盟商船",
                 "闯关",
-                "装备厂",
                 "海兽",
                 "钻石统计",
                 "远征副本",
             ):
                 assert real_cap["logCards"][unimpl_card] == "unimplemented"
+            assert real_cap["logCards"]["装备厂"] == "partial"
 
 
 def test_subset_engine_and_raw_caps_dict_never_produce_false_greens(tmp_path: Path) -> None:

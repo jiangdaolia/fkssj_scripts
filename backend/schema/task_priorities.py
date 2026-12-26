@@ -128,6 +128,12 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
         "defaultOrder": 58,
     },
     {
+        "id": "island.equip:forge",
+        "label": "装备厂自动锻造",
+        "defaultTier": "P3",
+        "defaultOrder": 59,
+    },
+    {
         "id": "island.floater:scan",
         "label": "漂浮物打捞",
         "defaultTier": "P3",

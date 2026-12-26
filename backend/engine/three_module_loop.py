@@ -65,6 +65,9 @@ REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
 # 博物馆 4 小时循环探宝派遣模块：受 `island.museum.enabled` 与 4h/返航倒计时持久化冷却门控
 MUSEUM_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.museum",)
 
+# 装备厂自动领取与自动打造模块：受 `island.equip.enabled` 与实测锻造倒计时持久化冷却门控
+EQUIP_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.equip",)
+
 # 家园工坊 10 小时固定持久化周期模块（ADR-0032）：受 `island.homeland.enabled && workshop.enabled` 与 10h 持久化冷却门控
 HOMELAND_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.homeland",)
 
@@ -472,6 +475,37 @@ def resolve_earliest_museum_due_ms(
     )
 
 
+def resolve_earliest_equip_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取装备厂（`island.equip:forge`）下一次计划唤醒时间戳（含锻造完工倒计时与缺料复检；仅在开关开启时生效）。"""
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    if isinstance(cfg, Mapping):
+        island_cfg = cfg.get("island")
+        equip_cfg = island_cfg.get("equip") if isinstance(island_cfg, Mapping) else None
+        if not (
+            isinstance(equip_cfg, Mapping)
+            and bool(equip_cfg.get("enabled", False))
+            and (bool(equip_cfg.get("collect", True)) or bool(equip_cfg.get("make", False)))
+        ):
+            return None
+
+    return _resolve_module_cooldown_due_ms(
+        ctx,
+        module_id="island.equip",
+        output_key="island.equip:forge",
+        cooldown_key="forge_next_due_at",
+        runtime_state=runtime_state,
+        now_ms=now_ms,
+    )
+
+
 def resolve_earliest_free_recruit_due_ms(
     ctx: CycleContext | None,
     *,
@@ -839,6 +873,7 @@ def compute_shortest_production_wake_at_ms(
     farm_wakeup_delay_s: float = DEFAULT_FARM_WAKEUP_DELAY_S,
     factory_min_next_visit_at_ms: int | None = None,
     earliest_museum_ms: int | None = None,
+    earliest_equip_ms: int | None = None,
     earliest_free_recruit_ms: int | None = None,
     earliest_idle_chest_ms: int | None = None,
     earliest_league_hangup_ms: int | None = None,
@@ -897,6 +932,11 @@ def compute_shortest_production_wake_at_ms(
         museum_target_ms = int(earliest_museum_ms)
         if museum_target_ms > now_i:
             candidates.append((museum_target_ms, "museum_due"))
+
+    if earliest_equip_ms is not None and not isinstance(earliest_equip_ms, bool):
+        equip_target_ms = int(earliest_equip_ms)
+        if equip_target_ms > now_i:
+            candidates.append((equip_target_ms, "equip_due"))
 
     if earliest_free_recruit_ms is not None and not isinstance(earliest_free_recruit_ms, bool):
         recruit_target_ms = int(earliest_free_recruit_ms)
@@ -1045,6 +1085,7 @@ __all__ = [
     "DEFAULT_FARM_WAKEUP_DELAY_S",
     "DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD",
     "DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S",
+    "EQUIP_ALLOWED_MODULE_IDS",
     "FACTORY_ANCHOR_STAGE_INDEX",
     "FACTORY_LOOP_GROUP_ID",
     "FACTORY_POST_COMPLETION_TRIGGERS",
@@ -1071,6 +1112,7 @@ __all__ = [
     "compute_shortest_production_wake_at_ms",
     "resolve_default_independent_group_wake_ms",
     "resolve_earliest_arena_sweep_due_ms",
+    "resolve_earliest_equip_due_ms",
     "resolve_earliest_factory_claim_ms",
     "resolve_earliest_farm_due_ms",
     "resolve_earliest_farm_mature_ms",

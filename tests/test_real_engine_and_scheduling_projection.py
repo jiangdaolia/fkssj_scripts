@@ -759,8 +759,8 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
             active_real_cards = {
                 card for card, st in cap_data["logCards"].items() if st in ("connected", "partial")
             }
-            assert len(unimplemented_cards) == 9
-            assert len(active_real_cards) == 16
+            assert len(unimplemented_cards) == 8
+            assert len(active_real_cards) == 17
             for u_card in unimplemented_cards:
                 assert u_card not in real_state["modules"], f"未实现卡片 {u_card} 不应混入快照数据"
             for c_card in active_real_cards:
