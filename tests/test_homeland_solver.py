@@ -31,7 +31,9 @@ from backend.engine.modules.island._homeland_solver import (
 
 
 def _board(*cells: BoardCell, empty_count: int = 0) -> dict[tuple[int, int], BoardCell]:
-    grid: dict[tuple[int, int], BoardCell] = {(cell.row, cell.col): cell for cell in cells}
+    grid: dict[tuple[int, int], BoardCell] = {
+        (cell.row, cell.col): cell for cell in cells
+    }
     added = 0
     for r in range(9):
         for c in range(7):
@@ -72,7 +74,12 @@ class TestHomelandChainsCatalog:
             "stamina_bottle": ("consumable", False, 5, 5),
             "coin": ("consumable", False, 5, 5),
         }
-        for chain_id, (system, is_byproduct, safety_cap, length) in expected_chains.items():
+        for chain_id, (
+            system,
+            is_byproduct,
+            safety_cap,
+            length,
+        ) in expected_chains.items():
             chain = catalog.get_chain(chain_id)
             assert chain is not None, f"missing chain {chain_id}"
             assert chain.system == system
@@ -92,7 +99,11 @@ class TestHomelandChainsCatalog:
         # 核验繁体 / 别名归一
         paper_alias = catalog.lookup_item("紙袋")
         assert paper_alias is not None
-        assert (paper_alias.chain_id, paper_alias.level, paper_alias.canonical_name) == (
+        assert (
+            paper_alias.chain_id,
+            paper_alias.level,
+            paper_alias.canonical_name,
+        ) == (
             "paper_sub",
             3,
             "纸袋",
@@ -139,7 +150,9 @@ class TestHomelandChainsCatalog:
         assert catalog.max_burst_for_producer("海水过滤器", "water") == 10
         assert catalog.max_burst_for_producer("咸鱼风干机", "fish_main") == 18
 
-    def test_validate_asset_rejects_duplicate_items_and_broken_secondary_ref(self) -> None:
+    def test_validate_asset_rejects_duplicate_items_and_broken_secondary_ref(
+        self,
+    ) -> None:
         raw = json.loads(DEFAULT_HOMELAND_CHAINS_PATH.read_text(encoding="utf-8"))
 
         dup = copy.deepcopy(raw)
@@ -148,7 +161,9 @@ class TestHomelandChainsCatalog:
             validate_homeland_chains_asset(dup)
 
         broken_sec = copy.deepcopy(raw)
-        broken_sec["chains"]["water"]["requiresSecondaryProducer"]["chainId"] = "nonexistent"
+        broken_sec["chains"]["water"]["requiresSecondaryProducer"]["chainId"] = (
+            "nonexistent"
+        )
         with pytest.raises(HomelandChainsAssetError, match="次级生成器"):
             validate_homeland_chains_asset(broken_sec)
 
@@ -159,7 +174,9 @@ class TestHomelandChainsCatalog:
 
 
 class TestEstimateLv1Deficit:
-    def test_exact_piece_present_returns_zero_and_lower_pieces_subtract_units(self) -> None:
+    def test_exact_piece_present_returns_zero_and_lower_pieces_subtract_units(
+        self,
+    ) -> None:
         # 衣服(Lv5) = 16 个 1 级碎布
         assert estimate_lv1_deficit("衣服", 5, _board()) == 16
 
@@ -177,7 +194,9 @@ class TestEstimateLv1Deficit:
         )
         assert estimate_lv1_deficit("衣服", 5, board_partial) == 3
 
-    def test_excludes_green_checked_pieces_and_counts_target_minus_one_cobweb(self) -> None:
+    def test_excludes_green_checked_pieces_and_counts_target_minus_one_cobweb(
+        self,
+    ) -> None:
         # 衣服(Lv5) 需要 16；已有 1 件打绿勾的隔热棉(Lv4) 受保护不可拆解，不计入；
         # 网状格里恰好有 1 件隔热棉(Lv4) 可折半工作量（贡献 8）-> 剩余缺口 8
         board = _board(
@@ -194,7 +213,9 @@ class TestEstimateLv1Deficit:
 
 
 class TestPlanDisjointMergeWave:
-    def test_regression_two_lv5_clothes_never_merge_into_unneeded_lv6_life_jacket(self) -> None:
+    def test_regression_two_lv5_clothes_never_merge_into_unneeded_lv6_life_jacket(
+        self,
+    ) -> None:
         """显式回归：两件 5 级衣服绝不合出无需求的 6 级救生衣（涵盖订单需求、无需求宽裕盘面及紧缩盘面）。"""
         cfg = WorkshopSolverConfig(auto_compose=True)
 
@@ -205,7 +226,11 @@ class TestPlanDisjointMergeWave:
                 BoardCell(0, 1, "NORMAL", "衣服", 5, has_check=False),
                 empty_count=10,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("衣服", 5, checked=False),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("衣服", 5, checked=False),)
+                ),
+            ),
         )
         assert plan_disjoint_merge_wave(state_with_order, cfg) == ()
 
@@ -231,7 +256,9 @@ class TestPlanDisjointMergeWave:
         )
         assert plan_disjoint_merge_wave(state_no_order_tight, cfg) == ()
 
-    def test_protects_green_checked_finished_piece_even_when_higher_order_exists(self) -> None:
+    def test_protects_green_checked_finished_piece_even_when_higher_order_exists(
+        self,
+    ) -> None:
         cfg = WorkshopSolverConfig(auto_compose=True)
         orders = (
             WorkshopOrder(tray_index=0, items=(OrderItem("衣服", 5, checked=True),)),
@@ -265,7 +292,9 @@ class TestPlanDisjointMergeWave:
         assert wave[0].dst == (0, 2)
         assert (wave[0].result_name, wave[0].result_level) == ("救生衣", 6)
 
-    def test_offscreen_green_checks_on_all_copies_only_reserve_one_and_merge_surplus(self) -> None:
+    def test_offscreen_green_checks_on_all_copies_only_reserve_one_and_merge_surplus(
+        self,
+    ) -> None:
         """实机回归：屏幕外隐藏订单令盘面全部 4 件鱼丸(Lv4)都打绿勾时，仅保底留 1 件，放行富余合成烤鱼丸(Lv5)。"""
         cfg = WorkshopSolverConfig(auto_compose=True)
         orders = (
@@ -286,13 +315,17 @@ class TestPlanDisjointMergeWave:
         )
         # 保留 1 件后仍有 3 件富余（3*8=24 >= 16）-> 烤鱼丸(Lv5)净缺口为 0，绝不再盲目消耗体力产出
         assert estimate_lv1_deficit("烤鱼丸", 5, cells) == 0
-        wave = plan_disjoint_merge_wave(WorkshopBoardState(cells=cells, orders=orders, stamina=50), cfg)
+        wave = plan_disjoint_merge_wave(
+            WorkshopBoardState(cells=cells, orders=orders, stamina=50), cfg
+        )
         assert len(wave) == 1
         assert (wave[0].result_name, wave[0].result_level) == ("烤鱼丸", 5)
         # 必须至少保留最后 1 件绿勾鱼丸不被拆散
         assert (2, 1) not in (wave[0].src, wave[0].dst)
 
-    def test_ignores_fourth_offscreen_order_and_never_merges_above_target_level(self) -> None:
+    def test_ignores_fourth_offscreen_order_and_never_merges_above_target_level(
+        self,
+    ) -> None:
         cfg = WorkshopSolverConfig(auto_compose=True)
         # 前 3 条可见订单只要求布匹(Lv3)；第 4 条（tray_index=3）不可见订单才要救生衣(Lv6)
         state = WorkshopBoardState(
@@ -304,10 +337,18 @@ class TestPlanDisjointMergeWave:
                 empty_count=10,
             ),
             orders=(
-                WorkshopOrder(tray_index=0, items=(OrderItem("布匹", 3, checked=False),)),
-                WorkshopOrder(tray_index=1, items=(OrderItem("鱼丸", 4, checked=False),)),
-                WorkshopOrder(tray_index=2, items=(OrderItem("淡水", 2, checked=False),)),
-                WorkshopOrder(tray_index=3, items=(OrderItem("救生衣", 6, checked=False),)),
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("布匹", 3, checked=False),)
+                ),
+                WorkshopOrder(
+                    tray_index=1, items=(OrderItem("鱼丸", 4, checked=False),)
+                ),
+                WorkshopOrder(
+                    tray_index=2, items=(OrderItem("淡水", 2, checked=False),)
+                ),
+                WorkshopOrder(
+                    tray_index=3, items=(OrderItem("救生衣", 6, checked=False),)
+                ),
             ),
         )
         # 布匹已达 Lv3 且不可超过目标等级；第 4 条订单不可见 -> 衣服也不得合出 6 级
@@ -354,7 +395,8 @@ class TestPlanDisjointMergeWave:
         wave_five = plan_disjoint_merge_wave(state_five_paper_bags, cfg)
         assert len(wave_five) == 2
         assert all(
-            (s.item_name, s.level, s.result_name, s.result_level) == ("纸袋", 3, "礼品盒", 4)
+            (s.item_name, s.level, s.result_name, s.result_level)
+            == ("纸袋", 3, "礼品盒", 4)
             for s in wave_five
         )
 
@@ -406,10 +448,16 @@ class TestPlanDisjointMergeWave:
                 BoardCell(2, 3, "NORMAL", "救生衣", 6),
                 empty_count=10,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("风筝", 5, checked=False),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("风筝", 5, checked=False),)
+                ),
+            ),
         )
         wave_main_overflow = plan_disjoint_merge_wave(state_main_as_byproduct, cfg)
-        assert [(s.item_name, s.result_name, s.result_level) for s in wave_main_overflow] == [
+        assert [
+            (s.item_name, s.result_name, s.result_level) for s in wave_main_overflow
+        ] == [
             ("衣服", "救生衣", 6),
             ("救生衣", "渔夫帽", 7),
         ]
@@ -424,7 +472,11 @@ class TestPlanDisjointMergeWave:
                 BoardCell(1, 2, "NORMAL", "礼品盒", 4),
                 empty_count=10,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("纸袋", 3, checked=False),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("纸袋", 3, checked=False),)
+                ),
+            ),
         )
         wave_above = plan_disjoint_merge_wave(state_above_target_overflow, cfg)
         assert [(s.item_name, s.result_name, s.result_level) for s in wave_above] == [
@@ -466,7 +518,11 @@ class TestPlanDisjointMergeWave:
                 BoardCell(0, 3, "NORMAL", "海水提取器", 4),
                 empty_count=10,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("海藻水", 5, checked=False),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("海藻水", 5, checked=False),)
+                ),
+            ),
         )
         wave = plan_disjoint_merge_wave(state_four_lv4, cfg)
         assert len(wave) == 1
@@ -482,11 +538,17 @@ class TestPlanDisjointMergeWave:
                 BoardCell(0, 2, "NORMAL", "海水提取器", 4),
                 empty_count=3,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("海藻水", 5, checked=False),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("海藻水", 5, checked=False),)
+                ),
+            ),
         )
         assert plan_disjoint_merge_wave(state_already_one, cfg) == ()
 
-    def test_cobweb_unlock_priority_disjoint_coords_and_blacklist_exclusion(self) -> None:
+    def test_cobweb_unlock_priority_disjoint_coords_and_blacklist_exclusion(
+        self,
+    ) -> None:
         cfg = WorkshopSolverConfig(auto_compose=True, use_coins=True, coin_level=5)
 
         state = WorkshopBoardState(
@@ -506,7 +568,11 @@ class TestPlanDisjointMergeWave:
                 BoardCell(4, 1, "CONSUMABLE", "5级家园币", 5),
                 empty_count=10,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("鱼丸", 4, checked=False),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("鱼丸", 4, checked=False),)
+                ),
+            ),
             failed_merges=frozenset({((0, 0), (2, 0)), ((1, 0), (1, 1))}),
         )
         wave = plan_disjoint_merge_wave(state, cfg)
@@ -535,13 +601,17 @@ class TestPlanDisjointMergeWave:
 
 
 class TestPlanBurstTap:
-    def test_burst_count_bounded_by_deficit_empty_spendable_stamina_and_cap(self) -> None:
+    def test_burst_count_bounded_by_deficit_empty_spendable_stamina_and_cap(
+        self,
+    ) -> None:
         # 目标 烤鱼(Lv6) 缺口 32，常规生成器单批上限 18
         base_cells = _board(
             BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
             empty_count=30,
         )
-        order = (WorkshopOrder(tray_index=0, items=(OrderItem("烤鱼", 6, checked=False),)),)
+        order = (
+            WorkshopOrder(tray_index=0, items=(OrderItem("烤鱼", 6, checked=False),)),
+        )
 
         # 1. 受单批常规上限 18 约束
         act_cap = plan_burst_tap(
@@ -567,7 +637,9 @@ class TestPlanBurstTap:
 
         act_empty_no_reserve = plan_burst_tap(
             WorkshopBoardState(cells=few_empty, orders=order, stamina=100),
-            WorkshopSolverConfig(auto_compose=True, stamina_reserve=0, burst_empty_reserve=0),
+            WorkshopSolverConfig(
+                auto_compose=True, stamina_reserve=0, burst_empty_reserve=0
+            ),
         )
         assert act_empty_no_reserve is not None
         assert act_empty_no_reserve.taps == 5
@@ -598,7 +670,11 @@ class TestPlanBurstTap:
         act_def = plan_burst_tap(
             WorkshopBoardState(
                 cells=small_deficit_cells,
-                orders=(WorkshopOrder(tray_index=0, items=(OrderItem("鱼饼", 3, checked=False),)),),
+                orders=(
+                    WorkshopOrder(
+                        tray_index=0, items=(OrderItem("鱼饼", 3, checked=False),)
+                    ),
+                ),
                 stamina=100,
             ),
             WorkshopSolverConfig(auto_compose=True),
@@ -609,7 +685,9 @@ class TestPlanBurstTap:
     def test_water_order_auto_rebuilds_lv5_filter_then_taps_consumable_filter_conservatively(
         self,
     ) -> None:
-        order = (WorkshopOrder(tray_index=0, items=(OrderItem("海藻水", 5, checked=False),)),)
+        order = (
+            WorkshopOrder(tray_index=0, items=(OrderItem("海藻水", 5, checked=False),)),
+        )
         cfg = WorkshopSolverConfig(auto_compose=True)
 
         # 无 5 级海水过滤器 -> 自动切换点击简易打捞网补造 1 个 5 级海水过滤器（缺口 16）
@@ -658,7 +736,11 @@ class TestPlanBurstTap:
                 BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
                 empty_count=15,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("鱼油胶囊", 7, checked=False),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("鱼油胶囊", 7, checked=False),)
+                ),
+            ),
             stamina=100,
         )
         act_bp_fish = plan_burst_tap(state_byproduct_fish, cfg)
@@ -673,7 +755,11 @@ class TestPlanBurstTap:
                 BoardCell(0, 0, "PRODUCER", "线团", 5, has_lightning=True),
                 empty_count=15,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("纸袋", 3, checked=False),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("纸袋", 3, checked=False),)
+                ),
+            ),
             stamina=100,
         )
         act_bp_paper = plan_burst_tap(state_byproduct_paper, cfg)
@@ -703,16 +789,36 @@ class TestPlanBurstTap:
         # 第 1 个生成器冷却中，自动切换到第 2 个未冷却的同系生成器，并优先按最小缺口选择订单目标
         state_multi = WorkshopBoardState(
             cells=_board(
-                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True, on_cooldown=True),
-                BoardCell(0, 1, "PRODUCER", "鱼桶", 4, has_lightning=True, on_cooldown=False),
-                BoardCell(1, 0, "PRODUCER", "线团", 5, has_lightning=True, on_cooldown=False),
+                BoardCell(
+                    0,
+                    0,
+                    "PRODUCER",
+                    "咸鱼风干机",
+                    5,
+                    has_lightning=True,
+                    on_cooldown=True,
+                ),
+                BoardCell(
+                    0, 1, "PRODUCER", "鱼桶", 4, has_lightning=True, on_cooldown=False
+                ),
+                BoardCell(
+                    1, 0, "PRODUCER", "线团", 5, has_lightning=True, on_cooldown=False
+                ),
                 empty_count=20,
             ),
             orders=(
-                WorkshopOrder(tray_index=0, items=(OrderItem("衣服", 5, checked=False),)),  # 缺口 16
-                WorkshopOrder(tray_index=1, items=(OrderItem("鱼饼", 3, checked=False),)),  # 缺口 4
-                WorkshopOrder(tray_index=2, items=(OrderItem("生鱼片", 2, checked=True),)),  # 已满足
-                WorkshopOrder(tray_index=3, items=(OrderItem("碎布", 1, checked=False),)),  # 第4条不可见
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("衣服", 5, checked=False),)
+                ),  # 缺口 16
+                WorkshopOrder(
+                    tray_index=1, items=(OrderItem("鱼饼", 3, checked=False),)
+                ),  # 缺口 4
+                WorkshopOrder(
+                    tray_index=2, items=(OrderItem("生鱼片", 2, checked=True),)
+                ),  # 已满足
+                WorkshopOrder(
+                    tray_index=3, items=(OrderItem("碎布", 1, checked=False),)
+                ),  # 第4条不可见
             ),
             stamina=100,
         )
@@ -911,8 +1017,18 @@ class TestPlanNextActionAndConsumables:
                 empty_count=0,
             ),
             orders=(
-                WorkshopOrder(tray_index=0, items=(OrderItem("鱼", 1, checked=True),), reward=30, ready=True),
-                WorkshopOrder(tray_index=3, items=(OrderItem("生鱼片", 2, checked=True),), reward=99, ready=True),
+                WorkshopOrder(
+                    tray_index=0,
+                    items=(OrderItem("鱼", 1, checked=True),),
+                    reward=30,
+                    ready=True,
+                ),
+                WorkshopOrder(
+                    tray_index=3,
+                    items=(OrderItem("生鱼片", 2, checked=True),),
+                    reward=99,
+                    ready=True,
+                ),
             ),
             stamina=0,
         )
@@ -920,7 +1036,9 @@ class TestPlanNextActionAndConsumables:
         # 即使 autoCompose=False、体力=0、空位=0，只要 submitOrders=True 仍优先交单
         plan = plan_next_action(
             state,
-            WorkshopSolverConfig(auto_compose=False, submit_orders=True, stamina_reserve=50),
+            WorkshopSolverConfig(
+                auto_compose=False, submit_orders=True, stamina_reserve=50
+            ),
         )
         assert plan.kind == "submit_order"
         assert plan.submit_order is not None
@@ -937,10 +1055,27 @@ class TestPlanNextActionAndConsumables:
         only_offscreen = WorkshopBoardState(
             cells=_board(empty_count=5),
             orders=(
-                WorkshopOrder(tray_index=0, items=(OrderItem("鱼", 1, checked=False),), ready=False),
-                WorkshopOrder(tray_index=1, items=(OrderItem("淡水", 2, checked=False),), ready=False),
-                WorkshopOrder(tray_index=2, items=(OrderItem("碎布", 1, checked=False),), ready=False),
-                WorkshopOrder(tray_index=3, items=(OrderItem("烤鱼", 6, checked=True),), reward=88, ready=True),
+                WorkshopOrder(
+                    tray_index=0,
+                    items=(OrderItem("鱼", 1, checked=False),),
+                    ready=False,
+                ),
+                WorkshopOrder(
+                    tray_index=1,
+                    items=(OrderItem("淡水", 2, checked=False),),
+                    ready=False,
+                ),
+                WorkshopOrder(
+                    tray_index=2,
+                    items=(OrderItem("碎布", 1, checked=False),),
+                    ready=False,
+                ),
+                WorkshopOrder(
+                    tray_index=3,
+                    items=(OrderItem("烤鱼", 6, checked=True),),
+                    reward=88,
+                    ready=True,
+                ),
             ),
             stamina=0,
         )
@@ -952,8 +1087,12 @@ class TestPlanNextActionAndConsumables:
             == "noop"
         )
 
-    def test_stamina_reserve_blocks_spawning_but_still_runs_zero_stamina_merges(self) -> None:
-        cfg = WorkshopSolverConfig(auto_compose=True, submit_orders=True, stamina_reserve=50)
+    def test_stamina_reserve_blocks_spawning_but_still_runs_zero_stamina_merges(
+        self,
+    ) -> None:
+        cfg = WorkshopSolverConfig(
+            auto_compose=True, submit_orders=True, stamina_reserve=50
+        )
 
         # 体力 40 <= staminaReserve(50)，但盘面有 0 体力目标合并（鱼+鱼->生鱼片）-> 正常执行合并
         state_can_merge = WorkshopBoardState(
@@ -963,7 +1102,11 @@ class TestPlanNextActionAndConsumables:
                 BoardCell(0, 2, "NORMAL", "鱼", 1),
                 empty_count=10,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("生鱼片", 2, checked=False),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("生鱼片", 2, checked=False),)
+                ),
+            ),
             stamina=40,
         )
         plan_merge = plan_next_action(state_can_merge, cfg)
@@ -978,7 +1121,11 @@ class TestPlanNextActionAndConsumables:
                 BoardCell(0, 1, "NORMAL", "生鱼片", 2),
                 empty_count=11,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("鱼饼", 3, checked=False),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("鱼饼", 3, checked=False),)
+                ),
+            ),
             stamina=40,
         )
         plan_reserved = plan_next_action(state_after_merge, cfg)
@@ -986,7 +1133,9 @@ class TestPlanNextActionAndConsumables:
         assert plan_reserved.noop is not None
         assert plan_reserved.noop.stamina_reserved is True
 
-    def test_use_coins_and_use_stamina_bottles_thresholds_and_one_by_one_semantics(self) -> None:
+    def test_use_coins_and_use_stamina_bottles_thresholds_and_one_by_one_semantics(
+        self,
+    ) -> None:
         # 1. useCoins=True, coinLevel=4 -> 仅使用 >= 4 级的家园币，3 级不使用
         state_coins = WorkshopBoardState(
             cells=_board(
@@ -1006,7 +1155,11 @@ class TestPlanNextActionAndConsumables:
             state_coins, WorkshopSolverConfig(use_coins=True, coin_level=4)
         )
         assert use_coin is not None
-        assert (use_coin.consumable_kind, use_coin.coord, use_coin.level) == ("coin", (0, 1), 4)
+        assert (use_coin.consumable_kind, use_coin.coord, use_coin.level) == (
+            "coin",
+            (0, 1),
+            4,
+        )
 
         # 2. useStaminaBottles=True, bottleLevel=5 -> 仅体力 < 200 才触发，且每次仅返回 1 瓶
         bottles_cells = _board(
@@ -1055,7 +1208,9 @@ class TestPlanNextActionAndConsumables:
             is None
         )
 
-    def test_full_board_deadlock_with_zero_empty_cells_never_emits_sell_or_delete(self) -> None:
+    def test_full_board_deadlock_with_zero_empty_cells_never_emits_sell_or_delete(
+        self,
+    ) -> None:
         cfg = WorkshopSolverConfig(
             auto_compose=True,
             submit_orders=True,
@@ -1077,7 +1232,11 @@ class TestPlanNextActionAndConsumables:
                 BoardCell(0, 6, "BUBBLE", "时间泡泡", 1),
                 empty_count=0,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("烤鱼", 6, checked=False),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("烤鱼", 6, checked=False),)
+                ),
+            ),
             stamina=100,
         )
         plan = plan_next_action(deadlock_state, cfg)
@@ -1134,10 +1293,22 @@ class TestPlanNextActionAndConsumables:
 
         state_cd = WorkshopBoardState(
             cells=_board(
-                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True, on_cooldown=True),
+                BoardCell(
+                    0,
+                    0,
+                    "PRODUCER",
+                    "咸鱼风干机",
+                    5,
+                    has_lightning=True,
+                    on_cooldown=True,
+                ),
                 empty_count=10,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("鱼丸", 4, checked=False),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("鱼丸", 4, checked=False),)
+                ),
+            ),
             stamina=80,
         )
         plan_cd = plan_next_action(state_cd, cfg)
@@ -1159,12 +1330,19 @@ class TestPlanNextActionAndConsumables:
                 BoardCell(0, 2, "NORMAL", "布匹", 3),
                 empty_count=8,
             ),
-            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("布匹", 3, checked=True),)),),
+            orders=(
+                WorkshopOrder(
+                    tray_index=0, items=(OrderItem("布匹", 3, checked=True),)
+                ),
+            ),
         )
         wave_surplus = plan_disjoint_merge_wave(state_surplus_three, cfg)
         assert len(wave_surplus) == 1
         assert (wave_surplus[0].src, wave_surplus[0].dst) == ((0, 1), (0, 2))
-        assert (wave_surplus[0].result_name, wave_surplus[0].result_level) == ("隔热棉", 4)
+        assert (wave_surplus[0].result_name, wave_surplus[0].result_level) == (
+            "隔热棉",
+            4,
+        )
 
         # 订单 0 要 2 个布匹(Lv3)，盘面只有 3 个布匹(Lv3) -> 必须保护 2 个给订单，仅剩 1 个不可配对，绝不拆散订单
         state_surplus_protected = WorkshopBoardState(
@@ -1227,7 +1405,11 @@ class TestPlanNextActionAndConsumables:
         )
         wave_toy = plan_disjoint_merge_wave(state_toy_three, cfg)
         assert len(wave_toy) == 1
-        assert (wave_toy[0].item_name, wave_toy[0].result_name, wave_toy[0].result_level) == (
+        assert (
+            wave_toy[0].item_name,
+            wave_toy[0].result_name,
+            wave_toy[0].result_level,
+        ) == (
             "鱼皮风筝",
             "海洋球",
             4,
@@ -1246,7 +1428,9 @@ class TestPlanNextActionAndConsumables:
         assert compute_burst_empty_budget(2, empty_reserve=0) == 2
 
         cfg = WorkshopSolverConfig(auto_compose=True, submit_orders=True)
-        order = (WorkshopOrder(tray_index=0, items=(OrderItem("烤鱼", 6, checked=False),)),)
+        order = (
+            WorkshopOrder(tray_index=0, items=(OrderItem("烤鱼", 6, checked=False),)),
+        )
 
         # 场景 1：仅剩 2 个空位但存在可合对 -> 优先返回 merge_wave 先合成腾格
         state_can_merge = WorkshopBoardState(
@@ -1296,7 +1480,72 @@ class TestPlanNextActionAndConsumables:
         assert plan_no_goal.noop.reason == "no_feasible_spawn_goal"
         assert plan_no_goal.noop.empty_cells_reserved is False
 
+    def test_defers_conflicting_normal_ready_order_when_bonus_order_can_advance(
+        self,
+    ) -> None:
+        """存在未就绪附加产物订单时，暂缓提交与其共用合成链的普通就绪单；不冲突或无推进空间时正常提交。"""
+        cfg = WorkshopSolverConfig(
+            auto_compose=True, submit_orders=True, stamina_reserve=10
+        )
+        # 场景 1：普通单 tray0 要鱼饼 Lv3（已就绪），附加产物单 tray1 要同链更高阶烤鱼 Lv4（未就绪），且有体力可产鱼
+        cells_advance = _board(
+            BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+            BoardCell(0, 1, "NORMAL", "鱼饼", 3),
+            empty_count=20,
+        )
+        orders_conflict = (
+            WorkshopOrder(
+                tray_index=0,
+                items=(OrderItem("鱼饼", 3, checked=True),),
+                reward=66,
+                ready=True,
+                has_bonus_reward=False,
+            ),
+            WorkshopOrder(
+                tray_index=1,
+                items=(OrderItem("烤鱼", 4, checked=False),),
+                reward=120,
+                ready=False,
+                has_bonus_reward=True,
+            ),
+        )
+        plan_defer = plan_next_action(
+            WorkshopBoardState(cells=cells_advance, orders=orders_conflict, stamina=80),
+            cfg,
+        )
+        # 不抢走鱼饼去交普通单，而是继续点击咸鱼风干机为附加产物单合烤鱼
+        assert plan_defer.kind == "burst_tap"
 
+        # 场景 2：体力已触及保留值且无可合并对 -> 兜底交付被暂缓的普通单，绝不死锁
+        plan_fallback = plan_next_action(
+            WorkshopBoardState(cells=cells_advance, orders=orders_conflict, stamina=10),
+            cfg,
+        )
+        assert plan_fallback.kind == "submit_order"
+        assert plan_fallback.submit_order is not None
+        assert plan_fallback.submit_order.tray_index == 0
 
-
-
+        # 场景 3：普通单与附加产物单不在同一合成链（海藻水 vs 烤鱼）-> 不抢材料，立刻交付腾空位
+        orders_disjoint = (
+            WorkshopOrder(
+                tray_index=0,
+                items=(OrderItem("海藻水", 5, checked=True),),
+                reward=66,
+                ready=True,
+                has_bonus_reward=False,
+            ),
+            WorkshopOrder(
+                tray_index=1,
+                items=(OrderItem("烤鱼", 4, checked=False),),
+                reward=120,
+                ready=False,
+                has_bonus_reward=True,
+            ),
+        )
+        plan_disjoint = plan_next_action(
+            WorkshopBoardState(cells=cells_advance, orders=orders_disjoint, stamina=80),
+            cfg,
+        )
+        assert plan_disjoint.kind == "submit_order"
+        assert plan_disjoint.submit_order is not None
+        assert plan_disjoint.submit_order.tray_index == 0

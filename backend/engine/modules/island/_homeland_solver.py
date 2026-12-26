@@ -82,9 +82,15 @@ class WorkshopSolverConfig:
     max_visible_orders: int = 3
 
     @classmethod
-    def from_desired_config(cls, desired_config: Mapping[str, Any]) -> WorkshopSolverConfig:
+    def from_desired_config(
+        cls, desired_config: Mapping[str, Any]
+    ) -> WorkshopSolverConfig:
         """从 `desiredConfig` 的 `island.homeland.workshop` 子树解析求解器配置。"""
-        island = desired_config.get("island") if isinstance(desired_config, Mapping) else None
+        island = (
+            desired_config.get("island")
+            if isinstance(desired_config, Mapping)
+            else None
+        )
         homeland = island.get("homeland") if isinstance(island, Mapping) else None
         workshop = homeland.get("workshop") if isinstance(homeland, Mapping) else None
         if not isinstance(workshop, Mapping):
@@ -214,7 +220,9 @@ def _resolve_chain_level(
     return ("unknown", max(0, int(level)), str(name or "").strip())
 
 
-def _visible_orders(state: WorkshopBoardState, config: WorkshopSolverConfig) -> tuple[WorkshopOrder, ...]:
+def _visible_orders(
+    state: WorkshopBoardState, config: WorkshopSolverConfig
+) -> tuple[WorkshopOrder, ...]:
     ordered = sorted(state.orders, key=lambda o: o.tray_index)
     return tuple(ordered[: max(0, config.max_visible_orders)])
 
@@ -260,7 +268,9 @@ def _chain_has_producer_on_board(
     catalog: HomelandChainCatalog,
 ) -> bool:
     for cell in cells.values():
-        if cell.kind == "PRODUCER" and catalog.producer_matches_chain(cell.name, chain_id):
+        if cell.kind == "PRODUCER" and catalog.producer_matches_chain(
+            cell.name, chain_id
+        ):
             return True
     sec = catalog.secondary_producer_for_chain(chain_id)
     if sec is not None:
@@ -320,7 +330,9 @@ def estimate_lv1_deficit(
     if target_level <= 0 or required_count <= 0:
         return 0
 
-    target_chain, resolved_lv, target_canonical = _resolve_chain_level(target_name, target_level, cat)
+    target_chain, resolved_lv, target_canonical = _resolve_chain_level(
+        target_name, target_level, cat
+    )
     if target_chain == "unknown":
         return 0
 
@@ -335,7 +347,11 @@ def estimate_lv1_deficit(
     for cell in cells.values():
         if cell.kind == "NORMAL" or (allow_producer_exact and cell.kind == "PRODUCER"):
             c_chain, c_lv, c_name = _resolve_chain_level(cell.name, cell.level, cat)
-            if c_chain == target_chain and c_lv == resolved_lv and c_name == target_canonical:
+            if (
+                c_chain == target_chain
+                and c_lv == resolved_lv
+                and c_name == target_canonical
+            ):
                 have_exact += 1
 
     if have_exact >= required_count:
@@ -416,7 +432,8 @@ def _compute_active_merge_targets(
         if chain_def is None:
             continue
         include_producer = bool(
-            chain_def.role == "secondary_producer_component" and lv == chain_def.max_level
+            chain_def.role == "secondary_producer_component"
+            and lv == chain_def.max_level
         )
         have_exact = _count_exact_pieces(
             ch, lv, state.cells, catalog, include_producer=include_producer
@@ -432,7 +449,10 @@ def _compute_active_merge_targets(
         if ch == "unknown" or lv <= 1:
             continue
         chain_def = catalog.get_chain(ch)
-        if chain_def is None or chain_def.role in ("consumable_stamina", "consumable_coin"):
+        if chain_def is None or chain_def.role in (
+            "consumable_stamina",
+            "consumable_coin",
+        ):
             continue
         board_deficit = estimate_lv1_deficit(
             canonical,
@@ -443,7 +463,9 @@ def _compute_active_merge_targets(
             reserved_by_level=order_exact_demand,
             include_cobweb_halving=False,
         )
-        reachable = (board_deficit == 0) or _chain_has_producer_on_board(ch, state.cells, catalog)
+        reachable = (board_deficit == 0) or _chain_has_producer_on_board(
+            ch, state.cells, catalog
+        )
         if reachable:
             targets[ch] = max(targets.get(ch, 0), lv)
 
@@ -469,7 +491,9 @@ def _pair_disjoint_cells(
         for second in avail[i + 1 :]:
             if second.coord in local_used:
                 continue
-            if _is_blacklisted(first.coord, second.coord, failed_merges, symmetric=True):
+            if _is_blacklisted(
+                first.coord, second.coord, failed_merges, symmetric=True
+            ):
                 continue
             pairs.append((first, second))
             local_used.add(first.coord)
@@ -491,7 +515,9 @@ def plan_disjoint_merge_wave(
     cat = catalog or get_default_homeland_chains()
     visible_orders = _visible_orders(state, config)
     order_exact_demand = _compute_order_exact_demand(visible_orders, cat)
-    active_targets = _compute_active_merge_targets(state, visible_orders, order_exact_demand, cat)
+    active_targets = _compute_active_merge_targets(
+        state, visible_orders, order_exact_demand, cat
+    )
 
     empty_count = sum(1 for c in state.cells.values() if c.kind == "EMPTY")
     tight_board = empty_count <= config.tight_empty_threshold
@@ -506,7 +532,11 @@ def plan_disjoint_merge_wave(
     # 按 (chain_id, level) 分组盘面可移动的 NORMAL / CONSUMABLE 棋子
     movable_by_key: dict[tuple[str, int], list[BoardCell]] = {}
     for cell in state.cells.values():
-        if cell.kind not in ("NORMAL", "CONSUMABLE") or not cell.name or cell.level <= 0:
+        if (
+            cell.kind not in ("NORMAL", "CONSUMABLE")
+            or not cell.name
+            or cell.level <= 0
+        ):
             continue
         ch, lv, _ = _resolve_chain_level(cell.name, cell.level, cat)
         if ch != "unknown":
@@ -514,7 +544,11 @@ def plan_disjoint_merge_wave(
 
     # 阶段 1：优先精确解锁已露出网状格（不拆散受保护订单成品，不超额生成第 2 个 5 级海水过滤器）
     cobwebs = sorted(
-        (c for c in state.cells.values() if c.kind == "COBWEB" and c.name and c.level > 0),
+        (
+            c
+            for c in state.cells.values()
+            if c.kind == "COBWEB" and c.name and c.level > 0
+        ),
         key=lambda c: (c.level, c.row, c.col),
     )
     for dst in cobwebs:
@@ -534,11 +568,15 @@ def plan_disjoint_merge_wave(
         ):
             continue
         raw_sources = movable_by_key.get((ch, lv), [])
-        eligible_sources = _filter_unprotected_cells(raw_sources, ch, lv, order_exact_demand)
+        eligible_sources = _filter_unprotected_cells(
+            raw_sources, ch, lv, order_exact_demand
+        )
         for src in eligible_sources:
             if src.coord in used:
                 continue
-            if _is_blacklisted(src.coord, dst.coord, state.failed_merges, symmetric=False):
+            if _is_blacklisted(
+                src.coord, dst.coord, state.failed_merges, symmetric=False
+            ):
                 continue
             wave.append(
                 MergeStep(
@@ -554,13 +592,17 @@ def plan_disjoint_merge_wave(
             )
             used.add(src.coord)
             used.add(dst.coord)
-            if sec_spec is not None and ch == sec_spec.chain_id and lv == sec_spec.level - 1:
+            if (
+                sec_spec is not None
+                and ch == sec_spec.chain_id
+                and lv == sec_spec.level - 1
+            ):
                 planned_lv5_filters += 1
             break
 
     # 统计每条链路在可见订单中的最高需求等级（即使已凑齐，也不得把同链富余棋子合到高于订单所需等级）
     max_order_level_by_chain: dict[str, int] = {}
-    for (ch, lv) in order_exact_demand:
+    for ch, lv in order_exact_demand:
         max_order_level_by_chain[ch] = max(max_order_level_by_chain.get(ch, 0), lv)
 
     # 统计水系次级生成器组件链（filter）当前未受订单精确预留保护的棋子数量（该链不参与每级超额沿链合至满级）
@@ -574,12 +616,14 @@ def plan_disjoint_merge_wave(
                 for c in _filter_unprotected_cells(cells, ch, lv, order_exact_demand)
                 if c.coord not in used
             ]
-            filter_non_target_remaining[ch] = filter_non_target_remaining.get(ch, 0) + len(
-                unprotected
-            )
+            filter_non_target_remaining[ch] = filter_non_target_remaining.get(
+                ch, 0
+            ) + len(unprotected)
 
     # 阶段 2：按最低阶优先规划同级互不重叠配对
-    for (ch, lv), cells in sorted(movable_by_key.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+    for (ch, lv), cells in sorted(
+        movable_by_key.items(), key=lambda kv: (kv[0][1], kv[0][0])
+    ):
         chain_def = cat.get_chain(ch)
         if chain_def is None:
             continue
@@ -601,7 +645,11 @@ def plan_disjoint_merge_wave(
             pairs = _pair_disjoint_cells(eligible, used, state.failed_merges)
             reason = "merge_consumable_coin"
         elif chain_def.role == "consumable_stamina":
-            merge_cap = config.bottle_level if config.use_stamina_bottles else chain_def.max_level
+            merge_cap = (
+                config.bottle_level
+                if config.use_stamina_bottles
+                else chain_def.max_level
+            )
             if lv >= merge_cap:
                 continue
             eligible = sorted(avail_at_lv, key=lambda c: (c.row, c.col))
@@ -613,16 +661,28 @@ def plan_disjoint_merge_wave(
             if lv >= sec_spec.level:
                 continue
             if lv == sec_spec.level - 1:
-                remaining_filter_slots = max_lv5_filters - (existing_lv5_filters + planned_lv5_filters)
+                remaining_filter_slots = max_lv5_filters - (
+                    existing_lv5_filters + planned_lv5_filters
+                )
                 if remaining_filter_slots <= 0:
                     continue
-                eligible = _filter_unprotected_cells(avail_at_lv, ch, lv, order_exact_demand)
+                eligible = _filter_unprotected_cells(
+                    avail_at_lv, ch, lv, order_exact_demand
+                )
                 pairs = _pair_disjoint_cells(
-                    eligible, used, state.failed_merges, max_pairs=remaining_filter_slots
+                    eligible,
+                    used,
+                    state.failed_merges,
+                    max_pairs=remaining_filter_slots,
                 )
                 reason = "build_secondary_producer"
-            elif existing_lv5_filters + planned_lv5_filters < max_lv5_filters or target_lv > lv:
-                eligible = _filter_unprotected_cells(avail_at_lv, ch, lv, order_exact_demand)
+            elif (
+                existing_lv5_filters + planned_lv5_filters < max_lv5_filters
+                or target_lv > lv
+            ):
+                eligible = _filter_unprotected_cells(
+                    avail_at_lv, ch, lv, order_exact_demand
+                )
                 pairs = _pair_disjoint_cells(eligible, used, state.failed_merges)
                 reason = "build_secondary_producer" if target_lv <= lv else "goal_merge"
             else:
@@ -632,14 +692,22 @@ def plan_disjoint_merge_wave(
                 rem = filter_non_target_remaining.get(ch, 0)
                 if not tight_board and rem <= config.byproduct_keep_limit:
                     continue
-                eligible = _filter_unprotected_cells(avail_at_lv, ch, lv, order_exact_demand)
-                max_pairs = None if tight_board else max(0, rem - config.byproduct_keep_limit)
-                pairs = _pair_disjoint_cells(eligible, used, state.failed_merges, max_pairs=max_pairs)
+                eligible = _filter_unprotected_cells(
+                    avail_at_lv, ch, lv, order_exact_demand
+                )
+                max_pairs = (
+                    None if tight_board else max(0, rem - config.byproduct_keep_limit)
+                )
+                pairs = _pair_disjoint_cells(
+                    eligible, used, state.failed_merges, max_pairs=max_pairs
+                )
                 filter_non_target_remaining[ch] = max(0, rem - len(pairs))
                 reason = "cleanup_non_target"
         # 2c. 当前目标链路中严格低于目标等级的棋子（前 3 订单未满足项或可达网状格）
         elif active_targets.get(ch, 0) > lv:
-            eligible = _filter_unprotected_cells(avail_at_lv, ch, lv, order_exact_demand)
+            eligible = _filter_unprotected_cells(
+                avail_at_lv, ch, lv, order_exact_demand
+            )
             pairs = _pair_disjoint_cells(eligible, used, state.failed_merges)
             reason = "goal_merge"
         # 2d. 非目标链路或目标链中 >= 目标等级的富余棋子（主产链与副产链一视同仁）：
@@ -651,7 +719,9 @@ def plan_disjoint_merge_wave(
             keep_limit = max(0, int(config.byproduct_keep_limit))
             if total_at_lv > keep_limit:
                 needed_pairs = (total_at_lv - keep_limit + 1) // 2
-                eligible = _filter_unprotected_cells(avail_at_lv, ch, lv, order_exact_demand)
+                eligible = _filter_unprotected_cells(
+                    avail_at_lv, ch, lv, order_exact_demand
+                )
                 pairs = _pair_disjoint_cells(
                     eligible, used, state.failed_merges, max_pairs=needed_pairs
                 )
@@ -663,7 +733,9 @@ def plan_disjoint_merge_wave(
                     effective_cap = min(effective_cap, order_cap)
                 if lv >= effective_cap:
                     continue
-                eligible = _filter_unprotected_cells(avail_at_lv, ch, lv, order_exact_demand)
+                eligible = _filter_unprotected_cells(
+                    avail_at_lv, ch, lv, order_exact_demand
+                )
                 pairs = _pair_disjoint_cells(eligible, used, state.failed_merges)
                 reason = "cleanup_tight_board"
             else:
@@ -684,7 +756,11 @@ def plan_disjoint_merge_wave(
             )
             used.add(src.coord)
             used.add(dst.coord)
-            if sec_spec is not None and ch == sec_spec.chain_id and lv == sec_spec.level - 1:
+            if (
+                sec_spec is not None
+                and ch == sec_spec.chain_id
+                and lv == sec_spec.level - 1
+            ):
                 planned_lv5_filters += 1
 
     return tuple(wave)
@@ -692,7 +768,9 @@ def plan_disjoint_merge_wave(
 
 @dataclass(frozen=True)
 class _SpawnGoal:
-    priority_group: int  # 0 = 多报酬可见订单, 1 = 普通单报酬可见订单, 2 = 已露出可解锁网状格
+    priority_group: (
+        int  # 0 = 多报酬可见订单, 1 = 普通单报酬可见订单, 2 = 已露出可解锁网状格
+    )
     sort_cost: int
     secondary_tie: tuple[int, ...]
     spawn_chain: str
@@ -740,7 +818,9 @@ def _append_spawn_goal(
         goals.append(
             _SpawnGoal(
                 priority_group=priority_group,
-                sort_cost=sort_cost_override if sort_cost_override is not None else (deficit + fdef),
+                sort_cost=sort_cost_override
+                if sort_cost_override is not None
+                else (deficit + fdef),
                 secondary_tie=secondary_tie,
                 spawn_chain=sec.chain_id,
                 target_item=sec.item_name,
@@ -753,7 +833,9 @@ def _append_spawn_goal(
         goals.append(
             _SpawnGoal(
                 priority_group=priority_group,
-                sort_cost=sort_cost_override if sort_cost_override is not None else deficit,
+                sort_cost=sort_cost_override
+                if sort_cost_override is not None
+                else deficit,
                 secondary_tie=secondary_tie,
                 spawn_chain=chain_id,
                 target_item=canonical_name,
@@ -779,7 +861,9 @@ def _collect_spawn_goals(
     #    - 订单内需重建次级生成器（如 5 级海水过滤器）时，将重建缺口计入整单成本一次；
     #    - 订单存在未识别槽位（unmatched_count）或库外未知链物品时，附加保守高位惩罚。
     for order in visible_orders:
-        order_total_cost = max(0, int(order.unmatched_count)) * _UNKNOWN_ORDER_ITEM_COST_PENALTY
+        order_total_cost = (
+            max(0, int(order.unmatched_count)) * _UNKNOWN_ORDER_ITEM_COST_PENALTY
+        )
         needed_secondary_rebuilds: dict[tuple[str, int], int] = {}
         counted_cost_keys: set[tuple[str, int]] = set()
         spawnable_items: list[tuple[str, str, int, int, int]] = []
@@ -857,16 +941,20 @@ def _collect_spawn_goals(
 
     # 2. 已露出可解锁网状格（优先级次于可见订单，主产与副产均允许主动产出）
     for cell in sorted(
-        (c for c in state.cells.values() if c.kind == "COBWEB" and c.name and c.level > 0),
+        (
+            c
+            for c in state.cells.values()
+            if c.kind == "COBWEB" and c.name and c.level > 0
+        ),
         key=lambda c: (c.level, c.row, c.col),
     ):
         ch, lv, canonical = _resolve_chain_level(cell.name, cell.level, catalog)
         if ch == "unknown" or lv <= 0:
             continue
         chain_def = catalog.get_chain(ch)
-        if (
-            chain_def is None
-            or chain_def.role in ("consumable_stamina", "consumable_coin")
+        if chain_def is None or chain_def.role in (
+            "consumable_stamina",
+            "consumable_coin",
         ):
             continue
         deficit = estimate_lv1_deficit(
@@ -940,7 +1028,11 @@ def plan_burst_tap(
 
     cat = catalog or get_default_homeland_chains()
     active_producers = sorted(
-        (c for c in state.cells.values() if c.kind == "PRODUCER" and c.name and not c.on_cooldown),
+        (
+            c
+            for c in state.cells.values()
+            if c.kind == "PRODUCER" and c.name and not c.on_cooldown
+        ),
         key=lambda c: (-c.level, c.row, c.col),
     )
     if not active_producers:
@@ -963,7 +1055,9 @@ def plan_burst_tap(
                 default_consumable=config.consumable_producer_max_burst,
             )
             cfg_cap = (
-                config.consumable_producer_max_burst if is_consumable else config.default_max_burst
+                config.consumable_producer_max_burst
+                if is_consumable
+                else config.default_max_burst
             )
             max_burst = max(1, min(chain_cap, cfg_cap))
             taps = min(goal.deficit, empty_budget, spendable_stamina, max_burst)
@@ -995,7 +1089,11 @@ def _pick_highest_consumable(
     """按指定消耗品链路与最低等级阈值筛选最高等级棋子（同级按行列稳定排序）。"""
     candidates: list[tuple[int, Coord, str]] = []
     for cell in state.cells.values():
-        if cell.kind not in ("CONSUMABLE", "NORMAL") or not cell.name or cell.level <= 0:
+        if (
+            cell.kind not in ("CONSUMABLE", "NORMAL")
+            or not cell.name
+            or cell.level <= 0
+        ):
             continue
         ch, lv, canonical = _resolve_chain_level(cell.name, cell.level, catalog)
         if ch == chain_id and lv >= min_level:
@@ -1055,12 +1153,17 @@ def _has_cooldown_blocked_goal(
 ) -> bool:
     goals = _collect_spawn_goals(state, config, catalog)
     cooldown_producers = [
-        c for c in state.cells.values() if c.kind == "PRODUCER" and c.name and c.on_cooldown
+        c
+        for c in state.cells.values()
+        if c.kind == "PRODUCER" and c.name and c.on_cooldown
     ]
     if not goals or not cooldown_producers:
         return False
     for goal in goals:
-        if any(catalog.producer_matches_chain(p.name, goal.spawn_chain) for p in cooldown_producers):
+        if any(
+            catalog.producer_matches_chain(p.name, goal.spawn_chain)
+            for p in cooldown_producers
+        ):
             return True
     return False
 
@@ -1076,19 +1179,46 @@ def plan_next_action(
     visible_orders = _visible_orders(state, config)
 
     # 1. 就绪工坊订单优先交付（0 体力，独立于 autoCompose 与 staminaReserve；多报酬订单优先）
+    #    同链条保护：若存在未就绪的「附加产物订单」，则暂缓交付与它共用合成链的普通就绪订单，
+    #    避免把本可继续合给附加产物订单的材料提前交走；当无可合并/可产出动作时再兜底交付防死锁。
+    deferred_conflicting_orders: list[WorkshopOrder] = []
     if config.submit_orders:
+        pending_bonus_chains: set[str] = set()
+        for order in visible_orders:
+            if order.has_bonus_reward and not order.ready:
+                for item in order.items:
+                    if item.checked:
+                        continue
+                    ch, lv, _canonical = _resolve_chain_level(
+                        item.name, item.level, cat, explicit_chain_id=item.chain_id
+                    )
+                    if ch != "unknown" and lv > 0:
+                        pending_bonus_chains.add(ch)
+
         for order in sorted(
             visible_orders,
             key=lambda o: (0 if o.has_bonus_reward else 1, o.tray_index),
         ):
-            if order.ready:
-                return WorkshopPlan(
-                    kind="submit_order",
-                    submit_order=SubmitOrderAction(
-                        tray_index=order.tray_index,
-                        reward=order.reward,
-                    ),
-                )
+            if not order.ready:
+                continue
+            if not order.has_bonus_reward and pending_bonus_chains:
+                order_chains = {
+                    _resolve_chain_level(
+                        it.name, it.level, cat, explicit_chain_id=it.chain_id
+                    )[0]
+                    for it in order.items
+                }
+                order_chains.discard("unknown")
+                if not order_chains or (order_chains & pending_bonus_chains):
+                    deferred_conflicting_orders.append(order)
+                    continue
+            return WorkshopPlan(
+                kind="submit_order",
+                submit_order=SubmitOrderAction(
+                    tray_index=order.tray_index,
+                    reward=order.reward,
+                ),
+            )
 
     # 2. 合规道具收集（家园币达标即收；体力瓶仅体力 < 200 且达标时逐瓶使用）
     consumable = plan_consumable_use(state, config, catalog=cat)
@@ -1110,6 +1240,17 @@ def plan_next_action(
         if burst is not None:
             return WorkshopPlan(kind="burst_tap", burst_tap=burst)
 
+    # 4b. 兜底交付被暂缓的同链普通就绪单（避免棋盘满/体力耗尽时卡死或漏交）
+    if deferred_conflicting_orders:
+        fallback_order = deferred_conflicting_orders[0]
+        return WorkshopPlan(
+            kind="submit_order",
+            submit_order=SubmitOrderAction(
+                tray_index=fallback_order.tray_index,
+                reward=fallback_order.reward,
+            ),
+        )
+
     # 5. 满盘死锁判定 vs 合法收尾/暂跳过
     empty_count = sum(1 for c in state.cells.values() if c.kind == "EMPTY")
     if config.auto_compose and empty_count == 0:
@@ -1123,7 +1264,9 @@ def plan_next_action(
         )
 
     if not config.auto_compose:
-        return WorkshopPlan(kind="noop", noop=NoopAction(reason="auto_compose_disabled"))
+        return WorkshopPlan(
+            kind="noop", noop=NoopAction(reason="auto_compose_disabled")
+        )
     if state.stamina is None:
         return WorkshopPlan(kind="noop", noop=NoopAction(reason="stamina_unknown"))
     if state.stamina <= config.stamina_reserve:
@@ -1131,10 +1274,9 @@ def plan_next_action(
             kind="noop",
             noop=NoopAction(reason="stamina_reserved", stamina_reserved=True),
         )
-    if (
-        compute_burst_empty_budget(empty_count, empty_reserve=config.burst_empty_reserve) <= 0
-        and _collect_spawn_goals(state, config, cat)
-    ):
+    if compute_burst_empty_budget(
+        empty_count, empty_reserve=config.burst_empty_reserve
+    ) <= 0 and _collect_spawn_goals(state, config, cat):
         return WorkshopPlan(
             kind="noop",
             noop=NoopAction(reason="empty_cells_reserved", empty_cells_reserved=True),
@@ -1148,5 +1290,3 @@ def plan_next_action(
             ),
         )
     return WorkshopPlan(kind="noop", noop=NoopAction(reason="no_feasible_spawn_goal"))
-
-
