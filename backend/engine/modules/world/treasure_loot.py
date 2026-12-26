@@ -464,6 +464,8 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         dispatched_entries: list[dict[str, Any]] = []
         skipped_reason = ""
         preempted = False
+        fleet_busy = False
+        busy_remaining_s: int | None = None
 
         if not eligible_by_daily:
             skipped_reason = "今日货轮领奖次数已满（0/3），等待次日刷新"
@@ -482,16 +484,21 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             if not list_obs.is_list_panel:
                 skipped_reason = "点击「货轮列表」后未验真列表弹窗"
             else:
-                dispatched_count, dispatched_entries, skipped_reason, preempted = (
-                    self._scan_list_and_dispatch(
-                        ctx,
-                        list_obs=list_obs,
-                        plans=eligible_by_daily,
-                        daily_rem=daily_rem,
-                        now_ms=now_ms,
-                        settle=settle,
-                        recent_ops=recent_ops,
-                    )
+                (
+                    dispatched_count,
+                    dispatched_entries,
+                    skipped_reason,
+                    preempted,
+                    fleet_busy,
+                    busy_remaining_s,
+                ) = self._scan_list_and_dispatch(
+                    ctx,
+                    list_obs=list_obs,
+                    plans=eligible_by_daily,
+                    daily_rem=daily_rem,
+                    now_ms=now_ms,
+                    settle=settle,
+                    recent_ops=recent_ops,
                 )
 
         # 3. 多等待源取 min(...) 排程下次精准唤醒
@@ -511,8 +518,17 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 next_hr_ms = compute_next_allowed_hour_ms(plans, finish_now_ms)
                 if next_hr_ms is not None and next_hr_ms > finish_now_ms:
                     wake_candidates.append(next_hr_ms)
-            if dispatched_count > 0 and any(p.repeat_attack for p in eligible_by_daily):
+            has_repeat_plan = any(p.repeat_attack for p in eligible_by_daily)
+            if dispatched_count > 0 and has_repeat_plan:
                 wake_candidates.append(finish_now_ms + LOOT_REPEAT_RECHECK_S * 1000)
+            elif has_wanted_stock and fleet_busy and has_repeat_plan:
+                # 货轮仍在但目标舰队正行军/返航：按最早返航倒计时 + 5s 精准唤醒补刀，无倒计时则 60s 兜底
+                if busy_remaining_s is not None and busy_remaining_s > 0:
+                    wake_candidates.append(
+                        finish_now_ms + busy_remaining_s * 1000 + LOOT_REFRESH_BUFFER_MS
+                    )
+                else:
+                    wake_candidates.append(finish_now_ms + LOOT_REPEAT_RECHECK_S * 1000)
         if not wake_candidates:
             wake_candidates.append(finish_now_ms + LOOT_DEFAULT_RETRY_COOLDOWN_S * 1000)
 
@@ -591,7 +607,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         now_ms: int,
         settle: float,
         recent_ops: list[dict[str, Any]],
-    ) -> tuple[int, list[dict[str, Any]], str, bool]:
+    ) -> tuple[int, list[dict[str, Any]], str, bool, bool, int | None]:
         """在货轮列表中筛选符合档位的目标、进入详情校验进度并调用舰队安全出征（支持多船切换）。"""
         dispatched_count = 0
         dispatched_entries: list[dict[str, Any]] = []
@@ -599,11 +615,20 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         seen_names: set[str] = set()
         row2_nudges = 0
         attempted_targets = 0
+        fleet_busy = False
+        busy_remaining_s: int | None = None
 
         for scroll_idx in range(_MAX_LIST_SCROLLS + 3):
             raise_if_interrupted(ctx)
             if ctx.should_preempt():
-                return dispatched_count, dispatched_entries, skipped_reason, True
+                return (
+                    dispatched_count,
+                    dispatched_entries,
+                    skipped_reason,
+                    True,
+                    fleet_busy,
+                    busy_remaining_s,
+                )
             if attempted_targets >= _MAX_DISPATCH_ATTEMPTS_PER_RUN:
                 break
 
@@ -681,12 +706,16 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     continue
                 break
 
-            # 校验总进度上限与个人进度上限（总进度 0% 且占领舰队 0 时个人进度必为 0%）
+            # 校验总进度上限与个人进度上限（所有舰队均不限个人进度>=100 或 总进度 0% 且占领舰队 0 时免开排行）
+            need_personal_check = any(p.max_personal_progress < 100 for p in plans)
             personal_pct: int | None = (
                 0
                 if (
-                    target_obs.total_progress_pct == 0
-                    and (target_obs.occupying_fleets or 0) == 0
+                    not need_personal_check
+                    or (
+                        target_obs.total_progress_pct == 0
+                        and (target_obs.occupying_fleets or 0) == 0
+                    )
                 )
                 else self._read_personal_progress_via_rank(ctx, settle=settle)
             )
@@ -698,6 +727,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 daily_rewards_remaining=daily_rem,
                 total_progress_pct=target_obs.total_progress_pct,
                 personal_progress_pct=personal_pct,
+                require_personal_progress=need_personal_check,
             )
             if not eligible_now:
                 skipped_reason = (
@@ -717,7 +747,12 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     continue
                 break
 
-            sent_indices, dispatch_reason = self._dispatch_eligible_fleets(
+            (
+                sent_indices,
+                dispatch_reason,
+                fleet_busy,
+                busy_remaining_s,
+            ) = self._dispatch_eligible_fleets(
                 ctx,
                 target_name=target_obs.name,
                 eligible_plans=eligible_now,
@@ -745,7 +780,14 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 skipped_reason = dispatch_reason
             break
 
-        return dispatched_count, dispatched_entries, skipped_reason, False
+        return (
+            dispatched_count,
+            dispatched_entries,
+            skipped_reason,
+            False,
+            fleet_busy,
+            busy_remaining_s,
+        )
 
     def _read_personal_progress_via_rank(
         self,
@@ -789,7 +831,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         target_name: str,
         eligible_plans: tuple[TreasureLootFleetPlan, ...],
         settle: float,
-    ) -> tuple[tuple[int, ...], str]:
+    ) -> tuple[tuple[int, ...], str, bool, int | None]:
         """点击货轮详情「前往」打开 `选择舰队` 弹窗，仅勾选符合条件的空闲舰队、双校验汽油并正交验真出征。"""
         safe_click(
             ctx,
@@ -806,7 +848,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 ports.clock.sleep_interruptible(0.5)
             obs = self._fleet_service.read_fleet_select(ctx, capture_frame(ctx))
         if obs is None or not obs.rows:
-            return (), "未检测到「选择舰队」弹窗"
+            return (), "未检测到「选择舰队」弹窗", False, None
 
         wanted_indices = {p.fleet_index for p in eligible_plans}
         idle_targets = [
@@ -815,6 +857,14 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             if row.index in wanted_indices and row.state is FleetState.IDLE
         ]
         if not idle_targets:
+            busy_secs = [
+                int(row.march_remaining_s)
+                for row in obs.rows
+                if row.index in wanted_indices
+                and row.march_remaining_s is not None
+                and row.march_remaining_s > 0
+            ]
+            min_busy_s = min(busy_secs) if busy_secs else None
             safe_click(
                 ctx,
                 FLEET_SELECT_SAFE_CLOSE_PT[0],
@@ -822,7 +872,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:close_fleet_select_no_idle",
                 settle_s=settle,
             )
-            return (), "目标舰队当前均非空闲状态，跳过出征"
+            return (), "目标舰队当前均非空闲状态，等待返航补刀", True, min_busy_s
 
         # 精确同步勾选态：先取消非目标已勾选行，再勾选目标空闲行
         target_set = set(idle_targets[:_MAX_DISPATCH_ATTEMPTS_PER_RUN])
@@ -851,7 +901,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         # 出征前复核勾选数与汽油余额（不可信即拒，防误耗）
         verify_obs = self._fleet_service.read_fleet_select(ctx, capture_frame(ctx))
         if verify_obs is None or not verify_obs.rows:
-            return (), "出征前复核「选择舰队」弹窗失真，已取消出征"
+            return (), "出征前复核「选择舰队」弹窗失真，已取消出征", False, None
         checked_indices = tuple(
             r.index for r in verify_obs.rows if r.checkbox is CheckboxState.CHECKED
         )
@@ -863,7 +913,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:close_fleet_select_mismatch",
                 settle_s=settle,
             )
-            return (), "选择舰队勾选状态复核不一致，已安全取消出征"
+            return (), "选择舰队勾选状态复核不一致，已安全取消出征", False, None
         if (
             verify_obs.gasoline_balance is None
             or verify_obs.gasoline_cost is None
@@ -876,7 +926,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:close_fleet_select_low_gas",
                 settle_s=settle,
             )
-            return (), "汽油余额不可信或不足，已安全取消出征"
+            return (), "汽油余额不可信或不足，已安全取消出征", False, None
 
         safe_click(
             ctx,
@@ -895,8 +945,8 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:close_fleet_select_unverified_depart",
                 settle_s=settle,
             )
-            return (), "点击出征后选队弹窗未关闭，正交验真未通过"
-        return checked_indices, ""
+            return (), "点击出征后选队弹窗未关闭，正交验真未通过", False, None
+        return checked_indices, "", False, None
 
     async def withdraw(
         self,

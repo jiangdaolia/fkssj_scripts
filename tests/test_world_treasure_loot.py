@@ -621,3 +621,57 @@ def test_treasure_loot_dispatches_with_default_max_personal_progress_20() -> Non
     assert state["dispatched"] is True
     assert rep.pipeline_report is not None
     assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+
+
+def test_treasure_loot_repeat_attack_wakes_on_busy_fleet_return() -> None:
+    """货轮仍在但目标舰队正行军且开启 repeatAttack 时，按最早返航倒计时 + 5s 精准唤醒补刀。"""
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][0]["repeatAttack"] = True
+    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][0][
+        "maxPersonalProgress"
+    ] = 100
+    start_ms = h.bundle.ports.clock.now_ms()
+
+    def _busy_fleet_select(ctx: Any, frame: Any) -> FleetSelectSnapshot:
+        _ = (ctx, frame)
+        if state["screen"] != "fleet_select":
+            return FleetSelectSnapshot(
+                frame_id="none",
+                rows=(),
+                gasoline_balance=None,
+                gasoline_cost=None,
+            )
+        return FleetSelectSnapshot(
+            frame_id="fleet_select",
+            rows=(
+                FleetSelectRow(
+                    index=0,
+                    name="舰队一",
+                    state=FleetState.MARCHING,
+                    power=8_248_000,
+                    checkbox=CheckboxState.UNCHECKED,
+                    march_remaining_s=42,
+                ),
+            ),
+            gasoline_balance=50_000,
+            gasoline_cost=500,
+        )
+
+    unit._fleet_service.read_fleet_select = _busy_fleet_select  # type: ignore[method-assign]
+    orig_click = h.bundle.ports.input_driver.click
+
+    def _close_busy_click(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        if label == "treasure_loot:close_fleet_select_no_idle":
+            state["screen"] = "world_map"
+        return orig_click(x, y, **kwargs)
+
+    h.bundle.ports.input_driver.click = _close_busy_click  # type: ignore[method-assign]
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert state["dispatched"] is False
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    wake_at = rep.pipeline_report.outcome.wake_at_ms
+    assert wake_at is not None
+    # 42s 返航 + 5s 缓冲 = 47s（显著早于 80s 刷新倒计时）
+    assert start_ms + 42_000 <= wake_at <= start_ms + 55_000
