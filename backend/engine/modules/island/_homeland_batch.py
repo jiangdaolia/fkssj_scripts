@@ -150,9 +150,13 @@ class _BatchRunState:
     reverified_cells: dict[Coord, tuple[VisionBoardCell, np.ndarray | None]] = field(
         default_factory=dict
     )
-    learned_unknown_attempted: dict[Coord, np.ndarray | None] = field(default_factory=dict)
+    learned_unknown_attempted: dict[Coord, np.ndarray | None] = field(
+        default_factory=dict
+    )
     learned_order_slots: dict[tuple[int, int, int], Any] = field(default_factory=dict)
-    learned_order_empty_clicks: dict[tuple[int, int, int], int] = field(default_factory=dict)
+    learned_order_empty_clicks: dict[tuple[int, int, int], int] = field(
+        default_factory=dict
+    )
     learned_order_attempted: set[tuple[int, int, int]] = field(default_factory=set)
     cached_orders: tuple[VisionWorkshopOrder, ...] | None = None
     cached_orders_strip: np.ndarray | None = None
@@ -190,7 +194,9 @@ class _BatchRunState:
         """坐标发生盘面变动（合并/消耗/产出/耗尽）后，失效涉及该坐标的拖拽黑名单与未知尝试缓存。"""
         if self.failed_merges:
             self.failed_merges = {
-                pair for pair in self.failed_merges if pair[0] != coord and pair[1] != coord
+                pair
+                for pair in self.failed_merges
+                if pair[0] != coord and pair[1] != coord
             }
         self.learned_cells.pop(coord, None)
         self.reverified_cells.pop(coord, None)
@@ -254,7 +260,9 @@ class _BatchRunState:
     def build_summary(self) -> str:
         parts: list[str] = []
         if self.orders_submitted > 0:
-            coin_txt = f"（+{self.coins_gained} 家园币）" if self.coins_gained > 0 else ""
+            coin_txt = (
+                f"（+{self.coins_gained} 家园币）" if self.coins_gained > 0 else ""
+            )
             parts.append(f"交单 {self.orders_submitted} 单{coin_txt}")
         if self.merges_completed > 0:
             parts.append(f"合成 {self.merges_completed} 对")
@@ -283,7 +291,9 @@ def resolve_homeland_override_dir(ctx: TaskExecutionContext) -> Path | None:
     ports = getattr(ctx, "ports", None)
     vision = getattr(ports, "vision", None) if ports is not None else None
     tpl_store = getattr(vision, "template_store", None) if vision is not None else None
-    base_override_dir = getattr(tpl_store, "override_dir", None) if tpl_store is not None else None
+    base_override_dir = (
+        getattr(tpl_store, "override_dir", None) if tpl_store is not None else None
+    )
     if base_override_dir is None:
         return None
     return Path(base_override_dir) / "homeland_items"
@@ -347,7 +357,9 @@ def _is_diamond_bubble_hazard(hz: Any) -> bool:
     if str(getattr(hz, "kind", "") or "") == "homeland_diamond_bubble":
         return True
     zone_name = str(getattr(hz, "zone_name", "") or "")
-    return zone_name == "homeland_diamond_bubble" or zone_name.endswith(":homeland_diamond_bubble")
+    return zone_name == "homeland_diamond_bubble" or zone_name.endswith(
+        ":homeland_diamond_bubble"
+    )
 
 
 def _mark_diamond_bubble_cells(
@@ -407,14 +419,18 @@ def _build_solver_state(
                 tray_index=order.tray_index,
                 items=items,
                 reward=order.reward,
-                ready=(ready_tray_idx is not None and order.tray_index == ready_tray_idx),
+                ready=(
+                    ready_tray_idx is not None and order.tray_index == ready_tray_idx
+                ),
                 unmatched_count=len(order.unmatched_slots),
                 has_bonus_reward=order.has_bonus_reward,
             )
         )
     if ready_tray_idx is not None and ready_tray_idx not in seen_trays:
         solver_orders.append(
-            SolverWorkshopOrder(tray_index=ready_tray_idx, items=(), reward=0, ready=True)
+            SolverWorkshopOrder(
+                tray_index=ready_tray_idx, items=(), reward=0, ready=True
+            )
         )
 
     effective_stamina = (
@@ -488,7 +504,9 @@ def _read_stamina_with_2x_fallback(
     needs_upscale = (
         val_1x is None
         or val_1x <= reserve
-        or _is_suspicious_stamina_drop(val_1x, baseline, max_expected_drop=max_expected_drop)
+        or _is_suspicious_stamina_drop(
+            val_1x, baseline, max_expected_drop=max_expected_drop
+        )
     )
     if not needs_upscale:
         return val_1x
@@ -582,7 +600,9 @@ def _confirm_stamina_reading(
         max_expected_drop=max_expected_drop,
         reserve=reserve,
     )
-    is_drop = _is_suspicious_stamina_drop(val, baseline, max_expected_drop=max_expected_drop)
+    is_drop = _is_suspicious_stamina_drop(
+        val, baseline, max_expected_drop=max_expected_drop
+    )
     if not allow_retry or (val is not None and not is_drop):
         return val, None, frame, False
 
@@ -618,7 +638,11 @@ def _confirm_stamina_reading(
             state.latest_stamina = retry_stamina
             state.cur_frame = retry_frame
             return retry_stamina, retry_coins, retry_frame, False
-    safe_fallback = fallback_on_unconfirmed_drop if fallback_on_unconfirmed_drop is not None else baseline
+    safe_fallback = (
+        fallback_on_unconfirmed_drop
+        if fallback_on_unconfirmed_drop is not None
+        else baseline
+    )
     return safe_fallback, retry_coins, frame, False
 
 
@@ -745,7 +769,11 @@ def _learn_single_unknown_cell(
 
     if res.persisted_cobweb or res.persisted_icon_path is not None:
         state.unknown_cells_learned += 1
-        if res.cell.name and res.cell.level > 0 and res.cell.kind not in ("COBWEB", "BUBBLE", "UNKNOWN"):
+        if (
+            res.cell.name
+            and res.cell.level > 0
+            and res.cell.kind not in ("COBWEB", "BUBBLE", "UNKNOWN")
+        ):
             state.learned_cells[rc] = res.cell
         return "learned"
     return "unparsed"
@@ -761,7 +789,12 @@ def _apply_learned_cells_fallback(
     if state.reverified_cells:
         for rc, (verified_cell, verified_sig) in list(state.reverified_cells.items()):
             cur_cell = board.cells.get(rc)
-            if cur_cell is None or cur_cell.kind in ("EMPTY", "WOOD", "COBWEB", "BUBBLE"):
+            if cur_cell is None or cur_cell.kind in (
+                "EMPTY",
+                "WOOD",
+                "COBWEB",
+                "BUBBLE",
+            ):
                 state.reverified_cells.pop(rc, None)
                 continue
             if (
@@ -936,7 +969,9 @@ def _learn_unknown_cells_if_needed(
                 snap.board.stats.unknown_count = len(snap.board.unknown_coords)
         elif outcome == "unparsed":
             # 仅真实完成点击与截帧仍无法解析时按当前内容指纹暂记，不阻塞当圈跳过与内容变化后复检
-            state.learned_unknown_attempted[rc] = cur_sig.copy() if cur_sig is not None else None
+            state.learned_unknown_attempted[rc] = (
+                cur_sig.copy() if cur_sig is not None else None
+            )
 
     return False, learned_this_round
 
@@ -1031,7 +1066,9 @@ def _learn_unmatched_orders_if_needed(
             cached_order_item = state.learned_order_slots.get(slot_key)
             if cached_order_item is not None:
                 # 本轮已通过点击弹窗学出该订单槽位身份：直接复用，绝不每轮重复点击同一订单图标
-                from backend.engine.modules.island._homeland_vision import WorkshopOrderItem
+                from backend.engine.modules.island._homeland_vision import (
+                    WorkshopOrderItem,
+                )
 
                 new_items.append(
                     WorkshopOrderItem(
@@ -1115,12 +1152,12 @@ def _scan_right_orders_for_priority_if_needed(
     - 若滑到底仍无高优订单，则自动滚回最左侧初始位，并标记本轮已巡检避免反复空滑。
     返回 `preempted`。
     """
+    init_had_ready = snap.ready_order_button is not None
     if (
         not timings.enable_order_bar_scroll
         or timings.max_order_bar_scroll_steps <= 0
         or state.order_bar_scanned_right
         or not (solver_cfg.auto_compose or solver_cfg.submit_orders)
-        or snap.ready_order_button is not None
         or any(o.has_bonus_reward for o in snap.orders)
         or len(snap.orders) < 3
     ):
@@ -1165,18 +1202,23 @@ def _scan_right_orders_for_priority_if_needed(
         ocr_fn = make_ctx_ocr_fn(ctx, nxt_frame)
         nxt_ready = detect_ready_order_button(nxt_frame.frame_bgr, ocr_roi_fn=ocr_fn)
         nxt_orders = tuple(
-            recognize_orders(nxt_frame.frame_bgr, icon_store=icon_store, ocr_roi_fn=ocr_fn)
+            recognize_orders(
+                nxt_frame.frame_bgr, icon_store=icon_store, ocr_roi_fn=ocr_fn
+            )
         )
         has_ready = bool(solver_cfg.submit_orders and nxt_ready is not None)
         has_bonus = any(o.has_bonus_reward for o in nxt_orders)
-        if has_ready or has_bonus:
+        # 若左侧已有普通就绪单，仅在右侧发现高优附加产物订单时停在右侧；否则滑回左侧交普通单
+        if has_bonus or (has_ready and not init_had_ready):
             snap.ready_order_button = nxt_ready
             snap.orders = nxt_orders
             state.learned_order_slots.clear()
             state.learned_order_empty_clicks.clear()
             state.learned_order_attempted.clear()
             state.cached_orders = nxt_orders
-            state.cached_orders_strip = nxt_strip.copy() if nxt_strip is not None else None
+            state.cached_orders_strip = (
+                nxt_strip.copy() if nxt_strip is not None else None
+            )
             state.order_bar_scroll_steps += moved_steps
             found_priority = True
             break
@@ -1213,7 +1255,9 @@ def _scan_right_orders_for_priority_if_needed(
             state.cur_frame.frame_bgr, ocr_roi_fn=back_ocr
         )
         snap.orders = tuple(
-            recognize_orders(state.cur_frame.frame_bgr, icon_store=icon_store, ocr_roi_fn=back_ocr)
+            recognize_orders(
+                state.cur_frame.frame_bgr, icon_store=icon_store, ocr_roi_fn=back_ocr
+            )
         )
         cur_strip = _order_strip_crop(state.cur_frame.frame_bgr)
         state.cached_orders = snap.orders
@@ -1271,7 +1315,9 @@ def _execute_submit_order(
         after_frame = capture_frame(ctx)
         after_ocr = make_ctx_ocr_fn(ctx, after_frame)
         coins_after = read_coins(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
-        ready_after = detect_ready_order_button(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
+        ready_after = detect_ready_order_button(
+            after_frame.frame_bgr, ocr_roi_fn=after_ocr
+        )
 
     state.cur_frame = after_frame
     state.last_selected = None
@@ -1351,7 +1397,10 @@ def _execute_use_consumable(
         if ctx.should_preempt():
             return False, True
         if tap_try == 1 and action.consumable_kind == "stamina_bottle":
-            if stamina_after is not None and stamina_after >= solver_cfg.stamina_use_threshold:
+            if (
+                stamina_after is not None
+                and stamina_after >= solver_cfg.stamina_use_threshold
+            ):
                 break
 
         clicked = homeland_context_click(
@@ -1376,7 +1425,9 @@ def _execute_use_consumable(
         stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
         if action.consumable_kind == "coin":
             verified = (
-                coins_before is not None and coins_after is not None and coins_after > coins_before
+                coins_before is not None
+                and coins_after is not None
+                and coins_after > coins_before
             ) or cell_emptied
         else:
             verified = (
@@ -1494,7 +1545,10 @@ def _reverify_failed_merge_cell(
         or cat.is_consumable_producer_name(canon_name)
     ):
         kind = "PRODUCER"
-    elif lookup is not None and lookup.role in ("consumable_stamina", "consumable_coin"):
+    elif lookup is not None and lookup.role in (
+        "consumable_stamina",
+        "consumable_coin",
+    ):
         kind = "CONSUMABLE"
 
     state.reverified_cells[rc] = (
@@ -1574,7 +1628,9 @@ def _execute_merge_wave(
             state.invalidate_coord(step.dst)
             if step.unlocks_cobweb or (
                 step.dst in cobweb_cache
-                and not has_cobweb_visual(after_frame.frame_bgr, step.dst[0], step.dst[1])
+                and not has_cobweb_visual(
+                    after_frame.frame_bgr, step.dst[0], step.dst[1]
+                )
             ):
                 if step.unlocks_cobweb:
                     ok_unlocks += 1
@@ -1599,7 +1655,8 @@ def _execute_merge_wave(
     if ok_merges <= 0:
         if (
             newly_blacklisted > 0
-            and state.failed_merge_blacklists_count < timings.max_failed_merge_blacklists
+            and state.failed_merge_blacklists_count
+            < timings.max_failed_merge_blacklists
         ):
             # 新增失败合并对黑名单（及详情栏校真）属于状态收敛避让，不计入致命 no_progress_cap，
             # 避免盘面 3 格冲突三角在拉黑完成前就中止整轮工坊并锁死剩余体力。
@@ -1826,7 +1883,9 @@ def _execute_burst_tap(
     raw_stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
     empty_after_probe = count_empty_board_cells(after_frame.frame_bgr)
     est_fallback_after = (
-        max(0, stamina_before - max(taps_sent, max(0, empty_before - empty_after_probe)))
+        max(
+            0, stamina_before - max(taps_sent, max(0, empty_before - empty_after_probe))
+        )
         if stamina_before is not None
         else None
     )
@@ -1839,7 +1898,9 @@ def _execute_burst_tap(
         max_expected_drop=taps_sent + _STAMINA_BURST_DROP_TOLERANCE,
         reserve=stamina_reserve,
         timings=timings,
-        allow_retry=(not hit_buy_stamina_modal and (not modal_interrupted or modal_recovered)),
+        allow_retry=(
+            not hit_buy_stamina_modal and (not modal_interrupted or modal_recovered)
+        ),
         fallback_on_unconfirmed_drop=est_fallback_after,
     )
     if retry_preempted:
@@ -1878,7 +1939,9 @@ def _execute_burst_tap(
     if cells_filled > 0:
         for r in range(ROWS):
             for c in range(COLS):
-                if (r, c) in empty_coords_before and not is_empty_cell(after_frame.frame_bgr, r, c):
+                if (r, c) in empty_coords_before and not is_empty_cell(
+                    after_frame.frame_bgr, r, c
+                ):
                     state.invalidate_coord((r, c))
 
     if stamina_spent > 0 or cells_filled > 0 or producer_emptied:
@@ -1949,7 +2012,9 @@ def _execute_burst_tap(
                     after_frame = state.cur_frame
                 return True, False
             retry_ocr = make_ctx_ocr_fn(ctx, after_frame)
-            raw_retry_stamina = read_stamina(after_frame.frame_bgr, ocr_roi_fn=retry_ocr)
+            raw_retry_stamina = read_stamina(
+                after_frame.frame_bgr, ocr_roi_fn=retry_ocr
+            )
             est_retry_fallback = (
                 max(0, stamina_before - 1) if stamina_before is not None else None
             )
@@ -1991,7 +2056,9 @@ def _execute_burst_tap(
             if cells_filled > 0:
                 for r in range(ROWS):
                     for c in range(COLS):
-                        if (r, c) in empty_coords_before and not is_empty_cell(after_frame.frame_bgr, r, c):
+                        if (r, c) in empty_coords_before and not is_empty_cell(
+                            after_frame.frame_bgr, r, c
+                        ):
                             state.invalidate_coord((r, c))
             if stamina_spent > 0 or cells_filled > 0 or producer_emptied:
                 state.burst_taps_total += 1
@@ -2048,7 +2115,9 @@ def _dispatch_plan(
     timings: HomelandBatchTimings,
 ) -> tuple[bool, bool]:
     if plan.kind == "submit_order" and plan.submit_order is not None:
-        return _execute_submit_order(ctx, snap, plan.submit_order, state, timings=timings)
+        return _execute_submit_order(
+            ctx, snap, plan.submit_order, state, timings=timings
+        )
     if plan.kind == "use_consumable" and plan.use_consumable is not None:
         return _execute_use_consumable(
             ctx,
@@ -2092,7 +2161,9 @@ async def run_homeland_workshop_batch_phase(
     """运行家园工坊纯图形批量执行全闭环，返回结构化结果与运行摘要指标。"""
     raise_if_interrupted(ctx)
     if ctx.should_preempt():
-        return HomelandBatchResult(preempted=True, completed_cleanly=False, latest_frame=frame)
+        return HomelandBatchResult(
+            preempted=True, completed_cleanly=False, latest_frame=frame
+        )
 
     eff_store = resolve_homeland_icon_store(ctx, icon_store)
     eff_cache = _resolve_cobweb_cache(ctx, cobweb_cache)
@@ -2105,7 +2176,9 @@ async def run_homeland_workshop_batch_phase(
     for _iter_idx in range(eff_timings.max_iterations):
         raise_if_interrupted(ctx)
         if ctx.should_preempt():
-            return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+            return state.make_result(
+                preempted=True, completed_cleanly=False, stop_reason="preempted"
+            )
 
         # 1. 刷新工坊双锚点 + Layer A 公告板 + 单帧纯图形快照
         ver = verify_workshop_frame(
@@ -2125,7 +2198,9 @@ async def run_homeland_workshop_batch_phase(
                 and state.cached_orders_strip.shape == cur_order_strip.shape
                 and not any(o.unmatched_slots for o in state.cached_orders)
             ):
-                strip_diff = _order_strip_diff(cur_order_strip, state.cached_orders_strip)
+                strip_diff = _order_strip_diff(
+                    cur_order_strip, state.cached_orders_strip
+                )
                 # 纯色合成测试帧（方差极低）不走像素差分复用，确保离线测试可编程 OCR 每次生效
                 if strip_diff < 1.5 and float(np.std(cur_order_strip)) >= 5.0:
                     reuse_cached_orders = True
@@ -2165,7 +2240,9 @@ async def run_homeland_workshop_batch_phase(
                 ctx, state, snap, label_prefix="homeland:batch:unexpected_modal"
             )
             if preempted:
-                return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+                return state.make_result(
+                    preempted=True, completed_cleanly=False, stop_reason="preempted"
+                )
             if recovered:
                 continue
             return state.make_result(
@@ -2183,17 +2260,28 @@ async def run_homeland_workshop_batch_phase(
             )
 
         # 4. 蓝色飞币粒子动画残留期等待后再稳定扫描（带连续等待上限 + 帧间静止放行，防静态蓝色家园币/棋子无限空转）
-        if snap.flying_coins_active and state.consecutive_flying_coin_waits < eff_timings.max_flying_coin_waits:
+        if (
+            snap.flying_coins_active
+            and state.consecutive_flying_coin_waits < eff_timings.max_flying_coin_waits
+        ):
             prev_bgr = state.cur_frame.frame_bgr
             if sleep_preemptible(ctx, eff_timings.flying_coins_retry_s):
-                return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+                return state.make_result(
+                    preempted=True, completed_cleanly=False, stop_reason="preempted"
+                )
             next_frame = capture_frame(ctx)
             state.cur_frame = next_frame
             frame_static = False
-            if prev_bgr.shape == next_frame.frame_bgr.shape and prev_bgr.shape[0] >= 1100 and prev_bgr.shape[1] >= 833:
+            if (
+                prev_bgr.shape == next_frame.frame_bgr.shape
+                and prev_bgr.shape[0] >= 1100
+                and prev_bgr.shape[1] >= 833
+            ):
                 roi_prev = prev_bgr[145:1100, 61:833]
                 roi_next = next_frame.frame_bgr[145:1100, 61:833]
-                mean_diff = float(np.abs(roi_prev.astype(np.int16) - roi_next.astype(np.int16)).mean())
+                mean_diff = float(
+                    np.abs(roi_prev.astype(np.int16) - roi_next.astype(np.int16)).mean()
+                )
                 frame_static = mean_diff < 2.0
             if frame_static:
                 # 连续两帧飞行道与棋盘静止无粒子位移：判定为静态蓝色棋子/家园币，立即停止等待并正常执行
@@ -2207,21 +2295,25 @@ async def run_homeland_workshop_batch_phase(
         # 4.5 干净在场态下顶部工坊体力 OCR 瞬时漏读、触发保留线或相对上轮基线发生异常暴跌时，
         #     执行 2x 放大补读与独立重截帧复核（同步补读缺失家园币），杜绝单帧丢位（如 44->4）污染状态
         if not state.stamina_exhausted:
-            verified_stamina, retry_coins, _, retry_preempted = _confirm_stamina_reading(
-                ctx,
-                state,
-                frame=state.cur_frame,
-                raw_stamina=snap.stamina,
-                baseline=prev_stamina_baseline,
-                max_expected_drop=_STAMINA_IDLE_MAX_EXPECTED_DROP,
-                reserve=solver_cfg.stamina_reserve,
-                timings=eff_timings,
-                also_read_coins=(snap.coins is None),
-                allow_retry=True,
-                fallback_on_unconfirmed_drop=prev_stamina_baseline,
+            verified_stamina, retry_coins, _, retry_preempted = (
+                _confirm_stamina_reading(
+                    ctx,
+                    state,
+                    frame=state.cur_frame,
+                    raw_stamina=snap.stamina,
+                    baseline=prev_stamina_baseline,
+                    max_expected_drop=_STAMINA_IDLE_MAX_EXPECTED_DROP,
+                    reserve=solver_cfg.stamina_reserve,
+                    timings=eff_timings,
+                    also_read_coins=(snap.coins is None),
+                    allow_retry=True,
+                    fallback_on_unconfirmed_drop=prev_stamina_baseline,
+                )
             )
             if retry_preempted:
-                return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+                return state.make_result(
+                    preempted=True, completed_cleanly=False, stop_reason="preempted"
+                )
             if verified_stamina is not None:
                 snap.stamina = verified_stamina
                 state.latest_stamina = verified_stamina
@@ -2254,7 +2346,9 @@ async def run_homeland_workshop_batch_phase(
                     timings=eff_timings,
                 )
                 if learn_preempted:
-                    return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+                    return state.make_result(
+                        preempted=True, completed_cleanly=False, stop_reason="preempted"
+                    )
             state.prev_board = dict(snap.board.cells)
 
         # 5.5 当前视野无就绪可交订单且无多报酬订单时，安全右滑订单栏探测隐藏的高优多报酬/可交订单
@@ -2266,7 +2360,9 @@ async def run_homeland_workshop_batch_phase(
             solver_cfg=solver_cfg,
             timings=eff_timings,
         ):
-            return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+            return state.make_result(
+                preempted=True, completed_cleanly=False, stop_reason="preempted"
+            )
 
         # 6. 按需学习未命中订单槽位
         if solver_cfg.auto_compose and any(o.unmatched_slots for o in snap.orders):
@@ -2279,7 +2375,9 @@ async def run_homeland_workshop_batch_phase(
                 submit_orders=solver_cfg.submit_orders,
             )
             if preempted:
-                return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+                return state.make_result(
+                    preempted=True, completed_cleanly=False, stop_reason="preempted"
+                )
             snap.orders = updated_orders
             if cur_order_strip is not None and updated_orders:
                 state.cached_orders = updated_orders
@@ -2295,9 +2393,13 @@ async def run_homeland_workshop_batch_phase(
             )
             if state.bubble_coords:
                 refreshed_board.unknown_coords = [
-                    rc for rc in refreshed_board.unknown_coords if rc not in state.bubble_coords
+                    rc
+                    for rc in refreshed_board.unknown_coords
+                    if rc not in state.bubble_coords
                 ]
-                refreshed_board.stats.unknown_count = len(refreshed_board.unknown_coords)
+                refreshed_board.stats.unknown_count = len(
+                    refreshed_board.unknown_coords
+                )
             _apply_learned_cells_fallback(refreshed_board, state)
             snap.board = refreshed_board
             state.empty_cells = sum(
@@ -2331,14 +2433,16 @@ async def run_homeland_workshop_batch_phase(
                 and state.stamina_reserve_recheck_frame_id != state.cur_frame.frame_id
                 and state.stamina_reserve_recheck_count < _MAX_STAMINA_RESERVE_RECHECKS
             ):
-                recheck_stamina, _, recheck_frame, recheck_preempted = _retry_stamina_ocr_once(
-                    ctx,
-                    state,
-                    timings=eff_timings,
-                    baseline=state.latest_stamina,
-                    max_expected_drop=_STAMINA_IDLE_MAX_EXPECTED_DROP,
-                    reserve=solver_cfg.stamina_reserve,
-                    commit_state=False,
+                recheck_stamina, _, recheck_frame, recheck_preempted = (
+                    _retry_stamina_ocr_once(
+                        ctx,
+                        state,
+                        timings=eff_timings,
+                        baseline=state.latest_stamina,
+                        max_expected_drop=_STAMINA_IDLE_MAX_EXPECTED_DROP,
+                        reserve=solver_cfg.stamina_reserve,
+                        commit_state=False,
+                    )
                 )
                 if recheck_preempted:
                     return state.make_result(
@@ -2377,7 +2481,9 @@ async def run_homeland_workshop_batch_phase(
         if plan.kind == "submit_order":
             state.consecutive_flying_coin_waits = 0
         if preempted:
-            return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+            return state.make_result(
+                preempted=True, completed_cleanly=False, stop_reason="preempted"
+            )
 
         if progressed:
             state.no_progress_rounds = 0
@@ -2388,11 +2494,15 @@ async def run_homeland_workshop_batch_phase(
             state.no_progress_rounds += 1
             if state.no_progress_rounds >= eff_timings.max_no_progress_rounds:
                 # 连续无进展中止属于异常保护而非自然收敛，绝不提前写入 10 小时持久化冷却
-                return state.make_result(completed_cleanly=False, stop_reason="no_progress_cap")
+                return state.make_result(
+                    completed_cleanly=False, stop_reason="no_progress_cap"
+                )
 
     # 跑满 max_iterations 上限时未达 noop/deadlock 自然收敛（仍可能存在可消耗工坊体力或未完结工作），
     # 返回 completed_cleanly=False，绝不提前写入 10 小时持久化冷却，待下次唤醒继续收尾。
-    return state.make_result(completed_cleanly=False, stop_reason="max_iterations_reached")
+    return state.make_result(
+        completed_cleanly=False, stop_reason="max_iterations_reached"
+    )
 
 
 __all__ = [
