@@ -25,7 +25,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
@@ -154,7 +154,11 @@ def _build_watched_config_paths() -> tuple[tuple[str, ...], ...]:
 def is_treasure_loot_enabled(cfg_source: Any) -> bool:
     desired = getattr(cfg_source, "desired_config", None)
     if not isinstance(desired, Mapping):
-        world = cfg_source.get_config_slice("world") if hasattr(cfg_source, "get_config_slice") else None
+        world = (
+            cfg_source.get_config_slice("world")
+            if hasattr(cfg_source, "get_config_slice")
+            else None
+        )
         desired = {"world": world} if isinstance(world, Mapping) else {}
     plans = parse_fleet_loot_plans(desired)
     return any(p.enabled and p.levels and p.max_personal_progress > 0 for p in plans)
@@ -183,6 +187,23 @@ def _format_op_time(now_ms: int) -> str:
     return datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%H:%M:%S")
 
 
+def _next_shanghai_midnight_ms(now_ms: int) -> int:
+    dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
+    next_day = (dt + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return int(next_day.timestamp() * 1000) + LOOT_REFRESH_BUFFER_MS
+
+
+def _resolve_player_nickname(ctx: TaskExecutionContext) -> str:
+    rt = ctx.runtime_state if isinstance(ctx.runtime_state, Mapping) else {}
+    for key in ("playerNickname", "nickname", "roleName"):
+        val = str(rt.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
 def _has_red_back_button(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
     ports = getattr(ctx, "ports", None)
     if ports is None:
@@ -194,7 +215,9 @@ def _has_red_back_button(ctx: TaskExecutionContext, frame: CapturedFrame) -> boo
 
 
 def _is_world_map_frame(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
-    lines = ocr_roi(ctx, frame, (720, 1600, 880, 1674), roi_name="loot_withdraw_bottom_right")
+    lines = ocr_roi(
+        ctx, frame, (720, 1600, 880, 1674), roi_name="loot_withdraw_bottom_right"
+    )
     return any("基地" in str(ln.text or "") for ln in lines)
 
 
@@ -218,7 +241,11 @@ async def _persist_treasure_loot_state(
     updated_rt["cooldowns"] = merged_cds
     updated_rt[LOOT_RUNTIME_SNAPSHOT_KEY] = dict(snapshot_payload)
     ctx.runtime_state = updated_rt
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
+    legacy = (
+        ctx.as_legacy_cycle_context()
+        if hasattr(ctx, "as_legacy_cycle_context")
+        else None
+    )
     if legacy is not None:
         legacy.runtime_state = dict(updated_rt)
 
@@ -251,7 +278,9 @@ class WorldTreasureLootTask(BaseAutonomousTask):
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         plans = parse_fleet_loot_plans(view.desired_config)
-        active = [p for p in plans if p.enabled and p.levels and p.max_personal_progress > 0]
+        active = [
+            p for p in plans if p.enabled and p.levels and p.max_personal_progress > 0
+        ]
         if not active:
             return TaskEligibility.disabled("switch_disabled")
 
@@ -302,24 +331,25 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 ctx.set_module_output(_ENTRY_OVERVIEW_KEY, ov_direct)
                 return EntryVerificationResult.ok()
 
-            entry_verifier = getattr(ports.vision, "verify_world_treasure_loot_entry", None)
+            entry_verifier = getattr(
+                ports.vision, "verify_world_treasure_loot_entry", None
+            )
             entry_proof = (
-                entry_verifier(frame.frame_bgr, frame_id=frame.frame_id or f"loot_e_{scroll_step}")
+                entry_verifier(
+                    frame.frame_bgr, frame_id=frame.frame_id or f"loot_e_{scroll_step}"
+                )
                 if callable(entry_verifier)
                 else None
             )
             if entry_proof is not None:
                 clicker = getattr(ports.input_driver, "click_with_context_proof", None)
-                if callable(clicker):
-                    clicker(entry_proof, label=f"treasure_loot:open_entry_{scroll_step + 1}")
-                else:
-                    safe_click(
-                        ctx,
-                        entry_proof.x,
-                        entry_proof.y,
-                        label=f"treasure_loot:open_entry_{scroll_step + 1}",
-                        settle_s=0.0,
+                if not callable(clicker):
+                    return EntryVerificationResult.failed(
+                        "context_proof_clicker_unavailable"
                     )
+                clicker(
+                    entry_proof, label=f"treasure_loot:open_entry_{scroll_step + 1}"
+                )
                 if settle > 0.0:
                     ports.clock.sleep_interruptible(settle)
                 post_frame = capture_frame(ctx)
@@ -327,16 +357,24 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 if ov.is_overview_panel:
                     ctx.set_module_output(_ENTRY_OVERVIEW_KEY, ov)
                     return EntryVerificationResult.ok()
-                return EntryVerificationResult.failed("treasure_loot_overview_not_verified")
+                return EntryVerificationResult.failed(
+                    "treasure_loot_overview_not_verified"
+                )
 
             if scroll_step >= _MAX_RIGHT_COL_SCROLLS:
                 break
-            scroll_verifier = getattr(ports.vision, "verify_world_right_col_scroll", None)
+            # 双向有界滚动：前 2 次上滑（980->720），第 3 次下滑（720->980），覆盖动态活动上下位移
+            scroll_start_y, scroll_end_y = (
+                (980.0, 720.0) if scroll_step < 2 else (720.0, 980.0)
+            )
+            scroll_verifier = getattr(
+                ports.vision, "verify_world_right_col_scroll", None
+            )
             scroll_proof = (
                 scroll_verifier(
                     frame.frame_bgr,
-                    start_y=980.0,
-                    end_y=640.0,
+                    start_y=scroll_start_y,
+                    end_y=scroll_end_y,
                     frame_id=frame.frame_id or f"loot_s_{scroll_step}",
                 )
                 if callable(scroll_verifier)
@@ -344,7 +382,10 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             )
             dragger = getattr(ports.input_driver, "drag_with_context_proof", None)
             if scroll_proof is not None and callable(dragger):
-                dragger(scroll_proof, label=f"treasure_loot:scroll_right_col_{scroll_step + 1}")
+                dragger(
+                    scroll_proof,
+                    label=f"treasure_loot:scroll_right_col_{scroll_step + 1}",
+                )
                 if settle > 0.0:
                     ports.clock.sleep_interruptible(settle)
             else:
@@ -375,7 +416,9 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         raw_snap = ctx.runtime_state.get(LOOT_RUNTIME_SNAPSHOT_KEY)
         snap = dict(raw_snap) if isinstance(raw_snap, Mapping) else {}
         recent_ops: list[dict[str, Any]] = (
-            list(snap.get("recentOps", [])) if isinstance(snap.get("recentOps"), list) else []
+            list(snap.get("recentOps", []))
+            if isinstance(snap.get("recentOps"), list)
+            else []
         )
 
         wait_s = post_click_settle_s(ctx)
@@ -384,7 +427,8 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         cached_ov = ctx.get_module_output(_ENTRY_OVERVIEW_KEY)
         overview = (
             cached_ov
-            if isinstance(cached_ov, TreasureLootOverview) and cached_ov.is_overview_panel
+            if isinstance(cached_ov, TreasureLootOverview)
+            and cached_ov.is_overview_panel
             else observe_treasure_loot_overview(ctx, capture_frame(ctx))
         )
         if not overview.is_overview_panel:
@@ -405,7 +449,10 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         wanted_levels = {lv for p in eligible_by_daily for lv in p.levels}
         has_wanted_stock = (
             (LOOT_LEVEL_SMALL in wanted_levels and (overview.small_remaining or 0) > 0)
-            or (LOOT_LEVEL_MEDIUM in wanted_levels and (overview.medium_remaining or 0) > 0)
+            or (
+                LOOT_LEVEL_MEDIUM in wanted_levels
+                and (overview.medium_remaining or 0) > 0
+            )
             or (
                 (LOOT_LEVEL_MEGA1 in wanted_levels or LOOT_LEVEL_MEGA2 in wanted_levels)
                 and (overview.mega_remaining or 0) > 0
@@ -449,15 +496,22 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         # 3. 多等待源取 min(...) 排程下次精准唤醒
         finish_now_ms = live_now_ms(ctx)
         wake_candidates: list[int] = []
-        if overview.refresh_in_s is not None and overview.refresh_in_s > 0:
-            wake_candidates.append(
-                finish_now_ms + overview.refresh_in_s * 1000 + LOOT_REFRESH_BUFFER_MS
-            )
-        next_hr_ms = compute_next_allowed_hour_ms(plans, finish_now_ms)
-        if next_hr_ms is not None and next_hr_ms > finish_now_ms:
-            wake_candidates.append(next_hr_ms)
-        if dispatched_count > 0 and any(p.repeat_attack for p in eligible_by_daily):
-            wake_candidates.append(finish_now_ms + LOOT_REPEAT_RECHECK_S * 1000)
+        if not eligible_by_daily:
+            # 今日领奖已满且无「每次参与」舰队 -> 排程至次日 Asia/Shanghai 00:00，避免空转
+            wake_candidates.append(_next_shanghai_midnight_ms(finish_now_ms))
+        else:
+            if overview.refresh_in_s is not None and overview.refresh_in_s > 0:
+                wake_candidates.append(
+                    finish_now_ms
+                    + overview.refresh_in_s * 1000
+                    + LOOT_REFRESH_BUFFER_MS
+                )
+            else:
+                next_hr_ms = compute_next_allowed_hour_ms(plans, finish_now_ms)
+                if next_hr_ms is not None and next_hr_ms > finish_now_ms:
+                    wake_candidates.append(next_hr_ms)
+            if dispatched_count > 0 and any(p.repeat_attack for p in eligible_by_daily):
+                wake_candidates.append(finish_now_ms + LOOT_REPEAT_RECHECK_S * 1000)
         if not wake_candidates:
             wake_candidates.append(finish_now_ms + LOOT_DEFAULT_RETRY_COOLDOWN_S * 1000)
 
@@ -537,16 +591,20 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         settle: float,
         recent_ops: list[dict[str, Any]],
     ) -> tuple[int, list[dict[str, Any]], str, bool]:
-        """在货轮列表中筛选符合档位的目标、进入详情校验进度并调用舰队安全出征。"""
+        """在货轮列表中筛选符合档位的目标、进入详情校验进度并调用舰队安全出征（支持多船切换）。"""
         dispatched_count = 0
         dispatched_entries: list[dict[str, Any]] = []
         skipped_reason = "未在货轮列表找到满足条件的货轮"
         seen_names: set[str] = set()
+        row2_nudges = 0
+        attempted_targets = 0
 
-        for scroll_idx in range(_MAX_LIST_SCROLLS + 1):
+        for scroll_idx in range(_MAX_LIST_SCROLLS + 3):
             raise_if_interrupted(ctx)
             if ctx.should_preempt():
                 return dispatched_count, dispatched_entries, skipped_reason, True
+            if attempted_targets >= _MAX_DISPATCH_ATTEMPTS_PER_RUN:
+                break
 
             target_row = None
             for row in list_obs.rows:
@@ -581,9 +639,12 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     break
                 continue
 
-            seen_names.add(target_row.name)
-            # 若目标落在行 2（与 material_selectable_pack_use 重叠），先向上轻滑将其移出危险带
+            # 行 2 避让 material_selectable_pack_use：仅当圈轻滑跳过，绝不写入 seen_names 永久剪枝
             if not target_row.safe_direct_click:
+                if row2_nudges >= 2:
+                    seen_names.add(target_row.name)
+                    continue
+                row2_nudges += 1
                 ports = getattr(ctx, "ports", None)
                 if ports is not None:
                     ports.input_driver.drag(
@@ -591,13 +652,17 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                         LOOT_LIST_SWIPE_UP_START[1],
                         LOOT_LIST_SWIPE_UP_END[0],
                         LOOT_LIST_SWIPE_UP_END[1],
-                        label="treasure_loot:nudge_row2_safe",
+                        label=f"treasure_loot:nudge_row2_safe_{row2_nudges}",
                     )
                     if settle > 0.0:
                         ports.clock.sleep_interruptible(settle)
                 list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
+                if not list_obs.is_list_panel:
+                    break
                 continue
 
+            seen_names.add(target_row.name)
+            attempted_targets += 1
             safe_click(
                 ctx,
                 target_row.go_pt[0],
@@ -608,12 +673,19 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             target_obs = observe_treasure_loot_target(ctx, capture_frame(ctx))
             if not target_obs.is_target_popup:
                 skipped_reason = f"前往 {target_row.name} 后未检测到货轮详情弹窗"
+                # 若仍停留在列表弹窗则继续尝试下一艘货轮
+                list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
+                if list_obs.is_list_panel:
+                    continue
                 break
 
             # 校验总进度上限与个人进度上限（总进度 0% 且占领舰队 0 时个人进度必为 0%）
             personal_pct: int | None = (
                 0
-                if (target_obs.total_progress_pct == 0 and (target_obs.occupying_fleets or 0) == 0)
+                if (
+                    target_obs.total_progress_pct == 0
+                    and (target_obs.occupying_fleets or 0) == 0
+                )
                 else self._read_personal_progress_via_rank(ctx, settle=settle)
             )
 
@@ -630,6 +702,17 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     f"{target_obs.name} 进度不满足门禁（总进度 {target_obs.total_progress_pct}% / "
                     f"个人 {personal_pct}%）"
                 )
+                # 关闭目标弹窗，尝试下一艘（若需重新打开列表则在下一轮调度执行）
+                safe_click(
+                    ctx,
+                    LOOT_MODAL_SAFE_DISMISS_PT[0],
+                    LOOT_MODAL_SAFE_DISMISS_PT[1],
+                    label="treasure_loot:dismiss_ineligible_target",
+                    settle_s=settle,
+                )
+                list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
+                if list_obs.is_list_panel:
+                    continue
                 break
 
             sent_indices, dispatch_reason = self._dispatch_eligible_fleets(
@@ -676,11 +759,18 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             settle_s=settle,
         )
         rank_frame = capture_frame(ctx)
-        title_lines = ocr_roi(ctx, rank_frame, LOOT_RANK_TITLE_ROI, roi_name="loot_rank_title")
+        title_lines = ocr_roi(
+            ctx, rank_frame, LOOT_RANK_TITLE_ROI, roi_name="loot_rank_title"
+        )
         if not any("排行" in str(ln.text or "") for ln in title_lines):
             return None
-        body_lines = ocr_roi(ctx, rank_frame, LOOT_RANK_BODY_ROI, roi_name="loot_rank_body")
-        pct = parse_personal_progress_from_rank(body_lines)
+        body_lines = ocr_roi(
+            ctx, rank_frame, LOOT_RANK_BODY_ROI, roi_name="loot_rank_body"
+        )
+        pct = parse_personal_progress_from_rank(
+            body_lines,
+            player_nickname=_resolve_player_nickname(ctx),
+        )
         safe_click(
             ctx,
             LOOT_MODAL_SAFE_DISMISS_PT[0],
@@ -698,7 +788,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         eligible_plans: tuple[TreasureLootFleetPlan, ...],
         settle: float,
     ) -> tuple[tuple[int, ...], str]:
-        """点击货轮详情「前往」打开 `选择舰队` 弹窗，仅勾选符合条件的空闲舰队并双校验出征。"""
+        """点击货轮详情「前往」打开 `选择舰队` 弹窗，仅勾选符合条件的空闲舰队、双校验汽油并正交验真出征。"""
         safe_click(
             ctx,
             LOOT_TARGET_GO_BTN_PT[0],
@@ -708,7 +798,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         )
         frame = capture_frame(ctx)
         obs = self._fleet_service.read_fleet_select(ctx, frame)
-        if not obs.rows:
+        if obs is None or not obs.rows:
             return (), "未检测到「选择舰队」弹窗"
 
         wanted_indices = {p.fleet_index for p in eligible_plans}
@@ -751,8 +841,10 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     settle_s=settle,
                 )
 
-        # 出征前复核勾选数与汽油余额（防误耗）
+        # 出征前复核勾选数与汽油余额（不可信即拒，防误耗）
         verify_obs = self._fleet_service.read_fleet_select(ctx, capture_frame(ctx))
+        if verify_obs is None or not verify_obs.rows:
+            return (), "出征前复核「选择舰队」弹窗失真，已取消出征"
         checked_indices = tuple(
             r.index for r in verify_obs.rows if r.checkbox is CheckboxState.CHECKED
         )
@@ -766,9 +858,9 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             )
             return (), "选择舰队勾选状态复核不一致，已安全取消出征"
         if (
-            verify_obs.gasoline_balance is not None
-            and verify_obs.gasoline_cost is not None
-            and verify_obs.gasoline_balance < verify_obs.gasoline_cost
+            verify_obs.gasoline_balance is None
+            or verify_obs.gasoline_cost is None
+            or verify_obs.gasoline_balance < verify_obs.gasoline_cost
         ):
             safe_click(
                 ctx,
@@ -777,7 +869,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:close_fleet_select_low_gas",
                 settle_s=settle,
             )
-            return (), "汽油不足，已安全取消出征"
+            return (), "汽油余额不可信或不足，已安全取消出征"
 
         safe_click(
             ctx,
@@ -786,6 +878,17 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             label=f"treasure_loot:depart_{target_name}",
             settle_s=settle,
         )
+        # 正交证据：复采帧核验「选择舰队」弹窗已关闭
+        post_obs = self._fleet_service.read_fleet_select(ctx, capture_frame(ctx))
+        if post_obs is not None and post_obs.rows:
+            safe_click(
+                ctx,
+                FLEET_SELECT_SAFE_CLOSE_PT[0],
+                FLEET_SELECT_SAFE_CLOSE_PT[1],
+                label="treasure_loot:close_fleet_select_unverified_depart",
+                settle_s=settle,
+            )
+            return (), "点击出征后选队弹窗未关闭，正交验真未通过"
         return checked_indices, ""
 
     async def withdraw(

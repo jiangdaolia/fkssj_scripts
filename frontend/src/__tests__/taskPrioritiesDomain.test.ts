@@ -158,6 +158,7 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(view.tiers.P1.map((x) => x.id)).toEqual([
       'guild.order:recruit',
       'island.resident:deliver',
+      'world.treasureLoot:loot',
     ])
   })
 

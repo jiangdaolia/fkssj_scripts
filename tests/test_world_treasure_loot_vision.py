@@ -112,16 +112,26 @@ def test_treasure_loot_all_direct_click_points_avoid_forbidden_zones() -> None:
 def test_parse_refresh_countdown_levels_hours_and_plans() -> None:
     assert parse_loot_refresh_countdown_s("下次刷新时间 1分20秒") == 80
     assert parse_loot_refresh_countdown_s("下次刷新时间 1小时05分") == 3900
+    assert parse_loot_refresh_countdown_s("下次刷新时间 0秒") == 0
     assert parse_loot_refresh_countdown_s("00:08:30") == 510
     assert parse_loot_refresh_countdown_s("无") is None
 
+    # 严格覆盖 schema.json 单选数字标量枚举 3/4/5/6/56
+    assert normalize_loot_level_code(3) == LOOT_LEVEL_SMALL
+    assert normalize_loot_level_code(4) == LOOT_LEVEL_MEDIUM
+    assert normalize_loot_level_code(5) == LOOT_LEVEL_MEGA1
+    assert normalize_loot_level_code(6) == LOOT_LEVEL_MEGA2
+    assert expand_configured_loot_levels(3) == frozenset({LOOT_LEVEL_SMALL})
+    assert expand_configured_loot_levels(56) == frozenset(
+        {LOOT_LEVEL_MEGA1, LOOT_LEVEL_MEGA2}
+    )
     assert normalize_loot_level_code("小型货轮19") == LOOT_LEVEL_SMALL
     assert normalize_loot_level_code("中型货轮3") == LOOT_LEVEL_MEDIUM
     assert normalize_loot_level_code("万吨货轮1") == LOOT_LEVEL_MEGA1
     assert normalize_loot_level_code("万吨货轮2(黑潮)") == LOOT_LEVEL_MEGA2
-    assert expand_configured_loot_levels(["小型货轮", "万吨货轮1和2(黑潮)"]) == frozenset(
-        {LOOT_LEVEL_SMALL, LOOT_LEVEL_MEGA1, LOOT_LEVEL_MEGA2}
-    )
+    assert expand_configured_loot_levels(
+        ["小型货轮", "万吨货轮1和2(黑潮)"]
+    ) == frozenset({LOOT_LEVEL_SMALL, LOOT_LEVEL_MEGA1, LOOT_LEVEL_MEGA2})
     assert parse_loot_hours(["9 点", 17, "21"]) == frozenset({9, 17, 21})
 
     cfg = {
@@ -131,7 +141,7 @@ def test_parse_refresh_countdown_levels_hours_and_plans() -> None:
                 "fleets": [
                     {
                         "enabled": True,
-                        "levels": ["小型货轮"],
+                        "levels": 3,  # schema 真实单选数字标量：3=小型货轮
                         "hours": [17],
                         "participationMode": "stop_when_full",
                         "departureProgressMax": 50,
@@ -140,7 +150,7 @@ def test_parse_refresh_countdown_levels_hours_and_plans() -> None:
                     },
                     {
                         "enabled": True,
-                        "levels": ["中型货轮"],
+                        "levels": 4,  # 4=中型货轮
                         "hours": [],
                         "participationMode": "always",
                         "departureProgressMax": 100,
@@ -232,7 +242,9 @@ def test_live_fixtures_treasure_loot_replay_and_entry_proof() -> None:
     def _load(stem: str) -> tuple[CapturedFrame, Any]:
         bgr = cv2.imread(str(fixture_dir / f"{stem}.png"))
         assert bgr is not None, f"missing {stem}.png"
-        ocr_items = json.loads((fixture_dir / f"{stem}.ocr.json").read_text(encoding="utf-8"))
+        ocr_items = json.loads(
+            (fixture_dir / f"{stem}.ocr.json").read_text(encoding="utf-8")
+        )
         frame = CapturedFrame(frame_bgr=bgr, timestamp_s=1.0, frame_id=stem)
         ctx = SimpleNamespace(
             ports=SimpleNamespace(vision=_PreRecordedOcrVision(ocr_items)),
@@ -245,10 +257,33 @@ def test_live_fixtures_treasure_loot_replay_and_entry_proof() -> None:
     for stem in ("02_world_map", "08_before_scroll"):
         bgr = cv2.imread(str(fixture_dir / f"{stem}.png"))
         assert bgr is not None
+        ocr_items = json.loads(
+            (fixture_dir / f"{stem}.ocr.json").read_text(encoding="utf-8")
+        )
+        pipeline.ocr_backend = SimpleNamespace(
+            recognize=lambda crop, _items=ocr_items, _bgr=bgr, **kw: (
+                _PreRecordedOcrVision(_items).ocr_roi(_bgr, (580, 1590, 890, 1674))
+                if "bottom" in str(kw.get("roi_name", ""))
+                else []
+            )
+        )
         proof = pipeline.verify_world_treasure_loot_entry(bgr, frame_id=stem)
         assert proof is not None
         assert proof.context_kind == "world_treasure_loot_entry"
         assert proof.exempted_zones == frozenset({"right_shop_and_packs_col"})
+
+        # 右侧栏滚动证明严格避开 trial_sweep_diamond_btn 且仅豁免 right_shop_and_packs_col
+        scroll_proof = pipeline.verify_world_right_col_scroll(
+            bgr, start_y=980.0, end_y=720.0, frame_id=f"{stem}_scroll"
+        )
+        assert scroll_proof is not None
+        assert scroll_proof.exempted_zones == frozenset({"right_shop_and_packs_col"})
+
+    # 负样本：纯黑无货轮图标帧严禁签发入口证明
+    blank = np.zeros((1674, 894, 3), dtype=np.uint8)
+    assert (
+        pipeline.verify_world_treasure_loot_entry(blank, frame_id="neg_blank") is None
+    )
 
     # 2. 10_treasure_loot_panel: 总览弹窗
     f10, ctx10 = _load("10_treasure_loot_panel")
@@ -265,8 +300,15 @@ def test_live_fixtures_treasure_loot_replay_and_entry_proof() -> None:
     lst = observe_treasure_loot_list(ctx11, f11)
     assert lst.is_list_panel
     assert len(lst.rows) == 4
-    assert [r.name for r in lst.rows] == ["小型货轮19", "小型货轮29", "小型货轮33", "小型货轮34"]
-    assert all(r.level_code == LOOT_LEVEL_SMALL and r.occupying_fleets == 0 for r in lst.rows)
+    assert [r.name for r in lst.rows] == [
+        "小型货轮19",
+        "小型货轮29",
+        "小型货轮33",
+        "小型货轮34",
+    ]
+    assert all(
+        r.level_code == LOOT_LEVEL_SMALL and r.occupying_fleets == 0 for r in lst.rows
+    )
 
     # 4. 12_world_cargo_ship_target: 世界大地图货轮目标详情
     f12, ctx12 = _load("12_world_cargo_ship_target")

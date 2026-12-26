@@ -29,7 +29,9 @@ from backend.engine.modules.island.factory_unified.skip_gate import (
 
 DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S: float = 300.0
 DEFAULT_FARM_WAKEUP_DELAY_S: float = 120.0  # 农田第 1 波成熟后再延迟 2 分钟启动
-DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD: float = 0.80  # 工厂后置基础原料采补占比触发门槛（严格 < 80%）
+DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD: float = (
+    0.80  # 工厂后置基础原料采补占比触发门槛（严格 < 80%）
+)
 
 
 def compute_farm_wakeup_at_ms(
@@ -44,6 +46,7 @@ def compute_farm_wakeup_at_ms(
     if base_ms <= 0:
         return None
     return base_ms + int(round(max(0.0, float(delay_s)) * 1000.0))
+
 
 THREE_MODULE_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "island.farm",
@@ -112,7 +115,9 @@ ORDER_MODULES_ALLOWED_MODULE_IDS: tuple[str, ...] = (
 )
 
 # 基地设施经验气泡模块（任务级白名单）：受 `island.building.enabled` 门控（绝不连带放行硬编码坐标的 collector）
-BUILDING_BUBBLES_ALLOWED_TASK_IDS: tuple[str, ...] = ("island.building:facility_bubbles",)
+BUILDING_BUBBLES_ALLOWED_TASK_IDS: tuple[str, ...] = (
+    "island.building:facility_bubbles",
+)
 
 # 晚间任务领奖与兑换码核销（任务级白名单）：分别受任务开关与待核销兑换码门控
 DAILY_TASKS_ALLOWED_TASK_IDS: tuple[str, ...] = (
@@ -162,7 +167,8 @@ def build_single_module_loop_policy(
     fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     extra_allowed_module_ids: Sequence[str] = (),
     extra_allowed_task_ids: Sequence[str] = (),
-    gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
+    gather_trigger_ratio_threshold: float
+    | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
     independent_module_loops: bool = True,
 ) -> CycleLoopPolicy:
     """构造单模块独立循环策略（农场独立循环 + 工厂独立循环 + 工厂后置 `< 80%` 低水位补采，ADR-0024）。
@@ -191,8 +197,12 @@ def build_single_module_loop_policy(
         strict_stage_soft_facts=True,
         allow_idle_fill_recheck=False,
         independent_module_loops=bool(independent_module_loops),
-        independent_loop_groups=SINGLE_MODULE_LOOP_GROUPS if independent_module_loops else (),
-        post_completion_triggers=FACTORY_POST_COMPLETION_TRIGGERS if independent_module_loops else (),
+        independent_loop_groups=SINGLE_MODULE_LOOP_GROUPS
+        if independent_module_loops
+        else (),
+        post_completion_triggers=FACTORY_POST_COMPLETION_TRIGGERS
+        if independent_module_loops
+        else (),
         post_completion_invalidate_facts=(
             (FACT_HUD_BASIC_MATERIALS,) if independent_module_loops else ()
         ),
@@ -205,7 +215,8 @@ def build_three_module_loop_policy(
     fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     extra_allowed_module_ids: Sequence[str] = (),
     extra_allowed_task_ids: Sequence[str] = (),
-    gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
+    gather_trigger_ratio_threshold: float
+    | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
     independent_module_loops: bool = True,
 ) -> CycleLoopPolicy:
     """兼容旧入口名，默认构造单模块独立循环 + 工厂后置 `< 80%` 低水位补采策略（ADR-0024）。"""
@@ -254,7 +265,11 @@ def resolve_earliest_factory_claim_ms(
 
     if not candidates:
         rt_map = runtime_state
-        if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+        if (
+            rt_map is None
+            and ctx is not None
+            and isinstance(ctx.runtime_state, Mapping)
+        ):
             rt_map = ctx.runtime_state
         if isinstance(rt_map, Mapping):
             mod_cds = rt_map.get("moduleCooldowns")
@@ -320,7 +335,9 @@ def resolve_earliest_farm_mature_ms(
         if not candidates:
             flat_cds = rt_map.get("cooldowns")
             if isinstance(flat_cds, Mapping):
-                flat_ts = _extract_positive_int(flat_cds.get("island.farm:nextMatureAt"))
+                flat_ts = _extract_positive_int(
+                    flat_cds.get("island.farm:nextMatureAt")
+                )
                 if flat_ts is not None:
                     candidates.append(flat_ts)
 
@@ -467,8 +484,12 @@ def resolve_earliest_museum_due_ms(
         cfg = ctx.desired_config
     if isinstance(cfg, Mapping):
         island_cfg = cfg.get("island")
-        museum_cfg = island_cfg.get("museum") if isinstance(island_cfg, Mapping) else None
-        if not (isinstance(museum_cfg, Mapping) and bool(museum_cfg.get("enabled", False))):
+        museum_cfg = (
+            island_cfg.get("museum") if isinstance(island_cfg, Mapping) else None
+        )
+        if not (
+            isinstance(museum_cfg, Mapping) and bool(museum_cfg.get("enabled", False))
+        ):
             return None
 
     return _resolve_module_cooldown_due_ms(
@@ -498,7 +519,10 @@ def resolve_earliest_equip_due_ms(
         if not (
             isinstance(equip_cfg, Mapping)
             and bool(equip_cfg.get("enabled", False))
-            and (bool(equip_cfg.get("collect", True)) or bool(equip_cfg.get("make", False)))
+            and (
+                bool(equip_cfg.get("collect", True))
+                or bool(equip_cfg.get("make", False))
+            )
         ):
             return None
 
@@ -554,23 +578,26 @@ def resolve_earliest_treasure_loot_due_ms(
     desired_config: Mapping[str, Any] | None = None,
     now_ms: int | None = None,
 ) -> int | None:
-    """读取搁浅的货轮（`world.treasureLoot:loot`）下一次计划唤醒时间戳（刷新/整点/复检倒计时）。"""
+    """读取搁浅的货轮（`world.treasureLoot:loot`）下一次计划唤醒时间戳（含冷启动时段外整点唤醒）。"""
+    from backend.engine.modules.world.treasure_loot_vision import (
+        compute_next_allowed_hour_ms,
+        is_hour_allowed_for_plan,
+        parse_fleet_loot_plans,
+    )
+
     cfg = desired_config
     if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
         cfg = ctx.desired_config
+    active_plans = ()
     if isinstance(cfg, Mapping):
-        world_cfg = cfg.get("world")
-        tl_cfg = world_cfg.get("treasureLoot") if isinstance(world_cfg, Mapping) else None
-        fleets = tl_cfg.get("fleets") if isinstance(tl_cfg, Mapping) else None
-        if not (
-            isinstance(tl_cfg, Mapping)
-            and bool(tl_cfg.get("enabled", False))
-            and isinstance(fleets, list)
-            and any(isinstance(f, Mapping) and bool(f.get("enabled", False)) for f in fleets)
-        ):
+        plans = parse_fleet_loot_plans(cfg)
+        active_plans = tuple(
+            p for p in plans if p.enabled and p.levels and p.max_personal_progress > 0
+        )
+        if not active_plans:
             return None
 
-    return _resolve_module_cooldown_due_ms(
+    stored_due = _resolve_module_cooldown_due_ms(
         ctx,
         module_id="world.treasureLoot",
         output_key="world.treasureLoot:loot",
@@ -578,6 +605,17 @@ def resolve_earliest_treasure_loot_due_ms(
         runtime_state=runtime_state,
         now_ms=now_ms,
     )
+    if stored_due is not None:
+        return stored_due
+
+    # 冷启动无持久化冷却且当前不在任何启用舰队允许整点内时，给出下个允许整点唤醒时刻
+    if (
+        active_plans
+        and now_ms is not None
+        and not any(is_hour_allowed_for_plan(p, int(now_ms)) for p in active_plans)
+    ):
+        return compute_next_allowed_hour_ms(active_plans, int(now_ms))
+    return None
 
 
 def resolve_earliest_free_recruit_due_ms(
@@ -615,8 +653,16 @@ def resolve_earliest_free_recruit_due_ms(
     )
 
     module_specs = (
-        (HERO_FREE_RECRUIT_MODULE_ID, HERO_FREE_RECRUIT_TASK_ID, is_hero_free_recruit_enabled),
-        (ANTIQUE_FREE_RECRUIT_MODULE_ID, ANTIQUE_FREE_RECRUIT_TASK_ID, is_antique_free_recruit_enabled),
+        (
+            HERO_FREE_RECRUIT_MODULE_ID,
+            HERO_FREE_RECRUIT_TASK_ID,
+            is_hero_free_recruit_enabled,
+        ),
+        (
+            ANTIQUE_FREE_RECRUIT_MODULE_ID,
+            ANTIQUE_FREE_RECRUIT_TASK_ID,
+            is_antique_free_recruit_enabled,
+        ),
     )
     candidates: list[int] = []
 
@@ -663,7 +709,9 @@ def resolve_earliest_idle_chest_due_ms(
         afk_cfg = stage_cfg.get("afk") if isinstance(stage_cfg, Mapping) else None
         welfare_cfg = cfg.get("welfare")
         afk_on = isinstance(afk_cfg, Mapping) and bool(afk_cfg.get("enabled", False))
-        other_on = isinstance(welfare_cfg, Mapping) and bool(welfare_cfg.get("otherRewards", False))
+        other_on = isinstance(welfare_cfg, Mapping) and bool(
+            welfare_cfg.get("otherRewards", False)
+        )
         if not (afk_on or other_on):
             return None
 
@@ -706,7 +754,9 @@ def resolve_earliest_league_hangup_due_ms(
         cfg = ctx.desired_config
     if isinstance(cfg, Mapping):
         battle_cfg = cfg.get("battle")
-        league_cfg = battle_cfg.get("league") if isinstance(battle_cfg, Mapping) else None
+        league_cfg = (
+            battle_cfg.get("league") if isinstance(battle_cfg, Mapping) else None
+        )
         if not (
             isinstance(league_cfg, Mapping)
             and bool(league_cfg.get("enabled", False))
@@ -816,8 +866,12 @@ def resolve_earliest_homeland_workshop_due_ms(
         cfg = ctx.desired_config
     if isinstance(cfg, Mapping):
         island_cfg = cfg.get("island")
-        homeland_cfg = island_cfg.get("homeland") if isinstance(island_cfg, Mapping) else None
-        workshop_cfg = homeland_cfg.get("workshop") if isinstance(homeland_cfg, Mapping) else None
+        homeland_cfg = (
+            island_cfg.get("homeland") if isinstance(island_cfg, Mapping) else None
+        )
+        workshop_cfg = (
+            homeland_cfg.get("workshop") if isinstance(homeland_cfg, Mapping) else None
+        )
         if not (
             isinstance(homeland_cfg, Mapping)
             and bool(homeland_cfg.get("enabled", False))
@@ -856,7 +910,9 @@ def resolve_earliest_radar_due_ms(
     if isinstance(cfg, Mapping):
         world_cfg = cfg.get("world")
         radar_cfg = world_cfg.get("radar") if isinstance(world_cfg, Mapping) else None
-        if not (isinstance(radar_cfg, Mapping) and bool(radar_cfg.get("enabled", False))):
+        if not (
+            isinstance(radar_cfg, Mapping) and bool(radar_cfg.get("enabled", False))
+        ):
             return None
 
     rt_map = runtime_state
@@ -904,7 +960,9 @@ def resolve_earliest_floater_due_ms(
         cfg = ctx.desired_config
     if isinstance(cfg, Mapping):
         gather_cfg = cfg.get("gather")
-        if not (isinstance(gather_cfg, Mapping) and bool(gather_cfg.get("floater", False))):
+        if not (
+            isinstance(gather_cfg, Mapping) and bool(gather_cfg.get("floater", False))
+        ):
             return None
 
     candidates: list[int] = []
@@ -972,23 +1030,23 @@ def compute_shortest_production_wake_at_ms(
         纳入立即唤醒候选 `(now_ms, "farm_due_now")`；
     - 在全部有效候选中取最早时刻唤醒；若均无有效候选，回退至保底 `fallback_cooldown_s`（默认 5 分钟）。
     """
-    fallback_ms = int(now_ms) + int(round(max(1.0, float(fallback_cooldown_s)) * 1000.0))
+    fallback_ms = int(now_ms) + int(
+        round(max(1.0, float(fallback_cooldown_s)) * 1000.0)
+    )
     now_i = int(now_ms)
 
     candidates: list[tuple[int, str]] = []
 
     if earliest_production_ms is not None:
         fac_target_ms = int(earliest_production_ms)
-        if (
-            factory_min_next_visit_at_ms is not None
-            and not isinstance(factory_min_next_visit_at_ms, bool)
+        if factory_min_next_visit_at_ms is not None and not isinstance(
+            factory_min_next_visit_at_ms, bool
         ):
             fac_target_ms = max(fac_target_ms, int(factory_min_next_visit_at_ms))
         if fac_target_ms > now_i:
             candidates.append((fac_target_ms, "factory_shortest"))
-        elif (
-            anchor_stage_completed_at_ms is not None
-            and fac_target_ms > int(anchor_stage_completed_at_ms)
+        elif anchor_stage_completed_at_ms is not None and fac_target_ms > int(
+            anchor_stage_completed_at_ms
         ):
             candidates.append((now_i, "factory_due_now"))
 
@@ -998,9 +1056,8 @@ def compute_shortest_production_wake_at_ms(
     if farm_target_ms is not None:
         if farm_target_ms > now_i:
             candidates.append((farm_target_ms, "farm_shortest"))
-        elif (
-            farm_stage_completed_at_ms is not None
-            and farm_target_ms > int(farm_stage_completed_at_ms)
+        elif farm_stage_completed_at_ms is not None and farm_target_ms > int(
+            farm_stage_completed_at_ms
         ):
             candidates.append((now_i, "farm_due_now"))
 
@@ -1014,27 +1071,37 @@ def compute_shortest_production_wake_at_ms(
         if equip_target_ms > now_i:
             candidates.append((equip_target_ms, "equip_due"))
 
-    if earliest_pet_breed_ms is not None and not isinstance(earliest_pet_breed_ms, bool):
+    if earliest_pet_breed_ms is not None and not isinstance(
+        earliest_pet_breed_ms, bool
+    ):
         pet_target_ms = int(earliest_pet_breed_ms)
         if pet_target_ms > now_i:
             candidates.append((pet_target_ms, "pet_breed_due"))
 
-    if earliest_treasure_loot_ms is not None and not isinstance(earliest_treasure_loot_ms, bool):
+    if earliest_treasure_loot_ms is not None and not isinstance(
+        earliest_treasure_loot_ms, bool
+    ):
         loot_target_ms = int(earliest_treasure_loot_ms)
         if loot_target_ms > now_i:
             candidates.append((loot_target_ms, "treasure_loot_due"))
 
-    if earliest_free_recruit_ms is not None and not isinstance(earliest_free_recruit_ms, bool):
+    if earliest_free_recruit_ms is not None and not isinstance(
+        earliest_free_recruit_ms, bool
+    ):
         recruit_target_ms = int(earliest_free_recruit_ms)
         if recruit_target_ms > now_i:
             candidates.append((recruit_target_ms, "free_recruit_due"))
 
-    if earliest_idle_chest_ms is not None and not isinstance(earliest_idle_chest_ms, bool):
+    if earliest_idle_chest_ms is not None and not isinstance(
+        earliest_idle_chest_ms, bool
+    ):
         idle_target_ms = int(earliest_idle_chest_ms)
         if idle_target_ms > now_i:
             candidates.append((idle_target_ms, "idle_chest_due"))
 
-    if earliest_league_hangup_ms is not None and not isinstance(earliest_league_hangup_ms, bool):
+    if earliest_league_hangup_ms is not None and not isinstance(
+        earliest_league_hangup_ms, bool
+    ):
         league_target_ms = int(earliest_league_hangup_ms)
         if league_target_ms > now_i:
             candidates.append((league_target_ms, "league_hangup_due"))
@@ -1046,7 +1113,9 @@ def compute_shortest_production_wake_at_ms(
         if league_chal_target_ms > now_i:
             candidates.append((league_chal_target_ms, "league_challenge_due"))
 
-    if earliest_arena_sweep_ms is not None and not isinstance(earliest_arena_sweep_ms, bool):
+    if earliest_arena_sweep_ms is not None and not isinstance(
+        earliest_arena_sweep_ms, bool
+    ):
         arena_target_ms = int(earliest_arena_sweep_ms)
         if arena_target_ms > now_i:
             candidates.append((arena_target_ms, "arena_sweep_due"))
@@ -1102,11 +1171,12 @@ def compute_factory_independent_wake_at_ms(
     """计算工厂单模块独立下次唤醒时刻：`max(全厂最早在产完工, 5 分钟底线)`，无在产或已过期回退保底 5 分钟。"""
     now_i = int(now_ms)
     fallback_ms = now_i + int(round(max(1.0, float(fallback_cooldown_s)) * 1000.0))
-    if earliest_production_ms is not None and not isinstance(earliest_production_ms, bool):
+    if earliest_production_ms is not None and not isinstance(
+        earliest_production_ms, bool
+    ):
         fac_target_ms = int(earliest_production_ms)
-        if (
-            factory_min_next_visit_at_ms is not None
-            and not isinstance(factory_min_next_visit_at_ms, bool)
+        if factory_min_next_visit_at_ms is not None and not isinstance(
+            factory_min_next_visit_at_ms, bool
         ):
             fac_target_ms = max(fac_target_ms, int(factory_min_next_visit_at_ms))
         if fac_target_ms > now_i:
@@ -1159,7 +1229,9 @@ def resolve_default_independent_group_wake_ms(
             fallback_cooldown_s=fallback_cooldown_s,
             factory_min_next_visit_at_ms=factory_min_next_visit_ms,
         )
-    fallback_ms = int(now_ms) + int(round(max(1.0, float(fallback_cooldown_s)) * 1000.0))
+    fallback_ms = int(now_ms) + int(
+        round(max(1.0, float(fallback_cooldown_s)) * 1000.0)
+    )
     return fallback_ms, "fallback_5m"
 
 

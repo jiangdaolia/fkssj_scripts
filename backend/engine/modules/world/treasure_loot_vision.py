@@ -215,11 +215,16 @@ def parse_loot_refresh_countdown_s(text: str | None) -> int | None:
         return None
     m_hms = _HMS_RE.search(clean)
     if m_hms is not None:
-        return int(m_hms.group(1)) * 3600 + int(m_hms.group(2)) * 60 + int(m_hms.group(3))
-    h = int(m.group(1)) if (m := _CN_HOURS_RE.search(clean)) else 0
-    mi = int(m.group(1)) if (m := _CN_MINS_RE.search(clean)) else 0
-    s = int(m.group(1)) if (m := _CN_SECS_RE.search(clean)) else 0
-    if h or mi or s:
+        return (
+            int(m_hms.group(1)) * 3600 + int(m_hms.group(2)) * 60 + int(m_hms.group(3))
+        )
+    m_h = _CN_HOURS_RE.search(clean)
+    m_m = _CN_MINS_RE.search(clean)
+    m_s = _CN_SECS_RE.search(clean)
+    if m_h is not None or m_m is not None or m_s is not None:
+        h = int(m_h.group(1)) if m_h is not None else 0
+        mi = int(m_m.group(1)) if m_m is not None else 0
+        s = int(m_s.group(1)) if m_s is not None else 0
         return h * 3600 + mi * 60 + s
     m_ms = _MS_RE.search(clean)
     if m_ms is not None:
@@ -228,20 +233,30 @@ def parse_loot_refresh_countdown_s(text: str | None) -> int | None:
 
 
 def normalize_loot_level_code(raw: Any) -> str | None:
-    """将配置值或实机货轮名称归并为标准档位码（`small` / `medium` / `mega1` / `mega2` / `mega1_2`）。"""
-    text = str(raw or "").strip()
+    """将 schema 标量枚举或实机货轮名称归并为标准档位码。
+
+    严格对齐 `schema.json` / `merged-offline-seed-catalog.json` `lootLevels`：
+    - `3` = 小型货轮 (`small`)
+    - `4` = 中型货轮 (`medium`)
+    - `5` = 万吨货轮1 (`mega1`)
+    - `6` = 万吨货轮2(黑潮) (`mega2`)
+    - `56` = 万吨货轮1和2(黑潮) (`mega1_2`)
+    """
+    if isinstance(raw, bool) or raw is None:
+        return None
+    text = str(raw).strip()
     if not text:
         return None
     low = text.lower()
-    if low in (LOOT_LEVEL_SMALL, "1", "mini"):
+    if low in (LOOT_LEVEL_SMALL, "3", "mini"):
         return LOOT_LEVEL_SMALL
-    if low in (LOOT_LEVEL_MEDIUM, "2", "mid"):
+    if low in (LOOT_LEVEL_MEDIUM, "4", "mid"):
         return LOOT_LEVEL_MEDIUM
-    if low in (LOOT_LEVEL_MEGA1, "3", "mega", "large"):
+    if low in (LOOT_LEVEL_MEGA1, "5", "mega", "large"):
         return LOOT_LEVEL_MEGA1
-    if low in (LOOT_LEVEL_MEGA2, "4", "blacktide"):
+    if low in (LOOT_LEVEL_MEGA2, "6", "blacktide"):
         return LOOT_LEVEL_MEGA2
-    if low in (LOOT_LEVEL_MEGA_BOTH, "5"):
+    if low in (LOOT_LEVEL_MEGA_BOTH, "56"):
         return LOOT_LEVEL_MEGA_BOTH
     if "小型" in text:
         return LOOT_LEVEL_SMALL
@@ -256,10 +271,17 @@ def normalize_loot_level_code(raw: Any) -> str | None:
     return None
 
 
-def expand_configured_loot_levels(raw_levels: Sequence[Any] | None) -> frozenset[str]:
-    """展开舰队配置的 `levels` 列表（`mega1_2` 自动展开为 `mega1` + `mega2`）。"""
+def expand_configured_loot_levels(raw_levels: Any) -> frozenset[str]:
+    """展开舰队配置的 `levels`（兼容 schema 单选数字标量 `3/4/5/6/56` 及列表形态）。"""
+    if raw_levels is None or isinstance(raw_levels, bool):
+        return frozenset()
+    items = (
+        raw_levels
+        if isinstance(raw_levels, (list, tuple, set, frozenset))
+        else (raw_levels,)
+    )
     out: set[str] = set()
-    for item in raw_levels or ():
+    for item in items:
         code = normalize_loot_level_code(item)
         if code == LOOT_LEVEL_MEGA_BOTH:
             out.add(LOOT_LEVEL_MEGA1)
@@ -283,7 +305,9 @@ def parse_loot_hours(raw_hours: Sequence[Any] | None) -> frozenset[int]:
     return frozenset(out)
 
 
-def parse_fleet_loot_plans(desired_config: Mapping[str, Any]) -> tuple[TreasureLootFleetPlan, ...]:
+def parse_fleet_loot_plans(
+    desired_config: Mapping[str, Any],
+) -> tuple[TreasureLootFleetPlan, ...]:
     """从期望配置解析三支舰队的搁浅货轮一期有效计划。"""
     world = desired_config.get("world")
     if not isinstance(world, Mapping):
@@ -301,24 +325,26 @@ def parse_fleet_loot_plans(desired_config: Mapping[str, Any]) -> tuple[TreasureL
         if not isinstance(fcfg, Mapping):
             continue
         enabled = bool(fcfg.get("enabled", False))
-        levels = expand_configured_loot_levels(
-            fcfg.get("levels") if isinstance(fcfg.get("levels"), list) else ()
-        )
+        levels = expand_configured_loot_levels(fcfg.get("levels", 5))
         hours = parse_loot_hours(
             fcfg.get("hours") if isinstance(fcfg.get("hours"), list) else ()
         )
         raw_mode = str(fcfg.get("participationMode") or "").strip().lower()
-        mode = "always" if raw_mode in ("always", "every", "每次参与") else "stop_when_full"
-        dep_max_raw = fcfg.get("departureProgressMax", 100)
-        pers_max_raw = fcfg.get("maxPersonalProgress", 100)
+        mode = (
+            "always"
+            if raw_mode in ("always", "every", "每次参与")
+            else "stop_when_full"
+        )
+        dep_max_raw = fcfg.get("departureProgressMax", 99)
+        pers_max_raw = fcfg.get("maxPersonalProgress", 20)
         try:
             dep_max = max(0, min(100, int(dep_max_raw)))
         except (TypeError, ValueError):
-            dep_max = 100
+            dep_max = 99
         try:
             pers_max = max(0, min(100, int(pers_max_raw)))
         except (TypeError, ValueError):
-            pers_max = 100
+            pers_max = 20
         plans.append(
             TreasureLootFleetPlan(
                 fleet_index=idx,
@@ -346,7 +372,9 @@ def compute_next_allowed_hour_ms(
     now_ms: int,
 ) -> int | None:
     """计算启用舰队集合中下一个允许的北京时间整点时间戳（用于时段外精准休眠）。"""
-    active = [p for p in plans if p.enabled and p.levels and p.max_personal_progress > 0]
+    active = [
+        p for p in plans if p.enabled and p.levels and p.max_personal_progress > 0
+    ]
     if not active:
         return None
     if any(not p.hours for p in active):
@@ -359,7 +387,9 @@ def compute_next_allowed_hour_ms(
         return None
     dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
     for offset_h in range(1, 25):
-        cand = (dt + timedelta(hours=offset_h)).replace(minute=0, second=0, microsecond=0)
+        cand = (dt + timedelta(hours=offset_h)).replace(
+            minute=0, second=0, microsecond=0
+        )
         if cand.hour in union_hours:
             return int(cand.timestamp() * 1000) + LOOT_REFRESH_BUFFER_MS
     return None
@@ -391,9 +421,18 @@ def filter_eligible_plans_for_target(
             and daily_rewards_remaining <= 0
         ):
             continue
-        if total_progress_pct is not None and total_progress_pct > p.departure_progress_max:
+        if (
+            total_progress_pct is not None
+            and total_progress_pct > p.departure_progress_max
+        ):
             continue
-        if personal_progress_pct is not None and personal_progress_pct >= p.max_personal_progress:
+        # 严格对齐 schema：当设置了个人进度上限 (<100) 且实际个人进度查询失效 (None) 时保守拒发
+        if p.max_personal_progress < 100 and personal_progress_pct is None:
+            continue
+        if (
+            personal_progress_pct is not None
+            and personal_progress_pct >= p.max_personal_progress
+        ):
             continue
         matched.append(p)
     return tuple(matched)
@@ -404,7 +443,9 @@ def filter_eligible_plans_for_target(
 # ---------------------------------------------------------------------------
 
 
-def _extract_int_by_regex(lines: Sequence[OcrLine], pattern: re.Pattern[str]) -> int | None:
+def _extract_int_by_regex(
+    lines: Sequence[OcrLine], pattern: re.Pattern[str]
+) -> int | None:
     joined = " ".join(str(ln.text or "") for ln in lines)
     m = pattern.search(joined)
     return int(m.group(1)) if m is not None else None
@@ -415,26 +456,44 @@ def observe_treasure_loot_overview(
     frame: CapturedFrame,
 ) -> TreasureLootOverview:
     """解析「搁浅的货轮」总览弹窗：刷新倒计时、三档剩余数与今日可领奖次数。"""
-    title_lines = ocr_roi(ctx, frame, LOOT_OVERVIEW_TITLE_ROI, roi_name="loot_overview_title")
+    title_lines = ocr_roi(
+        ctx, frame, LOOT_OVERVIEW_TITLE_ROI, roi_name="loot_overview_title"
+    )
     title_text = " ".join(ln.text for ln in title_lines)
-    list_title_lines = ocr_roi(ctx, frame, LOOT_LIST_TITLE_ROI, roi_name="loot_list_title_guard")
+    list_title_lines = ocr_roi(
+        ctx, frame, LOOT_LIST_TITLE_ROI, roi_name="loot_list_title_guard"
+    )
     list_title_text = " ".join(ln.text for ln in list_title_lines)
 
     if "货轮列表" in list_title_text:
-        return TreasureLootOverview(is_overview_panel=False, raw_texts=(list_title_text,))
-    if "搁浅的货轮" not in title_text and not ("搁浅" in title_text and "货轮" in title_text):
+        return TreasureLootOverview(
+            is_overview_panel=False, raw_texts=(list_title_text,)
+        )
+    if "搁浅的货轮" not in title_text and not (
+        "搁浅" in title_text and "货轮" in title_text
+    ):
         return TreasureLootOverview(
             is_overview_panel=False,
             raw_texts=tuple(ln.text for ln in title_lines),
         )
 
-    timer_lines = ocr_roi(ctx, frame, LOOT_REFRESH_TIMER_ROI, roi_name="loot_refresh_timer")
-    refresh_in_s = parse_loot_refresh_countdown_s(" ".join(ln.text for ln in timer_lines))
+    timer_lines = ocr_roi(
+        ctx, frame, LOOT_REFRESH_TIMER_ROI, roi_name="loot_refresh_timer"
+    )
+    refresh_in_s = parse_loot_refresh_countdown_s(
+        " ".join(ln.text for ln in timer_lines)
+    )
 
     mega_lines = ocr_roi(ctx, frame, LOOT_MEGA_REMAIN_ROI, roi_name="loot_mega_remain")
-    med_lines = ocr_roi(ctx, frame, LOOT_MEDIUM_REMAIN_ROI, roi_name="loot_medium_remain")
-    small_lines = ocr_roi(ctx, frame, LOOT_SMALL_REMAIN_ROI, roi_name="loot_small_remain")
-    daily_lines = ocr_roi(ctx, frame, LOOT_DAILY_REWARDS_ROI, roi_name="loot_daily_rewards")
+    med_lines = ocr_roi(
+        ctx, frame, LOOT_MEDIUM_REMAIN_ROI, roi_name="loot_medium_remain"
+    )
+    small_lines = ocr_roi(
+        ctx, frame, LOOT_SMALL_REMAIN_ROI, roi_name="loot_small_remain"
+    )
+    daily_lines = ocr_roi(
+        ctx, frame, LOOT_DAILY_REWARDS_ROI, roi_name="loot_daily_rewards"
+    )
 
     return TreasureLootOverview(
         is_overview_panel=True,
@@ -445,7 +504,14 @@ def observe_treasure_loot_overview(
         daily_rewards_remaining=_extract_int_by_regex(daily_lines, _DAILY_REWARD_RE),
         raw_texts=tuple(
             ln.text
-            for ln in (*title_lines, *timer_lines, *mega_lines, *med_lines, *small_lines, *daily_lines)
+            for ln in (
+                *title_lines,
+                *timer_lines,
+                *mega_lines,
+                *med_lines,
+                *small_lines,
+                *daily_lines,
+            )
         ),
     )
 
@@ -495,7 +561,9 @@ def observe_treasure_loot_target(
     frame: CapturedFrame,
 ) -> TreasureLootTargetObservation:
     """解析世界大地图货轮目标详情弹窗：名称、档位、占领舰队数与占领总进度。"""
-    title_lines = ocr_roi(ctx, frame, LOOT_TARGET_TITLE_ROI, roi_name="loot_target_title")
+    title_lines = ocr_roi(
+        ctx, frame, LOOT_TARGET_TITLE_ROI, roi_name="loot_target_title"
+    )
     title_text = " ".join(ln.text.strip() for ln in title_lines if ln.text.strip())
     if "货轮" not in title_text:
         return TreasureLootTargetObservation(
@@ -503,8 +571,12 @@ def observe_treasure_loot_target(
             raw_texts=tuple(ln.text for ln in title_lines),
         )
 
-    fleet_lines = ocr_roi(ctx, frame, LOOT_TARGET_FLEETS_ROI, roi_name="loot_target_fleets")
-    prog_lines = ocr_roi(ctx, frame, LOOT_TARGET_PROGRESS_ROI, roi_name="loot_target_progress")
+    fleet_lines = ocr_roi(
+        ctx, frame, LOOT_TARGET_FLEETS_ROI, roi_name="loot_target_fleets"
+    )
+    prog_lines = ocr_roi(
+        ctx, frame, LOOT_TARGET_PROGRESS_ROI, roi_name="loot_target_progress"
+    )
     occ = _extract_int_by_regex(fleet_lines, _OCCUPY_FLEET_RE)
     prog_pct = _extract_int_by_regex(prog_lines, _PERCENT_RE)
     if prog_pct is not None:
@@ -525,15 +597,23 @@ def parse_personal_progress_from_rank(
     *,
     player_nickname: str = "",
 ) -> int | None:
-    """从「占领进度排行」弹窗 OCR 中提取本人实际个人进度百分比（无匹配返回 0 或 None）。"""
+    """从「占领进度排行」弹窗 OCR 中提取本人实际个人进度百分比。
+
+    - 若榜单明确无人上榜（空榜/虚位以待），返回 `0`；
+    - 若提供 `player_nickname` 且命中，解析其对应百分比；
+    - 若榜单有人但未提供昵称或未能解析对应百分比，返回 `None`（由上层保守拒发，绝不假放行）。
+    """
     joined = " ".join(str(ln.text or "") for ln in lines)
-    if not joined.strip():
+    if not joined.strip() or ("虚位以待" in joined and "%" not in joined):
         return 0
-    if player_nickname and player_nickname in joined:
-        for idx, ln in enumerate(lines):
-            if player_nickname in str(ln.text or ""):
-                window = " ".join(str(x.text or "") for x in lines[idx : idx + 3])
-                m = _PERCENT_RE.search(window)
-                if m is not None:
-                    return max(0, min(100, int(m.group(1))))
-    return 0
+    if not player_nickname:
+        return None
+    if player_nickname not in joined:
+        return 0
+    for idx, ln in enumerate(lines):
+        if player_nickname in str(ln.text or ""):
+            window = " ".join(str(x.text or "") for x in lines[idx : idx + 3])
+            m = _PERCENT_RE.search(window)
+            if m is not None:
+                return max(0, min(100, int(m.group(1))))
+    return None
