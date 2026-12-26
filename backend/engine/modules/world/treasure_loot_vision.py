@@ -82,8 +82,10 @@ LOOT_RANK_BODY_ROI: tuple[int, int, int, int] = (140, 440, 760, 1260)
 
 # 「搁浅的货轮」总览弹窗右上角红 X（实机 bbox x=[753..801], y=[177..230]；取上半区 y=196 严格避开 right_shop_and_packs_col y1=210）
 LOOT_OVERVIEW_CLOSE_PT: tuple[float, float] = (778.0, 196.0)
+# 「货轮列表」弹窗右上角白色 X（实机 bbox x=[801..849], y=[299..347]；经 verify_world_treasure_loot_list_close 签发 StrongContextProof 豁免 right_shop_and_packs_col）
+LOOT_LIST_CLOSE_PT: tuple[float, float] = (825.0, 323.0)
 
-# 弹窗外部安全关闭区（严格左侧零黑名单，用于关闭货轮列表/排行等次级弹窗）
+# 弹窗外部安全关闭区（严格左侧零黑名单，用于关闭排行/目标详情等支持点空白退出的弹窗）
 LOOT_MODAL_SAFE_DISMISS_PT: tuple[float, float] = (32.0, 800.0)
 
 LOOT_COOLDOWN_KEY = "loot_next_due_at"
@@ -268,7 +270,7 @@ def normalize_loot_level_code(raw: Any) -> str | None:
     if "万吨" in text:
         if "1和2" in text or "1与2" in text:
             return LOOT_LEVEL_MEGA_BOTH
-        if "黑潮" in text or "万吨货轮2" in text or "2(" in text:
+        if "黑潮" in text or "2(" in text or "2（" in text:
             return LOOT_LEVEL_MEGA2
         return LOOT_LEVEL_MEGA1
     return None
@@ -406,8 +408,14 @@ def filter_eligible_plans_for_target(
     daily_rewards_remaining: int | None,
     total_progress_pct: int | None = None,
     personal_progress_pct: int | None = None,
+    require_personal_progress: bool = True,
 ) -> tuple[TreasureLootFleetPlan, ...]:
-    """筛选对指定货轮目标满足全部一期门禁条件的可派遣舰队列表。"""
+    """筛选对指定货轮目标满足全部一期门禁条件的可派遣舰队列表。
+
+    `require_personal_progress=False` 用于「货轮列表」预筛（尚未进入详情页读取排行）；
+    `require_personal_progress=True`（默认）用于详情页最终出征门禁，当设置了个人进度上限
+    (`<100`) 且实际个人进度查询失效 (`None`) 时保守拒发。
+    """
     matched: list[TreasureLootFleetPlan] = []
     for p in plans:
         if not p.enabled or not p.levels:
@@ -429,8 +437,12 @@ def filter_eligible_plans_for_target(
             and total_progress_pct > p.departure_progress_max
         ):
             continue
-        # 严格对齐 schema：当设置了个人进度上限 (<100) 且实际个人进度查询失效 (None) 时保守拒发
-        if p.max_personal_progress < 100 and personal_progress_pct is None:
+        # 严格对齐 schema：最终出征前当设置了个人进度上限 (<100) 且实际个人进度查询失效 (None) 时保守拒发
+        if (
+            require_personal_progress
+            and p.max_personal_progress < 100
+            and personal_progress_pct is None
+        ):
             continue
         if (
             personal_progress_pct is not None

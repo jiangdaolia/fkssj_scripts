@@ -1051,6 +1051,47 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             action_word="滚动活动栏",
         )
 
+    def verify_world_treasure_loot_list_close(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        frame_id: str | None = None,
+    ) -> StrongContextProof | None:
+        """核验「货轮列表」弹窗标题并签发右上角白色 X `(825, 323)` 的 `StrongContextProof`。"""
+        if frame_bgr is None or frame_bgr.size == 0:
+            return None
+        fid = str(frame_id or f"treasure_loot_list_close_{int(time.time() * 1000)}")
+        frame_ref = frame_bgr
+        try:
+            shortage, _ = self.detect_shortage_modal(frame_ref, frame_id=fid)
+            if shortage:
+                return None
+            title_lines = self._ocr_abs_lines(
+                frame_ref,
+                (300, 290, 600, 365),
+                frame_id=fid,
+                roi_name="loot_list_close_title",
+            )
+        except RuntimeError:
+            return None
+        title_text = " ".join(ln.text for ln in title_lines)
+        if "货轮列表" not in title_text:
+            return None
+
+        tx, ty = 825.0, 323.0
+        exempted = self._exempted_zones_for_target(tx, ty)
+        if exempted is None or not exempted.issubset({"right_shop_and_packs_col"}):
+            return None
+        return _issue_strong_context_proof(
+            context_kind="world_treasure_loot_entry",
+            frame_id=fid,
+            x=tx,
+            y=ty,
+            anchor_scores={"loot_list_title": 1.0},
+            exempted_zones=exempted,
+            action_word="关闭货轮列表",
+        )
+
     def match_item_in_roi(
         self,
         frame_ref: np.ndarray,
