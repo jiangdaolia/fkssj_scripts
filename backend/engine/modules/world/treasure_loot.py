@@ -232,7 +232,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         group_display_name="世界",
         role=TaskRole.STANDALONE,
         default_tier=PriorityTier.P1,
-        default_order=25,
+        default_order=40,
         finish_scope=FinishScope.CYCLE,
         preemptible=True,
         leaves_clean_hud=True,

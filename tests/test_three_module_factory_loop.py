@@ -726,6 +726,7 @@ def test_create_app_defaults_to_three_module_loop_while_preserving_full_capabili
         "island.museum",
         "island.equip",
         "island.pet.breed",
+        "world.treasureLoot",
         "hero.recruit",
         "antique.recruit",
         "battle.league",

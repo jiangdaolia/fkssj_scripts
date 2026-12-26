@@ -99,6 +99,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "battle.trial.adSweep",
         "battle.stage.adAfk",
         "world.radar",
+        "world.treasureLoot",
         "cityWar.core",
     }
     assert set(reg.module_ids) == expected_module_ids
@@ -142,12 +143,13 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "island.homeland",
         "battle.arena",
         "battle.league",
+        "world.treasureLoot",
     }
     assert all(
         v == "unimplemented"
         for k, v in caps.items()
         if k not in expected_connected
-        and k not in {"island.museum", "island.equip", "island.pet.breed", "island.homeland", "battle.arena", "battle.league"}
+        and k not in {"island.museum", "island.equip", "island.pet.breed", "island.homeland", "battle.arena", "battle.league", "world.treasureLoot"}
     )
 
     # build_default_capabilities("wechat_vision") 也与注册表完全一致

@@ -42,11 +42,12 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(hits.some((h) => h.field.path === 'basic.taskPriorities')).toBe(true)
   })
 
-  it('默认 30 项可排档分组（覆盖全部已实现非 bootstrap 自治任务、贸易 3 泊位折叠、2 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
+  it('默认 31 项可排档分组（覆盖全部已实现非 bootstrap 自治任务、贸易 3 泊位折叠、2 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
     expect(TASK_PRIORITY_TIERS).toEqual(['P0', 'P1', 'P2', 'P3'])
-    expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(30)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(31)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'island.equip:forge')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'island.pet.breed:breed')).toBe(true)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'world.treasureLoot:loot')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'cityWar.core:battle')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'world.radar')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'battle.arena:sweep')).toBe(true)
@@ -72,6 +73,7 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
       'island.cargo',
       'guild.order:recruit',
       'island.resident:deliver',
+      'world.treasureLoot:loot',
     ])
     expect(defaultView.tiers.P2.map((x) => x.id)).toEqual([
       'island.factory:produce',
