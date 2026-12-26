@@ -934,3 +934,30 @@ async def test_cooling_sleep_hot_reload_preserves_sleep_unless_exiting_hosting_w
     assert await engine.step_duty_cycle(aid) == "resting_wait"
 
     await engine.stop(aid)
+
+
+def test_editors_and_fallback_task_priorities_cover_all_registered_non_bootstrap_groups() -> None:
+    """防漂移守卫：editors.json 与 _FALLBACK_DEFAULT_GROUPS 必须 100% 覆盖注册表全部非 bootstrap 任务组。"""
+    from backend.engine.core.contracts import TaskRole
+    from backend.engine.core.registry import build_default_module_registry
+    from backend.schema.assets import load_static_asset_bundle
+    from backend.schema.task_priorities import load_task_priorities_spec
+
+    reg = build_default_module_registry()
+    registry_groups: dict[str, str] = {}
+    for unit in reg.all_task_units():
+        desc = unit.descriptor
+        if desc.role is TaskRole.BOOTSTRAP:
+            continue
+        gid = desc.priority_group or desc.task_id
+        registry_groups.setdefault(gid, desc.default_tier.value)
+
+    assets = load_static_asset_bundle()
+    spec_from_editors = load_task_priorities_spec(assets.editors)
+    spec_from_fallback = load_task_priorities_spec(None)
+
+    assert set(spec_from_editors.meta_by_group.keys()) == set(registry_groups.keys())
+    assert set(spec_from_fallback.meta_by_group.keys()) == set(registry_groups.keys())
+    for gid, expected_tier in registry_groups.items():
+        assert spec_from_editors.meta_by_group[gid].default_tier == expected_tier
+        assert spec_from_fallback.meta_by_group[gid].default_tier == expected_tier

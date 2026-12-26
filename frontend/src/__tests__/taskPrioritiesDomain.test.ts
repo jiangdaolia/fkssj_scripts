@@ -42,9 +42,15 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(hits.some((h) => h.field.path === 'basic.taskPriorities')).toBe(true)
   })
 
-  it('默认 22 项可排档分组（含博物馆探宝、英雄/藏品纯免费与 5 项 P3 末尾激励广告任务、贸易 3 泊位折叠、P0 留空、2 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
+  it('默认 28 项可排档分组（覆盖全部已实现非 bootstrap 自治任务、贸易 3 泊位折叠、2 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
     expect(TASK_PRIORITY_TIERS).toEqual(['P0', 'P1', 'P2', 'P3'])
-    expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(22)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(28)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'cityWar.core:battle')).toBe(true)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'world.radar')).toBe(true)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'battle.arena:sweep')).toBe(true)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'battle.league:hangup_reward')).toBe(true)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'battle.league:challenge')).toBe(true)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'island.homeland:workshop')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'island.museum:explore')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'hero.recruit:free')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'antique.recruit:free')).toBe(true)
@@ -55,11 +61,11 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
       ])
     )
 
-    // 稀疏默认 {} 展开视图：P0 为空，P1 含贸易/联盟/居民，P2 含工厂，P3 含农田补种与 9 项外围/兜底补采
+    // 稀疏默认 {} 展开视图：P0 含城战，P1 含贸易/联盟/居民，P2 含工厂/联盟情报，P3 含农田补种与全部外围/周期/补采/激励广告任务
     expect(isDefaultTaskPriorities({})).toBe(true)
     const defaultView = resolveEffectiveTaskPriorityView({})
     expect(defaultView.isDefault).toBe(true)
-    expect(defaultView.tiers.P0).toEqual([])
+    expect(defaultView.tiers.P0.map((x) => x.id)).toEqual(['cityWar.core:battle'])
     expect(defaultView.tiers.P1.map((x) => x.id)).toEqual([
       'island.cargo',
       'guild.order:recruit',
@@ -67,8 +73,13 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     ])
     expect(defaultView.tiers.P2.map((x) => x.id)).toEqual([
       'island.factory:produce',
+      'world.radar',
     ])
-    expect(defaultView.tiers.P3).toHaveLength(18)
+    expect(defaultView.tiers.P3).toHaveLength(22)
+    expect(defaultView.tiers.P3.some((x) => x.id === 'battle.arena:sweep')).toBe(true)
+    expect(defaultView.tiers.P3.some((x) => x.id === 'battle.league:hangup_reward')).toBe(true)
+    expect(defaultView.tiers.P3.some((x) => x.id === 'battle.league:challenge')).toBe(true)
+    expect(defaultView.tiers.P3.some((x) => x.id === 'island.homeland:workshop')).toBe(true)
     expect(defaultView.tiers.P3.some((x) => x.id === 'island.museum:explore')).toBe(true)
     expect(defaultView.tiers.P3.some((x) => x.id === 'hero.recruit:free')).toBe(true)
     expect(defaultView.tiers.P3.some((x) => x.id === 'antique.recruit:free')).toBe(true)
@@ -91,7 +102,7 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     // 跨档调序：将 battle.trial:sweep 从 P3 调至 P0，再在 P1 内上移 guild.order:recruit
     const movedToP0 = moveTaskPriorityItem({}, 'battle.trial:sweep', 'P0')
     expect(isDefaultTaskPriorities(movedToP0)).toBe(false)
-    expect(movedToP0.P0).toEqual(['battle.trial:sweep'])
+    expect(movedToP0.P0).toEqual(['cityWar.core:battle', 'battle.trial:sweep'])
     expect(movedToP0.P3).not.toContain('battle.trial:sweep')
 
     const viewAfterMove = resolveEffectiveTaskPriorityView(movedToP0)
@@ -117,8 +128,8 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     }
     const extraFutureModules = [
       {
-        id: 'cityWar.core:battle',
-        label: '20:00 联盟城战',
+        id: 'world.crossServer:war',
+        label: '跨服远征战',
         defaultTier: 'P0' as const,
         defaultOrder: 5,
       },
@@ -131,10 +142,11 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     ]
 
     const view = resolveEffectiveTaskPriorityView(userCustom, extraFutureModules)
-    // 既有定制 island.cargo 仍在 P0 首位，未来新模块按默认档位与顺位自动补位在后
+    // 既有定制 island.cargo 仍在 P0 首位，默认/未来模块按默认档位与顺位自动补位在后
     expect(view.tiers.P0.map((x) => x.id)).toEqual([
       'island.cargo',
       'cityWar.core:battle',
+      'world.crossServer:war',
       'world.boss:fight',
     ])
     expect(view.tiers.P1.map((x) => x.id)).toEqual([

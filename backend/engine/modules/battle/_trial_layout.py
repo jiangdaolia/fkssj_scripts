@@ -95,7 +95,8 @@ TRIAL_AD_BUBBLE_KEYWORD: str = "免费"
 # ---------------------------------------------------------------------------
 
 TRIAL_FREE_GREEN_MIN_PX: int = 6_000
-TRIAL_FREE_BLUE_MAX_PX: int = 500
+TRIAL_FREE_BLUE_MAX_PX: int = 3_000
+TRIAL_FREE_GREEN_TO_BLUE_MIN_RATIO: int = 3
 TRIAL_BLUE_BTN_MIN_PX: int = 8_000
 TRIAL_PURPLE_READY_MIN_PX: int = 900
 TRIAL_PURPLE_ABSENT_MAX_PX: int = 200
@@ -165,6 +166,7 @@ def classify_trial_top_row(
     if (
         green_px >= TRIAL_FREE_GREEN_MIN_PX
         and blue_px <= TRIAL_FREE_BLUE_MAX_PX
+        and green_px >= blue_px * TRIAL_FREE_GREEN_TO_BLUE_MIN_RATIO
         and purple_px < TRIAL_PURPLE_ABSENT_MAX_PX
     ):
         state = TrialTopRowState.FREE_GREEN

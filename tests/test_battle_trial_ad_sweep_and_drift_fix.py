@@ -100,6 +100,19 @@ def test_trial_layout_safe_coordinates_zero_forbidden_hits_and_three_state_class
     assert m1.state is TrialTopRowState.FREE_GREEN
     assert m1.green_px >= 6_000 and m1.blue_px <= 500 and m1.purple_px < 200
 
+    # 实机回归：绿钮 ROI 边缘带入约 2000px 蓝底边框（如 green=11582, blue=2166, purple=0）仍应稳定判 FREE_GREEN
+    f_green_blue_edge = _make_trial_state_frame(store, "free_green")
+    f_green_blue_edge[595:605, 650:870] = (235, 130, 35)  # 2200px 蓝边，远低于钻石蓝钮且绿蓝比 > 5
+    m1_edge = classify_trial_top_row(f_green_blue_edge, sweep_ocr_text="扫荡")
+    assert m1_edge.state is TrialTopRowState.FREE_GREEN
+    assert m1_edge.green_px >= 6_000 and 1_800 <= m1_edge.blue_px <= 3_000 and m1_edge.purple_px < 200
+
+    # 反向守卫：绿蓝混杂比例失衡（green < 3*blue）禁止误判 FREE_GREEN
+    f_mixed_bad = np.full((REF_WIN_H, REF_WIN_W, 3), (45, 52, 72), dtype=np.uint8)
+    f_mixed_bad[610:645, 660:860] = (60, 200, 60)  # 7000px 绿
+    f_mixed_bad[650:665, 660:860] = (235, 130, 35)  # 3000px 蓝 (7000 < 3*3000)
+    assert classify_trial_top_row(f_mixed_bad).state is TrialTopRowState.UNKNOWN
+
     m2 = classify_trial_top_row(_make_trial_state_frame(store, "ad_purple_ready"), sweep_ocr_text="扫荡 50")
     assert m2.state is TrialTopRowState.AD_PURPLE_READY
     assert m2.green_px == 0 and m2.blue_px >= 8_000 and m2.purple_px >= 900

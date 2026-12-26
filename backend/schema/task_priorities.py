@@ -11,6 +11,12 @@ _TIER_RANK: dict[str, int] = {tier: idx for idx, tier in enumerate(TASK_PRIORITY
 
 _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
     {
+        "id": "cityWar.core:battle",
+        "label": "城战自动出征与宝箱",
+        "defaultTier": "P0",
+        "defaultOrder": 1,
+    },
+    {
         "id": "island.cargo",
         "label": "贸易订单",
         "defaultTier": "P1",
@@ -44,6 +50,12 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
         "defaultOrder": 20,
     },
     {
+        "id": "world.radar",
+        "label": "联盟情报",
+        "defaultTier": "P2",
+        "defaultOrder": 30,
+    },
+    {
         "id": "battle.trial:sweep",
         "label": "试炼副本扫荡",
         "defaultTier": "P3",
@@ -60,6 +72,24 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
         "label": "挂机宝箱领取",
         "defaultTier": "P3",
         "defaultOrder": 30,
+    },
+    {
+        "id": "battle.league:hangup_reward",
+        "label": "积分赛挂机奖励",
+        "defaultTier": "P3",
+        "defaultOrder": 35,
+    },
+    {
+        "id": "battle.arena:sweep",
+        "label": "竞技场定时扫荡",
+        "defaultTier": "P3",
+        "defaultOrder": 36,
+    },
+    {
+        "id": "battle.league:challenge",
+        "label": "积分赛自动挑战",
+        "defaultTier": "P3",
+        "defaultOrder": 36,
     },
     {
         "id": "island.building:facility_bubbles",
@@ -90,6 +120,12 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
         "label": "藏品免费搜集",
         "defaultTier": "P3",
         "defaultOrder": 57,
+    },
+    {
+        "id": "island.homeland:workshop",
+        "label": "家园工坊合成",
+        "defaultTier": "P3",
+        "defaultOrder": 58,
     },
     {
         "id": "island.floater:scan",

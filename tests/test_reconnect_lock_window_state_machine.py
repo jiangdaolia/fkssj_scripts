@@ -325,12 +325,24 @@ async def test_phone_kickoff_consumes_reconnect_interval_resets_counter_on_succe
             # 因为场景 A 成功后清零了计数，场景 B 必须完整执行 2 次 ~180s 冷却（合计 ~360s）
             assert 330.0 <= waited_b <= 395.0
 
-            # 验证落库原子熔断 + 本地通知 + 零黑名单点击
+            # 验证落库原子熔断 + 本地通知 + 零黑名单点击 + 实机「重启游戏」按钮坐标精准落点
+            from backend.engine.safety_runtime import RECONNECT_CONFIRM_SAFE_PT
+
             acc_after = app.state.store.get_account(acc_id)
             assert acc_after["isStarted"] is False
             assert acc_after["runStatus"] == "error"
             assert len(bundle.notifier.notifications) == 1
             bundle.raw_input.assert_no_forbidden_clicks(store.calibration)
+            assert RECONNECT_CONFIRM_SAFE_PT == (447.0, 1136.0)
+            reconnect_clicks = [
+                ev
+                for ev in bundle.raw_input.clicks
+                if ev.label == "connectivity:kickoff_reconnect"
+            ]
+            assert len(reconnect_clicks) == 3
+            for ev in reconnect_clicks:
+                assert 322.0 <= ev.x <= 571.0
+                assert 1090.0 <= ev.y <= 1182.0
 
 
 @pytest.mark.asyncio

@@ -614,6 +614,13 @@
       ],
       "defaultGroups": [
         {
+          "id": "cityWar.core:battle",
+          "label": "城战自动出征与宝箱",
+          "defaultTier": "P0",
+          "defaultOrder": 1,
+          "description": "强时效城市争夺战自动出征、补队与宝箱领取（P0 最高档可抢占低档任务）"
+        },
+        {
           "id": "island.cargo",
           "label": "贸易订单",
           "defaultTier": "P1",
@@ -657,6 +664,13 @@
           "description": "模块独立循环按模块需求表优先级排产与闲时补库；空厂秒产补满豁免礼让，非秒产排产与闲时补库主动礼让高优模块物资"
         },
         {
+          "id": "world.radar",
+          "label": "联盟情报",
+          "defaultTier": "P2",
+          "defaultOrder": 30,
+          "description": "大地图雷达自动巡检领奖、派队打海盗、救难民、采资源与探查敌城"
+        },
+        {
           "id": "battle.trial:sweep",
           "label": "试炼副本扫荡",
           "defaultTier": "P3",
@@ -676,6 +690,27 @@
           "defaultTier": "P3",
           "defaultOrder": 30,
           "description": "按 5h ± 20% 冷却周期领取主界面挂机宝箱"
+        },
+        {
+          "id": "battle.league:hangup_reward",
+          "label": "积分赛挂机奖励",
+          "defaultTier": "P3",
+          "defaultOrder": 35,
+          "description": "按 5h ± 20% 固定冷却周期自动领取跨服积分赛挂机积分币"
+        },
+        {
+          "id": "battle.arena:sweep",
+          "label": "竞技场定时扫荡",
+          "defaultTier": "P3",
+          "defaultOrder": 36,
+          "description": "每 9 小时自动扫荡完可用竞技场挑战券（遵守保留挑战券设置，严守零钻石红线不买票）"
+        },
+        {
+          "id": "battle.league:challenge",
+          "label": "积分赛自动挑战",
+          "defaultTier": "P3",
+          "defaultOrder": 36,
+          "description": "每 9h ± 10% 及每日 23:00 前保底按战力最低自动消耗跨服积分赛挑战券（严守零钻石红线）"
         },
         {
           "id": "island.building:facility_bubbles",
@@ -711,6 +746,13 @@
           "defaultTier": "P3",
           "defaultOrder": 57,
           "description": "按藏品搜集界面实测免费倒计时自动唤醒领取纯免费搜集（绝不耗券或触发激励广告）"
+        },
+        {
+          "id": "island.homeland:workshop",
+          "label": "家园工坊合成",
+          "defaultTier": "P3",
+          "defaultOrder": 58,
+          "description": "按 10 小时冷却周期执行家园工坊纯无钻领体力、合成、解格与交单闭环"
         },
         {
           "id": "island.floater:scan",
@@ -793,24 +835,31 @@
       ],
       "default": {},
       "example": {
-        "P0": [],
+        "P0": [
+          "cityWar.core:battle"
+        ],
         "P1": [
           "island.cargo",
           "guild.order:recruit",
           "island.resident:deliver"
         ],
         "P2": [
-          "island.factory:produce"
+          "island.factory:produce",
+          "world.radar"
         ],
         "P3": [
           "battle.trial:sweep",
           "welfare.daily:evening_tasks",
           "welfare.daily:idle_chest",
+          "battle.league:hangup_reward",
+          "battle.arena:sweep",
+          "battle.league:challenge",
           "island.building:facility_bubbles",
           "welfare.daily:redeem_codes",
           "island.museum:explore",
           "hero.recruit:free",
           "antique.recruit:free",
+          "island.homeland:workshop",
           "island.floater:scan",
           "island.gather.salvage:collect",
           "island.gather.fishing:collect",

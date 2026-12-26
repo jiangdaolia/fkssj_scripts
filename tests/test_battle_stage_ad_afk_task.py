@@ -295,11 +295,19 @@ def test_stage_afk_descriptor_coordinates_timer_parser_and_switches() -> None:
     for pt in (STAGE_BOTTOM_TAB_PT, STAGE_HANGUP_TV_PT, HANGUP_FREE_CLAIM_BTN_PT, HANGUP_AD_2H_SAFE_CLICK_PT):
         assert DEFAULT_CALIBRATION.check_forbidden_click(*pt) is None
 
-    # 兼容实机 Apple Vision OCR 的计时器解析
+    # 兼容实机 Apple Vision OCR 的计时器解析（任一冒号识别为空格，同时拒绝无分隔符纯数字）
+    from backend.engine.modules.battle._stage_afk_common import strip_hangup_timer_text
+
     assert parse_hangup_timer_seconds("挂机时间:00:10 24(最多9小时)") == 624
+    assert parse_hangup_timer_seconds("挂机时间:02 28:20(最多9小时)") == 8900
     assert parse_hangup_timer_seconds("挂机时间:00:00:05(最多9小时)") == 5
     assert parse_hangup_timer_seconds("挂机时间:01:02:03") == 3723
     assert parse_hangup_timer_seconds("无时间文案") is None
+    assert parse_hangup_timer_seconds("金币 12 34 56") is None
+    assert parse_hangup_timer_seconds("数量 1200 34 56") is None
+    assert strip_hangup_timer_text("挂机时间:02 28:20(最多9小时)") == strip_hangup_timer_text(
+        "挂机时间:02:28:25(最多9小时)"
+    )
 
     v_off = EligibilityView(
         account_id=1,

@@ -51,19 +51,24 @@ HANGUP_TITLE_KEYWORD: str = "挂机奖励"
 HANGUP_TITLE_KEYWORDS: tuple[str, ...] = ("挂机奖励", "挂机头励", "挂机")
 HANGUP_CONGRATS_KEYWORDS: tuple[str, ...] = ("恭喜获得", "点击任意区域关闭", "点击空白")
 
-# 兼容实机 Apple Vision OCR 偶尔把冒号识别为空格（如「挂机时间:00:10 24(最多9小时)」）
-_TIMER_HMS_RE = re.compile(r"(\d{1,2})\s*[:：]\s*(\d{2})\s*[:：.\s]\s*(\d{2})")
+# 兼容实机 Apple Vision OCR 偶尔把任一冒号识别为空格（如「00:10 24」或「02 28:20」），
+# 同时要求至少存在一个显式时间分隔符（: / ： / .）并限定数字边界，避免误匹配普通空格分隔数字
+_TIMER_HMS_RE = re.compile(
+    r"(?<!\d)(\d{1,2})(?:\s*[:：.]\s*(\d{2})\s*[:：.\s]\s*|\s+(\d{2})\s*[:：.]\s*)(\d{2})(?!\d)"
+)
 
 
 def parse_hangup_timer_seconds(ocr_text: str) -> int | None:
-    """解析挂机时间文案为总秒数（兼容 `00:10:24` 与实机 OCR `00:10 24`）。"""
+    """解析挂机时间文案为总秒数（兼容 `00:10:24`、`00:10 24` 与 `02 28:20`）。"""
     clean = str(ocr_text or "").strip()
     if not clean:
         return None
     m = _TIMER_HMS_RE.search(clean)
     if m is None:
         return None
-    hours, minutes, seconds = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    hours = int(m.group(1))
+    minutes = int(m.group(2) if m.group(2) is not None else m.group(3))
+    seconds = int(m.group(4))
     if minutes >= 60 or seconds >= 60:
         return None
     return hours * 3600 + minutes * 60 + seconds
