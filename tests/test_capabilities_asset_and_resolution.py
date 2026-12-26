@@ -238,7 +238,8 @@ def test_composite_sections_and_cards_aggregate_unimplemented_partial_connected_
     )
     assert full_resolved["sections"]["guild:联盟"] == "connected"
     assert full_resolved["logCards"]["联盟"] == "connected"
-    assert full_resolved["logCards"]["海兽"] == "connected"
+    # island.pet.breed 已接入一期核心字段（feed/decompose 为二期未实现），零假绿聚合为 partial
+    assert full_resolved["logCards"]["海兽"] == "partial"
 
     # 4. mock 引擎 -> 配置分组基于真实默认注册表推导，日志卡片保持全量 mock
     mock_resolved = resolve_account_capabilities(bundle, {}, "mock")

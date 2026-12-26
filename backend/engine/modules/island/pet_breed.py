@@ -439,9 +439,10 @@ class IslandPetBreedTask(BaseAutonomousTask):
         self,
         ctx: TaskExecutionContext,
         *,
+        entry: EntryVerificationResult | None = None,
         session: Any = None,
     ) -> TaskExecutionDraft:
-        _ = session
+        _ = (entry, session)
         raise_if_interrupted(ctx)
         now_ms = live_now_ms(ctx)
         cfg = _pet_cfg_slice(ctx)
@@ -457,11 +458,21 @@ class IslandPetBreedTask(BaseAutonomousTask):
 
         snap = _read_snapshot_dict(ctx.runtime_state)
         daily_state = _read_daily_state_dict(ctx.runtime_state, self._module_id)
+        if not daily_state and ctx.sink is not None and hasattr(ctx.sink, "get_module_daily_state"):
+            persisted_ds = await ctx.sink.get_module_daily_state(
+                ctx.account_id, self._module_id, now_ms=now_ms
+            )
+            if isinstance(persisted_ds, Mapping):
+                daily_state = dict(persisted_ds)
         last_bred_species: str | None = (
             str(daily_state.get("lastBredSpecies") or snap.get("lastBredSpecies") or "").strip()
             or None
         )
-        daily_breed_done = _is_daily_breed_done_today(ctx.runtime_state, self._module_id, now_ms)
+        today_str = _today_shanghai_str(now_ms)
+        daily_breed_done = (
+            daily_state.get("dailyBreedDate") == today_str
+            and bool(daily_state.get("dailyBreedDone"))
+        ) or _is_daily_breed_done_today(ctx.runtime_state, self._module_id, now_ms)
         recent_ops: list[dict[str, Any]] = (
             list(snap.get("recentOps", [])) if isinstance(snap.get("recentOps"), list) else []
         )
@@ -535,9 +546,11 @@ class IslandPetBreedTask(BaseAutonomousTask):
         # ------------------------------------------------------------------
         # Step 2: 多空槽自动培育（含每日养一只优先安排）
         # ------------------------------------------------------------------
+        preempted = False
         for _slot_round in range(_MAX_BREED_SLOTS_PER_RUN):
             raise_if_interrupted(ctx)
             if ctx.should_preempt():
+                preempted = True
                 break
 
             need_daily = daily_breed_enabled and not daily_breed_done
@@ -580,6 +593,9 @@ class IslandPetBreedTask(BaseAutonomousTask):
                 allow_universal=allow_universal,
                 settle=settle,
             )
+            if ctx.should_preempt():
+                preempted = True
+                break
 
             candidate = choose_pet_breed_candidate(
                 gene_slots,
@@ -739,9 +755,29 @@ class IslandPetBreedTask(BaseAutonomousTask):
         )
 
         made_progress = (claimed_count > 0) or (bred_count > 0)
+        if preempted:
+            return TaskExecutionDraft.preempted(
+                claimed_made_progress=made_progress,
+                action_evidences=(
+                    ActionEvidence(
+                        kind="pet_breed",
+                        summary=f"preempted: claim={claimed_count}, breed={bred_count}",
+                        delta=claimed_count + bred_count,
+                        verified=True,
+                    ),
+                ),
+            )
+        if not made_progress:
+            return TaskExecutionDraft.waiting_schedule(
+                next_due_ms,
+                wait_summary=skipped_reason or "海兽培育中，等待最早槽位成熟",
+                persistent=True,
+                verified_noop=True,
+                verified_noop_reason="pet_breed_cooldown",
+            )
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
-            claimed_made_progress=made_progress,
+            claimed_made_progress=True,
             action_evidences=(
                 ActionEvidence(
                     kind="pet_breed",
@@ -774,6 +810,8 @@ class IslandPetBreedTask(BaseAutonomousTask):
 
         for sp in species_order:
             raise_if_interrupted(ctx)
+            if ctx.should_preempt():
+                return obs
             # 若该品种所有目标品质已有完整库存（含所需万能图纸），跳过重扫
             if all(
                 (sp, q) in gene_slots

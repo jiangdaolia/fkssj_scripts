@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
-from backend.engine.core.contracts import EligibilityView, WithdrawReason
+from backend.engine.core.contracts import (
+    EligibilityView,
+    TaskOutcomeStatus,
+    WithdrawReason,
+)
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.modules.island._pet_breed_vision import (
     PET_BREED_COOLDOWN_KEY,
     PET_BREED_FINISH_BUFFER_MS,
     PET_CLAIM_CARD_SAFE_PT,
     PET_SHORTCUT_PT,
+    PET_SLOT_SPECS,
     PET_START_BREED_SAFE_PT,
     PET_UNIVERSAL_CHECKBOX_PT,
     PetBreedPanelObservation,
@@ -27,11 +35,23 @@ from backend.engine.modules.island._pet_card import (
 )
 from backend.engine.modules.island.pet_breed import (
     PET_BREED_MODULE_ID,
+    PET_BREED_TASK_ID,
     IslandPetBreedModule,
     IslandPetBreedTask,
+    _persist_pet_breed_state,
     is_pet_breed_enabled,
 )
 from backend.vision.ports import CapturedFrame, HudAnchorCheckResult, OcrLine
+from tests.helpers.task_contract_matrix import (
+    CONTRACT_MATRIX_CASE_IDS,
+    ContractCaseSetup,
+    ContractTestHarness,
+    TaskContractScenario,
+    build_contract_offline_context,
+    run_contract_matrix_case,
+    synthesize_clean_hud_frame,
+    synthesize_non_hud_frame,
+)
 
 
 class _FakeClock:
@@ -335,3 +355,289 @@ def test_pet_breed_card_disabled_fallback() -> None:
 def test_pet_breed_result_dataclass_sanity() -> None:
     r = PetBreedResult(verified=True, panel_state="idle", claimed_count=0, bred_count=0)
     assert r.verified and r.panel_state == "idle"
+
+
+# ---------------------------------------------------------------------------
+# ADR-0014 6 项离线契约测试矩阵与实仓 EngineSink 落盘回归
+# ---------------------------------------------------------------------------
+
+
+def _synthesize_pet_panel_frame(*, slot1_empty: bool) -> np.ndarray:
+    img = synthesize_non_hud_frame(with_red_back=True)
+    # 槽1：空闲白十字或培育中无白十字；槽2/槽3：暗色锁位
+    if slot1_empty:
+        sx1, sy1, sx2, sy2 = PET_SLOT_SPECS[0]["icon_roi"]
+        img[sy1 + 25 : sy2 - 25, sx1 + 45 : sx2 - 45] = (250, 250, 250)
+    for idx in (1, 2):
+        lx1, ly1, lx2, ly2 = PET_SLOT_SPECS[idx]["icon_roi"]
+        img[ly1:ly2, lx1:lx2] = (30, 30, 30)
+    return img
+
+
+def _build_pet_panel_ocr_lines(*, breeding: bool, species: str = "声波海豚") -> list[OcrLine]:
+    short = species[-2:]
+    lines = [
+        OcrLine(text="海兽培育室 2级", confidence=1.0, bbox=(323, 625, 240, 40)),
+        OcrLine(text="培育等级16", confidence=1.0, bbox=(75, 708, 160, 32)),
+        OcrLine(text="320/2100", confidence=1.0, bbox=(413, 708, 130, 30)),
+        OcrLine(text="165.60万", confidence=1.0, bbox=(185, 185, 95, 24)),
+    ]
+    if breeding:
+        lines.extend(
+            [
+                OcrLine(text="03:36:24", confidence=1.0, bbox=(114, 934, 88, 24)),
+                OcrLine(text="所需食物", confidence=1.0, bbox=(386, 1031, 122, 33)),
+                OcrLine(text="培育时间 03:36:24", confidence=1.0, bbox=(515, 1324, 258, 31)),
+                OcrLine(text="喂养TA", confidence=1.0, bbox=(369, 1547, 156, 54)),
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                OcrLine(text="装甲鳌蟹", confidence=1.0, bbox=(66, 1007, 133, 35)),
+                OcrLine(text="机械章鱼", confidence=1.0, bbox=(265, 1005, 148, 42)),
+                OcrLine(text="铁炮鲨鱼", confidence=1.0, bbox=(481, 1007, 131, 34)),
+                OcrLine(text="声波海豚", confidence=1.0, bbox=(685, 1006, 139, 39)),
+                OcrLine(text="2273/80", confidence=1.0, bbox=(223, 1202, 103, 29)),
+                OcrLine(text=f"稀有{short}基因", confidence=1.0, bbox=(206, 1338, 185, 32)),
+                OcrLine(text="2273", confidence=1.0, bbox=(134, 1392, 55, 22)),
+                OcrLine(text="2273/80", confidence=1.0, bbox=(386, 1389, 115, 28)),
+                OcrLine(text="1225", confidence=1.0, bbox=(743, 1360, 54, 22)),
+                OcrLine(text="04:00:00", confidence=1.0, bbox=(403, 1474, 134, 36)),
+                OcrLine(text="培育", confidence=1.0, bbox=(406, 1533, 77, 41)),
+                OcrLine(text="4000", confidence=1.0, bbox=(432, 1588, 73, 33)),
+            ]
+        )
+    return lines
+
+
+def _build_pet_contract_harness(
+    *,
+    mode: str = "breed_normal",
+    preempt_after_scan: bool = False,
+    now_ms: int = 1_781_500_000_000,
+) -> tuple[IslandPetBreedTask, ModuleRegistry, ContractTestHarness, dict[str, Any]]:
+    mod = IslandPetBreedModule()
+    unit = mod.units[0]
+    assert isinstance(unit, IslandPetBreedTask)
+    reg = ModuleRegistry([mod])
+    preempt_flag = [False]
+    cfg = {
+        "island": {
+            "pet": {
+                "enabled": True,
+                "claim": True,
+                "breed": True,
+                "breedSpecies": ["声波海豚", "机械章鱼"],
+                "breedMinQuality": "稀有",
+                "universal": False,
+                "dailyBreed": False,
+            }
+        }
+    }
+    h = build_contract_offline_context(
+        frames=[synthesize_clean_hud_frame()],
+        registry=reg,
+        desired_config=cfg,
+        runtime_state={},
+        start_wall_ms=now_ms,
+        account_id=1,
+        preempt_check_fn=(lambda: preempt_flag[0]) if preempt_after_scan else None,
+    )
+
+    state: dict[str, Any] = {
+        "screen": "hud",
+        "breeding": mode == "noop_breeding",
+        "species": "装甲鳌蟹",
+    }
+    hud_img = synthesize_clean_hud_frame()
+    panel_empty_img = _synthesize_pet_panel_frame(slot1_empty=True)
+    panel_breed_img = _synthesize_pet_panel_frame(slot1_empty=False)
+    orig_click = h.bundle.ports.input_driver.click
+
+    def _capture() -> CapturedFrame:
+        if state["screen"] == "hud":
+            img = hud_img
+        else:
+            img = panel_breed_img if state["breeding"] else panel_empty_img
+        return CapturedFrame(
+            frame_bgr=img.copy(),
+            timestamp_s=h.bundle.ports.clock.now_ms() / 1000.0,
+            geometry=h.bundle.ports.window.locate_window(),
+        )
+
+    def _ocr_roi(
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        **_kwargs: Any,
+    ) -> list[OcrLine]:
+        _ = frame_bgr
+        if state["screen"] != "panel" or mode == "false_positive":
+            return []
+        lines = _build_pet_panel_ocr_lines(
+            breeding=bool(state["breeding"]),
+            species=str(state["species"]),
+        )
+        rx1, ry1, rx2, ry2 = roi
+        out: list[OcrLine] = []
+        for line in lines:
+            cx = line.bbox[0] + line.bbox[2] * 0.5
+            cy = line.bbox[1] + line.bbox[3] * 0.5
+            if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
+                out.append(
+                    OcrLine(
+                        text=line.text,
+                        confidence=line.confidence,
+                        bbox=(
+                            int(line.bbox[0] - rx1),
+                            int(line.bbox[1] - ry1),
+                            int(line.bbox[2]),
+                            int(line.bbox[3]),
+                        ),
+                    )
+                )
+        return out
+
+    def _wrapped_click(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        res = orig_click(x, y, **kwargs)
+        if label.startswith("pet_breed:open_shortcut_"):
+            state["screen"] = "panel"
+        elif label.startswith("pet_breed:scan_species_") or label.startswith(
+            "pet_breed:select_species_"
+        ):
+            state["species"] = label.rsplit("_", 1)[-1]
+            if preempt_after_scan:
+                preempt_flag[0] = True
+        elif label.startswith("pet_breed:start_"):
+            state["breeding"] = True
+        elif label.startswith("pet_breed:withdraw_red_back_"):
+            state["screen"] = "hud"
+        return res
+
+    h.bundle.ports.window.capture_frame = _capture  # type: ignore[method-assign]
+    h.bundle.ports.vision.ocr_roi = _ocr_roi  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click = _wrapped_click  # type: ignore[method-assign]
+    return unit, reg, h, state
+
+
+def _build_pet_breed_scenario() -> TaskContractScenario:
+    """构造 `island.pet.breed:breed` 的 ADR-0014 6 项离线契约测试矩阵场景。"""
+
+    def _normal_flow() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_pet_contract_harness(mode="breed_normal")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
+            expect_made_progress=True,
+        )
+
+    def _verified_noop() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_pet_contract_harness(mode="noop_breeding")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+            expect_made_progress=False,
+        )
+
+    def _false_positive() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_pet_contract_harness(mode="false_positive")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expect_degraded_on_false_positive=True,
+        )
+
+    def _soft_preempt() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_pet_contract_harness(
+            mode="breed_normal",
+            preempt_after_scan=True,
+        )
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.PREEMPTED,
+        )
+
+    def _hard_interrupt() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_pet_contract_harness(mode="breed_normal")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+        )
+
+    return TaskContractScenario(
+        task_id=PET_BREED_TASK_ID,
+        normal_flow=_normal_flow,
+        verified_noop=_verified_noop,
+        false_positive=_false_positive,
+        soft_preempt_and_recovery=_soft_preempt,
+        hard_interrupt=_hard_interrupt,
+    )
+
+
+@pytest.mark.parametrize("case_id", CONTRACT_MATRIX_CASE_IDS)
+def test_pet_breed_6_item_contract_matrix(case_id: str) -> None:
+    """`island.pet.breed:breed` 完整通过 ADR-0014 全部 6 项离线契约测试矩阵。"""
+    scenario = _build_pet_breed_scenario()
+    run_contract_matrix_case(scenario, case_id)
+
+
+def test_pet_breed_persist_state_works_against_real_engine_sink(tmp_path: Path) -> None:
+    """回归：实机 `EngineSink(StateStore)` 持久化海兽培育冷却与每日养一只账本绝不触发异常。"""
+    from backend.engine.protocol import EngineSink
+    from backend.store.database import StateStore
+
+    store = StateStore(tmp_path / "pet_sink.db")
+    acc = store.create_account(
+        nickname="海兽实仓落盘测试号",
+        channel="微信小游戏",
+        server_name="1服",
+        server_no="1",
+        account_code="pet_breed_test_01",
+        sort_order=1,
+        default_desired_config={"island": {"pet": {"enabled": True}}},
+        default_card_prefs={"version": 1, "order": [], "hidden": []},
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+    )
+    acc_id = int(acc["id"])
+    sink = EngineSink(store)
+    now_ms = 1_766_736_000_000
+    due_ms = now_ms + 3_600_000
+
+    cycle = CycleContext(
+        account_id=acc_id,
+        epoch="ep-pet-sink",
+        day_key="2026-12-26",
+        desired_config={"island": {"pet": {"enabled": True}}},
+        projection=SimpleNamespace(),
+        runtime_state={},
+        ports=None,
+        sink=sink,
+        now_ms_override=now_ms,
+    )
+    ctx = TaskExecutionContext.from_cycle_context(cycle)
+
+    asyncio.run(
+        _persist_pet_breed_state(
+            ctx,
+            module_id=PET_BREED_MODULE_ID,
+            next_due_at_ms=due_ms,
+            now_ms=now_ms,
+            snapshot_payload={"dailyBreedDate": "2026-12-26", "dailyBreedDone": True},
+            daily_breed_done=True,
+            last_bred_species="声波海豚",
+        )
+    )
+    rt = asyncio.run(sink.get_runtime_state(acc_id))
+    assert rt["cooldowns"][f"{PET_BREED_MODULE_ID}:{PET_BREED_COOLDOWN_KEY}"] == due_ms
+    ds = asyncio.run(sink.get_module_daily_state(acc_id, PET_BREED_MODULE_ID, now_ms=now_ms))
+    assert ds["dailyBreedDone"] is True
+    assert ds["lastBredSpecies"] == "声波海豚"

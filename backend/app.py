@@ -95,6 +95,7 @@ def create_app(
             include_rewarded_ad=True,
             include_museum=True,
             include_equip=True,
+            include_pet_breed=True,
             include_free_recruit=True,
             include_stage_afk=True,
             include_league=True,

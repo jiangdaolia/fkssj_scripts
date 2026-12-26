@@ -318,7 +318,7 @@ def test_module_registry_capabilities_and_card_assembler_composite_cards(tmp_pat
     registry.register(FakePetBreedModule())
     caps_full_pet = registry.derive_capabilities()
     card_caps_full_pet = resolve_account_card_capabilities("wechat_vision", caps_full_pet)
-    assert card_caps_full_pet["海兽"] == "connected"
+    assert card_caps_full_pet["海兽"] == "partial"
     assert card_caps_full_pet["联盟"] == "partial"
 
     cards_full_pet = assembler.assemble_cards(ctx)
@@ -1443,7 +1443,7 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
 
             real_engine.register_module(FakePetCombatModule())
             caps_resp_2 = (await client.get(f"/api/game-accounts/{aid}/capabilities")).json()["data"]
-            assert caps_resp_2["logCards"]["海兽"] == "connected"
+            assert caps_resp_2["logCards"]["海兽"] == "partial"
 
             cfg = (await client.get(f"/api/game-accounts/{aid}/config")).json()["data"]["desiredConfig"]
             cfg["basic"]["hostingTime"] = "00:00-24:00"

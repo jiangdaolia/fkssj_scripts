@@ -68,6 +68,9 @@ MUSEUM_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.museum",)
 # 装备厂自动领取与自动打造模块：受 `island.equip.enabled` 与实测锻造倒计时持久化冷却门控
 EQUIP_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.equip",)
 
+# 海兽培育室一期自动领取、自动培育与每日养一只模块：受 `island.pet.enabled` 与最短槽位倒计时持久化冷却门控
+PET_BREED_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.pet.breed",)
+
 # 家园工坊 10 小时固定持久化周期模块（ADR-0032）：受 `island.homeland.enabled && workshop.enabled` 与 10h 持久化冷却门控
 HOMELAND_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.homeland",)
 
@@ -506,6 +509,41 @@ def resolve_earliest_equip_due_ms(
     )
 
 
+def resolve_earliest_pet_breed_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取海兽培育室（`island.pet.breed:breed`）下一次计划唤醒时间戳（最短成熟倒计时或复检冷却）。"""
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    if isinstance(cfg, Mapping):
+        island_cfg = cfg.get("island")
+        pet_cfg = island_cfg.get("pet") if isinstance(island_cfg, Mapping) else None
+        if not (
+            isinstance(pet_cfg, Mapping)
+            and bool(pet_cfg.get("enabled", False))
+            and (
+                bool(pet_cfg.get("claim", True))
+                or bool(pet_cfg.get("breed", False))
+                or bool(pet_cfg.get("dailyBreed", False))
+            )
+        ):
+            return None
+
+    return _resolve_module_cooldown_due_ms(
+        ctx,
+        module_id="island.pet.breed",
+        output_key="island.pet.breed:breed",
+        cooldown_key="breed_next_due_at",
+        runtime_state=runtime_state,
+        now_ms=now_ms,
+    )
+
+
 def resolve_earliest_free_recruit_due_ms(
     ctx: CycleContext | None,
     *,
@@ -874,6 +912,7 @@ def compute_shortest_production_wake_at_ms(
     factory_min_next_visit_at_ms: int | None = None,
     earliest_museum_ms: int | None = None,
     earliest_equip_ms: int | None = None,
+    earliest_pet_breed_ms: int | None = None,
     earliest_free_recruit_ms: int | None = None,
     earliest_idle_chest_ms: int | None = None,
     earliest_league_hangup_ms: int | None = None,
@@ -937,6 +976,11 @@ def compute_shortest_production_wake_at_ms(
         equip_target_ms = int(earliest_equip_ms)
         if equip_target_ms > now_i:
             candidates.append((equip_target_ms, "equip_due"))
+
+    if earliest_pet_breed_ms is not None and not isinstance(earliest_pet_breed_ms, bool):
+        pet_target_ms = int(earliest_pet_breed_ms)
+        if pet_target_ms > now_i:
+            candidates.append((pet_target_ms, "pet_breed_due"))
 
     if earliest_free_recruit_ms is not None and not isinstance(earliest_free_recruit_ms, bool):
         recruit_target_ms = int(earliest_free_recruit_ms)
@@ -1086,6 +1130,7 @@ __all__ = [
     "DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD",
     "DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S",
     "EQUIP_ALLOWED_MODULE_IDS",
+    "PET_BREED_ALLOWED_MODULE_IDS",
     "FACTORY_ANCHOR_STAGE_INDEX",
     "FACTORY_LOOP_GROUP_ID",
     "FACTORY_POST_COMPLETION_TRIGGERS",
@@ -1113,6 +1158,7 @@ __all__ = [
     "resolve_default_independent_group_wake_ms",
     "resolve_earliest_arena_sweep_due_ms",
     "resolve_earliest_equip_due_ms",
+    "resolve_earliest_pet_breed_due_ms",
     "resolve_earliest_factory_claim_ms",
     "resolve_earliest_farm_due_ms",
     "resolve_earliest_farm_mature_ms",

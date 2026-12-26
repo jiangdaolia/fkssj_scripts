@@ -85,6 +85,7 @@ EXPECTED_13_MODULE_IDS: frozenset[str] = frozenset(
         "island.resident",
         "island.museum",
         "island.equip",
+        "island.pet.breed",
         "island.homeland",
         "hero.recruit",
         "antique.recruit",
@@ -120,6 +121,7 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "island.resident:deliver",
         "island.museum:explore",
         "island.equip:forge",
+        "island.pet.breed:breed",
         "island.homeland:workshop",
         "hero.recruit:free",
         "antique.recruit:free",
@@ -260,13 +262,13 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     reg = build_default_module_registry()
     expected_default_modules = EXPECTED_13_MODULE_IDS
     expected_default_tasks = EXPECTED_20_TASK_IDS
-    assert len(expected_default_modules) == 27
-    assert len(expected_default_tasks) == 33
+    assert len(expected_default_modules) == 28
+    assert len(expected_default_tasks) == 34
     assert frozenset(reg.module_ids) == expected_default_modules
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 33
-    assert len(all_units) == 33
+    assert len(all_descs) == 34
+    assert len(all_units) == 34
     assert {t.task_id for t in all_descs} == expected_default_tasks
     assert {u.descriptor.task_id for u in all_units} == expected_default_tasks
 
@@ -309,6 +311,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         test_hero_antique_free_recruit_tasks as free_recruit_contract,
         test_homeland_workshop_skeleton as homeland_contract,
         test_island_equip_forge as equip_contract,
+        test_island_pet_breed as pet_breed_contract,
         test_league_challenge_9h_drain as league_challenge_contract,
         test_league_hangup_5h_claim as league_contract,
         test_museum_explore as museum_contract,
@@ -353,6 +356,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         museum_contract._build_museum_explore_scenario(),
         # Equip Factory (自动领取 + 自动打造)
         equip_contract._build_equip_forge_scenario(),
+        pet_breed_contract._build_pet_breed_scenario(),
         # Homeland Workshop (10h persistent cycle, Spec #214 / Issue #215)
         homeland_contract._build_homeland_workshop_scenario(),
         # Hero & Antique Free Recruit Countdown (Issue #196)
@@ -366,7 +370,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
-    assert len(scenarios) == 33
+    assert len(scenarios) == 34
     assert len(scenarios) == len(EXPECTED_20_TASK_IDS)
     assert covered_ids == EXPECTED_20_TASK_IDS
 
