@@ -128,6 +128,8 @@ def test_parse_refresh_countdown_levels_hours_and_plans() -> None:
     assert normalize_loot_level_code("小型货轮19") == LOOT_LEVEL_SMALL
     assert normalize_loot_level_code("中型货轮3") == LOOT_LEVEL_MEDIUM
     assert normalize_loot_level_code("万吨货轮1") == LOOT_LEVEL_MEGA1
+    assert normalize_loot_level_code("万吨货轮2") == LOOT_LEVEL_MEGA1
+    assert normalize_loot_level_code("万吨货轮23") == LOOT_LEVEL_MEGA1
     assert normalize_loot_level_code("万吨货轮2(黑潮)") == LOOT_LEVEL_MEGA2
     assert expand_configured_loot_levels(
         ["小型货轮", "万吨货轮1和2(黑潮)"]
@@ -324,12 +326,98 @@ def test_overview_close_pt_is_blacklist_free() -> None:
     import yaml
     from backend.engine.modules.world.treasure_loot_vision import (
         LOOT_OVERVIEW_CLOSE_PT,
+        LOOT_TARGET_GARRISON_BTN_PT,
+        LOOT_TARGET_GO_BTN_PT,
+        LOOT_TARGET_RANK_BTN_PT,
     )
 
     cal_path = Path("backend/assets/vision/calibration/calibration.yaml")
     cal = yaml.safe_load(cal_path.read_text(encoding="utf-8"))
-    x, y = LOOT_OVERVIEW_CLOSE_PT
-    for z in cal.get("forbidden_click_zones", []):
-        assert not (z["x1"] <= x <= z["x2"] and z["y1"] <= y <= z["y2"]), (
-            f"LOOT_OVERVIEW_CLOSE_PT {LOOT_OVERVIEW_CLOSE_PT} hits blacklist zone {z['name']}"
+    for pt_name, (x, y) in (
+        ("LOOT_OVERVIEW_CLOSE_PT", LOOT_OVERVIEW_CLOSE_PT),
+        ("LOOT_TARGET_RANK_BTN_PT", LOOT_TARGET_RANK_BTN_PT),
+        ("LOOT_TARGET_GARRISON_BTN_PT", LOOT_TARGET_GARRISON_BTN_PT),
+        ("LOOT_TARGET_GO_BTN_PT", LOOT_TARGET_GO_BTN_PT),
+    ):
+        for z in cal.get("forbidden_click_zones", []):
+            assert not (z["x1"] <= x <= z["x2"] and z["y1"] <= y <= z["y2"]), (
+                f"{pt_name} {(x, y)} hits blacklist zone {z['name']}"
+            )
+
+
+def test_list_prefilter_allows_default_max_personal_progress_20() -> None:
+    """实机回归：默认 maxPersonalProgress=20 时列表预筛 (require_personal_progress=False) 绝不可误杀货轮。"""
+    plans = parse_fleet_loot_plans(
+        {
+            "world": {
+                "treasureLoot": {
+                    "enabled": True,
+                    "fleets": [
+                        {
+                            "enabled": True,
+                            "levels": 5,
+                            "hours": [],
+                            "participationMode": "always",
+                            "departureProgressMax": 99,
+                            "maxPersonalProgress": 20,
+                        }
+                    ],
+                }
+            }
+        }
+    )
+    now_ms = 1_798_282_806_000  # 19:00:06 +08:00
+    # 列表预筛阶段：尚未读个人进度，必须放行
+    pre = filter_eligible_plans_for_target(
+        plans,
+        level_code=LOOT_LEVEL_MEGA1,
+        now_ms=now_ms,
+        daily_rewards_remaining=3,
+        require_personal_progress=False,
+    )
+    assert len(pre) == 1
+    # 详情页最终门禁：若个人进度仍未知 (None) 则保守拒发；读到 0% 则放行
+    final_unknown = filter_eligible_plans_for_target(
+        plans,
+        level_code=LOOT_LEVEL_MEGA1,
+        now_ms=now_ms,
+        daily_rewards_remaining=3,
+        total_progress_pct=0,
+        personal_progress_pct=None,
+        require_personal_progress=True,
+    )
+    assert final_unknown == ()
+    final_ok = filter_eligible_plans_for_target(
+        plans,
+        level_code=LOOT_LEVEL_MEGA1,
+        now_ms=now_ms,
+        daily_rewards_remaining=3,
+        total_progress_pct=0,
+        personal_progress_pct=0,
+        require_personal_progress=True,
+    )
+    assert len(final_ok) == 1
+
+
+def test_verify_world_treasure_loot_list_close_context_proof() -> None:
+    """实机回归：verify_world_treasure_loot_list_close 仅在「货轮列表」弹窗签发右上角白 X 证明。"""
+    pipeline = OpenCVVisionPipeline()
+    frame = np.zeros((1674, 894, 3), dtype=np.uint8)
+    pipeline.ocr_backend = SimpleNamespace(
+        recognize=lambda crop, **kw: (
+            [OcrLine(text="货轮列表", confidence=1.0, bbox=(52, 12, 187, 51))]
+            if kw.get("roi_name") == "loot_list_close_title"
+            else []
         )
+    )
+    proof = pipeline.verify_world_treasure_loot_list_close(frame, frame_id="list_1")
+    assert proof is not None
+    assert proof.x == 825.0 and proof.y == 323.0
+    assert proof.exempted_zones == frozenset({"right_shop_and_packs_col"})
+
+    # 非列表页严禁签发
+    pipeline.ocr_backend = SimpleNamespace(recognize=lambda crop, **kw: [])
+    assert (
+        pipeline.verify_world_treasure_loot_list_close(frame, frame_id="not_list")
+        is None
+    )

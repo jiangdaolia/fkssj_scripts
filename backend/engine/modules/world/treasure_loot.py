@@ -616,6 +616,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     level_code=row.level_code,
                     now_ms=now_ms,
                     daily_rewards_remaining=daily_rem,
+                    require_personal_progress=False,
                 )
                 if matched_plans:
                     target_row = row
@@ -795,10 +796,15 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             LOOT_TARGET_GO_BTN_PT[0],
             LOOT_TARGET_GO_BTN_PT[1],
             label=f"treasure_loot:open_fleet_select_{target_name}",
-            settle_s=settle,
+            settle_s=max(1.0, settle) if settle > 0.0 else settle,
         )
         frame = capture_frame(ctx)
         obs = self._fleet_service.read_fleet_select(ctx, frame)
+        if (obs is None or not obs.rows) and settle > 0.0:
+            ports = getattr(ctx, "ports", None)
+            if ports is not None:
+                ports.clock.sleep_interruptible(0.5)
+            obs = self._fleet_service.read_fleet_select(ctx, capture_frame(ctx))
         if obs is None or not obs.rows:
             return (), "未检测到「选择舰队」弹窗"
 
@@ -923,13 +929,41 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     settle_s=settle,
                 )
             elif observe_treasure_loot_list(ctx, frame).is_list_panel:
-                safe_click(
-                    ctx,
-                    LOOT_MODAL_SAFE_DISMISS_PT[0],
-                    LOOT_MODAL_SAFE_DISMISS_PT[1],
-                    label=f"treasure_loot:withdraw_dismiss_list_{step + 1}",
-                    settle_s=settle,
+                # 「货轮列表」不支持点空白关闭，优先经 StrongContextProof 点击右上角白色 X (825, 323)
+                ports = getattr(ctx, "ports", None)
+                close_verifier = (
+                    getattr(ports.vision, "verify_world_treasure_loot_list_close", None)
+                    if ports is not None
+                    else None
                 )
+                clicker = (
+                    getattr(ports.input_driver, "click_with_context_proof", None)
+                    if ports is not None
+                    else None
+                )
+                close_proof = (
+                    close_verifier(
+                        frame.frame_bgr,
+                        frame_id=frame.frame_id or f"loot_list_close_{step}",
+                    )
+                    if callable(close_verifier)
+                    else None
+                )
+                if close_proof is not None and callable(clicker):
+                    clicker(
+                        close_proof,
+                        label=f"treasure_loot:withdraw_close_list_{step + 1}",
+                    )
+                    if settle > 0.0 and ports is not None:
+                        ports.clock.sleep_interruptible(settle)
+                else:
+                    safe_click(
+                        ctx,
+                        LOOT_MODAL_SAFE_DISMISS_PT[0],
+                        LOOT_MODAL_SAFE_DISMISS_PT[1],
+                        label=f"treasure_loot:withdraw_dismiss_list_{step + 1}",
+                        settle_s=settle,
+                    )
             elif observe_treasure_loot_overview(ctx, frame).is_overview_panel:
                 # 「搁浅的货轮」总览弹窗不支持点空白关闭，须点击右上角红 X 上半安全区 (778, 196)
                 safe_click(

@@ -246,6 +246,8 @@ def _build_loot_contract_harness(
         _ = proof
         if label.startswith("treasure_loot:open_entry_"):
             state["screen"] = "overview"
+        elif label.startswith("treasure_loot:withdraw_close_list_"):
+            state["screen"] = "overview"
 
     def _wrapped_click(x: float, y: float, **kwargs: Any) -> Any:
         label = str(kwargs.get("label") or "")
@@ -576,6 +578,8 @@ def test_treasure_loot_withdraw_clicks_overview_red_x_and_list_dismiss() -> None
             state["screen"] = "hud"
         # 点左侧空白 (32, 800) 在总览页上故意不关闭，复现实机行为
 
+    # 场景 A：无 verify_world_treasure_loot_list_close 时退化走空白关闭列表，再点红 X 关总览
+    h.bundle.ports.vision.verify_world_treasure_loot_list_close = None  # type: ignore[attr-defined]
     h.bundle.ports.input_driver.click = _strict_click  # type: ignore[method-assign]
     asyncio.run(unit.withdraw(h.ctx, reason=WithdrawReason.COMPLETED))
     assert state["screen"] == "hud"
@@ -584,3 +588,36 @@ def test_treasure_loot_withdraw_clicks_overview_red_x_and_list_dismiss() -> None
     assert clicks[1][2].startswith("treasure_loot:withdraw_close_overview_")
     assert abs(clicks[1][0] - LOOT_OVERVIEW_CLOSE_PT[0]) < 1.0
     assert abs(clicks[1][1] - LOOT_OVERVIEW_CLOSE_PT[1]) < 1.0
+
+    # 场景 B：当 vision 提供 verify_world_treasure_loot_list_close 时，优先走 StrongContextProof 点白 X (825, 323)
+    state["screen"] = "list"
+    proof_clicks: list[tuple[float, float, str]] = []
+    h.bundle.ports.vision.verify_world_treasure_loot_list_close = (  # type: ignore[attr-defined]
+        lambda frame_bgr, **kw: SimpleNamespace(
+            x=825.0, y=323.0, context_kind="world_treasure_loot_entry"
+        )
+    )
+
+    def _proof_click(proof: Any, *, label: str = "") -> None:
+        proof_clicks.append((float(proof.x), float(proof.y), label))
+        if label.startswith("treasure_loot:withdraw_close_list_"):
+            state["screen"] = "overview"
+
+    h.bundle.ports.input_driver.click_with_context_proof = _proof_click  # type: ignore[method-assign]
+    asyncio.run(unit.withdraw(h.ctx, reason=WithdrawReason.COMPLETED))
+    assert state["screen"] == "hud"
+    assert len(proof_clicks) == 1
+    assert proof_clicks[0] == (825.0, 323.0, "treasure_loot:withdraw_close_list_1")
+
+
+def test_treasure_loot_dispatches_with_default_max_personal_progress_20() -> None:
+    """实机回归：默认 maxPersonalProgress=20 时列表预筛放行并完成 0% 货轮出征。"""
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    # 将配置改为实机默认 maxPersonalProgress=20
+    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][0][
+        "maxPersonalProgress"
+    ] = 20
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert state["dispatched"] is True
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
