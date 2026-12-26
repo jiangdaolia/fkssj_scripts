@@ -153,6 +153,7 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "world.radar.fixed",
         "world.radar.refugee",
         "world.fleet.powerMarginPct",
+        "world.fleet.repair",
         # world.treasureLoot (22)
         "world.treasureLoot.enabled",
         "world.treasureLoot.fleets.0.enabled",
@@ -229,9 +230,13 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
         mod_paths = reg.implemented_config_paths_for_module(mod_id)
         assert mod_paths, f"模块 {mod_id} 必须声明非空的精确 implemented_config_paths"
         invalid = mod_paths - set(visible_regular_fields)
-        assert not invalid, f"模块 {mod_id} 声明了不存在或非可见精确字段的路径: {sorted(invalid)}"
+        assert not invalid, (
+            f"模块 {mod_id} 声明了不存在或非可见精确字段的路径: {sorted(invalid)}"
+        )
         leaked_hidden = mod_paths & hidden_fields
-        assert not leaked_hidden, f"模块 {mod_id} 禁止声明 hidden 字段: {sorted(leaked_hidden)}"
+        assert not leaked_hidden, (
+            f"模块 {mod_id} 禁止声明 hidden 字段: {sorted(leaked_hidden)}"
+        )
 
     derived = reg.derive_implemented_config_paths()
     assert derived == EXPECTED_IMPLEMENTED_CONFIG_PATHS
@@ -240,7 +245,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 82
+    assert len(implemented_switches) == 83
 
     # 契约反例校验：禁止元组前缀、虚拟开关与非法空白/点分路径
     with pytest.raises(TypeError):
@@ -313,9 +318,9 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
     assert fields["world.fleet.powerMarginPct"] == "connected"
     assert section_progress["world:舰队设置"] == {
         "status": "partial",
-        "implementedCount": 1,
+        "implementedCount": 2,
         "totalCount": 6,
-        "label": "部分实现 1/6",
+        "label": "部分实现 2/6",
     }
     assert sections["world:舰队设置"] == "partial"
 
@@ -392,7 +397,11 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
         "totalCount": 2,
         "label": "部分实现 1/2",
     }
-    for trial_sub in ("battle:英雄经验副本", "battle:强化石副本", "battle:海兽经验副本"):
+    for trial_sub in (
+        "battle:英雄经验副本",
+        "battle:强化石副本",
+        "battle:海兽经验副本",
+    ):
         assert section_progress[trial_sub] == {
             "status": "unimplemented",
             "implementedCount": 0,
@@ -505,7 +514,11 @@ async def test_mock_and_real_capabilities_http_api_truth_source_and_log_cards_al
 
             # 2. real 角色：logCards 与对应配置分组保持同一真相口径，且与 evt-state.capabilities 完全一致
             assert real_cap["engineType"] == "wechat_vision"
-            assert real_cap["logCards"] == real_cap["capabilities"] == real_evt["capabilities"]
+            assert (
+                real_cap["logCards"]
+                == real_cap["capabilities"]
+                == real_evt["capabilities"]
+            )
 
             assert real_cap["logCards"]["登录与连接"] == "connected"
             assert real_cap["logCards"]["贸易港口"] == "connected"
@@ -542,7 +555,9 @@ async def test_mock_and_real_capabilities_http_api_truth_source_and_log_cards_al
             assert real_cap["logCards"]["海兽"] == "partial"
 
 
-def test_subset_engine_and_raw_caps_dict_never_produce_false_greens(tmp_path: Path) -> None:
+def test_subset_engine_and_raw_caps_dict_never_produce_false_greens(
+    tmp_path: Path,
+) -> None:
     """验证 RealExecutionEngine 子集对象与 raw_caps dict 两种输入途径均严格遵守精确字段清单。"""
     assets = load_static_asset_bundle()
     store = StateStore(tmp_path / "subset.db")
@@ -613,7 +628,10 @@ def test_extract_engine_implemented_config_paths_preserves_explicit_empty_set() 
             return [" island.building.collect ", "", "basic.hostingTime"]
 
     assert extract_engine_implemented_config_paths(None) is None
-    assert extract_engine_implemented_config_paths({"island.building": "connected"}) is None
+    assert (
+        extract_engine_implemented_config_paths({"island.building": "connected"})
+        is None
+    )
     assert extract_engine_implemented_config_paths(_NoMethodEngine()) is None
     assert extract_engine_implemented_config_paths(_NoneEngine()) is None
 
@@ -645,8 +663,12 @@ async def test_explicit_empty_implemented_config_paths_returns_zero_connected_fi
         "wechat_vision",
         implemented_config_paths=frozenset(),
     )
-    connected_fields = [p for p, st in resolved_empty["fields"].items() if st == "connected"]
-    partial_fields = [p for p, st in resolved_empty["fields"].items() if st == "partial"]
+    connected_fields = [
+        p for p, st in resolved_empty["fields"].items() if st == "connected"
+    ]
+    partial_fields = [
+        p for p, st in resolved_empty["fields"].items() if st == "partial"
+    ]
     assert connected_fields == []
     assert partial_fields == []
     assert all(st == "unimplemented" for st in resolved_empty["fields"].values())

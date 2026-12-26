@@ -10,13 +10,19 @@ from backend.engine.modules.city_war.vision import CityWarFleetSlot, CityWarFlee
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
-# 城战开放时间窗（北京时间 20:00–21:00，前后各留小幅缓冲以便提前就位与收尾）
+# 城战开放时间窗（北京时间 19:58–21:00 准时结束，避免耽误 21:00 整点抢货轮）
 CITY_WAR_WINDOW_START_MIN: int = 19 * 60 + 58
-CITY_WAR_WINDOW_END_MIN: int = 21 * 60 + 5
+CITY_WAR_WINDOW_END_MIN: int = 21 * 60
 CITY_WAR_PRE_OPEN_GRACE_END_MIN: int = 20 * 60 + 2
 CITY_WAR_WAKE_HOUR: int = 19
 CITY_WAR_WAKE_MINUTE: int = 59
 CITY_WAR_WAKE_SECOND: int = 30
+
+# 城战前大世界舰队满血维修窗口（北京时间 19:45:00–19:57:59，每日一次）
+CITY_WAR_PREWAR_REPAIR_START_MIN: int = 19 * 60 + 45
+CITY_WAR_PREWAR_REPAIR_END_MIN: int = 19 * 60 + 58
+CITY_WAR_PREWAR_REPAIR_HOUR: int = 19
+CITY_WAR_PREWAR_REPAIR_MINUTE: int = 45
 
 
 def is_city_war_pre_open_grace(now_ms: int) -> bool:
@@ -28,6 +34,7 @@ def is_city_war_pre_open_grace(now_ms: int) -> bool:
     minute_of_day = dt.hour * 60 + dt.minute
     return CITY_WAR_WINDOW_START_MIN <= minute_of_day < CITY_WAR_PRE_OPEN_GRACE_END_MIN
 
+
 # 非空闲且非倒计时（如备战中 / 交战中）固定 5 秒轮询间隔
 CITY_WAR_POLL_INTERVAL_S: float = 5.0
 # 倒计时清零后再多等 1 秒确认状态跃迁
@@ -36,7 +43,9 @@ CITY_WAR_COUNTDOWN_BUFFER_S: float = 1.0
 CITY_WAR_CHEST_BUFFER_S: float = 2.0
 
 
-def resolve_enabled_fleet_indices(city_war_cfg: Mapping[str, Any] | None) -> tuple[int, ...]:
+def resolve_enabled_fleet_indices(
+    city_war_cfg: Mapping[str, Any] | None,
+) -> tuple[int, ...]:
     """解析 `world.cityWar.fleets.{0,1,2}.enabled` 启用的舰队槽位索引（升序）。"""
     if not isinstance(city_war_cfg, Mapping):
         return ()
@@ -51,16 +60,43 @@ def resolve_enabled_fleet_indices(city_war_cfg: Mapping[str, Any] | None) -> tup
 
 
 def is_within_city_war_window(now_ms: int) -> bool:
-    """判断当前北京时间是否处于城战活跃时间窗（19:58–21:05）。"""
+    """判断当前北京时间是否处于城战活跃时间窗（19:58:00–20:59:59，21:00 准时结束）。"""
     dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
     minute_of_day = dt.hour * 60 + dt.minute
-    return CITY_WAR_WINDOW_START_MIN <= minute_of_day <= CITY_WAR_WINDOW_END_MIN
+    return CITY_WAR_WINDOW_START_MIN <= minute_of_day < CITY_WAR_WINDOW_END_MIN
 
 
-def is_city_war_exclusive_active(desired_config: Mapping[str, Any] | None, now_ms: int) -> bool:
-    """城战独占期判据：已开启城战（含在线宝箱或任一舰队）且当前处于城战活跃时间窗（19:58–21:05）。
+def is_within_prewar_repair_window(now_ms: int) -> bool:
+    """判断当前北京时间是否处于城战前舰队满血维修窗（19:45:00–19:57:59）。"""
+    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
+    minute_of_day = dt.hour * 60 + dt.minute
+    return (
+        CITY_WAR_PREWAR_REPAIR_START_MIN
+        <= minute_of_day
+        < CITY_WAR_PREWAR_REPAIR_END_MIN
+    )
 
-    城战期间其他一切日常/采集/生产/雷达任务全部暂停，直至城战时间窗结束。
+
+def next_prewar_repair_window_start_ms(now_ms: int) -> int:
+    """计算下一次北京时间 19:45:00 的毫秒时间戳。"""
+    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
+    target = dt.replace(
+        hour=CITY_WAR_PREWAR_REPAIR_HOUR,
+        minute=CITY_WAR_PREWAR_REPAIR_MINUTE,
+        second=0,
+        microsecond=0,
+    )
+    if target <= dt:
+        target = target + timedelta(days=1)
+    return int(target.timestamp() * 1000)
+
+
+def is_city_war_exclusive_active(
+    desired_config: Mapping[str, Any] | None, now_ms: int
+) -> bool:
+    """城战独占期判据：已开启城战（含在线宝箱或任一舰队）且当前处于城战活跃时间窗（19:58–21:00）。
+
+    城战期间其他一切日常/采集/生产/雷达任务全部暂停，21:00:00 准时释放独占权。
     """
     if not isinstance(desired_config, Mapping) or not is_within_city_war_window(now_ms):
         return False
@@ -72,10 +108,12 @@ def is_city_war_exclusive_active(desired_config: Mapping[str, Any] | None, now_m
 
 
 def current_city_war_window_end_ms(now_ms: int) -> int:
-    """返回当前城战独占窗口结束并恢复常态任务的时刻（当日北京时间 21:06:00）。"""
+    """返回当前城战独占窗口结束并恢复常态任务的时刻（当日北京时间 21:00:00）。"""
     dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
-    end_min = CITY_WAR_WINDOW_END_MIN + 1
-    target = dt.replace(hour=end_min // 60, minute=end_min % 60, second=0, microsecond=0)
+    end_min = CITY_WAR_WINDOW_END_MIN
+    target = dt.replace(
+        hour=end_min // 60, minute=end_min % 60, second=0, microsecond=0
+    )
     if target <= dt:
         target = target + timedelta(days=1)
     return int(target.timestamp() * 1000)
