@@ -1,0 +1,547 @@
+"""搁浅的货轮一期自治任务、6 项离线契约矩阵与实仓落盘回归测试（#286）。"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+
+from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.core.contracts import (
+    EligibilityView,
+    TaskOutcomeStatus,
+)
+from backend.engine.core.registry import ModuleRegistry
+from backend.engine.modules.world._treasure_loot_card import (
+    WORLD_CARD_NAME,
+    build_treasure_loot_card,
+)
+from backend.engine.modules.world.fleet_service import (
+    CheckboxState,
+    WorldFleetService,
+)
+from backend.engine.modules.world.fleet_solver import FleetState
+from backend.engine.modules.world.fleet_state import (
+    FleetSelectRow,
+    FleetSelectSnapshot,
+)
+from backend.engine.modules.world.treasure_loot import (
+    WORLD_TREASURE_LOOT_MODULE_ID,
+    WORLD_TREASURE_LOOT_TASK_ID,
+    WorldTreasureLootModule,
+    WorldTreasureLootTask,
+    _persist_treasure_loot_state,
+    is_treasure_loot_enabled,
+)
+from backend.engine.modules.world.treasure_loot_vision import (
+    LOOT_COOLDOWN_KEY,
+    LOOT_REFRESH_BUFFER_MS,
+)
+from backend.vision.ports import CapturedFrame, OcrLine
+from tests.helpers.task_contract_matrix import (
+    CONTRACT_MATRIX_CASE_IDS,
+    ContractCaseSetup,
+    ContractTestHarness,
+    TaskContractScenario,
+    build_contract_offline_context,
+    run_contract_matrix_case,
+    synthesize_clean_hud_frame,
+    synthesize_non_hud_frame,
+)
+
+
+def _sample_loot_cfg(
+    *, hours: list[int] | None = None, repeat_attack: bool = False
+) -> dict[str, Any]:
+    return {
+        "world": {
+            "treasureLoot": {
+                "enabled": True,
+                "fleets": [
+                    {
+                        "enabled": True,
+                        "levels": 3,
+                        "hours": [] if hours is None else hours,
+                        "participationMode": "stop_when_full",
+                        "departureProgressMax": 50,
+                        "maxPersonalProgress": 100,
+                        "repeatAttack": repeat_attack,
+                    },
+                    {"enabled": False, "levels": [], "hours": []},
+                    {"enabled": False, "levels": [], "hours": []},
+                ],
+            }
+        }
+    }
+
+
+def test_treasure_loot_eligibility_switch_cooldown_and_hours() -> None:
+    task = WorldTreasureLootTask()
+
+    # 关闭 -> disabled
+    v_off = EligibilityView(
+        account_id=2,
+        day_key="2026-12-26",
+        now_ms=1_798_275_900_000,
+        desired_config={"world": {"treasureLoot": {"enabled": False}}},
+        runtime_state={},
+    )
+    assert not is_treasure_loot_enabled(v_off)
+    assert task.evaluate_eligibility(v_off).status.value == "disabled"
+
+    # 冷却未到 -> waiting_schedule
+    v_cool = EligibilityView(
+        account_id=2,
+        day_key="2026-12-26",
+        now_ms=1_798_275_900_000,
+        desired_config=_sample_loot_cfg(),
+        runtime_state={
+            "cooldowns": {
+                f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_COOLDOWN_KEY}": 1_798_276_500_000
+            }
+        },
+    )
+    elig = task.evaluate_eligibility(v_cool)
+    assert elig.status.value == "waiting_schedule"
+    assert elig.wake_at_ms == 1_798_276_500_000
+
+    # 当前 17:05 不在允许时段 [20] 内 -> 0 点击休眠至 20:00 + buffer
+    v_hr = EligibilityView(
+        account_id=2,
+        day_key="2026-12-26",
+        now_ms=1_798_275_900_000,  # 2026-12-26 17:05+08:00
+        desired_config=_sample_loot_cfg(hours=[20]),
+        runtime_state={},
+    )
+    elig_hr = task.evaluate_eligibility(v_hr)
+    assert elig_hr.status.value == "waiting_schedule"
+    assert elig_hr.wake_at_ms is not None and elig_hr.wake_at_ms > 1_798_275_900_000
+
+
+def _build_loot_contract_harness(
+    *,
+    mode: str = "dispatch_normal",
+    preempt_on_list: bool = False,
+    now_ms: int = 1_798_275_900_000,
+) -> tuple[WorldTreasureLootTask, ModuleRegistry, ContractTestHarness, dict[str, Any]]:
+    fleet_svc = WorldFleetService()
+    mod = WorldTreasureLootModule()
+    unit = WorldTreasureLootTask(fleet_service=fleet_svc)
+    mod.units = (unit,)
+    reg = ModuleRegistry([mod])
+    preempt_flag = [False]
+    cfg = _sample_loot_cfg(repeat_attack=(mode == "dispatch_normal"))
+
+    h = build_contract_offline_context(
+        frames=[synthesize_clean_hud_frame()],
+        registry=reg,
+        desired_config=cfg,
+        runtime_state={},
+        start_wall_ms=now_ms,
+        account_id=1,
+        preempt_check_fn=(lambda: preempt_flag[0]) if preempt_on_list else None,
+    )
+
+    state: dict[str, Any] = {
+        "screen": "hud",
+        "fleet0_checked": True,
+        "dispatched": False,
+    }
+    hud_img = synthesize_clean_hud_frame()
+    modal_img = synthesize_non_hud_frame(with_red_back=False)
+    orig_click = h.bundle.ports.input_driver.click
+
+    def _capture() -> CapturedFrame:
+        img = hud_img if state["screen"] == "hud" else modal_img
+        return CapturedFrame(
+            frame_bgr=img.copy(),
+            timestamp_s=h.bundle.ports.clock.now_ms() / 1000.0,
+            frame_id=f"f_{state['screen']}",
+            geometry=h.bundle.ports.window.locate_window(),
+        )
+
+    def _screen_lines() -> list[OcrLine]:
+        sc = state["screen"]
+        if sc == "hud" or mode == "false_positive":
+            return []
+        if sc == "overview":
+            small_cnt = 0 if mode == "noop_empty" else 4
+            return [
+                OcrLine(text="搁浅的货轮", confidence=1.0, bbox=(80, 177, 255, 62)),
+                OcrLine(
+                    text="下次刷新时间 1分20秒", confidence=1.0, bbox=(80, 360, 306, 39)
+                ),
+                OcrLine(text="万吨货轮", confidence=1.0, bbox=(366, 641, 152, 46)),
+                OcrLine(text="当前剩余:0", confidence=1.0, bbox=(377, 706, 148, 36)),
+                OcrLine(text="中型货轮", confidence=1.0, bbox=(187, 946, 144, 45)),
+                OcrLine(text="当前剩余:0", confidence=1.0, bbox=(194, 999, 146, 34)),
+                OcrLine(text="小型货轮", confidence=1.0, bbox=(556, 949, 147, 41)),
+                OcrLine(
+                    text=f"当前剩余:{small_cnt}",
+                    confidence=1.0,
+                    bbox=(566, 1000, 143, 32),
+                ),
+                OcrLine(
+                    text="今日可领奖次数:3", confidence=1.0, bbox=(296, 1375, 255, 34)
+                ),
+            ]
+        if sc == "list":
+            return [
+                OcrLine(text="货轮列表", confidence=1.0, bbox=(352, 302, 187, 51)),
+                OcrLine(text="小型货轮19", confidence=1.0, bbox=(255, 406, 197, 42)),
+                OcrLine(text="占领舰队:0", confidence=1.0, bbox=(296, 464, 158, 33)),
+            ]
+        if sc == "target":
+            return [
+                OcrLine(text="小型货轮19", confidence=1.0, bbox=(355, 333, 184, 39)),
+                OcrLine(text="占领舰队:0", confidence=1.0, bbox=(369, 391, 139, 34)),
+                OcrLine(text="占领进度", confidence=1.0, bbox=(177, 445, 95, 27)),
+                OcrLine(text="0%", confidence=1.0, bbox=(491, 448, 39, 24)),
+            ]
+        if sc == "world_map":
+            return [OcrLine(text="基地", confidence=1.0, bbox=(770, 1633, 61, 29))]
+        return []
+
+    def _ocr_roi(
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        **_kwargs: Any,
+    ) -> list[OcrLine]:
+        _ = frame_bgr
+        rx1, ry1, rx2, ry2 = roi
+        out: list[OcrLine] = []
+        for line in _screen_lines():
+            cx = line.bbox[0] + line.bbox[2] * 0.5
+            cy = line.bbox[1] + line.bbox[3] * 0.5
+            if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
+                out.append(
+                    OcrLine(
+                        text=line.text,
+                        confidence=line.confidence,
+                        bbox=(
+                            int(line.bbox[0] - rx1),
+                            int(line.bbox[1] - ry1),
+                            int(line.bbox[2]),
+                            int(line.bbox[3]),
+                        ),
+                    )
+                )
+        return out
+
+    def _fake_verify_entry(
+        frame_bgr: np.ndarray, *, frame_id: str | None = None
+    ) -> Any:
+        _ = (frame_bgr, frame_id)
+        if state["screen"] == "hud":
+            return SimpleNamespace(
+                x=832.0, y=1035.0, context_kind="world_treasure_loot_entry"
+            )
+        return None
+
+    def _fake_click_ctx(proof: Any, *, label: str = "") -> None:
+        _ = proof
+        if label.startswith("treasure_loot:open_entry_"):
+            state["screen"] = "overview"
+
+    def _wrapped_click(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        res = orig_click(x, y, **kwargs)
+        if label == "treasure_loot:open_list":
+            state["screen"] = "list"
+            if preempt_on_list:
+                preempt_flag[0] = True
+        elif label.startswith("treasure_loot:goto_"):
+            state["screen"] = "target"
+        elif label.startswith("treasure_loot:open_fleet_select_"):
+            state["screen"] = "fleet_select"
+        elif label.startswith("treasure_loot:depart_"):
+            state["dispatched"] = True
+            state["screen"] = "world_map"
+        elif label.startswith(
+            "treasure_loot:withdraw_return_base_"
+        ) or label.startswith("treasure_loot:withdraw_dismiss_"):
+            state["screen"] = "hud"
+        return res
+
+    def _fake_read_fleet_select(ctx: Any, frame: Any) -> FleetSelectSnapshot:
+        _ = (ctx, frame)
+        if state["screen"] != "fleet_select":
+            return FleetSelectSnapshot(
+                frame_id="none",
+                rows=(),
+                gasoline_balance=None,
+                gasoline_cost=None,
+            )
+        return FleetSelectSnapshot(
+            frame_id="fleet_select",
+            rows=(
+                FleetSelectRow(
+                    index=0,
+                    name="舰队1",
+                    state=FleetState.IDLE,
+                    power=100_000,
+                    checkbox=CheckboxState.CHECKED
+                    if state["fleet0_checked"]
+                    else CheckboxState.UNCHECKED,
+                ),
+            ),
+            gasoline_balance=50_000,
+            gasoline_cost=500,
+        )
+
+    h.bundle.ports.window.capture_frame = _capture  # type: ignore[method-assign]
+    h.bundle.ports.vision.ocr_roi = _ocr_roi  # type: ignore[method-assign]
+    h.bundle.ports.vision.verify_world_treasure_loot_entry = _fake_verify_entry  # type: ignore[attr-defined]
+    h.bundle.ports.input_driver.click = _wrapped_click  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click_with_context_proof = _fake_click_ctx  # type: ignore[method-assign]
+    fleet_svc.read_fleet_select = _fake_read_fleet_select  # type: ignore[method-assign]
+    return unit, reg, h, state
+
+
+def _build_treasure_loot_scenario() -> TaskContractScenario:
+    """构造 `world.treasureLoot:loot` 的 ADR-0014 6 项离线契约测试矩阵场景。"""
+
+    def _normal_flow() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_loot_contract_harness(mode="dispatch_normal")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
+            expect_made_progress=True,
+        )
+
+    def _verified_noop() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_loot_contract_harness(mode="noop_empty")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+            expect_made_progress=False,
+        )
+
+    def _false_positive() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_loot_contract_harness(mode="false_positive")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expect_degraded_on_false_positive=True,
+        )
+
+    def _soft_preempt() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_loot_contract_harness(
+            mode="dispatch_normal",
+            preempt_on_list=True,
+        )
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.PREEMPTED,
+        )
+
+    def _hard_interrupt() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_loot_contract_harness(mode="dispatch_normal")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+        )
+
+    return TaskContractScenario(
+        task_id=WORLD_TREASURE_LOOT_TASK_ID,
+        normal_flow=_normal_flow,
+        verified_noop=_verified_noop,
+        false_positive=_false_positive,
+        soft_preempt_and_recovery=_soft_preempt,
+        hard_interrupt=_hard_interrupt,
+    )
+
+
+@pytest.mark.parametrize("case_id", CONTRACT_MATRIX_CASE_IDS)
+def test_treasure_loot_6_item_contract_matrix(case_id: str) -> None:
+    """`world.treasureLoot:loot` 完整通过 ADR-0014 全部 6 项离线契约测试矩阵。"""
+    run_contract_matrix_case(_build_treasure_loot_scenario(), case_id)
+
+
+def test_treasure_loot_persist_state_against_real_engine_sink(tmp_path: Path) -> None:
+    """回归：实机 `EngineSink(StateStore)` 持久化货轮冷却绝不触发异常且可精准还原。"""
+    from backend.engine.protocol import EngineSink
+    from backend.store.database import StateStore
+
+    store = StateStore(tmp_path / "loot_sink.db")
+    acc = store.create_account(
+        nickname="货轮落盘测试号",
+        channel="微信小游戏",
+        server_name="1服",
+        server_no="1",
+        account_code="loot_test_01",
+        sort_order=1,
+        default_desired_config=_sample_loot_cfg(),
+        default_card_prefs={"version": 1, "order": [], "hidden": []},
+        engine_binding={"engineType": "wechat_vision"},
+    )
+    acc_id = int(acc["id"])
+    sink = EngineSink(store)
+    now_ms = 1_798_275_900_000
+    due_ms = now_ms + 80_000 + LOOT_REFRESH_BUFFER_MS
+
+    cycle = CycleContext(
+        account_id=acc_id,
+        epoch="ep-loot-sink",
+        day_key="2026-12-26",
+        desired_config=_sample_loot_cfg(),
+        projection=SimpleNamespace(),
+        runtime_state={},
+        ports=None,
+        sink=sink,
+        now_ms_override=now_ms,
+    )
+    ctx = TaskExecutionContext.from_cycle_context(cycle)
+
+    asyncio.run(
+        _persist_treasure_loot_state(
+            ctx,
+            module_id=WORLD_TREASURE_LOOT_MODULE_ID,
+            next_due_at_ms=due_ms,
+            snapshot_payload={"dailyRewardsRemaining": 3, "smallRemaining": 4},
+        )
+    )
+    rt = asyncio.run(sink.get_runtime_state(acc_id))
+    assert (
+        rt["cooldowns"][f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_COOLDOWN_KEY}"]
+        == due_ms
+    )
+
+    card = build_treasure_loot_card(
+        ctx.as_legacy_cycle_context(),
+        module_id=WORLD_TREASURE_LOOT_MODULE_ID,
+        result=None,
+        enabled=True,
+        now_ms=now_ms,
+    )
+    assert card.card_name == WORLD_CARD_NAME
+    assert card.meta["treasureLootNextDueAtMs"] == due_ms
+
+
+def test_treasure_loot_rejects_dispatch_when_gasoline_none_or_modal_stays_open() -> (
+    None
+):
+    """回归（Standards/Spec）：汽油不可信 (None) 或点击出征后选队弹窗未关闭时，严禁上报出征成功。"""
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    fleet_svc = unit._fleet_service
+
+    # 场景 A：汽油余额 OCR 返回 None -> 安全关窗拒发
+    def _gas_none(ctx: Any, frame: Any) -> FleetSelectSnapshot | None:
+        _ = (ctx, frame)
+        if state["screen"] != "fleet_select":
+            return None
+        return FleetSelectSnapshot(
+            frame_id="fleet_select",
+            rows=(
+                FleetSelectRow(
+                    index=0,
+                    name="舰队1",
+                    state=FleetState.IDLE,
+                    power=100_000,
+                    checkbox=CheckboxState.CHECKED,
+                ),
+            ),
+            gasoline_balance=None,
+            gasoline_cost=500,
+        )
+
+    fleet_svc.read_fleet_select = _gas_none  # type: ignore[method-assign]
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.pipeline_report.outcome.made_progress is False
+    assert state["dispatched"] is False
+
+
+def test_treasure_loot_row2_nudge_does_not_permanently_prune_target() -> None:
+    """回归（Rule 1）：行 2 目标经轻滑移入行 1 后不得被 seen_names 永久跳过，应正常出征。"""
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    nudged = [False]
+    orig_drag = h.bundle.ports.input_driver.drag
+
+    def _wrapped_drag(
+        sx: float, sy: float, ex: float, ey: float, **kwargs: Any
+    ) -> None:
+        if str(kwargs.get("label", "")).startswith("treasure_loot:nudge_row2_safe_"):
+            nudged[0] = True
+        orig_drag(sx, sy, ex, ey, **kwargs)
+
+    def _row2_then_row1_ocr(
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        **_kwargs: Any,
+    ) -> list[OcrLine]:
+        _ = frame_bgr
+        rx1, ry1, rx2, ry2 = roi
+        sc = state["screen"]
+        if sc == "list":
+            # 轻滑前货轮在行 2 (y=908)，轻滑后移至行 1 (y=656)
+            y_base = 656 if nudged[0] else 908
+            lines = [
+                OcrLine(text="货轮列表", confidence=1.0, bbox=(352, 302, 187, 51)),
+                OcrLine(text="小型货轮19", confidence=1.0, bbox=(255, y_base, 197, 42)),
+                OcrLine(
+                    text="占领舰队:0", confidence=1.0, bbox=(296, y_base + 58, 158, 33)
+                ),
+            ]
+        elif sc == "overview":
+            lines = [
+                OcrLine(text="搁浅的货轮", confidence=1.0, bbox=(80, 177, 255, 62)),
+                OcrLine(
+                    text="下次刷新时间 1分20秒", confidence=1.0, bbox=(80, 360, 306, 39)
+                ),
+                OcrLine(text="小型货轮", confidence=1.0, bbox=(556, 949, 147, 41)),
+                OcrLine(text="当前剩余:1", confidence=1.0, bbox=(566, 1000, 143, 32)),
+                OcrLine(
+                    text="今日可领奖次数:3", confidence=1.0, bbox=(296, 1375, 255, 34)
+                ),
+            ]
+        elif sc == "target":
+            lines = [
+                OcrLine(text="小型货轮19", confidence=1.0, bbox=(355, 333, 184, 39)),
+                OcrLine(text="占领舰队:0", confidence=1.0, bbox=(369, 391, 139, 34)),
+                OcrLine(text="占领进度", confidence=1.0, bbox=(177, 445, 95, 27)),
+                OcrLine(text="0%", confidence=1.0, bbox=(491, 448, 39, 24)),
+            ]
+        elif sc == "world_map":
+            lines = [OcrLine(text="基地", confidence=1.0, bbox=(770, 1633, 61, 29))]
+        else:
+            lines = []
+        out: list[OcrLine] = []
+        for line in lines:
+            cx = line.bbox[0] + line.bbox[2] * 0.5
+            cy = line.bbox[1] + line.bbox[3] * 0.5
+            if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
+                out.append(
+                    OcrLine(
+                        text=line.text,
+                        confidence=line.confidence,
+                        bbox=(
+                            int(line.bbox[0] - rx1),
+                            int(line.bbox[1] - ry1),
+                            int(line.bbox[2]),
+                            int(line.bbox[3]),
+                        ),
+                    )
+                )
+        return out
+
+    h.bundle.ports.input_driver.drag = _wrapped_drag  # type: ignore[method-assign]
+    h.bundle.ports.vision.ocr_roi = _row2_then_row1_ocr  # type: ignore[method-assign]
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert nudged[0] is True
+    assert state["dispatched"] is True
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED

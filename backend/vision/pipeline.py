@@ -135,7 +135,9 @@ def has_red_back_btn(frame_ref: np.ndarray) -> bool:
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     m1 = cv2.inRange(hsv, np.array([0, 110, 110]), np.array([12, 255, 255]))
     m2 = cv2.inRange(hsv, np.array([165, 110, 110]), np.array([180, 255, 255]))
-    ratio = float(cv2.countNonZero(cv2.bitwise_or(m1, m2))) / float(roi.shape[0] * roi.shape[1])
+    ratio = float(cv2.countNonZero(cv2.bitwise_or(m1, m2))) / float(
+        roi.shape[0] * roi.shape[1]
+    )
     return ratio > 0.12
 
 
@@ -360,7 +362,9 @@ class FloaterDetector:
             fg_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         )
 
-        num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(fg_u8, connectivity=8)
+        num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(
+            fg_u8, connectivity=8
+        )
 
         boxes: list[list[int]] = []
         scores: list[float] = []
@@ -394,7 +398,10 @@ class FloaterDetector:
             # 外扩框(pad=14)检底部浅白波纹环
             tight_pad = 2
             tx1, ty1 = max(0, x - tight_pad), max(0, y - tight_pad)
-            tx2, ty2 = min(REF_WIN_W, x + w + tight_pad), min(REF_WIN_H, y + h + tight_pad)
+            tx2, ty2 = (
+                min(REF_WIN_W, x + w + tight_pad),
+                min(REF_WIN_H, y + h + tight_pad),
+            )
             tight_hsv = hsv[ty1:ty2, tx1:tx2]
             tight_h = tight_hsv[:, :, 0]
             tight_s = tight_hsv[:, :, 1]
@@ -409,7 +416,10 @@ class FloaterDetector:
 
             ripple_pad = 14
             px1, py1 = max(0, x - ripple_pad), max(0, y - ripple_pad)
-            px2, py2 = min(REF_WIN_W, x + w + ripple_pad), min(REF_WIN_H, y + h + ripple_pad)
+            px2, py2 = (
+                min(REF_WIN_W, x + w + ripple_pad),
+                min(REF_WIN_H, y + h + ripple_pad),
+            )
             patch_hsv = hsv[py1:py2, px1:px2]
             white_ripple = (patch_hsv[:, :, 1] < 65) & (patch_hsv[:, :, 2] > 210)
             ripple_ratio = float(np.mean(white_ripple))
@@ -420,14 +430,18 @@ class FloaterDetector:
             if color_ratio < 0.02 and ripple_ratio < 0.03:
                 continue
 
-            score = min(1.0, dark_outline_ratio * 4.0 + color_ratio * 2.5 + ripple_ratio * 2.0)
+            score = min(
+                1.0, dark_outline_ratio * 4.0 + color_ratio * 2.5 + ripple_ratio * 2.0
+            )
             boxes.append([x, y, w, h])
             scores.append(float(score))
             meta.append((cx, cy, area, ripple_ratio, sat_p90))
 
         detections: list[FloaterDetection] = []
         if boxes:
-            keep = cv2.dnn.NMSBoxes(boxes, scores, score_threshold=0.18, nms_threshold=0.35)
+            keep = cv2.dnn.NMSBoxes(
+                boxes, scores, score_threshold=0.18, nms_threshold=0.35
+            )
             if len(keep) > 0:
                 for k in np.array(keep).flatten():
                     idx_k = int(k)
@@ -467,7 +481,9 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         floater_cooldown_ttl_s: float = 3.0,
         hazard_board: LayerAHazardBoard | None = None,
     ) -> None:
-        self.template_store = template_store if template_store is not None else VisionTemplateStore()
+        self.template_store = (
+            template_store if template_store is not None else VisionTemplateStore()
+        )
         self.ocr_backend = ocr_backend
         self._clock = clock
         self._hazard_board = hazard_board
@@ -501,11 +517,22 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         严格遵守测试兼容铁律：当 `ocr_backend` 挂载可编程回调（`_resolver`）时跳过缓存；
         当测试 stub 重新 `register(...)` 变更标注数据时通过 `_mutation_seq` 自动失效旧缓存。
         """
-        if self.ocr_backend is not None and getattr(self.ocr_backend, "_resolver", None) is not None:
+        if (
+            self.ocr_backend is not None
+            and getattr(self.ocr_backend, "_resolver", None) is not None
+        ):
             return None
-        ocr_seq = int(getattr(self.ocr_backend, "_mutation_seq", 0)) if self.ocr_backend is not None else 0
+        ocr_seq = (
+            int(getattr(self.ocr_backend, "_mutation_seq", 0))
+            if self.ocr_backend is not None
+            else 0
+        )
         for cached_arr, cached_fid, cached_seq, roi_map in self._recent_frame_ocr_cache:
-            if cached_arr is frame_ref and cached_fid == frame_id and cached_seq == ocr_seq:
+            if (
+                cached_arr is frame_ref
+                and cached_fid == frame_id
+                and cached_seq == ocr_seq
+            ):
                 return roi_map
         roi_map: dict[tuple[tuple[int, int, int, int], str], tuple[OcrLine, ...]] = {}
         self._recent_frame_ocr_cache.append((frame_ref, frame_id, ocr_seq, roi_map))
@@ -672,13 +699,20 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
                 missing.append(anchor_name)
 
         red_back = has_red_back_btn(frame_ref)
-        if not red_back and "red_back_btn" in self.template_store.list_ui_anchor_names():
+        if (
+            not red_back
+            and "red_back_btn" in self.template_store.list_ui_anchor_names()
+        ):
             red_match = self.match_ui_anchor(frame_ref, "red_back_btn")
             scores["red_back_btn"] = red_match.score
             red_back = red_match.matched
 
         is_clean = len(missing) == 0 and not red_back
-        if is_clean and self._hazard_board is not None and self._hazard_board.snapshot():
+        if (
+            is_clean
+            and self._hazard_board is not None
+            and self._hazard_board.snapshot()
+        ):
             # 已正向验明回到基地干净主界面：世界/海图场景的 Layer A 在场付费区公告随之失效
             self._hazard_board.publish("clean_hud", ())
         return HudAnchorCheckResult(
@@ -721,7 +755,12 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             match = self.match_ui_anchor(frame_ref, anchor_name)
             if match.matched:
                 cx, cy = float(match.center[0]), float(match.center[1])
-                if self.calibration.check_forbidden_click(cx, cy, exempt_zones=("right_shop_and_packs_col",)) is None:
+                if (
+                    self.calibration.check_forbidden_click(
+                        cx, cy, exempt_zones=("right_shop_and_packs_col",)
+                    )
+                    is None
+                ):
                     return _issue_verified_anchor_proof(
                         anchor_name=anchor_name,
                         frame_id=str(frame_id),
@@ -770,9 +809,12 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             return None
         if self.check_clean_hud(frame_ref).is_clean_hud:
             return None
+
         def _compact_text(lines: Sequence[OcrLine]) -> str:
             return re.sub(
-                r"\s+", "", "".join(ln.text for ln in lines if ln.text and ln.text.strip())
+                r"\s+",
+                "",
+                "".join(ln.text for ln in lines if ln.text and ln.text.strip()),
             )
 
         def _ocr_with_2x_fallback(
@@ -818,7 +860,7 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             start_lines, start_text, start_all = _ocr_with_2x_fallback(
                 MUSEUM_FORM_TEAM_START_BTN_ROI,
                 "museum_form_team_start_btn",
-                lambda t: ("开始探险" in t or "开始探索" in t),
+                lambda t: "开始探险" in t or "开始探索" in t,
             )
         except RuntimeError:
             return None
@@ -834,7 +876,9 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
 
         hours = int(factor) * 4
         target_label = f"{hours}小时"
-        has_any_duration = any(lbl in duration_text for lbl in ("4小时", "8小时", "12小时"))
+        has_any_duration = any(
+            lbl in duration_text for lbl in ("4小时", "8小时", "12小时")
+        )
         if not has_any_duration:
             return None
 
@@ -844,7 +888,9 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             return None
 
         def _max_conf(lines: Sequence[OcrLine]) -> float:
-            confs = [float(ln.confidence) for ln in lines if ln.text and ln.text.strip()]
+            confs = [
+                float(ln.confidence) for ln in lines if ln.text and ln.text.strip()
+            ]
             return round(max(confs), 4) if confs else 0.9
 
         return _issue_strong_context_proof(
@@ -859,6 +905,150 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             },
             exempted_zones=exempted,
             action_word=target_label,
+        )
+
+    def verify_world_treasure_loot_entry(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        frame_id: str | None = None,
+        min_score: float = 0.72,
+    ) -> StrongContextProof | None:
+        """正向多锚点识别右侧活动栏内动态位移的「搁浅的货轮」小船图标并签发单帧 `StrongContextProof`。"""
+        if frame_bgr is None or frame_bgr.size == 0:
+            return None
+        fid = str(frame_id or f"treasure_loot_entry_{int(time.time() * 1000)}")
+        frame_ref = frame_bgr
+
+        # 前置多锚点门禁：严禁在缺货弹窗或非基地/世界主界面签发右侧栏证明
+        try:
+            shortage, _ = self.detect_shortage_modal(frame_ref, frame_id=fid)
+            if shortage:
+                return None
+            bottom_lines = self._ocr_abs_lines(
+                frame_ref,
+                (580, 1590, 890, 1674),
+                frame_id=fid,
+                roi_name="loot_entry_bottom_nav",
+            )
+        except RuntimeError:
+            return None
+        bottom_text = " ".join(ln.text for ln in bottom_lines)
+        if not any(tok in bottom_text for tok in ("世界", "基地", "联盟")):
+            return None
+
+        from pathlib import Path
+
+        tpl_path = (
+            Path(__file__).resolve().parents[1]
+            / "assets"
+            / "vision"
+            / "treasure_loot"
+            / "ship_icon.png"
+        )
+        if not tpl_path.is_file():
+            return None
+        tpl = cv2.imread(str(tpl_path))
+        if tpl is None or tpl.size == 0:
+            return None
+
+        # 右侧活动栏有效区（避开顶部商城 y<340 与底部邮件/道具 y>1160）
+        rx1, ry1, rx2, ry2 = 760, 340, 894, 1160
+        h, w = frame_ref.shape[:2]
+        x1, y1, x2, y2 = max(0, rx1), max(0, ry1), min(w, rx2), min(h, ry2)
+        roi = frame_ref[y1:y2, x1:x2]
+        th, tw = tpl.shape[:2]
+        if roi.shape[0] < th or roi.shape[1] < tw:
+            return None
+
+        # RGB 模板 + 严格边缘模板双通道匹配（屏蔽基地建筑与世界海面背景差异，拒绝低分误触）
+        roi_edges = cv2.Canny(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), 60, 150)
+        tpl_edges = cv2.Canny(cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY), 60, 150)
+        res_bgr = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
+        res_edge = cv2.matchTemplate(roi_edges, tpl_edges, cv2.TM_CCOEFF_NORMED)
+        _min_b, max_b, _ml_b, loc_b = cv2.minMaxLoc(res_bgr)
+        _min_e, max_e, _ml_e, loc_e = cv2.minMaxLoc(res_edge)
+        if float(max_b) >= float(min_score):
+            best_score, best_loc = float(max_b), loc_b
+        elif float(max_e) >= 0.48:
+            best_score, best_loc = float(max_e), loc_e
+        else:
+            return None
+
+        tx = float(x1 + best_loc[0] + tw * 0.5)
+        ty = float(y1 + best_loc[1] + th * 0.5)
+        # 不做越界强钳位；仅当真实匹配中心落在右侧活动栏合理带且仅命中 right_shop_and_packs_col 时签发
+        if not (785.0 <= tx <= 885.0 and 350.0 <= ty <= 1140.0):
+            return None
+        exempted = self._exempted_zones_for_target(tx, ty)
+        if exempted is None or not exempted.issubset({"right_shop_and_packs_col"}):
+            return None
+
+        return _issue_strong_context_proof(
+            context_kind="world_treasure_loot_entry",
+            frame_id=fid,
+            x=tx,
+            y=ty,
+            anchor_scores={
+                "main_bottom_nav": 1.0,
+                "treasure_loot_ship_icon": round(best_score, 4),
+            },
+            exempted_zones=exempted,
+            action_word="搁浅的货轮",
+        )
+
+    def verify_world_right_col_scroll(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        start_y: float = 980.0,
+        end_y: float = 720.0,
+        frame_id: str | None = None,
+    ) -> StrongContextProof | None:
+        """在右侧活动栏内签发有界上下滚动 `StrongContextProof`（严格避开 trial_sweep_diamond_btn x<=855）。"""
+        if frame_bgr is None or frame_bgr.size == 0:
+            return None
+        fid = str(frame_id or f"treasure_loot_scroll_{int(time.time() * 1000)}")
+        frame_ref = frame_bgr
+
+        try:
+            shortage, _ = self.detect_shortage_modal(frame_ref, frame_id=fid)
+            if shortage:
+                return None
+            bottom_lines = self._ocr_abs_lines(
+                frame_ref,
+                (580, 1590, 890, 1674),
+                frame_id=fid,
+                roi_name="right_col_scroll_bottom",
+            )
+        except RuntimeError:
+            return None
+        bottom_text = " ".join(ln.text for ln in bottom_lines)
+        if not any(tok in bottom_text for tok in ("世界", "基地", "联盟")):
+            return None
+
+        # x=868 严格避开 trial_sweep_diamond_btn (x2=855) 与 material_selectable_pack_use (x2=825)
+        sx, ex = 868.0, 868.0
+        sy = max(420.0, min(1050.0, float(start_y)))
+        ey = max(420.0, min(1050.0, float(end_y)))
+        ex_start = self._exempted_zones_for_target(sx, sy)
+        ex_end = self._exempted_zones_for_target(ex, ey)
+        if ex_start is None or ex_end is None:
+            return None
+        exempted = ex_start | ex_end
+        if not exempted.issubset({"right_shop_and_packs_col"}):
+            return None
+
+        return _issue_strong_context_proof(
+            context_kind="world_treasure_loot_entry",
+            frame_id=fid,
+            x=sx,
+            y=sy,
+            end_x=ex,
+            end_y=ey,
+            anchor_scores={"main_bottom_nav": 1.0},
+            exempted_zones=exempted,
+            action_word="滚动活动栏",
         )
 
     def match_item_in_roi(
@@ -876,9 +1066,9 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             if threshold is None
             else float(threshold)
         )
-        base_scale = self.calibration.get_panel_scale(panel) / self.calibration.get_panel_scale(
-            item.reference_panel
-        )
+        base_scale = self.calibration.get_panel_scale(
+            panel
+        ) / self.calibration.get_panel_scale(item.reference_panel)
         scales = tuple(round(base_scale * factor, 4) for factor in (0.97, 1.0, 1.03))
         rx1, ry1, rx2, ry2 = roi
         roi_img = crop_ref(frame_ref, rx1, ry1, rx2, ry2)
@@ -946,7 +1136,9 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         bubble = self.template_store.get_bubble_template(bubble_name)
         eff_threshold = 0.75 if threshold is None else float(threshold)
         eff_scales = (
-            (0.90, 0.95, 1.00, 1.05, 1.10) if scales is None else tuple(float(s) for s in scales)
+            (0.90, 0.95, 1.00, 1.05, 1.10)
+            if scales is None
+            else tuple(float(s) for s in scales)
         )
         if roi is None:
             rx1, ry1, rx2, ry2 = 0, 0, frame_ref.shape[1], frame_ref.shape[0]
@@ -1050,7 +1242,9 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         if not apply_cooldown:
             return detections
         return [
-            d for d in detections if not self._floater_cooldown.is_cooled_down(d.cx, d.cy)
+            d
+            for d in detections
+            if not self._floater_cooldown.is_cooled_down(d.cx, d.cy)
         ]
 
     def has_floater_green_check(

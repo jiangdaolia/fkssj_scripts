@@ -153,6 +153,29 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "world.radar.fixed",
         "world.radar.refugee",
         "world.fleet.powerMarginPct",
+        # world.treasureLoot (22)
+        "world.treasureLoot.enabled",
+        "world.treasureLoot.fleets.0.enabled",
+        "world.treasureLoot.fleets.0.levels",
+        "world.treasureLoot.fleets.0.hours",
+        "world.treasureLoot.fleets.0.participationMode",
+        "world.treasureLoot.fleets.0.departureProgressMax",
+        "world.treasureLoot.fleets.0.maxPersonalProgress",
+        "world.treasureLoot.fleets.0.repeatAttack",
+        "world.treasureLoot.fleets.1.enabled",
+        "world.treasureLoot.fleets.1.levels",
+        "world.treasureLoot.fleets.1.hours",
+        "world.treasureLoot.fleets.1.participationMode",
+        "world.treasureLoot.fleets.1.departureProgressMax",
+        "world.treasureLoot.fleets.1.maxPersonalProgress",
+        "world.treasureLoot.fleets.1.repeatAttack",
+        "world.treasureLoot.fleets.2.enabled",
+        "world.treasureLoot.fleets.2.levels",
+        "world.treasureLoot.fleets.2.hours",
+        "world.treasureLoot.fleets.2.participationMode",
+        "world.treasureLoot.fleets.2.departureProgressMax",
+        "world.treasureLoot.fleets.2.maxPersonalProgress",
+        "world.treasureLoot.fleets.2.repeatAttack",
         # guild.order (4)
         "guild.enabled",
         "guild.order",
@@ -199,7 +222,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
                     visible_regular_fields[fpath] = fld
 
     reg = build_default_module_registry()
-    assert len(reg) == 28
+    assert len(reg) == 29
 
     for mod in reg:
         mod_id = mod.descriptor.module_id
@@ -217,7 +240,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 75
+    assert len(implemented_switches) == 82
 
     # 契约反例校验：禁止元组前缀、虚拟开关与非法空白/点分路径
     with pytest.raises(TypeError):
@@ -409,7 +432,7 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
         "connectedCount": 2,
         "totalCount": 2,
     }
-    assert tabs["world"]["label"] == "部分实现 2/14"
+    assert tabs["world"]["label"] == "部分实现 6/14"
     assert tabs["battle"]["label"] == "部分实现 4/9"
     assert tabs["activity"]["status"] == "unimplemented"
     assert tabs["cityWar"]["status"] == "partial"

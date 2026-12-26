@@ -1,0 +1,1003 @@
+"""搁浅的货轮一期核心抢船模块（`world.treasureLoot`）。
+
+职责边界（一期核心闭环）：
+- 注册薄宿主 `WorldTreasureLootModule(module_id="world.treasureLoot", target_card="世界")`，
+  暴露一等自治任务单元 `world.treasureLoot:loot`（`P1` / `CYCLE` / `preemptible=True` / `leaves_clean_hud=True`）；
+- 冷却与整点时段门禁：
+  - 未到期返回 `waiting_schedule(persistent=True)` 零点击跳过；
+  - 若当前北京时间整点不在任何启用舰队的 `hours` 范围内，零点击直接排程至下一个允许整点；
+- 动态入口与总览验真（`enter`）：
+  - 通过 `verify_world_treasure_loot_entry` 在右侧活动栏内正向视觉匹配货轮小船图标；
+  - 若因活动增减未露出，有界向上滚动右侧活动栏（最多 3 次，经 `verify_world_right_col_scroll` 签发证明）查找；
+  - 经 `click_with_context_proof` 点击打开「搁浅的货轮」总览弹窗并正向验真；
+- 选船与安全出征（`execute`）：
+  - 读取刷新倒计时、三档剩余数与今日可领奖次数；
+  - 若无可用船或全员受限于领奖次数，跳过打开列表并精准排程至下次刷新；
+  - 打开「货轮列表」，按配置档位筛选候选货轮（行 2 避让 `material_selectable_pack_use` 时先轻滑列表再点）；
+  - 进入货轮详情弹窗核验总进度上限（`departureProgressMax`）与个人进度上限（`maxPersonalProgress`）；
+  - 点击「前往」弹出标准 `选择舰队` 弹窗，复用 `WorldFleetService.read_fleet_select` 仅勾选符合条件的空闲舰队、
+    双校验汽油与勾选态后点击「出征」（绝不点行军加速、花钻维修或花钻买油）；
+  - 所有独立等待源（下次刷新、repeatAttack 复检、下个允许整点、重试窗口）统一取 `min(...)` 经
+    `EngineSink.update_module_cooldowns` 持久化落盘；
+- 规范撤退（`withdraw`）：自内向外幂等关闭弹窗与世界大地图，安全退回干净基地 HUD。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime, timedelta
+from typing import Any
+
+from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.core.contracts import (
+    ActionEvidence,
+    AutonomousTaskUnit,
+    BaseAutonomousTask,
+    BaseGameplayModule,
+    CardContribution,
+    EligibilityView,
+    EntryVerificationResult,
+    FinishScope,
+    ModuleDescriptor,
+    PriorityTier,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskEventContribution,
+    TaskExecutionDraft,
+    TaskRole,
+    WithdrawReason,
+)
+from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.modules.island._supply_helpers import live_now_ms
+from backend.engine.modules.island._vision_helpers import (
+    RED_BACK_PT,
+    capture_frame,
+    is_clean_hud_frame,
+    ocr_roi,
+    post_click_settle_s,
+    raise_if_interrupted,
+    safe_click,
+)
+from backend.engine.modules.world._treasure_loot_card import (
+    LOOT_RUNTIME_SNAPSHOT_KEY,
+    WORLD_CARD_NAME,
+    build_treasure_loot_card,
+)
+from backend.engine.modules.world.fleet_service import (
+    CheckboxState,
+    WorldFleetService,
+)
+from backend.engine.modules.world.fleet_solver import FleetState
+from backend.engine.modules.world.layout import (
+    FLEET_SELECT_DEPART_PT,
+    FLEET_SELECT_SAFE_CLOSE_PT,
+    WORLD_RETURN_TO_BASE_PT,
+    fleet_select_checkbox_pt,
+)
+from backend.engine.modules.world.treasure_loot_vision import (
+    LOOT_COOLDOWN_KEY,
+    LOOT_DEFAULT_RETRY_COOLDOWN_S,
+    LOOT_LEVEL_MEDIUM,
+    LOOT_LEVEL_MEGA1,
+    LOOT_LEVEL_MEGA2,
+    LOOT_LEVEL_SMALL,
+    LOOT_LIST_SWIPE_UP_END,
+    LOOT_LIST_SWIPE_UP_START,
+    LOOT_MODAL_SAFE_DISMISS_PT,
+    LOOT_OPEN_LIST_BTN_PT,
+    LOOT_RANK_BODY_ROI,
+    LOOT_RANK_TITLE_ROI,
+    LOOT_REFRESH_BUFFER_MS,
+    LOOT_REPEAT_RECHECK_S,
+    LOOT_TARGET_GO_BTN_PT,
+    LOOT_TARGET_RANK_BTN_PT,
+    TreasureLootFleetPlan,
+    TreasureLootOverview,
+    TreasureLootResult,
+    compute_next_allowed_hour_ms,
+    filter_eligible_plans_for_target,
+    is_hour_allowed_for_plan,
+    observe_treasure_loot_list,
+    observe_treasure_loot_overview,
+    observe_treasure_loot_target,
+    parse_fleet_loot_plans,
+    parse_personal_progress_from_rank,
+)
+from backend.vision.ports import CapturedFrame
+
+WORLD_TREASURE_LOOT_MODULE_ID = "world.treasureLoot"
+WORLD_TREASURE_LOOT_TASK_ID = "world.treasureLoot:loot"
+_LOOT_OUTPUT_KEY = "world.treasureLoot:loot"
+_ENTRY_OVERVIEW_KEY = "world.treasureLoot:_entry_overview"
+_MAX_RIGHT_COL_SCROLLS = 3
+_MAX_LIST_SCROLLS = 3
+_MAX_DISPATCH_ATTEMPTS_PER_RUN = 3
+_MAX_RECENT_OPS = 10
+
+
+def _build_implemented_config_paths() -> tuple[str, ...]:
+    paths: list[str] = ["world.treasureLoot.enabled"]
+    for idx in range(3):
+        prefix = f"world.treasureLoot.fleets.{idx}"
+        paths.extend(
+            (
+                f"{prefix}.enabled",
+                f"{prefix}.levels",
+                f"{prefix}.hours",
+                f"{prefix}.participationMode",
+                f"{prefix}.departureProgressMax",
+                f"{prefix}.maxPersonalProgress",
+                f"{prefix}.repeatAttack",
+            )
+        )
+    return tuple(paths)
+
+
+def _build_watched_config_paths() -> tuple[tuple[str, ...], ...]:
+    paths: list[tuple[str, ...]] = [("world", "treasureLoot", "enabled")]
+    for idx in range(3):
+        s = str(idx)
+        paths.extend(
+            (
+                ("world", "treasureLoot", "fleets", s, "enabled"),
+                ("world", "treasureLoot", "fleets", s, "levels"),
+                ("world", "treasureLoot", "fleets", s, "hours"),
+                ("world", "treasureLoot", "fleets", s, "participationMode"),
+                ("world", "treasureLoot", "fleets", s, "departureProgressMax"),
+                ("world", "treasureLoot", "fleets", s, "maxPersonalProgress"),
+                ("world", "treasureLoot", "fleets", s, "repeatAttack"),
+            )
+        )
+    return tuple(paths)
+
+
+def is_treasure_loot_enabled(cfg_source: Any) -> bool:
+    desired = getattr(cfg_source, "desired_config", None)
+    if not isinstance(desired, Mapping):
+        world = (
+            cfg_source.get_config_slice("world")
+            if hasattr(cfg_source, "get_config_slice")
+            else None
+        )
+        desired = {"world": world} if isinstance(world, Mapping) else {}
+    plans = parse_fleet_loot_plans(desired)
+    return any(p.enabled and p.levels and p.max_personal_progress > 0 for p in plans)
+
+
+def _read_stored_next_due_ms(
+    runtime_state: Mapping[str, Any] | None,
+    module_id: str,
+) -> int | None:
+    if not isinstance(runtime_state, Mapping):
+        return None
+    cooldowns = runtime_state.get("cooldowns")
+    if not isinstance(cooldowns, Mapping):
+        return None
+    raw = cooldowns.get(f"{module_id}:{LOOT_COOLDOWN_KEY}")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+def _format_op_time(now_ms: int) -> str:
+    return datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%H:%M:%S")
+
+
+def _next_shanghai_midnight_ms(now_ms: int) -> int:
+    dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
+    next_day = (dt + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return int(next_day.timestamp() * 1000) + LOOT_REFRESH_BUFFER_MS
+
+
+def _resolve_player_nickname(ctx: TaskExecutionContext) -> str:
+    rt = ctx.runtime_state if isinstance(ctx.runtime_state, Mapping) else {}
+    for key in ("playerNickname", "nickname", "roleName"):
+        val = str(rt.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _has_red_back_button(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
+    ports = getattr(ctx, "ports", None)
+    if ports is None:
+        return False
+    try:
+        return bool(ports.vision.check_clean_hud(frame.frame_bgr).has_red_back_button)
+    except RuntimeError:
+        return False
+
+
+def _is_world_map_frame(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
+    lines = ocr_roi(
+        ctx, frame, (720, 1600, 880, 1674), roi_name="loot_withdraw_bottom_right"
+    )
+    return any("基地" in str(ln.text or "") for ln in lines)
+
+
+async def _persist_treasure_loot_state(
+    ctx: TaskExecutionContext,
+    *,
+    module_id: str,
+    next_due_at_ms: int,
+    snapshot_payload: Mapping[str, Any],
+) -> None:
+    namespaced_key = f"{module_id}:{LOOT_COOLDOWN_KEY}"
+    if hasattr(ctx, "update_module_cooldowns"):
+        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
+            await ctx.update_module_cooldowns(
+                module_id,
+                {LOOT_COOLDOWN_KEY: int(next_due_at_ms)},
+            )
+    updated_rt = dict(ctx.runtime_state)
+    merged_cds = dict(updated_rt.get("cooldowns") or {})
+    merged_cds[namespaced_key] = int(next_due_at_ms)
+    updated_rt["cooldowns"] = merged_cds
+    updated_rt[LOOT_RUNTIME_SNAPSHOT_KEY] = dict(snapshot_payload)
+    ctx.runtime_state = updated_rt
+    legacy = (
+        ctx.as_legacy_cycle_context()
+        if hasattr(ctx, "as_legacy_cycle_context")
+        else None
+    )
+    if legacy is not None:
+        legacy.runtime_state = dict(updated_rt)
+
+
+class WorldTreasureLootTask(BaseAutonomousTask):
+    """搁浅的货轮一期核心抢船自治任务单元（`world.treasureLoot:loot`）。"""
+
+    descriptor = TaskDescriptor(
+        task_id=WORLD_TREASURE_LOOT_TASK_ID,
+        display_name="搁浅的货轮抢船",
+        group_display_name="世界",
+        role=TaskRole.STANDALONE,
+        default_tier=PriorityTier.P1,
+        default_order=40,
+        finish_scope=FinishScope.CYCLE,
+        preemptible=True,
+        leaves_clean_hud=True,
+        watched_config_paths=_build_watched_config_paths(),
+        implemented_config_paths=_build_implemented_config_paths(),
+    )
+
+    def __init__(
+        self,
+        *,
+        module_id: str = WORLD_TREASURE_LOOT_MODULE_ID,
+        fleet_service: WorldFleetService | None = None,
+    ) -> None:
+        self._module_id = module_id
+        self._fleet_service = fleet_service or WorldFleetService()
+
+    def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
+        plans = parse_fleet_loot_plans(view.desired_config)
+        active = [
+            p for p in plans if p.enabled and p.levels and p.max_personal_progress > 0
+        ]
+        if not active:
+            return TaskEligibility.disabled("switch_disabled")
+
+        next_due = _read_stored_next_due_ms(view.runtime_state, self._module_id)
+        if next_due is not None and view.now_ms < next_due:
+            return TaskEligibility.waiting_schedule(
+                next_due,
+                reason="treasure_loot_cooldown",
+                persistent=True,
+            )
+
+        # 若当前整点无任何已启用舰队允许出征，0 点击直接休眠到下一个允许整点
+        if not any(is_hour_allowed_for_plan(p, view.now_ms) for p in active):
+            next_hr = compute_next_allowed_hour_ms(active, view.now_ms)
+            if next_hr is not None:
+                return TaskEligibility.waiting_schedule(
+                    next_hr,
+                    reason="treasure_loot_outside_hours",
+                    persistent=True,
+                )
+        return TaskEligibility.runnable()
+
+    async def enter(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        session: Any = None,
+    ) -> EntryVerificationResult:
+        _ = session
+        raise_if_interrupted(ctx)
+        ctx.set_module_output(_ENTRY_OVERVIEW_KEY, None)
+
+        ports = getattr(ctx, "ports", None)
+        if ports is None:
+            return EntryVerificationResult.failed("ports_unavailable")
+
+        wait_s = post_click_settle_s(ctx)
+        settle = max(0.8, wait_s) if wait_s > 0.0 else wait_s
+
+        # 1. 在右侧活动栏动态查找货轮小船图标（必要时有界向上滚动最多 3 次）
+        for scroll_step in range(_MAX_RIGHT_COL_SCROLLS + 1):
+            raise_if_interrupted(ctx)
+            frame = capture_frame(ctx)
+
+            # 若已在总览弹窗内，直接验真通过
+            ov_direct = observe_treasure_loot_overview(ctx, frame)
+            if ov_direct.is_overview_panel:
+                ctx.set_module_output(_ENTRY_OVERVIEW_KEY, ov_direct)
+                return EntryVerificationResult.ok()
+
+            entry_verifier = getattr(
+                ports.vision, "verify_world_treasure_loot_entry", None
+            )
+            entry_proof = (
+                entry_verifier(
+                    frame.frame_bgr, frame_id=frame.frame_id or f"loot_e_{scroll_step}"
+                )
+                if callable(entry_verifier)
+                else None
+            )
+            if entry_proof is not None:
+                clicker = getattr(ports.input_driver, "click_with_context_proof", None)
+                if not callable(clicker):
+                    return EntryVerificationResult.failed(
+                        "context_proof_clicker_unavailable"
+                    )
+                clicker(
+                    entry_proof, label=f"treasure_loot:open_entry_{scroll_step + 1}"
+                )
+                if settle > 0.0:
+                    ports.clock.sleep_interruptible(settle)
+                post_frame = capture_frame(ctx)
+                ov = observe_treasure_loot_overview(ctx, post_frame)
+                if ov.is_overview_panel:
+                    ctx.set_module_output(_ENTRY_OVERVIEW_KEY, ov)
+                    return EntryVerificationResult.ok()
+                return EntryVerificationResult.failed(
+                    "treasure_loot_overview_not_verified"
+                )
+
+            if scroll_step >= _MAX_RIGHT_COL_SCROLLS:
+                break
+            # 双向有界滚动：前 2 次上滑（980->720），第 3 次下滑（720->980），覆盖动态活动上下位移
+            scroll_start_y, scroll_end_y = (
+                (980.0, 720.0) if scroll_step < 2 else (720.0, 980.0)
+            )
+            scroll_verifier = getattr(
+                ports.vision, "verify_world_right_col_scroll", None
+            )
+            scroll_proof = (
+                scroll_verifier(
+                    frame.frame_bgr,
+                    start_y=scroll_start_y,
+                    end_y=scroll_end_y,
+                    frame_id=frame.frame_id or f"loot_s_{scroll_step}",
+                )
+                if callable(scroll_verifier)
+                else None
+            )
+            dragger = getattr(ports.input_driver, "drag_with_context_proof", None)
+            if scroll_proof is not None and callable(dragger):
+                dragger(
+                    scroll_proof,
+                    label=f"treasure_loot:scroll_right_col_{scroll_step + 1}",
+                )
+                if settle > 0.0:
+                    ports.clock.sleep_interruptible(settle)
+            else:
+                break
+
+        return EntryVerificationResult.failed("treasure_loot_entry_icon_not_found")
+
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: EntryVerificationResult | None = None,
+        session: Any = None,
+    ) -> TaskExecutionDraft:
+        _ = (entry, session)
+        raise_if_interrupted(ctx)
+        now_ms = live_now_ms(ctx)
+        plans = parse_fleet_loot_plans(ctx.desired_config)
+        active_plans = [
+            p
+            for p in plans
+            if p.enabled
+            and p.levels
+            and p.max_personal_progress > 0
+            and is_hour_allowed_for_plan(p, now_ms)
+        ]
+
+        raw_snap = ctx.runtime_state.get(LOOT_RUNTIME_SNAPSHOT_KEY)
+        snap = dict(raw_snap) if isinstance(raw_snap, Mapping) else {}
+        recent_ops: list[dict[str, Any]] = (
+            list(snap.get("recentOps", []))
+            if isinstance(snap.get("recentOps"), list)
+            else []
+        )
+
+        wait_s = post_click_settle_s(ctx)
+        settle = max(0.8, wait_s) if wait_s > 0.0 else wait_s
+
+        cached_ov = ctx.get_module_output(_ENTRY_OVERVIEW_KEY)
+        overview = (
+            cached_ov
+            if isinstance(cached_ov, TreasureLootOverview)
+            and cached_ov.is_overview_panel
+            else observe_treasure_loot_overview(ctx, capture_frame(ctx))
+        )
+        if not overview.is_overview_panel:
+            res = TreasureLootResult(
+                verified=False,
+                skipped_reason="未检测到「搁浅的货轮」总览弹窗",
+            )
+            ctx.set_module_output(_LOOT_OUTPUT_KEY, res)
+            return TaskExecutionDraft.degraded(reason="treasure_loot_overview_lost")
+
+        # 1. 前置总览过滤：今日领奖已满且无「每次参与」舰队，或所有关注档位剩余为 0 -> 直接排程至下次刷新
+        daily_rem = overview.daily_rewards_remaining
+        eligible_by_daily = [
+            p
+            for p in active_plans
+            if p.participation_mode == "always" or daily_rem is None or daily_rem > 0
+        ]
+        wanted_levels = {lv for p in eligible_by_daily for lv in p.levels}
+        has_wanted_stock = (
+            (LOOT_LEVEL_SMALL in wanted_levels and (overview.small_remaining or 0) > 0)
+            or (
+                LOOT_LEVEL_MEDIUM in wanted_levels
+                and (overview.medium_remaining or 0) > 0
+            )
+            or (
+                (LOOT_LEVEL_MEGA1 in wanted_levels or LOOT_LEVEL_MEGA2 in wanted_levels)
+                and (overview.mega_remaining or 0) > 0
+            )
+        )
+
+        dispatched_count = 0
+        dispatched_entries: list[dict[str, Any]] = []
+        skipped_reason = ""
+        preempted = False
+
+        if not eligible_by_daily:
+            skipped_reason = "今日货轮领奖次数已满（0/3），等待次日刷新"
+        elif not has_wanted_stock:
+            skipped_reason = "所选档位当前无剩余货轮，等待下次刷新"
+        else:
+            # 2. 打开「货轮列表」并尝试派遣
+            safe_click(
+                ctx,
+                LOOT_OPEN_LIST_BTN_PT[0],
+                LOOT_OPEN_LIST_BTN_PT[1],
+                label="treasure_loot:open_list",
+                settle_s=settle,
+            )
+            list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
+            if not list_obs.is_list_panel:
+                skipped_reason = "点击「货轮列表」后未验真列表弹窗"
+            else:
+                dispatched_count, dispatched_entries, skipped_reason, preempted = (
+                    self._scan_list_and_dispatch(
+                        ctx,
+                        list_obs=list_obs,
+                        plans=eligible_by_daily,
+                        daily_rem=daily_rem,
+                        now_ms=now_ms,
+                        settle=settle,
+                        recent_ops=recent_ops,
+                    )
+                )
+
+        # 3. 多等待源取 min(...) 排程下次精准唤醒
+        finish_now_ms = live_now_ms(ctx)
+        wake_candidates: list[int] = []
+        if not eligible_by_daily:
+            # 今日领奖已满且无「每次参与」舰队 -> 排程至次日 Asia/Shanghai 00:00，避免空转
+            wake_candidates.append(_next_shanghai_midnight_ms(finish_now_ms))
+        else:
+            if overview.refresh_in_s is not None and overview.refresh_in_s > 0:
+                wake_candidates.append(
+                    finish_now_ms
+                    + overview.refresh_in_s * 1000
+                    + LOOT_REFRESH_BUFFER_MS
+                )
+            else:
+                next_hr_ms = compute_next_allowed_hour_ms(plans, finish_now_ms)
+                if next_hr_ms is not None and next_hr_ms > finish_now_ms:
+                    wake_candidates.append(next_hr_ms)
+            if dispatched_count > 0 and any(p.repeat_attack for p in eligible_by_daily):
+                wake_candidates.append(finish_now_ms + LOOT_REPEAT_RECHECK_S * 1000)
+        if not wake_candidates:
+            wake_candidates.append(finish_now_ms + LOOT_DEFAULT_RETRY_COOLDOWN_S * 1000)
+
+        next_due_ms = min(wake_candidates)
+
+        result = TreasureLootResult(
+            verified=True,
+            dispatched_count=dispatched_count,
+            dispatched_entries=tuple(dispatched_entries),
+            daily_rewards_remaining=overview.daily_rewards_remaining,
+            mega_remaining=overview.mega_remaining,
+            medium_remaining=overview.medium_remaining,
+            small_remaining=overview.small_remaining,
+            refresh_in_s=overview.refresh_in_s,
+            next_due_at_ms=next_due_ms,
+            skipped_reason=skipped_reason,
+            recent_ops=tuple(recent_ops[:_MAX_RECENT_OPS]),
+        )
+        ctx.set_module_output(_LOOT_OUTPUT_KEY, result)
+
+        snapshot_payload = {
+            "dailyRewardsRemaining": result.daily_rewards_remaining,
+            "megaRemaining": result.mega_remaining,
+            "mediumRemaining": result.medium_remaining,
+            "smallRemaining": result.small_remaining,
+            "recentOps": list(result.recent_ops),
+        }
+        await _persist_treasure_loot_state(
+            ctx,
+            module_id=self._module_id,
+            next_due_at_ms=next_due_ms,
+            snapshot_payload=snapshot_payload,
+        )
+
+        made_progress = dispatched_count > 0
+        if preempted:
+            return TaskExecutionDraft.preempted(
+                claimed_made_progress=made_progress,
+                action_evidences=(
+                    ActionEvidence(
+                        kind="world_treasure_loot",
+                        summary=f"preempted: dispatched={dispatched_count}",
+                        delta=dispatched_count,
+                        verified=True,
+                    ),
+                ),
+            )
+        if not made_progress:
+            return TaskExecutionDraft.waiting_schedule(
+                next_due_ms,
+                wait_summary=skipped_reason or "搁浅的货轮暂无可出征目标，等待下次刷新",
+                persistent=True,
+                verified_noop=True,
+                verified_noop_reason="treasure_loot_waiting_refresh",
+            )
+        return TaskExecutionDraft.completed(
+            finish_scope=FinishScope.CYCLE,
+            claimed_made_progress=True,
+            action_evidences=(
+                ActionEvidence(
+                    kind="world_treasure_loot",
+                    summary=f"dispatched={dispatched_count}, next_due={next_due_ms}",
+                    delta=dispatched_count,
+                    verified=True,
+                ),
+            ),
+        )
+
+    def _scan_list_and_dispatch(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        list_obs: Any,
+        plans: list[TreasureLootFleetPlan],
+        daily_rem: int | None,
+        now_ms: int,
+        settle: float,
+        recent_ops: list[dict[str, Any]],
+    ) -> tuple[int, list[dict[str, Any]], str, bool]:
+        """在货轮列表中筛选符合档位的目标、进入详情校验进度并调用舰队安全出征（支持多船切换）。"""
+        dispatched_count = 0
+        dispatched_entries: list[dict[str, Any]] = []
+        skipped_reason = "未在货轮列表找到满足条件的货轮"
+        seen_names: set[str] = set()
+        row2_nudges = 0
+        attempted_targets = 0
+
+        for scroll_idx in range(_MAX_LIST_SCROLLS + 3):
+            raise_if_interrupted(ctx)
+            if ctx.should_preempt():
+                return dispatched_count, dispatched_entries, skipped_reason, True
+            if attempted_targets >= _MAX_DISPATCH_ATTEMPTS_PER_RUN:
+                break
+
+            target_row = None
+            for row in list_obs.rows:
+                if row.name in seen_names:
+                    continue
+                matched_plans = filter_eligible_plans_for_target(
+                    plans,
+                    level_code=row.level_code,
+                    now_ms=now_ms,
+                    daily_rewards_remaining=daily_rem,
+                )
+                if matched_plans:
+                    target_row = row
+                    break
+
+            if target_row is None:
+                if scroll_idx >= _MAX_LIST_SCROLLS:
+                    break
+                ports = getattr(ctx, "ports", None)
+                if ports is not None:
+                    ports.input_driver.drag(
+                        LOOT_LIST_SWIPE_UP_START[0],
+                        LOOT_LIST_SWIPE_UP_START[1],
+                        LOOT_LIST_SWIPE_UP_END[0],
+                        LOOT_LIST_SWIPE_UP_END[1],
+                        label=f"treasure_loot:scroll_list_{scroll_idx + 1}",
+                    )
+                    if settle > 0.0:
+                        ports.clock.sleep_interruptible(settle)
+                list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
+                if not list_obs.is_list_panel:
+                    break
+                continue
+
+            # 行 2 避让 material_selectable_pack_use：仅当圈轻滑跳过，绝不写入 seen_names 永久剪枝
+            if not target_row.safe_direct_click:
+                if row2_nudges >= 2:
+                    seen_names.add(target_row.name)
+                    continue
+                row2_nudges += 1
+                ports = getattr(ctx, "ports", None)
+                if ports is not None:
+                    ports.input_driver.drag(
+                        LOOT_LIST_SWIPE_UP_START[0],
+                        LOOT_LIST_SWIPE_UP_START[1],
+                        LOOT_LIST_SWIPE_UP_END[0],
+                        LOOT_LIST_SWIPE_UP_END[1],
+                        label=f"treasure_loot:nudge_row2_safe_{row2_nudges}",
+                    )
+                    if settle > 0.0:
+                        ports.clock.sleep_interruptible(settle)
+                list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
+                if not list_obs.is_list_panel:
+                    break
+                continue
+
+            seen_names.add(target_row.name)
+            attempted_targets += 1
+            safe_click(
+                ctx,
+                target_row.go_pt[0],
+                target_row.go_pt[1],
+                label=f"treasure_loot:goto_{target_row.name}",
+                settle_s=max(1.2, settle) if settle > 0.0 else settle,
+            )
+            target_obs = observe_treasure_loot_target(ctx, capture_frame(ctx))
+            if not target_obs.is_target_popup:
+                skipped_reason = f"前往 {target_row.name} 后未检测到货轮详情弹窗"
+                # 若仍停留在列表弹窗则继续尝试下一艘货轮
+                list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
+                if list_obs.is_list_panel:
+                    continue
+                break
+
+            # 校验总进度上限与个人进度上限（总进度 0% 且占领舰队 0 时个人进度必为 0%）
+            personal_pct: int | None = (
+                0
+                if (
+                    target_obs.total_progress_pct == 0
+                    and (target_obs.occupying_fleets or 0) == 0
+                )
+                else self._read_personal_progress_via_rank(ctx, settle=settle)
+            )
+
+            eligible_now = filter_eligible_plans_for_target(
+                plans,
+                level_code=target_obs.level_code,
+                now_ms=now_ms,
+                daily_rewards_remaining=daily_rem,
+                total_progress_pct=target_obs.total_progress_pct,
+                personal_progress_pct=personal_pct,
+            )
+            if not eligible_now:
+                skipped_reason = (
+                    f"{target_obs.name} 进度不满足门禁（总进度 {target_obs.total_progress_pct}% / "
+                    f"个人 {personal_pct}%）"
+                )
+                # 关闭目标弹窗，尝试下一艘（若需重新打开列表则在下一轮调度执行）
+                safe_click(
+                    ctx,
+                    LOOT_MODAL_SAFE_DISMISS_PT[0],
+                    LOOT_MODAL_SAFE_DISMISS_PT[1],
+                    label="treasure_loot:dismiss_ineligible_target",
+                    settle_s=settle,
+                )
+                list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
+                if list_obs.is_list_panel:
+                    continue
+                break
+
+            sent_indices, dispatch_reason = self._dispatch_eligible_fleets(
+                ctx,
+                target_name=target_obs.name,
+                eligible_plans=eligible_now,
+                settle=settle,
+            )
+            if sent_indices:
+                dispatched_count += len(sent_indices)
+                dispatched_entries.append(
+                    {
+                        "targetName": target_obs.name,
+                        "levelCode": target_obs.level_code,
+                        "fleetIndices": list(sent_indices),
+                    }
+                )
+                recent_ops.insert(
+                    0,
+                    {
+                        "time": _format_op_time(live_now_ms(ctx)),
+                        "action": "抢船出征",
+                        "detail": f"{target_obs.name} · 舰队 {','.join(str(i + 1) for i in sent_indices)}",
+                    },
+                )
+                skipped_reason = ""
+            else:
+                skipped_reason = dispatch_reason
+            break
+
+        return dispatched_count, dispatched_entries, skipped_reason, False
+
+    def _read_personal_progress_via_rank(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        settle: float,
+    ) -> int | None:
+        safe_click(
+            ctx,
+            LOOT_TARGET_RANK_BTN_PT[0],
+            LOOT_TARGET_RANK_BTN_PT[1],
+            label="treasure_loot:open_rank",
+            settle_s=settle,
+        )
+        rank_frame = capture_frame(ctx)
+        title_lines = ocr_roi(
+            ctx, rank_frame, LOOT_RANK_TITLE_ROI, roi_name="loot_rank_title"
+        )
+        if not any("排行" in str(ln.text or "") for ln in title_lines):
+            return None
+        body_lines = ocr_roi(
+            ctx, rank_frame, LOOT_RANK_BODY_ROI, roi_name="loot_rank_body"
+        )
+        pct = parse_personal_progress_from_rank(
+            body_lines,
+            player_nickname=_resolve_player_nickname(ctx),
+        )
+        safe_click(
+            ctx,
+            LOOT_MODAL_SAFE_DISMISS_PT[0],
+            LOOT_MODAL_SAFE_DISMISS_PT[1],
+            label="treasure_loot:close_rank",
+            settle_s=settle,
+        )
+        return pct
+
+    def _dispatch_eligible_fleets(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        target_name: str,
+        eligible_plans: tuple[TreasureLootFleetPlan, ...],
+        settle: float,
+    ) -> tuple[tuple[int, ...], str]:
+        """点击货轮详情「前往」打开 `选择舰队` 弹窗，仅勾选符合条件的空闲舰队、双校验汽油并正交验真出征。"""
+        safe_click(
+            ctx,
+            LOOT_TARGET_GO_BTN_PT[0],
+            LOOT_TARGET_GO_BTN_PT[1],
+            label=f"treasure_loot:open_fleet_select_{target_name}",
+            settle_s=settle,
+        )
+        frame = capture_frame(ctx)
+        obs = self._fleet_service.read_fleet_select(ctx, frame)
+        if obs is None or not obs.rows:
+            return (), "未检测到「选择舰队」弹窗"
+
+        wanted_indices = {p.fleet_index for p in eligible_plans}
+        idle_targets = [
+            row.index
+            for row in obs.rows
+            if row.index in wanted_indices and row.state is FleetState.IDLE
+        ]
+        if not idle_targets:
+            safe_click(
+                ctx,
+                FLEET_SELECT_SAFE_CLOSE_PT[0],
+                FLEET_SELECT_SAFE_CLOSE_PT[1],
+                label="treasure_loot:close_fleet_select_no_idle",
+                settle_s=settle,
+            )
+            return (), "目标舰队当前均非空闲状态，跳过出征"
+
+        # 精确同步勾选态：先取消非目标已勾选行，再勾选目标空闲行
+        target_set = set(idle_targets[:_MAX_DISPATCH_ATTEMPTS_PER_RUN])
+        for row in obs.rows:
+            if row.checkbox is CheckboxState.CHECKED and row.index not in target_set:
+                cx, cy = fleet_select_checkbox_pt(row.index)
+                safe_click(
+                    ctx,
+                    cx,
+                    cy,
+                    label=f"treasure_loot:uncheck_fleet_{row.index + 1}",
+                    settle_s=settle,
+                )
+        for idx in sorted(target_set):
+            row = next((r for r in obs.rows if r.index == idx), None)
+            if row is not None and row.checkbox is not CheckboxState.CHECKED:
+                cx, cy = fleet_select_checkbox_pt(idx)
+                safe_click(
+                    ctx,
+                    cx,
+                    cy,
+                    label=f"treasure_loot:check_fleet_{idx + 1}",
+                    settle_s=settle,
+                )
+
+        # 出征前复核勾选数与汽油余额（不可信即拒，防误耗）
+        verify_obs = self._fleet_service.read_fleet_select(ctx, capture_frame(ctx))
+        if verify_obs is None or not verify_obs.rows:
+            return (), "出征前复核「选择舰队」弹窗失真，已取消出征"
+        checked_indices = tuple(
+            r.index for r in verify_obs.rows if r.checkbox is CheckboxState.CHECKED
+        )
+        if set(checked_indices) != target_set:
+            safe_click(
+                ctx,
+                FLEET_SELECT_SAFE_CLOSE_PT[0],
+                FLEET_SELECT_SAFE_CLOSE_PT[1],
+                label="treasure_loot:close_fleet_select_mismatch",
+                settle_s=settle,
+            )
+            return (), "选择舰队勾选状态复核不一致，已安全取消出征"
+        if (
+            verify_obs.gasoline_balance is None
+            or verify_obs.gasoline_cost is None
+            or verify_obs.gasoline_balance < verify_obs.gasoline_cost
+        ):
+            safe_click(
+                ctx,
+                FLEET_SELECT_SAFE_CLOSE_PT[0],
+                FLEET_SELECT_SAFE_CLOSE_PT[1],
+                label="treasure_loot:close_fleet_select_low_gas",
+                settle_s=settle,
+            )
+            return (), "汽油余额不可信或不足，已安全取消出征"
+
+        safe_click(
+            ctx,
+            FLEET_SELECT_DEPART_PT[0],
+            FLEET_SELECT_DEPART_PT[1],
+            label=f"treasure_loot:depart_{target_name}",
+            settle_s=settle,
+        )
+        # 正交证据：复采帧核验「选择舰队」弹窗已关闭
+        post_obs = self._fleet_service.read_fleet_select(ctx, capture_frame(ctx))
+        if post_obs is not None and post_obs.rows:
+            safe_click(
+                ctx,
+                FLEET_SELECT_SAFE_CLOSE_PT[0],
+                FLEET_SELECT_SAFE_CLOSE_PT[1],
+                label="treasure_loot:close_fleet_select_unverified_depart",
+                settle_s=settle,
+            )
+            return (), "点击出征后选队弹窗未关闭，正交验真未通过"
+        return checked_indices, ""
+
+    async def withdraw(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        reason: WithdrawReason,
+        session: Any = None,
+    ) -> None:
+        _ = (reason, session)
+        wait_s = post_click_settle_s(ctx)
+        settle = max(0.7, wait_s) if wait_s > 0.0 else wait_s
+        for step in range(5):
+            frame = capture_frame(ctx)
+            if is_clean_hud_frame(ctx, frame):
+                return
+            if _has_red_back_button(ctx, frame):
+                safe_click(
+                    ctx,
+                    RED_BACK_PT[0],
+                    RED_BACK_PT[1],
+                    label=f"treasure_loot:withdraw_red_back_{step + 1}",
+                    settle_s=settle,
+                )
+            elif _is_world_map_frame(ctx, frame):
+                safe_click(
+                    ctx,
+                    WORLD_RETURN_TO_BASE_PT[0],
+                    WORLD_RETURN_TO_BASE_PT[1],
+                    label=f"treasure_loot:withdraw_return_base_{step + 1}",
+                    settle_s=settle,
+                )
+            else:
+                safe_click(
+                    ctx,
+                    LOOT_MODAL_SAFE_DISMISS_PT[0],
+                    LOOT_MODAL_SAFE_DISMISS_PT[1],
+                    label=f"treasure_loot:withdraw_dismiss_{step + 1}",
+                    settle_s=settle,
+                )
+
+    def build_event(
+        self,
+        ctx: TaskExecutionContext,
+        outcome: Any,
+    ) -> TaskEventContribution | None:
+        _ = outcome
+        result = ctx.get_module_output(_LOOT_OUTPUT_KEY)
+        if not isinstance(result, TreasureLootResult):
+            return None
+        if not result.verified:
+            return TaskEventContribution(
+                module=WORLD_CARD_NAME,
+                title="搁浅的货轮巡检异常",
+                status="warning",
+                desc=result.skipped_reason or "货轮入口或弹窗验真失败",
+            )
+        if result.dispatched_count > 0:
+            desc = "、".join(
+                f"{e['targetName']}(舰队{','.join(str(i + 1) for i in e['fleetIndices'])})"
+                for e in result.dispatched_entries
+            )
+            return TaskEventContribution(
+                module=WORLD_CARD_NAME,
+                title=f"搁浅的货轮：成功出征 {result.dispatched_count} 支舰队",
+                status="success",
+                desc=desc,
+            )
+        return TaskEventContribution(
+            module=WORLD_CARD_NAME,
+            title="搁浅的货轮巡检完成",
+            status="info",
+            desc=result.skipped_reason or "暂无可出征货轮，已按刷新倒计时排程",
+        )
+
+
+class WorldTreasureLootModule(BaseGameplayModule):
+    """搁浅的货轮一期玩法模块薄宿主（`world.treasureLoot`）。"""
+
+    descriptor = ModuleDescriptor(
+        module_id=WORLD_TREASURE_LOOT_MODULE_ID,
+        target_card=WORLD_CARD_NAME,
+        domain="world",
+        priority=25,
+        demand_source=None,
+        establishes_reservation=False,
+        capability_status="partial",
+    )
+
+    def __init__(self) -> None:
+        self._loot_task = WorldTreasureLootTask(module_id=WORLD_TREASURE_LOOT_MODULE_ID)
+        self.units: tuple[AutonomousTaskUnit, ...] = (self._loot_task,)
+
+    def build_card(self, ctx: CycleContext) -> CardContribution | None:
+        result = ctx.get_module_output(_LOOT_OUTPUT_KEY)
+        typed_result = result if isinstance(result, TreasureLootResult) else None
+        return build_treasure_loot_card(
+            ctx,
+            module_id=self.descriptor.module_id,
+            result=typed_result,
+            enabled=is_treasure_loot_enabled(ctx),
+            now_ms=live_now_ms(ctx),
+        )
+
+
+__all__ = [
+    "WORLD_TREASURE_LOOT_MODULE_ID",
+    "WORLD_TREASURE_LOOT_TASK_ID",
+    "WorldTreasureLootModule",
+    "WorldTreasureLootTask",
+    "is_treasure_loot_enabled",
+]

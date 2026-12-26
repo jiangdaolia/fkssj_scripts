@@ -99,6 +99,7 @@ from backend.engine.three_module_loop import (
     DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     EQUIP_ALLOWED_MODULE_IDS,
     PET_BREED_ALLOWED_MODULE_IDS,
+    TREASURE_LOOT_ALLOWED_MODULE_IDS,
     FACTORY_LOOP_GROUP_ID,
     FARM_LOOP_GROUP_ID,
     FLOATER_ALLOWED_MODULE_IDS,
@@ -121,6 +122,7 @@ from backend.engine.three_module_loop import (
     resolve_earliest_arena_sweep_due_ms,
     resolve_earliest_equip_due_ms,
     resolve_earliest_pet_breed_due_ms,
+    resolve_earliest_treasure_loot_due_ms,
     resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
     resolve_earliest_farm_due_ms,
     resolve_earliest_farm_mature_ms,
@@ -200,6 +202,7 @@ class RealSchedulerConfig:
         include_museum: bool = False,
         include_equip: bool = False,
         include_pet_breed: bool = False,
+        include_treasure_loot: bool = False,
         include_free_recruit: bool = False,
         include_stage_afk: bool = False,
         include_league: bool = False,
@@ -238,6 +241,8 @@ class RealSchedulerConfig:
             extra_allowed.extend(EQUIP_ALLOWED_MODULE_IDS)
         if include_pet_breed:
             extra_allowed.extend(PET_BREED_ALLOWED_MODULE_IDS)
+        if include_treasure_loot:
+            extra_allowed.extend(TREASURE_LOOT_ALLOWED_MODULE_IDS)
         if include_free_recruit:
             extra_allowed.extend(FREE_RECRUIT_ALLOWED_MODULE_IDS)
         if include_league:
@@ -285,6 +290,7 @@ class RealSchedulerConfig:
         include_museum: bool = False,
         include_equip: bool = False,
         include_pet_breed: bool = False,
+        include_treasure_loot: bool = False,
         include_free_recruit: bool = False,
         include_stage_afk: bool = False,
         include_league: bool = False,
@@ -309,6 +315,7 @@ class RealSchedulerConfig:
             include_museum=include_museum,
             include_equip=include_equip,
             include_pet_breed=include_pet_breed,
+            include_treasure_loot=include_treasure_loot,
             include_free_recruit=include_free_recruit,
             include_stage_afk=include_stage_afk,
             include_league=include_league,
@@ -1119,6 +1126,25 @@ class RealExecutionEngine:
             now_ms=now_ms,
         )
 
+    def _resolve_treasure_loot_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        policy = self._scheduler_config.cycle_loop_policy
+        if policy is not None and not policy.is_module_allowed("world.treasureLoot"):
+            return None
+        ctx = session.modular_ctx
+        rt_state = (
+            ctx.runtime_state
+            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
+            else None
+        )
+        return resolve_earliest_treasure_loot_due_ms(
+            ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
     def _resolve_free_recruit_earliest_due_ms(
         self, session: _RealAccountSession, *, now_ms: int
     ) -> int | None:
@@ -1395,6 +1421,11 @@ class RealExecutionEngine:
             )
             if earliest_pet_breed_ms is not None and int(earliest_pet_breed_ms) > now_ms:
                 candidates.append(int(earliest_pet_breed_ms))
+            earliest_treasure_loot_ms = self._resolve_treasure_loot_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if earliest_treasure_loot_ms is not None and int(earliest_treasure_loot_ms) > now_ms:
+                candidates.append(int(earliest_treasure_loot_ms))
             earliest_free_recruit_ms = self._resolve_free_recruit_earliest_due_ms(
                 session, now_ms=now_ms
             )
@@ -1523,6 +1554,9 @@ class RealExecutionEngine:
             earliest_pet_breed_ms = self._resolve_pet_breed_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_treasure_loot_ms = self._resolve_treasure_loot_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             earliest_free_recruit_ms = self._resolve_free_recruit_earliest_due_ms(
                 session, now_ms=now_ms
             )
@@ -1558,6 +1592,7 @@ class RealExecutionEngine:
                 earliest_museum_ms=earliest_museum_ms,
                 earliest_equip_ms=earliest_equip_ms,
                 earliest_pet_breed_ms=earliest_pet_breed_ms,
+                earliest_treasure_loot_ms=earliest_treasure_loot_ms,
                 earliest_free_recruit_ms=earliest_free_recruit_ms,
                 earliest_idle_chest_ms=earliest_idle_chest_ms,
                 earliest_league_hangup_ms=earliest_league_hangup_ms,
@@ -1597,6 +1632,7 @@ class RealExecutionEngine:
         museum_due = self._resolve_museum_earliest_due_ms(session, now_ms=now_ms)
         equip_due = self._resolve_equip_earliest_due_ms(session, now_ms=now_ms)
         pet_breed_due = self._resolve_pet_breed_earliest_due_ms(session, now_ms=now_ms)
+        treasure_loot_due = self._resolve_treasure_loot_earliest_due_ms(session, now_ms=now_ms)
         free_recruit_due = self._resolve_free_recruit_earliest_due_ms(session, now_ms=now_ms)
         league_due = self._resolve_league_hangup_earliest_due_ms(session, now_ms=now_ms)
         league_challenge_due = self._resolve_league_challenge_earliest_due_ms(
@@ -1613,6 +1649,7 @@ class RealExecutionEngine:
                 museum_due,
                 equip_due,
                 pet_breed_due,
+                treasure_loot_due,
                 free_recruit_due,
                 league_due,
                 league_challenge_due,

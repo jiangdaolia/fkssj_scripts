@@ -113,7 +113,7 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             assert real_cap["sections"]["island:农田"] == "partial"
             assert real_cap["sections"]["island:博物馆"] == "partial"
             assert real_cap["sections"]["island:家园"] == "partial"
-            assert real_cap["sections"]["world:搁浅的货轮"] == "unimplemented"
+            assert real_cap["sections"]["world:搁浅的货轮"] == "connected"
             assert real_cap["sections"]["welfare:福利"] == "partial"
             # 12 类需求源中 4 类已实现、1 类部分实现（museum 仅探宝派遣，不含工厂需求源）、7 类尚未实现
             connected_demands = {
@@ -138,7 +138,7 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             assert real_cap["tabs"]["welfare"]["status"] == "partial"
             assert real_cap["tabs"]["welfare"]["label"] == "部分实现 2/2"
             assert real_cap["tabs"]["island"]["label"] == "部分实现 11/17"
-            assert real_cap["tabs"]["world"]["label"] == "部分实现 2/14"
+            assert real_cap["tabs"]["world"]["label"] == "部分实现 6/14"
             assert real_cap["tabs"]["activity"]["label"] == "尚未实现"
 
 

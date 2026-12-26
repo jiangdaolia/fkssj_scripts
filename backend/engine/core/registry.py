@@ -559,6 +559,7 @@ def build_default_module_registry(
         from backend.engine.modules.welfare.ad_shop import WelfareAdShopModule
         from backend.engine.modules.welfare.daily import WelfareDailyModule
         from backend.engine.modules.world.radar import WorldRadarModule
+        from backend.engine.modules.world.treasure_loot import WorldTreasureLootModule
 
         reg = ModuleRegistry(
             (
@@ -589,6 +590,7 @@ def build_default_module_registry(
                 BattleTrialAdSweepModule(),
                 BattleStageAdAfkModule(),
                 WorldRadarModule(),
+                WorldTreasureLootModule(),
                 CityWarModule(),
             )
         )

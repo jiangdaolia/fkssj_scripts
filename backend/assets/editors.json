@@ -650,6 +650,13 @@
           "description": "基地订单板交付居民订单，缺料时覆盖登记模块需求表并按表礼让更高优先级模块所需物资"
         },
         {
+          "id": "world.treasureLoot:loot",
+          "label": "搁浅的货轮抢船",
+          "defaultTier": "P1",
+          "defaultOrder": 40,
+          "description": "按整点刷新与三支舰队档位、进度上限及反复攻占配置自动抢占搁浅货轮"
+        },
+        {
           "id": "island.farm:replant",
           "label": "农田收割与补种",
           "defaultTier": "P3",
@@ -855,7 +862,8 @@
         "P1": [
           "island.cargo",
           "guild.order:recruit",
-          "island.resident:deliver"
+          "island.resident:deliver",
+          "world.treasureLoot:loot"
         ],
         "P2": [
           "island.factory:produce",
