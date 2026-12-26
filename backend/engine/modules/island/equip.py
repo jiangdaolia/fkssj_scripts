@@ -153,16 +153,32 @@ async def _persist_equip_state(
     now_ms: int,
     snapshot_payload: Mapping[str, Any],
 ) -> None:
-    cooldowns = ctx.runtime_state.setdefault("cooldowns", {})
-    if isinstance(cooldowns, dict):
-        cooldowns[f"{module_id}:{EQUIP_COOLDOWN_KEY}"] = int(next_due_at_ms)
-    ctx.runtime_state[EQUIP_RUNTIME_SNAPSHOT_KEY] = dict(snapshot_payload)
-    if ctx.sink is not None:
-        await ctx.sink.upsert_real_engine_runtime_state(
+    """将装备厂下次完工/复检冷却持久化写入 `real_engine_runtime_state.cooldowns_json`，并更新内存与当日轮换快照。"""
+    namespaced_key = f"{module_id}:{EQUIP_COOLDOWN_KEY}"
+    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
+    cooldowns[namespaced_key] = int(next_due_at_ms)
+    updated_rt = dict(ctx.runtime_state)
+    updated_rt["cooldowns"] = cooldowns
+    updated_rt[EQUIP_RUNTIME_SNAPSHOT_KEY] = dict(snapshot_payload)
+    ctx.runtime_state = updated_rt
+    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
+    if legacy is not None:
+        legacy.runtime_state = dict(updated_rt)
+
+    if hasattr(ctx, "update_module_cooldowns"):
+        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
+            await ctx.update_module_cooldowns(
+                module_id,
+                {EQUIP_COOLDOWN_KEY: int(next_due_at_ms)},
+            )
+    if ctx.sink is not None and hasattr(ctx.sink, "update_module_daily_state"):
+        await ctx.sink.update_module_daily_state(
             ctx.account_id,
-            patch={
-                "cooldowns": {f"{module_id}:{EQUIP_COOLDOWN_KEY}": int(next_due_at_ms)},
-                EQUIP_RUNTIME_SNAPSHOT_KEY: dict(snapshot_payload),
+            module_id,
+            {
+                "lastForgedType": snapshot_payload.get("lastForgedType"),
+                "activeForgingType": snapshot_payload.get("activeForgingType"),
+                "activeForgingQuality": snapshot_payload.get("activeForgingQuality"),
             },
             now_ms=now_ms,
         )

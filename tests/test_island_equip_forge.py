@@ -700,3 +700,62 @@ def test_equip_forge_6_item_contract_matrix(case_id: str) -> None:
     """`island.equip:forge` 完整通过 ADR-0014 全部 6 项离线契约测试矩阵。"""
     scenario = _build_equip_forge_scenario()
     run_contract_matrix_case(scenario, case_id)
+
+
+def test_equip_persist_state_works_against_real_engine_sink(tmp_path: Path) -> None:
+    """回归：实机 `EngineSink(StateStore)` 持久化冷却与轮换状态绝不触发 AttributeError。"""
+    from backend.engine.protocol import EngineSink
+    from backend.store.database import StateStore
+
+    store = StateStore(tmp_path / "equip_sink.db")
+    acc = store.create_account(
+        nickname="装备厂落盘测试号",
+        channel="微信小游戏",
+        server_name="1服",
+        server_no="1",
+        account_code="equip_test_01",
+        sort_order=1,
+        default_desired_config={"island": {"equip": {"enabled": True, "collect": True, "make": True}}},
+        default_card_prefs={"version": 1, "order": [], "hidden": []},
+        engine_binding={"engineType": "wechat_vision"},
+    )
+    acc_id = int(acc["id"])
+    sink = EngineSink(store)
+    now_ms = 1_750_000_000_000
+
+    mod = IslandEquipModule()
+    reg = ModuleRegistry([mod])
+    frames = [_tagged_frame(1), _tagged_frame(2)]
+    h = build_contract_offline_context(
+        frames=frames,
+        registry=reg,
+        desired_config={"island": {"equip": {"enabled": True, "collect": True, "make": True}}},
+        runtime_state={},
+        start_wall_ms=now_ms,
+        account_id=acc_id,
+        sink=sink,
+    )
+    vision = _FakeVision(
+        hud_flags={1: (True, False), 2: (False, True)},
+        ocr_by_tag={
+            2: _build_panel_ocr(
+                equip_type="枪械",
+                quality_label="稀有",
+                stock=678,
+                need=40,
+                forging_timer="00:08:54",
+                exp_text="280/3200",
+            )
+        },
+    )
+    h.bundle.ports.vision = vision  # type: ignore[assignment]
+    h.bundle.ports.input_driver = _FakeInputDriver()  # type: ignore[assignment]
+
+    task = IslandEquipForgeTask()
+    entry = asyncio.run(task.enter(h.ctx))
+    assert entry.verified
+    draft = asyncio.run(task.execute(h.ctx, entry=entry))
+    assert draft.wake_at_ms is not None
+
+    persisted_cd = store.get_module_cooldowns(acc_id, EQUIP_MODULE_ID)
+    assert persisted_cd.get(EQUIP_COOLDOWN_KEY) == draft.wake_at_ms
