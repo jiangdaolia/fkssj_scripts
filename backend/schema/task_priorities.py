@@ -134,6 +134,12 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
         "defaultOrder": 59,
     },
     {
+        "id": "island.pet.breed:breed",
+        "label": "海兽培育室自动培育",
+        "defaultTier": "P3",
+        "defaultOrder": 60,
+    },
+    {
         "id": "island.floater:scan",
         "label": "漂浮物打捞",
         "defaultTier": "P3",

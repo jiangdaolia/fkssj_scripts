@@ -762,6 +762,13 @@
           "description": "按实测锻造倒计时自动领取完工装备并按配置类型、品质与万能图纸规则续造下一件装备"
         },
         {
+          "id": "island.pet.breed:breed",
+          "label": "海兽培育室自动培育",
+          "defaultTier": "P3",
+          "defaultOrder": 60,
+          "description": "按培育槽最短剩余倒计时自动领取成熟海兽，并按所选品种、品质上限、万能图纸与每日养一只规则续育"
+        },
+        {
           "id": "island.floater:scan",
           "label": "漂浮物打捞",
           "defaultTier": "P3",
@@ -868,6 +875,7 @@
           "antique.recruit:free",
           "island.homeland:workshop",
           "island.equip:forge",
+          "island.pet.breed:breed",
           "island.floater:scan",
           "island.gather.salvage:collect",
           "island.gather.fishing:collect",

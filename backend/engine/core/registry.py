@@ -554,6 +554,7 @@ def build_default_module_registry(
         )
         from backend.engine.modules.island.homeland import IslandHomelandModule
         from backend.engine.modules.island.museum import IslandMuseumModule
+        from backend.engine.modules.island.pet_breed import IslandPetBreedModule
         from backend.engine.modules.island.resident import IslandResidentModule
         from backend.engine.modules.welfare.ad_shop import WelfareAdShopModule
         from backend.engine.modules.welfare.daily import WelfareDailyModule
@@ -574,6 +575,7 @@ def build_default_module_registry(
                 IslandResidentModule(),
                 IslandMuseumModule(),
                 IslandEquipModule(),
+                IslandPetBreedModule(),
                 IslandHomelandModule(),
                 HeroFreeRecruitModule(),
                 AntiqueFreeRecruitModule(),

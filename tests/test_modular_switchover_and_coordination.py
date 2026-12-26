@@ -85,6 +85,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "island.resident",
         "island.museum",
         "island.equip",
+        "island.pet.breed",
         "island.homeland",
         "hero.recruit",
         "antique.recruit",
@@ -137,6 +138,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
     assert {k for k, v in caps.items() if v == "partial"} == {
         "island.museum",
         "island.equip",
+        "island.pet.breed",
         "island.homeland",
         "battle.arena",
         "battle.league",
@@ -145,7 +147,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         v == "unimplemented"
         for k, v in caps.items()
         if k not in expected_connected
-        and k not in {"island.museum", "island.equip", "island.homeland", "battle.arena", "battle.league"}
+        and k not in {"island.museum", "island.equip", "island.pet.breed", "island.homeland", "battle.arena", "battle.league"}
     )
 
     # build_default_capabilities("wechat_vision") 也与注册表完全一致
@@ -458,6 +460,7 @@ async def test_gather_and_floater_resource_card_dedup_across_all_checkpoints_and
         "贸易港口",
         "博物馆探宝",
         "装备厂",
+        "海兽",
         "英雄",
         "藏品",
         "联盟",
