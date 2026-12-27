@@ -216,6 +216,17 @@ def _has_red_back_button(ctx: TaskExecutionContext, frame: CapturedFrame) -> boo
 
 
 def _is_world_map_frame(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
+    """判定当前是否处于世界大地图：优先视觉模板锚点 `hud_return_to_base`（与 HudGate / WorldNavigator 一致），OCR 兜底。"""
+    ports = getattr(ctx, "ports", None)
+    vision = getattr(ports, "vision", None) if ports is not None else None
+    matcher = getattr(vision, "match_ui_anchor", None) if vision is not None else None
+    if callable(matcher):
+        try:
+            match = matcher(frame.frame_bgr, "hud_return_to_base")
+            if match is not None and bool(getattr(match, "matched", False)):
+                return True
+        except RuntimeError:
+            pass
     lines = ocr_roi(
         ctx, frame, (720, 1600, 880, 1674), roi_name="loot_withdraw_bottom_right"
     )
@@ -975,23 +986,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             frame = capture_frame(ctx)
             if is_clean_hud_frame(ctx, frame):
                 return
-            if _has_red_back_button(ctx, frame):
-                safe_click(
-                    ctx,
-                    RED_BACK_PT[0],
-                    RED_BACK_PT[1],
-                    label=f"treasure_loot:withdraw_red_back_{step + 1}",
-                    settle_s=settle,
-                )
-            elif _is_world_map_frame(ctx, frame):
-                safe_click(
-                    ctx,
-                    WORLD_RETURN_TO_BASE_PT[0],
-                    WORLD_RETURN_TO_BASE_PT[1],
-                    label=f"treasure_loot:withdraw_return_base_{step + 1}",
-                    settle_s=settle,
-                )
-            elif observe_treasure_loot_list(ctx, frame).is_list_panel:
+            if observe_treasure_loot_list(ctx, frame).is_list_panel:
                 # 「货轮列表」不支持点空白关闭，优先经 StrongContextProof 点击右上角白色 X (825, 323)
                 ports = getattr(ctx, "ports", None)
                 close_verifier = (
@@ -1035,6 +1030,31 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     LOOT_OVERVIEW_CLOSE_PT[1],
                     label=f"treasure_loot:withdraw_close_overview_{step + 1}",
                     settle_s=settle,
+                )
+            elif observe_treasure_loot_target(ctx, frame).is_target_popup:
+                # 世界大地图上的货轮详情弹窗须自内向外先点左侧安全空白关闭，再点回基地
+                safe_click(
+                    ctx,
+                    LOOT_MODAL_SAFE_DISMISS_PT[0],
+                    LOOT_MODAL_SAFE_DISMISS_PT[1],
+                    label=f"treasure_loot:withdraw_dismiss_target_{step + 1}",
+                    settle_s=settle,
+                )
+            elif _has_red_back_button(ctx, frame):
+                safe_click(
+                    ctx,
+                    RED_BACK_PT[0],
+                    RED_BACK_PT[1],
+                    label=f"treasure_loot:withdraw_red_back_{step + 1}",
+                    settle_s=settle,
+                )
+            elif _is_world_map_frame(ctx, frame):
+                safe_click(
+                    ctx,
+                    WORLD_RETURN_TO_BASE_PT[0],
+                    WORLD_RETURN_TO_BASE_PT[1],
+                    label=f"treasure_loot:withdraw_return_base_{step + 1}",
+                    settle_s=max(1.0, settle) if settle > 0.0 else settle,
                 )
             else:
                 pt = (

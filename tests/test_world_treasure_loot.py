@@ -610,6 +610,103 @@ def test_treasure_loot_withdraw_clicks_overview_red_x_and_list_dismiss() -> None
     assert proof_clicks[0] == (825.0, 323.0, "treasure_loot:withdraw_close_list_1")
 
 
+def test_treasure_loot_withdraw_returns_to_base_via_anchor_when_ocr_drops_char() -> (
+    None
+):
+    """实机回归：世界大地图右下角「基地」OCR 漏字为「地」或空时，须凭 hud_return_to_base 模板锚点直接点回基地。"""
+    from backend.engine.core.contracts import WithdrawReason
+    from backend.engine.modules.world.layout import WORLD_RETURN_TO_BASE_PT
+    from backend.vision.ports import OcrLine
+
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    state["screen"] = "world_map"
+    clicks: list[tuple[float, float, str]] = []
+
+    def _dropped_char_ocr(
+        frame_bgr: np.ndarray, roi: tuple[int, int, int, int], **kwargs: Any
+    ) -> list[OcrLine]:
+        _ = (frame_bgr, kwargs)
+        rx1, ry1, _rx2, _ry2 = roi
+        if rx1 >= 700 and ry1 >= 1580:
+            # 复现 2026-12-27 12:00:20 实机截帧：右下角「基地」被识别为单字「地」
+            return [OcrLine(text="地", confidence=1.0, bbox=(20, 20, 40, 40))]
+        return []
+
+    orig_match = h.bundle.ports.vision.match_ui_anchor
+
+    def _anchor_match(frame_bgr: np.ndarray, anchor_name: str, **kwargs: Any) -> Any:
+        if anchor_name == "hud_return_to_base":
+            if state["screen"] == "world_map":
+                return SimpleNamespace(matched=True, score=0.9533, center=(795, 1605))
+            return SimpleNamespace(matched=False, score=0.0, center=(0, 0))
+        return orig_match(frame_bgr, anchor_name, **kwargs)
+
+    def _strict_world_click(x: float, y: float, **kwargs: Any) -> None:
+        label = str(kwargs.get("label", ""))
+        clicks.append((float(x), float(y), label))
+        if (
+            state["screen"] == "world_map"
+            and abs(x - WORLD_RETURN_TO_BASE_PT[0]) < 15
+            and abs(y - WORLD_RETURN_TO_BASE_PT[1]) < 15
+        ):
+            state["screen"] = "hud"
+
+    h.bundle.ports.vision.ocr_roi = _dropped_char_ocr  # type: ignore[method-assign]
+    h.bundle.ports.vision.match_ui_anchor = _anchor_match  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click = _strict_world_click  # type: ignore[method-assign]
+
+    asyncio.run(unit.withdraw(h.ctx, reason=WithdrawReason.COMPLETED))
+    assert state["screen"] == "hud"
+    assert len(clicks) == 1
+    assert clicks[0][2] == "treasure_loot:withdraw_return_base_1"
+    assert abs(clicks[0][0] - WORLD_RETURN_TO_BASE_PT[0]) < 1.0
+    assert abs(clicks[0][1] - WORLD_RETURN_TO_BASE_PT[1]) < 1.0
+
+
+def test_treasure_loot_withdraw_dismisses_target_popup_before_returning_to_base() -> None:
+    """实机回归：世界大地图上叠加货轮详情弹窗时，withdraw 须自内向外先关详情再点回基地。"""
+    from backend.engine.core.contracts import WithdrawReason
+    from backend.engine.modules.world.layout import WORLD_RETURN_TO_BASE_PT
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_MODAL_SAFE_DISMISS_PT,
+    )
+
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    state["screen"] = "target"
+    clicks: list[tuple[float, float, str]] = []
+
+    orig_match = h.bundle.ports.vision.match_ui_anchor
+
+    def _anchor_match(frame_bgr: np.ndarray, anchor_name: str, **kwargs: Any) -> Any:
+        if anchor_name == "hud_return_to_base":
+            if state["screen"] in ("target", "world_map"):
+                return SimpleNamespace(matched=True, score=0.95, center=(795, 1605))
+            return SimpleNamespace(matched=False, score=0.0, center=(0, 0))
+        return orig_match(frame_bgr, anchor_name, **kwargs)
+
+    def _layered_click(x: float, y: float, **kwargs: Any) -> None:
+        label = str(kwargs.get("label", ""))
+        clicks.append((float(x), float(y), label))
+        if state["screen"] == "target" and abs(x - LOOT_MODAL_SAFE_DISMISS_PT[0]) < 15:
+            state["screen"] = "world_map"
+        elif (
+            state["screen"] == "world_map"
+            and abs(x - WORLD_RETURN_TO_BASE_PT[0]) < 15
+            and abs(y - WORLD_RETURN_TO_BASE_PT[1]) < 15
+        ):
+            state["screen"] = "hud"
+
+    h.bundle.ports.vision.match_ui_anchor = _anchor_match  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click = _layered_click  # type: ignore[method-assign]
+
+    asyncio.run(unit.withdraw(h.ctx, reason=WithdrawReason.PREEMPTED))
+    assert state["screen"] == "hud"
+    assert [c[2] for c in clicks] == [
+        "treasure_loot:withdraw_dismiss_target_1",
+        "treasure_loot:withdraw_return_base_2",
+    ]
+
+
 def test_treasure_loot_dispatches_with_default_max_personal_progress_20() -> None:
     """实机回归：默认 maxPersonalProgress=20 时列表预筛放行并完成 0% 货轮出征。"""
     unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
