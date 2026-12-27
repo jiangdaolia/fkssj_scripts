@@ -212,7 +212,10 @@ class _FactoryRingNavigator:
             self.ctx, nxt_frame, label="stage3_6_shortage_modal_close"
         )
         title_lines = ocr_roi(
-            self.ctx, nxt_frame, fac.FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
+            self.ctx,
+            nxt_frame,
+            fac.FACTORY_TITLE_ROI,
+            roi_name="factory_title",  # type: ignore[arg-type]
         )
         official_name, level, raw_title = fac.parse_factory_title(title_lines)
         if official_name is None:
@@ -364,7 +367,10 @@ def _observe_building_panel_queue(
             )
     else:
         detail_lines = ocr_roi(
-            ctx, latest_frame, fac.FACTORY_DETAIL_ROI, roi_name="factory_detail"  # type: ignore[arg-type]
+            ctx,
+            latest_frame,
+            fac.FACTORY_DETAIL_ROI,
+            roi_name="factory_detail",  # type: ignore[arg-type]
         )
         parsed_det = fac.parse_factory_detail_stock(detail_lines)
         for item_name, qty in parsed_det.items():
@@ -404,7 +410,10 @@ def _observe_building_panel_queue(
                 bldg_in_progress[s_it] = bldg_in_progress.get(s_it, 0) + 1
     else:
         queue_lines = ocr_roi(
-            ctx, latest_frame, fac.FACTORY_QUEUE_ROI, roi_name="factory_queue"  # type: ignore[arg-type]
+            ctx,
+            latest_frame,
+            fac.FACTORY_QUEUE_ROI,
+            roi_name="factory_queue",  # type: ignore[arg-type]
         )
         bldg_in_progress = parse_named_counts(queue_lines)
 
@@ -426,8 +435,11 @@ def _observe_building_panel_queue(
             )
         )
         cd_raw = parse_duration_seconds_optional(cd_text)
-        if cd_raw is not None and cd_raw >= 0:
-            slot1_remaining_s = float(cd_raw)
+        from backend.engine.factory_progress_ledger import (
+            sanitize_factory_countdown_seconds,
+        )
+
+        slot1_remaining_s = sanitize_factory_countdown_seconds(cd_raw)
 
     return (
         latest_frame,
@@ -467,14 +479,17 @@ def _expand_queue_slots(
 class _SingleClickAttemptResult:
     """共享单次选格 + 详情卡校真 + 点击生产 + 首帧读数结果。"""
 
-    early_outcome: Literal[
-        "shortage_modal",
-        "shortage",
-        "priority_yield",
-        "queue_full",
-        "stock_cap",
-        "already_satisfied",
-    ] | None
+    early_outcome: (
+        Literal[
+            "shortage_modal",
+            "shortage",
+            "priority_yield",
+            "queue_full",
+            "stock_cap",
+            "already_satisfied",
+        ]
+        | None
+    )
     frame: CapturedFrame
     pre_detail_qty: int | None = None
     pre_queue_count: int = 0
@@ -498,16 +513,28 @@ def _inspect_probe_frame(
     s1_text = " ".join(
         line.text.strip()
         for line in ocr_roi(
-            ctx, frame, fac.FACTORY_SLOT1_COUNTDOWN_ROI, roi_name="factory_slot1_countdown"  # type: ignore[arg-type]
+            ctx,
+            frame,
+            fac.FACTORY_SLOT1_COUNTDOWN_ROI,
+            roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
         )
     )
-    r_secs = parse_duration_seconds(s1_text) if s1_text else 0
+    raw_r_secs = parse_duration_seconds(s1_text) if s1_text else 0
+    from backend.engine.factory_progress_ledger import (
+        sanitize_factory_countdown_seconds,
+    )
+
+    clean_r_secs = sanitize_factory_countdown_seconds(raw_r_secs)
+    r_secs = int(clean_r_secs) if clean_r_secs is not None else 0
     q_cnt = fac._observed_queue_occupied_fac(ctx, frame)
     d_qty, d_fracs = fac._extract_detail_fingerprint_fac(ctx, frame)
     c_text = "".join(
         line.text
         for line in ocr_roi(
-            ctx, frame, fac.FACTORY_CLAIMABLE_ROI, roi_name="factory_claimable"  # type: ignore[arg-type]
+            ctx,
+            frame,
+            fac.FACTORY_CLAIMABLE_ROI,
+            roi_name="factory_claimable",  # type: ignore[arg-type]
         )
     )
     has_claim = ("可领取" in c_text) or ("领取" in c_text)
@@ -551,7 +578,9 @@ def _select_validate_and_click_produce_once(
     if fac._dismiss_shortage_modal_fac(
         ctx, detail_frame, label="stage3_6_shortage_modal_close"
     ):
-        return _SingleClickAttemptResult(early_outcome="shortage_modal", frame=detail_frame)
+        return _SingleClickAttemptResult(
+            early_outcome="shortage_modal", frame=detail_frame
+        )
 
     pre_obs_stock, _pre_ings, _pre_cap = _read_detail_card_truth(
         ctx, detail_frame, node, state=state, raw_inventory=raw_inventory
@@ -579,7 +608,9 @@ def _select_validate_and_click_produce_once(
             continue
         raw_avail = raw_inventory.get(ing_name, 0)
         if raw_avail < int(req_qty):
-            return _SingleClickAttemptResult(early_outcome="shortage", frame=detail_frame)
+            return _SingleClickAttemptResult(
+                early_outcome="shortage", frame=detail_frame
+            )
 
     pre_detail_qty, pre_detail_fracs = fac._extract_detail_fingerprint_fac(
         ctx, detail_frame
@@ -605,12 +636,17 @@ def _select_validate_and_click_produce_once(
     if fac._dismiss_shortage_modal_fac(
         ctx, post_frame, label="stage3_6_shortage_modal_close"
     ):
-        return _SingleClickAttemptResult(early_outcome="shortage_modal", frame=post_frame)
+        return _SingleClickAttemptResult(
+            early_outcome="shortage_modal", frame=post_frame
+        )
 
     toast_text = "".join(
         line.text
         for line in ocr_roi(
-            ctx, post_frame, fac.FACTORY_TOAST_ROI, roi_name="factory_toast"  # type: ignore[arg-type]
+            ctx,
+            post_frame,
+            fac.FACTORY_TOAST_ROI,
+            roi_name="factory_toast",  # type: ignore[arg-type]
         )
     )
     if "队列已满" in toast_text:
@@ -618,11 +654,18 @@ def _select_validate_and_click_produce_once(
     if "库存已达上限" in toast_text or "已达上限" in toast_text:
         return _SingleClickAttemptResult(early_outcome="stock_cap", frame=post_frame)
 
-    rem_secs, post_q_cnt, post_detail_qty, post_detail_fracs, slot1_text, has_claim_ui = (
-        _inspect_probe_frame(ctx, post_frame)
-    )
+    (
+        rem_secs,
+        post_q_cnt,
+        post_detail_qty,
+        post_detail_fracs,
+        slot1_text,
+        has_claim_ui,
+    ) = _inspect_probe_frame(ctx, post_frame)
     post_visual_slots = fac.count_visual_occupied_queue_slots(post_frame.frame_bgr)
-    queue_increased = post_q_cnt > pre_queue_count or post_visual_slots > pre_visual_slots
+    queue_increased = (
+        post_q_cnt > pre_queue_count or post_visual_slots > pre_visual_slots
+    )
     post_stock_increased = (
         pre_detail_qty is not None
         and post_detail_qty is not None
@@ -631,16 +674,13 @@ def _select_validate_and_click_produce_once(
     is_short_cd = 0 < rem_secs <= DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS
     has_long_cd = rem_secs > DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS
     detail_changed = (
-        (
-            pre_detail_qty is not None
-            and post_detail_qty is not None
-            and post_detail_qty != pre_detail_qty
-        )
-        or (
-            bool(pre_detail_fracs)
-            and bool(post_detail_fracs)
-            and post_detail_fracs != pre_detail_fracs
-        )
+        pre_detail_qty is not None
+        and post_detail_qty is not None
+        and post_detail_qty != pre_detail_qty
+    ) or (
+        bool(pre_detail_fracs)
+        and bool(post_detail_fracs)
+        and post_detail_fracs != pre_detail_fracs
     )
 
     return _SingleClickAttemptResult(
@@ -851,9 +891,18 @@ def _click_and_probe_slot1_unknown(
             final_q_cnt = eff_p_q
 
     # 5 秒后仍在队列（或离线无探测模式）-> 确认非秒产，算单件真实耗时写入当日表并标记今日已实测刷新
-    if final_rem_secs > 0:
-        unit_duration_s = float(final_rem_secs) + waited_s
-        rem_out_s: float | None = float(final_rem_secs)
+    # 对实测剩余秒数按配方原始耗时做合理性校验，丢弃 OCR 超大误读并走现有回退链
+    from backend.engine.factory_progress_ledger import (
+        sanitize_factory_countdown_seconds,
+    )
+
+    valid_final_rem = sanitize_factory_countdown_seconds(
+        final_rem_secs if final_rem_secs > 0 else None,
+        recipe_duration_s=node.duration_seconds,
+    )
+    if valid_final_rem is not None and valid_final_rem > 0:
+        unit_duration_s = float(valid_final_rem) + waited_s
+        rem_out_s: float | None = float(valid_final_rem)
         should_mark_refreshed = True
     elif prev_obs_s is not None:
         # 偶发未读出倒计时或离线无倒计时帧时保留既有实测耗时，绝不用配方原始耗时或 300s 覆盖
@@ -1126,8 +1175,11 @@ def _poll_wait_queue_drain_5s(
                 )
             )
             cd_raw = parse_duration_seconds_optional(cd_text)
-            if cd_raw is not None and cd_raw >= 0:
-                new_rem_s = float(cd_raw)
+            from backend.engine.factory_progress_ledger import (
+                sanitize_factory_countdown_seconds,
+            )
+
+            new_rem_s = sanitize_factory_countdown_seconds(cd_raw)
 
         cur_occ = new_occ
         cur_slot_items = new_slot_items

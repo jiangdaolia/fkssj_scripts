@@ -32,6 +32,9 @@ DEFAULT_FARM_WAKEUP_DELAY_S: float = 120.0  # 农田第 1 波成熟后再延迟 
 DEFAULT_FARM_MAX_SINGLE_CHECK_WAIT_S: float = (
     1800.0  # 农田单次复查最长等待上限（30 分钟）
 )
+DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S: float = (
+    1800.0  # 工厂单次复查最长等待上限（30 分钟）
+)
 DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD: float = (
     0.80  # 工厂后置基础原料采补占比触发门槛（严格 < 80%）
 )
@@ -1178,10 +1181,12 @@ def compute_factory_independent_wake_at_ms(
     earliest_production_ms: int | None,
     fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     factory_min_next_visit_at_ms: int | None = None,
+    max_single_check_wait_s: float = DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S,
 ) -> tuple[int, str]:
-    """计算工厂单模块独立下次唤醒时刻：`max(全厂最早在产完工, 5 分钟底线)`，无在产或已过期回退保底 5 分钟。"""
+    """计算工厂单模块独立下次唤醒时刻：`min(max(全厂最早在产完工, 5 分钟底线), 30 分钟单查上限)`，无在产或已过期回退保底 5 分钟。"""
     now_i = int(now_ms)
     fallback_ms = now_i + int(round(max(1.0, float(fallback_cooldown_s)) * 1000.0))
+    max_wait_ms = now_i + int(round(max(1.0, float(max_single_check_wait_s)) * 1000.0))
     if earliest_production_ms is not None and not isinstance(
         earliest_production_ms, bool
     ):
@@ -1191,8 +1196,8 @@ def compute_factory_independent_wake_at_ms(
         ):
             fac_target_ms = max(fac_target_ms, int(factory_min_next_visit_at_ms))
         if fac_target_ms > now_i:
-            return fac_target_ms, "factory_shortest"
-    return fallback_ms, "factory_fallback_5m"
+            return min(fac_target_ms, max_wait_ms), "factory_shortest"
+    return min(fallback_ms, max_wait_ms), "factory_fallback_5m"
 
 
 def resolve_default_independent_group_wake_ms(

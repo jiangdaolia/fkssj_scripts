@@ -78,6 +78,38 @@ def is_single_unlocked_item_building(
     return True
 
 
+FACTORY_MAX_VALID_COUNTDOWN_S: float = 12 * 3600.0
+FACTORY_COUNTDOWN_RECIPE_TOLERANCE_S: float = 60.0
+FACTORY_COUNTDOWN_MIN_RECIPE_CAP_S: float = 1800.0
+
+
+def sanitize_factory_countdown_seconds(
+    raw_s: float | int | None,
+    *,
+    recipe_duration_s: float | int | None = None,
+    max_abs_s: float = FACTORY_MAX_VALID_COUNTDOWN_S,
+) -> float | None:
+    """过滤工厂第 1 槽倒计时 OCR 异常超大误读（超出 12h 绝对上限或配方合理上限时丢弃为 None）。"""
+    if raw_s is None or isinstance(raw_s, bool):
+        return None
+    val = float(raw_s)
+    if val < 0.0 or val > float(max_abs_s):
+        return None
+    if recipe_duration_s is not None and not isinstance(recipe_duration_s, bool):
+        base_s = float(recipe_duration_s)
+        if base_s > 0.0:
+            recipe_cap = min(
+                float(max_abs_s),
+                max(
+                    FACTORY_COUNTDOWN_MIN_RECIPE_CAP_S,
+                    base_s * 1.25 + FACTORY_COUNTDOWN_RECIPE_TOLERANCE_S,
+                ),
+            )
+            if val > recipe_cap:
+                return None
+    return val
+
+
 def clamp_factory_cycle_minutes(
     raw: Any,
     *,
@@ -91,6 +123,7 @@ def clamp_factory_cycle_minutes(
     except (TypeError, ValueError):
         return default
     return max(MIN_FACTORY_CYCLE_MINUTES, min(MAX_FACTORY_CYCLE_MINUTES, val))
+
 
 EntryQueueStatus = Literal["empty", "non_empty", "fallback_probe_5s"]
 
@@ -159,7 +192,9 @@ class AccountFactoryProgressState:
     daily: FactoryDailyCalibration
     dynamic: FactoryDynamicProgress
     schema_version: int = 1
-    permanent: FactoryPermanentCalibration = field(default_factory=FactoryPermanentCalibration)
+    permanent: FactoryPermanentCalibration = field(
+        default_factory=FactoryPermanentCalibration
+    )
 
 
 @dataclass(frozen=True)
@@ -322,7 +357,11 @@ def mark_item_permanent_instant(
                 if ing_node is None or ing_node.category != "crafted":
                     continue
                 base_ing = _base_duration_of(ing_name, state.daily, catalog)
-                if base_cur is not None and base_ing is not None and base_ing > base_cur:
+                if (
+                    base_cur is not None
+                    and base_ing is not None
+                    and base_ing > base_cur
+                ):
                     continue
                 visited.add(ing_name)
                 queue.append(ing_name)
@@ -571,7 +610,9 @@ def project_all_factories(
     observed_instant_items=None,
 ) -> dict[str, BuildingProgressProjection]:
     """为全部已记录建筑推导进度投影（对标 Issue #134 契约 `project_all_factories`）。"""
-    permanent = set(getattr(getattr(state, "permanent", None), "permanent_instant_items", ()))
+    permanent = set(
+        getattr(getattr(state, "permanent", None), "permanent_instant_items", ())
+    )
     return {
         building: project_building_progress(
             bldg,
@@ -815,7 +856,9 @@ def estimate_queue_known_remaining_s(
         if obs_first is not None and obs_first >= 0:
             acc_s = float(obs_first)
         else:
-            eff_s = compute_effective_item_duration_s(first_item, daily, recipes=recipes)
+            eff_s = compute_effective_item_duration_s(
+                first_item, daily, recipes=recipes
+            )
             if eff_s is not None and eff_s >= 0:
                 acc_s = float(eff_s)
             else:
@@ -984,7 +1027,9 @@ def should_skip_factory_visit(
                             continue
                         possible = virtual_raw.get(ing_name, 0) // int(req_qty)
                         max_batches = (
-                            possible if max_batches is None else min(max_batches, possible)
+                            possible
+                            if max_batches is None
+                            else min(max_batches, possible)
                         )
                     if max_batches is None:
                         max_batches = 1
@@ -1048,9 +1093,7 @@ def should_skip_factory_visit(
             permanent_instant_items=permanent,
         )
         projections[building] = p
-        has_explicit_claim = (
-            respect_next_claim_at and bldg.next_claim_at_ms is not None
-        )
+        has_explicit_claim = respect_next_claim_at and bldg.next_claim_at_ms is not None
         if has_explicit_claim:
             assert bldg.next_claim_at_ms is not None
             if now_ms >= bldg.next_claim_at_ms:
@@ -1079,9 +1122,8 @@ def should_skip_factory_visit(
         has_long_gap = False
         long_gap_items: list[str] = []
         for item in items:
-            if (
-                inventory.get(item, 0) + in_progress.get(item, 0)
-                >= stock_targets.get(item, 0)
+            if inventory.get(item, 0) + in_progress.get(item, 0) >= stock_targets.get(
+                item, 0
             ):
                 continue
             item_is_instant = is_item_instant_under_daily(
@@ -1108,7 +1150,9 @@ def should_skip_factory_visit(
                             else 0
                         )
                         if order_net > 0 and demand_plan is not None:
-                            rank = demand_plan.item_best_priority_rank.get(item, 999_999)
+                            rank = demand_plan.item_best_priority_rank.get(
+                                item, 999_999
+                            )
                             forbidden = forbidden_cache.for_rank(rank)
                         else:
                             forbidden = forbidden_for_restock
@@ -1147,10 +1191,7 @@ def should_skip_factory_visit(
                         recipes=recipes,
                     )
                     batch_cap_s = max(1.0, float(min_batch_seconds))
-                    if (
-                        not has_unknown_slot
-                        and rem_known_s < batch_cap_s - 1e-9
-                    ):
+                    if not has_unknown_slot and rem_known_s < batch_cap_s - 1e-9:
                         remaining_budget_s = batch_cap_s - rem_known_s
                         allow_overshoot_cycle = is_single_unlocked_item_building(
                             building,
@@ -1159,7 +1200,12 @@ def should_skip_factory_visit(
                         )
                         can_fit_under_budget = any(
                             (
-                                (dur := state.daily.observed_effective_durations_s.get(cand))
+                                (
+                                    dur
+                                    := state.daily.observed_effective_durations_s.get(
+                                        cand
+                                    )
+                                )
                                 is not None
                                 and float(dur) > 0.0
                                 and (
@@ -1235,9 +1281,7 @@ def reconcile_building_visit_queue_delta(
         ):
             preserve_prev = True
             if slot1_remaining_s is not None and prev.slot1_remaining_s is not None:
-                elapsed_s = max(
-                    0.0, (int(now_ms) - int(prev.recorded_at_ms)) / 1000.0
-                )
+                elapsed_s = max(0.0, (int(now_ms) - int(prev.recorded_at_ms)) / 1000.0)
                 expected_rem_s = max(0.0, float(prev.slot1_remaining_s) - elapsed_s)
                 if abs(float(slot1_remaining_s) - expected_rem_s) > 30.0:
                     preserve_prev = False
@@ -1326,7 +1370,9 @@ def record_building_action_mutation(
 
     if is_instant:
         produced = max(1, int(yield_qty))
-        state.dynamic.stock[item] = min(stock_cap, state.dynamic.stock.get(item, 0) + produced)
+        state.dynamic.stock[item] = min(
+            stock_cap, state.dynamic.stock.get(item, 0) + produced
+        )
     prev = state.dynamic.buildings.get(building)
     slots = list(
         observed_queue_slots
@@ -1488,7 +1534,9 @@ class FactoryProgressStore:
             raw_daily = dict(raw["daily"])
             daily_non_instant = raw_daily.pop("daily_non_instant_items", None) or []
             raw_anchor = raw_daily.pop("non_instant_calibrated_day_key", None)
-            raw_refreshed_days = raw_daily.pop("duration_refreshed_day_by_item", None) or {}
+            raw_refreshed_days = (
+                raw_daily.pop("duration_refreshed_day_by_item", None) or {}
+            )
             d = FactoryDailyCalibration(
                 **raw_daily,
                 non_instant_calibrated_day_key=str(raw_anchor or "").strip(),
