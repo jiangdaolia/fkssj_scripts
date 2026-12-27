@@ -72,6 +72,7 @@ async def execute_single_crate_fallback(
         ],
         tuple[int, CapturedFrame],
     ],
+    module_id: str = "island.cargo",
 ) -> tuple[TradeBerthSnapshot, TaskExecutionDraft, int, int, int, int, bool, CapturedFrame]:
     """高优按表礼让回退路径：标准化大绿勾判已装 + 逐箱详情卡直读 `owned/need` 跳过禁耗品安全单箱装货。
 
@@ -350,13 +351,30 @@ async def execute_single_crate_fallback(
     if remaining_missing == 0:
         clear_consumer_demands(ctx, berth_tid)
         if ship_departed_berth and arr_ms is not None:
+            async def _commit_return_arrival(
+                _ctx: TaskExecutionContext = ctx,
+                _mod_id: str = module_id,
+                _b_idx: int = berth_idx,
+                _arr_ms: int = arr_ms,
+            ) -> None:
+                if (
+                    _ctx.sink is not None
+                    and hasattr(_ctx.sink, "update_module_cooldowns")
+                    and hasattr(_ctx, "update_module_cooldowns")
+                ):
+                    await _ctx.update_module_cooldowns(
+                        _mod_id,
+                        {f"berth_{int(_b_idx)}_return_at": int(_arr_ms)},
+                    )
+
             draft = TaskExecutionDraft.waiting_schedule(
                 arr_ms,
-                persistent=False,
+                persistent=True,
                 wait_summary=f"货船发船返航途中（剩余约 {max(1, (rem_secs + 59) // 60)} 分钟）",
                 claimed_made_progress=True,
                 action_evidences=tuple(berth_evidences),
                 event=berth_event,
+                daily_commit_fn=_commit_return_arrival,
             )
         else:
             draft = TaskExecutionDraft.completed(

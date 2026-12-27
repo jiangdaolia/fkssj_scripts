@@ -13,7 +13,12 @@ import pytest
 
 from backend.engine.core.card_assembler import CardAssembler
 from backend.engine.core.context import CycleContext
-from backend.engine.core.contracts import TaskOutcomeStatus, TaskState
+from backend.engine.core.contracts import (
+    EligibilityView,
+    TaskEligibilityStatus,
+    TaskOutcomeStatus,
+    TaskState,
+)
 from backend.engine.core.executor import TaskPipelineExecutor
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.scheduler import TaskScheduler
@@ -318,6 +323,7 @@ async def test_departed_reads_return_countdown_and_go_badge_zero_click_short_cir
     f_port_departed = _make_port_frame(store_tpl)
 
     cfg: dict[str, Any] = {"island": {"cargo": True, "cargoDailyLoadLimit": 0}}
+    db, sink, acc_id = _create_sink(tmp_path, db_name="trade_depart_persist.db", desired_config=cfg)
     mod = IslandCargoModule()
     reg = ModuleRegistry([mod])
     start_ms = _shanghai_ms(2026, 12, 18, 12, 0)
@@ -326,6 +332,8 @@ async def test_departed_reads_return_countdown_and_go_badge_zero_click_short_cir
         registry=reg,
         template_store=store_tpl,
         desired_config=cfg,
+        sink=sink,
+        account_id=acc_id,
         start_wall_ms=start_ms,
     )
     state: dict[str, Any] = {"screen": "hud_with_badge"}
@@ -371,26 +379,68 @@ async def test_departed_reads_return_countdown_and_go_badge_zero_click_short_cir
     executor = TaskPipelineExecutor()
     unit_b1 = mod.task_units()[0]
 
-    # 第 1 轮：冷启动进港，1 下全部交货满载发船并原地读出 04:30:00 返航倒计时
+    # 第 1 轮：冷启动进港，1 下全部交货满载发船并原地读出 04:30:00 持久化返航倒计时
     rep1 = await executor.run_task_unit(unit_b1, harness.ctx)
     assert rep1.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep1.outcome.persistent_schedule is True
     assert rep1.outcome.made_progress is True
     assert rep1.outcome.wake_at_ms is not None
     assert rep1.outcome.wake_at_ms >= start_ms + (4 * 3600 + 30 * 60) * 1000
+    assert harness.ctx.get_module_cooldowns("island.cargo").get("berth_1_return_at") == rep1.outcome.wake_at_ms
     clicks_after_run1 = len(harness.bundle.raw_input.clicks)
 
-    # 第 2 轮：稳态下 GO! 无绿勾且未到返航时刻 -> 0 点击短路！
+    # 重启/冷启动时：evaluate_eligibility 读取持久化返航时间，未到期前直接 WAITING_SCHEDULE(persistent=True)
+    elig_mid = unit_b1.evaluate_eligibility(
+        EligibilityView(
+            account_id=acc_id,
+            day_key=harness.ctx.day_key,
+            now_ms=start_ms + 60_000,
+            desired_config=cfg,
+            runtime_state=db.get_real_engine_runtime_state(acc_id),
+        )
+    )
+    assert elig_mid.status is TaskEligibilityStatus.WAITING_SCHEDULE
+    assert elig_mid.persistent_schedule is True
+    assert elig_mid.wake_at_ms == rep1.outcome.wake_at_ms
+
+    # 到返航时刻后自动恢复 RUNNABLE
+    elig_due = unit_b1.evaluate_eligibility(
+        EligibilityView(
+            account_id=acc_id,
+            day_key=harness.ctx.day_key,
+            now_ms=rep1.outcome.wake_at_ms,
+            desired_config=cfg,
+            runtime_state=db.get_real_engine_runtime_state(acc_id),
+        )
+    )
+    assert elig_due.status is TaskEligibilityStatus.RUNNABLE
+
+    # 第 2 轮：稳态下 GO! 无绿勾且未到返航时刻 -> 0 点击短路并维持 persistent=True！
     state["screen"] = "hud_no_badge"
     rep2 = await executor.run_task_unit(unit_b1, harness.ctx)
     assert rep2.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep2.outcome.persistent_schedule is True
     assert rep2.outcome.made_progress is False
     assert len(harness.bundle.raw_input.clicks) == clicks_after_run1
 
-    # 人工退让恢复后：清除基线标记与内存船期 -> 即使无绿勾也强制进港重新建账！
+    # 人工退让恢复后：严格保留已出发货船的返航倒计时，不再抹除 arrival_at_ms
     mod.on_guard_recovered(harness.ctx, clear_ephemeral_schedules=True)  # type: ignore[arg-type]
-    rep3 = await executor.run_task_unit(unit_b1, harness.ctx)
-    assert len(harness.bundle.raw_input.clicks) > clicks_after_run1
-    assert rep3.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    trade_after_guard = harness.ctx.get_module_output("island.cargo")
+    assert trade_after_guard is not None
+    assert trade_after_guard.berths[0].arrival_at_ms == rep1.outcome.wake_at_ms
+    # 调度器/eligibility 层仍被持久化返航时间挡住，不会因人工退让提前重查
+    elig_after_guard = unit_b1.evaluate_eligibility(
+        EligibilityView(
+            account_id=acc_id,
+            day_key=harness.ctx.day_key,
+            now_ms=start_ms + 120_000,
+            desired_config=cfg,
+            runtime_state=db.get_real_engine_runtime_state(acc_id),
+        )
+    )
+    assert elig_after_guard.status is TaskEligibilityStatus.WAITING_SCHEDULE
+    assert elig_after_guard.persistent_schedule is True
+    assert elig_after_guard.wake_at_ms == rep1.outcome.wake_at_ms
 
 
 # ---------------------------------------------------------------------------

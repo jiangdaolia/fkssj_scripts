@@ -498,6 +498,11 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     bundle_iso.ocr._resolver = _iso_ocr_resolver
     reg_iso = ModuleRegistry([IslandCargoModule()])
     proj_iso = project_scheduling_config(cfg, module_registry=reg_iso)
+    await sink.update_module_cooldowns(
+        account_id,
+        "island.cargo",
+        {"berth_1_return_at": None, "berth_2_return_at": None, "berth_3_return_at": None},
+    )
     ctx_iso = CycleContext.for_snapshot(
         account_id=account_id,
         epoch="ep-77-s2b",

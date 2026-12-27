@@ -1607,9 +1607,10 @@ async def test_slice5_guard_recovery_state_preservation_cargo_timer_clear_and_ci
     assert trade_mod.execution_log.count("island.cargo:berth_1") == 1
     assert trade_mod.execution_log.count("island.cargo:berth_2") == 1
 
-    # 在上下文中写入模拟贸易卡片泊位返航倒计时，验证人工中断恢复时一并清空 arrival_at_ms
+    # 在上下文中写入模拟贸易卡片泊位返航倒计时，验证人工中断恢复时严格保留未到期返航 arrival_at_ms
     sess = engine._sessions[aid]
     assert sess.modular_ctx is not None
+    expected_return_at_ms = bundle.clock.now_ms() + 1_200_000
     sess.modular_ctx.set_module_output(
         "island.cargo",
         TradeFulfillmentResult(
@@ -1618,7 +1619,7 @@ async def test_slice5_guard_recovery_state_preservation_cargo_timer_clear_and_ci
                 TradeBerthSnapshot(
                     berth_index=2,
                     state="returning",
-                    arrival_at_ms=bundle.clock.now_ms() + 1_200_000,
+                    arrival_at_ms=expected_return_at_ms,
                 ),
             ),
         ),
@@ -1673,9 +1674,9 @@ async def test_slice5_guard_recovery_state_preservation_cargo_timer_clear_and_ci
     assert trade_mod.execution_log.count("island.cargo:berth_1") == 2  # 人工暂停恢复已清非持久化冷却与表行并重跑
     assert trade_mod.execution_log.count("island.cargo:berth_2") == 2  # 人工暂停恢复已清除贸易船内存倒计时并重跑！
 
-    cleaned_trade_out = sess.modular_ctx.get_module_output("island.cargo")
-    assert isinstance(cleaned_trade_out, TradeFulfillmentResult)
-    assert all(b.arrival_at_ms is None for b in cleaned_trade_out.berths)
+    preserved_trade_out = sess.modular_ctx.get_module_output("island.cargo")
+    assert isinstance(preserved_trade_out, TradeFulfillmentResult)
+    assert [b.arrival_at_ms for b in preserved_trade_out.berths] == [expected_return_at_ms]
 
     # 4. 触发安全熔断（全局急停）：原子停机（isStarted=false, runStatus='error'）、冻结最后业务快照并将 scheduler 置 idle、销毁会话内存
     bundle.activity_monitor.trigger_emergency_stop("Ctrl+Shift+Q")

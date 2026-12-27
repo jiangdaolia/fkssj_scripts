@@ -115,6 +115,70 @@ _PORT_CALIBRATED_OUTPUT_KEY: str = "_trade_port_baseline_calibrated"
 _PORT_CALIBRATED_DAY_KEY_OUTPUT_KEY: str = "_trade_port_baseline_day_key"
 
 
+def _berth_return_cooldown_key(berth_idx: int) -> str:
+    return f"berth_{int(berth_idx)}_return_at"
+
+
+def _read_stored_berth_return_ms(
+    runtime_state: Mapping[str, Any] | None,
+    module_id: str,
+    berth_idx: int,
+) -> int | None:
+    if not isinstance(runtime_state, Mapping):
+        return None
+    cooldowns = runtime_state.get("cooldowns")
+    if not isinstance(cooldowns, Mapping):
+        return None
+    raw = cooldowns.get(f"{module_id}:{_berth_return_cooldown_key(berth_idx)}")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+def _make_persist_berth_return_commit(
+    ctx: TaskExecutionContext,
+    *,
+    module_id: str,
+    berth_idx: int,
+    arrival_at_ms: int,
+):
+    async def _commit() -> None:
+        if (
+            ctx.sink is not None
+            and hasattr(ctx.sink, "update_module_cooldowns")
+            and hasattr(ctx, "update_module_cooldowns")
+        ):
+            await ctx.update_module_cooldowns(
+                module_id,
+                {_berth_return_cooldown_key(berth_idx): int(arrival_at_ms)},
+            )
+
+    return _commit
+
+
+async def _clear_stored_berth_return_if_present(
+    ctx: TaskExecutionContext,
+    *,
+    module_id: str,
+    berth_idx: int,
+) -> None:
+    if (
+        ctx.dry_run
+        or ctx.sink is None
+        or getattr(ctx.sink, "store", None) is None
+        or not hasattr(ctx.sink, "update_module_cooldowns")
+        or not hasattr(ctx, "get_module_cooldowns")
+    ):
+        return
+    key = _berth_return_cooldown_key(berth_idx)
+    if key in ctx.get_module_cooldowns(module_id):
+        await ctx.update_module_cooldowns(module_id, {key: None})
+
+
 def _build_trade_modal_table_demands(
     ctx: TaskExecutionContext,
     deficits: Mapping[str, int],
@@ -227,6 +291,17 @@ class IslandCargoBerthTask(BaseAutonomousTask):
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         if not _is_trade_enabled(view):
             return TaskEligibility.disabled("网页配置开关未开启")
+        stored_return_ms = _read_stored_berth_return_ms(
+            view.runtime_state,
+            self._module_id,
+            self.berth_index,
+        )
+        if stored_return_ms is not None and view.now_ms < stored_return_ms:
+            return TaskEligibility.waiting_schedule(
+                stored_return_ms,
+                reason="cargo_berth_returning",
+                persistent=True,
+            )
         return TaskEligibility.runnable()
 
     def _resolve_target_berth_indices(self, session: Any) -> set[int]:
@@ -632,11 +707,17 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             if arr_ms is not None:
                 draft = TaskExecutionDraft.waiting_schedule(
                     arr_ms,
-                    persistent=False,
+                    persistent=True,
                     wait_summary=f"货船发船返航途中（剩余约 {max(1, (rem_secs_val + 59) // 60)} 分钟）",
                     claimed_made_progress=True,
                     action_evidences=tuple(evidences),
                     event=dep_event,
+                    daily_commit_fn=_make_persist_berth_return_commit(
+                        ctx,
+                        module_id=self._module_id,
+                        berth_idx=berth_idx,
+                        arrival_at_ms=arr_ms,
+                    ),
                 )
             else:
                 draft = TaskExecutionDraft.completed(
@@ -891,7 +972,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 if prev_b is not None and prev_b.state == "returning" and prev_b.arrival_at_ms is not None:
                     d = TaskExecutionDraft.waiting_schedule(
                         prev_b.arrival_at_ms,
-                        persistent=False,
+                        persistent=True,
                         wait_summary=skip_reason,
                         claimed_made_progress=False,
                     )
@@ -990,9 +1071,15 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                     if rem_or_urg > 0 and arr_ms is not None:
                         berth_drafts[berth_tid] = TaskExecutionDraft.waiting_schedule(
                             arr_ms,
-                            persistent=False,
+                            persistent=True,
                             wait_summary=f"货船返航途中（剩余约 {max(1, (rem_or_urg + 59) // 60)} 分钟）",
                             claimed_made_progress=False,
+                            daily_commit_fn=_make_persist_berth_return_commit(
+                                ctx,
+                                module_id=self._module_id,
+                                berth_idx=berth_idx,
+                                arrival_at_ms=arr_ms,
+                            ),
                         )
                     else:
                         berth_drafts[berth_tid] = TaskExecutionDraft.completed(
@@ -1005,6 +1092,11 @@ class IslandCargoBerthTask(BaseAutonomousTask):
 
                 if state == "locked":
                     clear_consumer_demands(ctx, berth_tid)
+                    await _clear_stored_berth_return_if_present(
+                        ctx,
+                        module_id=self._module_id,
+                        berth_idx=berth_idx,
+                    )
                     berth_results[berth_idx] = TradeBerthSnapshot(
                         berth_index=berth_idx,
                         state="locked",
@@ -1018,6 +1110,11 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                     continue
 
                 if state == "claim":
+                    await _clear_stored_berth_return_if_present(
+                        ctx,
+                        module_id=self._module_id,
+                        berth_idx=berth_idx,
+                    )
                     before_btn_crop = crop_ref(port_frame.frame_bgr, *btn_roi)
                     safe_click(
                         ctx,
@@ -1111,6 +1208,11 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                     continue
 
                 if state == "docked":
+                    await _clear_stored_berth_return_if_present(
+                        ctx,
+                        module_id=self._module_id,
+                        berth_idx=berth_idx,
+                    )
                     checked_set = count_checked_crates(port_frame.frame_bgr, icon_cy)
                     missing = max(0, 4 - len(checked_set))
                     urgency_val = rem_or_urg if rem_or_urg > 0 else 999_999_999
@@ -1184,6 +1286,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                             forbidden_items=forbidden_items,
                             increment_daily_batch_load=self._increment_daily_batch_load,
                             read_departed_return_countdown=self._read_departed_return_countdown,
+                            module_id=self._module_id,
                         )
                         berth_results[berth_idx] = snap
                         berth_drafts[berth_tid] = draft
@@ -1314,6 +1417,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             wait_summary=primary.wait_summary,
             error_reason=primary.error_reason,
             event=primary.event,
+            daily_commit_fn=primary.daily_commit_fn,
             resume_context=dict(primary.resume_context),
             peer_drafts=peer_drafts,
         )
@@ -1427,24 +1531,11 @@ class IslandCargoModule(BaseGameplayModule):
         *,
         clear_ephemeral_schedules: bool = False,
     ) -> None:
-        """人工中断恢复时清除单船内存返航倒计时与稳态短路基线标记，迫使下轮进港重新建账。"""
+        """人工中断恢复时仅清除稳态短路基线标记，严格保留已出发货船的持久化返航倒计时。"""
         if not clear_ephemeral_schedules:
             return
         ctx.set_output(_PORT_CALIBRATED_OUTPUT_KEY, False)
         ctx.set_output(_PORT_CALIBRATED_DAY_KEY_OUTPUT_KEY, "")
-        prev_trade = ctx.get_module_output(self.descriptor.module_id)
-        if not isinstance(prev_trade, TradeFulfillmentResult) or not prev_trade.berths:
-            return
-        from dataclasses import replace
-
-        cleaned_berths = tuple(
-            replace(b, arrival_at_ms=None) if b.arrival_at_ms is not None else b
-            for b in prev_trade.berths
-        )
-        ctx.set_module_output(
-            self.descriptor.module_id,
-            replace(prev_trade, berths=cleaned_berths),
-        )
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         return build_trade_port_card(ctx, module_id=self.descriptor.module_id)
