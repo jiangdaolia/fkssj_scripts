@@ -80,22 +80,26 @@ from backend.engine.modules.world.layout import (
     fleet_select_checkbox_pt,
 )
 from backend.engine.modules.world.treasure_loot_repair import (
+    DEFAULT_FLEET_MAX_DURABILITY,
     WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
     WorldTreasureLootRepairTask,
     is_treasure_loot_repair_enabled,
     read_loot_repair_int_cooldown,
+    resolve_fleet_max_durabilities,
+    resolve_fleet_repair_thresholds,
     shanghai_hour_key,
 )
 from backend.engine.modules.world.treasure_loot_vision import (
     LOOT_COOLDOWN_KEY,
     LOOT_DEFAULT_RETRY_COOLDOWN_S,
+    LOOT_DEPART_ARRIVAL_BUFFER_S,
     LOOT_LEVEL_MEDIUM,
     LOOT_LEVEL_MEGA1,
     LOOT_LEVEL_MEGA2,
     LOOT_LEVEL_SMALL,
     LOOT_LIST_SWIPE_UP_END,
     LOOT_LIST_SWIPE_UP_START,
-    LOOT_MAX_RETURN_RECHECK_S,
+    LOOT_MAX_ARRIVAL_RECHECK_S,
     LOOT_MIN_RETURN_RECHECK_S,
     LOOT_MODAL_SAFE_DISMISS_PT,
     LOOT_OPEN_LIST_BTN_PT,
@@ -105,6 +109,7 @@ from backend.engine.modules.world.treasure_loot_vision import (
     LOOT_REFRESH_BUFFER_MS,
     LOOT_REPAIR_DONE_HOUR_KEY,
     LOOT_REPAIR_DUE_AT_KEY,
+    LOOT_REPAIR_MID_RUN_KEY,
     LOOT_REPAIR_TRIGGER_HOUR_KEY,
     LOOT_REPEAT_RECHECK_S,
     LOOT_TARGET_GO_BTN_PT,
@@ -260,6 +265,7 @@ class _FleetDispatchOutcome:
     busy_remaining_s: int | None = None
     transient_retry: bool = False
     dispatched_one_way_s: int | None = None
+    low_durability_indices: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -272,6 +278,7 @@ class _LootScanOutcome:
     busy_remaining_s: int | None = None
     transient_retry: bool = False
     dispatched_one_way_s: int | None = None
+    low_durability_indices: tuple[int, ...] = ()
 
 
 def _build_dispatch_event(result: TreasureLootResult) -> TaskEventContribution:
@@ -555,6 +562,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         busy_remaining_s = scan_outcome.busy_remaining_s
         transient_retry = scan_outcome.transient_retry
         dispatched_one_way_s = scan_outcome.dispatched_one_way_s
+        low_durability_indices = scan_outcome.low_durability_indices
 
         # 3. 多等待源取 min(...) 排程下次精准唤醒
         finish_now_ms = live_now_ms(ctx)
@@ -578,16 +586,19 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             has_repeat_plan = any(p.repeat_attack for p in eligible_by_daily)
             if dispatched_count > 0 and has_repeat_plan:
                 if dispatched_one_way_s is not None and dispatched_one_way_s > 0:
+                    # 战斗/占领时长随机：按单程行军抵达 + 10s 首次复查（[20s..120s]），抵达后靠实时倒计时精准接力
                     repeat_wait_s = max(
                         LOOT_MIN_RETURN_RECHECK_S,
                         min(
-                            dispatched_one_way_s * 2
-                            + int(LOOT_REFRESH_BUFFER_MS // 1000),
-                            LOOT_MAX_RETURN_RECHECK_S,
+                            dispatched_one_way_s + LOOT_DEPART_ARRIVAL_BUFFER_S,
+                            LOOT_MAX_ARRIVAL_RECHECK_S,
                         ),
                     )
                     repeat_wait_from_march = True
                 wake_candidates.append(finish_now_ms + repeat_wait_s * 1000)
+            elif dispatched_count == 0 and has_wanted_stock and low_durability_indices:
+                # 全员空闲舰队均低于维修阈值 -> 交由同模块 repair 立刻点修，30s 后复查（若仍在维修中则读维修倒计时接力）
+                wake_candidates.append(finish_now_ms + LOOT_TRANSIENT_RETRY_S * 1000)
             elif dispatched_count == 0 and has_wanted_stock and fleet_busy:
                 # 货轮仍在但目标舰队正行军/返航：按最早返航倒计时 + 5s 精准唤醒抢船/补刀，无倒计时则 60s 兜底
                 if busy_remaining_s is not None and busy_remaining_s > 0:
@@ -604,10 +615,24 @@ class WorldTreasureLootTask(BaseAutonomousTask):
 
         next_due_ms = min(wake_candidates)
 
-        # 目标档位货轮已清空时，联动唤醒同模块 `world.treasureLoot:repair` 在本小时执行一次普通汽油满血修船
+        # 触发同模块 `world.treasureLoot:repair` 的两大精准时机：
+        # 1) 抢船途中检测到空闲舰队耐久低于 `world.fleet.repairThresholds` -> 立刻中途点修（不写本小时完成标记）；
+        # 2) 目标档位货轮已清空（剩余=0）-> 同小时去重执行一次清空后全员修满。
         extra_cooldowns: dict[str, int] = {}
         peer_drafts: dict[str, TaskExecutionDraft] = {}
-        if (
+        if low_durability_indices and is_treasure_loot_repair_enabled(ctx):
+            extra_cooldowns[LOOT_REPAIR_DUE_AT_KEY] = finish_now_ms
+            extra_cooldowns[LOOT_REPAIR_MID_RUN_KEY] = 1
+            peer_drafts[WORLD_TREASURE_LOOT_REPAIR_TASK_ID] = (
+                TaskExecutionDraft.waiting_schedule(
+                    finish_now_ms,
+                    wait_summary=f"舰队 {[i + 1 for i in low_durability_indices]} 耐久低于维修阈值，立即中途普通维修",
+                    persistent=True,
+                    verified_noop=True,
+                    verified_noop_reason="armed_by_treasure_loot_low_durability",
+                )
+            )
+        elif (
             eligible_by_daily
             and not has_wanted_stock
             and is_treasure_loot_repair_enabled(ctx)
@@ -625,6 +650,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             )
             if done_hour != cur_hour_key and pending_repair_due is None:
                 extra_cooldowns[LOOT_REPAIR_DUE_AT_KEY] = finish_now_ms
+                extra_cooldowns[LOOT_REPAIR_MID_RUN_KEY] = 0
                 extra_cooldowns[LOOT_REPAIR_TRIGGER_HOUR_KEY] = cur_hour_key
                 # 同步通过 peer_drafts 通知调度器立即解除同模块修船任务原有长休眠槽位
                 peer_drafts[WORLD_TREASURE_LOOT_REPAIR_TASK_ID] = (
@@ -714,12 +740,14 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 claimed_made_progress=True,
                 action_evidences=evidences,
                 event=dispatch_event,
+                peer_drafts=peer_drafts or None,
             )
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
             claimed_made_progress=True,
             action_evidences=evidences,
             event=dispatch_event,
+            peer_drafts=peer_drafts or None,
         )
 
     def _open_loot_list_with_retry(
@@ -782,6 +810,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         busy_remaining_s: int | None = None
         transient_retry = False
         dispatched_one_way_s: int | None = None
+        low_durability_indices: tuple[int, ...] = ()
 
         for scroll_idx in range(_MAX_LIST_SCROLLS + 3):
             raise_if_interrupted(ctx)
@@ -924,6 +953,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             fleet_busy = dispatch.fleet_busy
             busy_remaining_s = dispatch.busy_remaining_s
             dispatched_one_way_s = dispatch.dispatched_one_way_s
+            low_durability_indices = dispatch.low_durability_indices
             if dispatch.sent_indices:
                 dispatched_count += len(dispatch.sent_indices)
                 dispatched_entries.append(
@@ -961,6 +991,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             busy_remaining_s=busy_remaining_s,
             transient_retry=transient_retry,
             dispatched_one_way_s=dispatched_one_way_s,
+            low_durability_indices=low_durability_indices,
         )
 
     def _read_personal_progress_via_rank(
@@ -1027,12 +1058,12 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             )
 
         wanted_indices = {p.fleet_index for p in eligible_plans}
-        idle_targets = [
-            row.index
+        idle_rows = [
+            row
             for row in obs.rows
             if row.index in wanted_indices and row.state is FleetState.IDLE
         ]
-        if not idle_targets:
+        if not idle_rows:
             busy_secs = [
                 int(row.march_remaining_s)
                 for row in obs.rows
@@ -1054,8 +1085,37 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 busy_remaining_s=min_busy_s,
             )
 
-        # 精确同步勾选态：先取消非目标已勾选行，再勾选目标空闲行
-        target_set = set(idle_targets[:_MAX_DISPATCH_ATTEMPTS_PER_RUN])
+        # 出征前零点击按船下血条比例比对 `world.fleet.repairThresholds`：
+        # 低于阈值的残血舰队留港交由同模块 repair 中途维修，健康空闲舰队照常出征。
+        repair_enabled = is_treasure_loot_repair_enabled(ctx)
+        thresholds = resolve_fleet_repair_thresholds(ctx)
+        max_durs = resolve_fleet_max_durabilities(ctx.runtime_state)
+        healthy_idle_targets: list[int] = []
+        low_durability_indices: list[int] = []
+        for row in idle_rows:
+            if repair_enabled and row.durability_ratio is not None and 0 <= row.index < 3:
+                max_dur = max_durs.get(row.index, DEFAULT_FLEET_MAX_DURABILITY)
+                threshold_ratio = min(1.0, thresholds[row.index] / float(max(1, max_dur)))
+                if row.durability_ratio < threshold_ratio:
+                    low_durability_indices.append(row.index)
+                    continue
+            healthy_idle_targets.append(row.index)
+
+        if not healthy_idle_targets:
+            safe_click(
+                ctx,
+                FLEET_SELECT_SAFE_CLOSE_PT[0],
+                FLEET_SELECT_SAFE_CLOSE_PT[1],
+                label="treasure_loot:close_fleet_select_low_durability",
+                settle_s=settle,
+            )
+            return _FleetDispatchOutcome(
+                reason=f"空闲舰队 {[i + 1 for i in low_durability_indices]} 耐久低于维修阈值，优先中途普通维修",
+                low_durability_indices=tuple(low_durability_indices),
+            )
+
+        # 精确同步勾选态：先取消非目标已勾选行，再勾选健康目标空闲行
+        target_set = set(healthy_idle_targets[:_MAX_DISPATCH_ATTEMPTS_PER_RUN])
         for row in obs.rows:
             if row.checkbox is CheckboxState.CHECKED and row.index not in target_set:
                 cx, cy = fleet_select_checkbox_pt(row.index)
@@ -1137,17 +1197,39 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 transient_retry=True,
             )
 
-        # 弹窗已关闭回到大地图：零弹窗读取左下角「我的舰队」栏，获取刚出征舰队单程行军倒计时
+        # 弹窗已关闭回到大地图：若底层货轮详情弹窗仍压着先点左侧空白关掉（撤退本就要关，零额外点击），
+        # 再从干净大地图读取左下角「我的舰队」单程行军倒计时
+        bar_frame = post_frame
+        if observe_treasure_loot_target(ctx, post_frame).is_target_popup:
+            safe_click(
+                ctx,
+                LOOT_MODAL_SAFE_DISMISS_PT[0],
+                LOOT_MODAL_SAFE_DISMISS_PT[1],
+                label="treasure_loot:dismiss_target_after_depart",
+                settle_s=settle,
+            )
+            bar_frame = capture_frame(ctx)
         _marching, march_secs = read_marching_fleet_countdowns(
             self._fleet_service,
             ctx,
             checked_indices,
-            frame=post_frame,
+            frame=bar_frame,
         )
+        if not march_secs and settle > 0.0:
+            ports = getattr(ctx, "ports", None)
+            if ports is not None:
+                ports.clock.sleep_interruptible(0.5)
+            _marching, march_secs = read_marching_fleet_countdowns(
+                self._fleet_service,
+                ctx,
+                checked_indices,
+                frame=capture_frame(ctx),
+            )
         min_one_way_s = min(march_secs) if march_secs else None
         return _FleetDispatchOutcome(
             sent_indices=checked_indices,
             dispatched_one_way_s=min_one_way_s,
+            low_durability_indices=tuple(low_durability_indices),
         )
 
     async def withdraw(

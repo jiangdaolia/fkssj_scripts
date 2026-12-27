@@ -61,6 +61,7 @@ class FleetSelectRow:
     state: FleetState
     checkbox: CheckboxState
     march_remaining_s: int | None = None
+    durability_ratio: float | None = None
 
     def as_candidate(self) -> FleetCandidate:
         return FleetCandidate(index=self.index, power=self.power, state=self.state)

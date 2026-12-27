@@ -122,6 +122,49 @@ def _select_fleet_bar_slot0_x(centers_x: list[float], *, max_fleets: int) -> flo
     return best_x
 
 
+# 「选择舰队」弹窗每行船图标正下方耐久度血条内槽（894×1674 实机标定，x=43..231, dy=195..201）
+_DURABILITY_BAR_X: tuple[int, int] = (43, 231)
+_DURABILITY_BAR_DY: tuple[int, int] = (195, 201)
+_DURABILITY_CARD_BG_DY: tuple[int, int] = (208, 215)
+
+
+def estimate_fleet_select_durability_ratio(
+    frame_bgr: np.ndarray,
+    row_index: int,
+) -> float | None:
+    """零点击测算「选择舰队」单行船下耐久度血条填充比例（0.0..1.0），非有效实机血条返回 None。"""
+    top = fleet_select_row_top(row_index)
+    bg_roi = (
+        _DURABILITY_BAR_X[0],
+        top + _DURABILITY_CARD_BG_DY[0],
+        _DURABILITY_BAR_X[1],
+        top + _DURABILITY_CARD_BG_DY[1],
+    )
+    bg_patch = _io.crop(frame_bgr, bg_roi)
+    if bg_patch.size == 0:
+        return None
+    bg_hsv = cv2.cvtColor(bg_patch, cv2.COLOR_BGR2HSV)
+    # 校验血条正下方为浅灰蓝卡片底色，防止纯黑/噪声合成帧假阳性误判 0%
+    if float(np.mean(bg_hsv[:, :, 2] > 160)) < 0.70:
+        return None
+
+    bar_roi = (
+        _DURABILITY_BAR_X[0],
+        top + _DURABILITY_BAR_DY[0],
+        _DURABILITY_BAR_X[1],
+        top + _DURABILITY_BAR_DY[1],
+    )
+    bar_patch = _io.crop(frame_bgr, bar_roi)
+    if bar_patch.size == 0:
+        return None
+    hsv = cv2.cvtColor(bar_patch, cv2.COLOR_BGR2HSV)
+    filled_cols = np.mean((hsv[:, :, 1] > 90) & (hsv[:, :, 2] > 110), axis=0) > 0.5
+    dark_cols = np.mean(hsv[:, :, 2] < 85, axis=0) > 0.5
+    if float(np.mean(filled_cols | dark_cols)) < 0.85:
+        return None
+    return max(0.0, min(1.0, float(np.mean(filled_cols))))
+
+
 def classify_checkbox(frame_bgr: np.ndarray, row_index: int) -> CheckboxState:
     """按行左上复选框像素判别勾选 / 未勾选 / 隐藏（行军忙碌舰队隐藏复选框）。"""
     top = fleet_select_row_top(row_index)
@@ -326,6 +369,9 @@ class WorldFleetService:
                     state=fleet_state,
                     checkbox=checkbox,
                     march_remaining_s=remaining,
+                    durability_ratio=estimate_fleet_select_durability_ratio(
+                        frm.frame_bgr, idx
+                    ),
                 )
             )
 
