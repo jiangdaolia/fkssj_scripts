@@ -308,8 +308,8 @@ def test_unified_short_duration_dynamic_mix_to_over_5min_with_zero_probe_wait() 
         "木材": 2000,
         "塑料": 2000,
         "布匹": 50,
-        "长绳": 10,  # 已知 120s
-        "粗纸": 10,  # 已知 120s（排 1 件长绳后长绳=11 > 粗纸=10，动态重算交替混排）
+        "长绳": 30,  # 已知 120s（布匹秒产剥离后 w=3 -> 分母 150，30/150 == 10/50，首槽按槽位选长绳）
+        "粗纸": 10,  # 已知 120s（w=1 -> 分母 50，排 1 件长绳后 31/150 > 10/50，动态重算交替混排）
     }
     unit, reg, harness, sim = _build_unified_produce_sim(
         ring=ring,

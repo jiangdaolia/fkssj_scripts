@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import IntEnum
+from fractions import Fraction
 from typing import TYPE_CHECKING, Collection, Mapping, Sequence
 
 from backend.engine.core.demand_table import OrderedDemandRow
@@ -36,6 +37,52 @@ if TYPE_CHECKING:
 
 _DEFAULT_RING_FALLBACK_DISTANCE: int = 999_999
 _DURATION_EPSILON_S: float = 1e-9
+DEFAULT_RESTOCK_BOTTOM_TIER_WEIGHT: Fraction = Fraction(3, 1)
+DEFAULT_RESTOCK_TOP_TIER_WEIGHT: Fraction = Fraction(1, 1)
+
+
+def compute_building_restock_tier_weights(
+    building_items: Sequence[tuple[str, RecipeNode]],
+    *,
+    permanent_instant_items: Collection[str] = (),
+    bottom_weight: Fraction = DEFAULT_RESTOCK_BOTTOM_TIER_WEIGHT,
+    top_weight: Fraction = DEFAULT_RESTOCK_TOP_TIER_WEIGHT,
+) -> dict[str, Fraction]:
+    """计算单座常规厂内已解锁非秒产的底层倾斜权重（默认 3:1 线性递减）。
+
+    规则：
+    - 先剥离已知永久秒产（秒产在空厂原地补满，不参与非秒产闲时排队）；
+    - 对剩余非秒产按解锁阶位（`unlock_level` 升序 -> `slot` 升序 -> 物品名）排序；
+    - 仅剩 `<= 1` 个非秒产时权重为 `1`；否则从第 0 位 `bottom_weight`（默认 `3`）
+      线性递减至末位 `top_weight`（默认 `1`），全程使用精确 `Fraction`。
+    """
+    instant_set = frozenset(
+        str(x).strip() for x in permanent_instant_items if str(x).strip()
+    )
+    non_instants = sorted(
+        (
+            (item, node)
+            for item, node in building_items
+            if item not in instant_set
+        ),
+        key=lambda pair: (
+            pair[1].unlock_level if pair[1].unlock_level is not None else 999_999,
+            pair[1].slot if pair[1].slot is not None else 999_999,
+            pair[0],
+        ),
+    )
+    count = len(non_instants)
+    if count == 0:
+        return {}
+    if count == 1:
+        return {non_instants[0][0]: Fraction(1, 1)}
+
+    span = Fraction(bottom_weight) - Fraction(top_weight)
+    denom = count - 1
+    return {
+        item: Fraction(top_weight) + span * Fraction(denom - idx, denom)
+        for idx, (item, _) in enumerate(non_instants)
+    }
 
 
 class Wave2SortBucket(IntEnum):
