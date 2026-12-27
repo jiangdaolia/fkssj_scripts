@@ -841,3 +841,710 @@ def test_farm_growing_plot_info_clamps_absurd_ocr_duration() -> None:
     )
     assert ind_tag == "farm_shortest"
     assert ind_wake_ms == now_ms + FARM_MAX_SINGLE_CHECK_WAIT_S * 1000
+
+
+def test_treasure_loot_open_list_retries_when_first_click_stays_on_overview() -> None:
+    """实机回归：点击「货轮列表」首击被吞仍停在总览弹窗时，须自动补点一次并成功完成出征。"""
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    orig_click = h.bundle.ports.input_driver.click
+    open_clicks: list[str] = []
+
+    def _swallow_first_open_click(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        if label.startswith("treasure_loot:open_list"):
+            open_clicks.append(label)
+            if len(open_clicks) == 1:
+                # 首次点击被吞，画面仍留在总览弹窗
+                return None
+            state["screen"] = "list"
+            return None
+        return orig_click(x, y, **kwargs)
+
+    h.bundle.ports.input_driver.click = _swallow_first_open_click  # type: ignore[method-assign]
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert len(open_clicks) == 2
+    assert state["dispatched"] is True
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+
+
+def test_treasure_loot_list_unverified_uses_short_transient_retry_instead_of_next_refresh() -> (
+    None
+):
+    """实机回归（13:06:54 现场）：目标档位仍有剩余货轮但点击「货轮列表」未验真时，不得睡到 33 分钟后下轮刷新，须 30s 短冷却重试。"""
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_TRANSIENT_RETRY_S,
+    )
+
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][0]["repeatAttack"] = True
+    start_ms = h.bundle.ports.clock.now_ms()
+    orig_click = h.bundle.ports.input_driver.click
+    orig_ocr = h.bundle.ports.vision.ocr_roi
+
+    def _long_refresh_ocr(
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        **kwargs: Any,
+    ) -> list[OcrLine]:
+        lines = orig_ocr(frame_bgr, roi, **kwargs)
+        return [
+            OcrLine(
+                text="下次刷新时间 33分00秒"
+                if "下次刷新时间" in ln.text
+                else ln.text,
+                confidence=ln.confidence,
+                bbox=ln.bbox,
+            )
+            for ln in lines
+        ]
+
+    def _never_open_list(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        if label.startswith("treasure_loot:open_list"):
+            # 模拟列表弹窗始终未打开，画面停留在总览弹窗
+            return None
+        return orig_click(x, y, **kwargs)
+
+    h.bundle.ports.vision.ocr_roi = _long_refresh_ocr  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click = _never_open_list  # type: ignore[method-assign]
+
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert state["dispatched"] is False
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    wake_at = rep.pipeline_report.outcome.wake_at_ms
+    assert wake_at is not None
+    # 必须按 30s 短重试唤醒，而不是被 33 分钟刷新倒计时拉到 13:39:57
+    assert start_ms + (LOOT_TRANSIENT_RETRY_S - 5) * 1000 <= wake_at <= start_ms + (
+        LOOT_TRANSIENT_RETRY_S + 10
+    ) * 1000
+
+
+def test_treasure_loot_transient_dispatch_failure_uses_short_retry_when_stock_remains() -> (
+    None
+):
+    """实机回归：目标档位仍有货轮，但前往后未检测到货轮详情/选队弹窗时，须 30s 短冷却重试而非睡到下轮刷新。"""
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_TRANSIENT_RETRY_S,
+    )
+
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    start_ms = h.bundle.ports.clock.now_ms()
+    orig_click = h.bundle.ports.input_driver.click
+    orig_ocr = h.bundle.ports.vision.ocr_roi
+
+    def _long_refresh_ocr(
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        **kwargs: Any,
+    ) -> list[OcrLine]:
+        lines = orig_ocr(frame_bgr, roi, **kwargs)
+        return [
+            OcrLine(
+                text="下次刷新时间 40分00秒"
+                if "下次刷新时间" in ln.text
+                else ln.text,
+                confidence=ln.confidence,
+                bbox=ln.bbox,
+            )
+            for ln in lines
+        ]
+
+    def _drop_fleet_select(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        if label.startswith("treasure_loot:open_fleet_select_"):
+            # 点击前往后选队弹窗未弹出
+            state["screen"] = "world_map"
+            return None
+        return orig_click(x, y, **kwargs)
+
+    h.bundle.ports.vision.ocr_roi = _long_refresh_ocr  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click = _drop_fleet_select  # type: ignore[method-assign]
+
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert state["dispatched"] is False
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    wake_at = rep.pipeline_report.outcome.wake_at_ms
+    assert wake_at is not None
+    assert start_ms + (LOOT_TRANSIENT_RETRY_S - 5) * 1000 <= wake_at <= start_ms + (
+        LOOT_TRANSIENT_RETRY_S + 10
+    ) * 1000
+
+
+def test_treasure_loot_busy_fleet_without_repeat_attack_still_wakes_on_return() -> None:
+    """实机回归：未开启 repeatAttack 但首次进场时目标舰队正行军未派出一队，须按返航倒计时 + 5s 唤醒抢船而非跳过整波。"""
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][0]["repeatAttack"] = False
+    start_ms = h.bundle.ports.clock.now_ms()
+    orig_ocr = h.bundle.ports.vision.ocr_roi
+    orig_click = h.bundle.ports.input_driver.click
+
+    def _long_refresh_ocr(
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        **kwargs: Any,
+    ) -> list[OcrLine]:
+        lines = orig_ocr(frame_bgr, roi, **kwargs)
+        return [
+            OcrLine(
+                text="下次刷新时间 45分00秒"
+                if "下次刷新时间" in ln.text
+                else ln.text,
+                confidence=ln.confidence,
+                bbox=ln.bbox,
+            )
+            for ln in lines
+        ]
+
+    def _busy_fleet_select(ctx: Any, frame: Any) -> FleetSelectSnapshot:
+        _ = (ctx, frame)
+        if state["screen"] != "fleet_select":
+            return FleetSelectSnapshot(
+                frame_id="none",
+                rows=(),
+                gasoline_balance=None,
+                gasoline_cost=None,
+            )
+        return FleetSelectSnapshot(
+            frame_id="fleet_select",
+            rows=(
+                FleetSelectRow(
+                    index=0,
+                    name="舰队一",
+                    state=FleetState.MARCHING,
+                    power=8_248_000,
+                    checkbox=CheckboxState.UNCHECKED,
+                    march_remaining_s=35,
+                ),
+            ),
+            gasoline_balance=50_000,
+            gasoline_cost=500,
+        )
+
+    def _close_busy_click(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        if label == "treasure_loot:close_fleet_select_no_idle":
+            state["screen"] = "world_map"
+        return orig_click(x, y, **kwargs)
+
+    h.bundle.ports.vision.ocr_roi = _long_refresh_ocr  # type: ignore[method-assign]
+    unit._fleet_service.read_fleet_select = _busy_fleet_select  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click = _close_busy_click  # type: ignore[method-assign]
+
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert state["dispatched"] is False
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    wake_at = rep.pipeline_report.outcome.wake_at_ms
+    assert wake_at is not None
+    # 35s 返航 + 5s 缓冲 = 40s（远早于 45 分钟刷新倒计时）
+    assert start_ms + 35_000 <= wake_at <= start_ms + 50_000
+
+
+def test_observe_treasure_loot_list_tolerates_whitespace_in_title() -> None:
+    """回归：OCR 将标题识别为「货轮 列表」等含空格变体时仍正向验真货轮列表弹窗。"""
+    from backend.engine.modules.world.treasure_loot_vision import (
+        observe_treasure_loot_list,
+    )
+
+    _unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    state["screen"] = "list"
+    orig_ocr = h.bundle.ports.vision.ocr_roi
+
+    def _spaced_title_ocr(
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        **kwargs: Any,
+    ) -> list[OcrLine]:
+        lines = orig_ocr(frame_bgr, roi, **kwargs)
+        return [
+            OcrLine(
+                text="货轮 列表" if ln.text == "货轮列表" else ln.text,
+                confidence=ln.confidence,
+                bbox=ln.bbox,
+            )
+            for ln in lines
+        ]
+
+    h.bundle.ports.vision.ocr_roi = _spaced_title_ocr  # type: ignore[method-assign]
+    obs = observe_treasure_loot_list(h.ctx, h.bundle.ports.window.capture_frame())
+    assert obs.is_list_panel is True
+    assert len(obs.rows) == 1
+    assert obs.rows[0].name == "小型货轮19"
+
+
+def test_treasure_loot_dispatch_uses_world_fleet_bar_march_countdown_for_repeat_wake() -> (
+    None
+):
+    """实机改进：出征后零弹窗读取大地图左下角舰队单程倒计时 T，按 2*T+5s 精准唤醒补刀，并产出出征事件。"""
+    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][0]["repeatAttack"] = True
+    start_ms = h.bundle.ports.clock.now_ms()
+    orig_ocr = h.bundle.ports.vision.ocr_roi
+
+    def _long_refresh_ocr(
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        **kwargs: Any,
+    ) -> list[OcrLine]:
+        lines = orig_ocr(frame_bgr, roi, **kwargs)
+        return [
+            OcrLine(
+                text="下次刷新时间 40分00秒"
+                if "下次刷新时间" in ln.text
+                else ln.text,
+                confidence=ln.confidence,
+                bbox=ln.bbox,
+            )
+            for ln in lines
+        ]
+
+    def _fake_fleet_bar(ctx: Any, frame: Any = None) -> WorldFleetStatus:
+        _ = (ctx, frame)
+        return WorldFleetStatus(
+            frame_id="bar_post_depart",
+            slots=(
+                FleetSlot(index=0, state=FleetState.MARCHING, march_remaining_s=72),
+            ),
+            coarse_gasoline=50_000,
+        )
+
+    h.bundle.ports.vision.ocr_roi = _long_refresh_ocr  # type: ignore[method-assign]
+    unit._fleet_service.read_world_fleet_bar = _fake_fleet_bar  # type: ignore[method-assign]
+
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert state["dispatched"] is True
+    assert rep.pipeline_report is not None
+    outcome = rep.pipeline_report.outcome
+    assert outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert outcome.made_progress is True
+    assert outcome.event is not None
+    assert "成功出征 1 支舰队" in str(
+        outcome.event.title if hasattr(outcome.event, "title") else outcome.event
+    )
+    wake_at = outcome.wake_at_ms
+    assert wake_at is not None
+    # 单程 72s -> 往返 2*72 + 5 = 149s
+    assert start_ms + 144_000 <= wake_at <= start_ms + 160_000
+
+
+def test_treasure_loot_empty_stock_arms_post_loot_repair_once_per_hour() -> None:
+    """实机需求：发现目标档位货轮已无剩余时，立即写入 loot_repair_due_at 唤醒修船任务；同小时已修则不重复唤醒。"""
+    from backend.engine.modules.world.treasure_loot_repair import (
+        WorldTreasureLootRepairTask,
+        shanghai_hour_key,
+    )
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_REPAIR_DONE_HOUR_KEY,
+        LOOT_REPAIR_DUE_AT_KEY,
+    )
+
+    unit, _reg, h, _state = _build_loot_contract_harness(mode="noop_empty")
+    h.ctx.desired_config["world"]["fleet"] = {"repair": True}
+    now_ms = h.bundle.ports.clock.now_ms()
+
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert rep.pipeline_report is not None
+    cds = h.ctx.runtime_state.get("cooldowns", {})
+    repair_key = f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_DUE_AT_KEY}"
+    assert int(cds.get(repair_key, 0)) >= now_ms
+
+    # 同模块修船任务立即变为 runnable
+    repair_task = WorldTreasureLootRepairTask()
+    elig = repair_task.evaluate_eligibility(
+        EligibilityView(
+            account_id=1,
+            day_key="2026-12-26",
+            now_ms=int(cds[repair_key]) + 100,
+            desired_config=h.ctx.desired_config,
+            runtime_state=h.ctx.runtime_state,
+        )
+    )
+    assert elig.status.value == "runnable"
+
+    # 若本小时已修完，再次遇空船不再重复写入 loot_repair_due_at
+    unit2, _reg2, h2, _state2 = _build_loot_contract_harness(mode="noop_empty")
+    h2.ctx.desired_config["world"]["fleet"] = {"repair": True}
+    done_key = f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_DONE_HOUR_KEY}"
+    h2.ctx.runtime_state = {"cooldowns": {done_key: shanghai_hour_key(now_ms)}}
+    asyncio.run(h2.runner.run_task_unit(unit2, h2.ctx))
+    cds2 = h2.ctx.runtime_state.get("cooldowns", {})
+    assert int(cds2.get(repair_key, 0)) == 0
+
+
+def test_treasure_loot_repair_task_repairs_idle_and_waits_for_marching_fleet() -> None:
+    """实机回归：货轮后修船先修空闲舰队，对仍在返航途中的舰队按返航倒计时 + 5s 排程补修；全部空闲后记本小时完成。"""
+    from backend.engine.modules.world.fleet_repair import (
+        FLEET_DETAIL_REPAIR_SAFE_PT,
+        FLEET_DETAIL_SAFE_DISMISS_PT,
+    )
+    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.modules.world.treasure_loot_repair import (
+        WorldTreasureLootRepairTask,
+        shanghai_hour_key,
+    )
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_REPAIR_DONE_HOUR_KEY,
+        LOOT_REPAIR_DUE_AT_KEY,
+    )
+
+    fleet_svc = WorldFleetService()
+    repair_task = WorldTreasureLootRepairTask(fleet_service=fleet_svc)
+    mod = WorldTreasureLootModule()
+    mod.units = (repair_task,)
+    reg = ModuleRegistry([mod])
+    cfg = _sample_loot_cfg()
+    cfg["world"]["fleet"] = {"repair": True}
+    cfg["world"]["treasureLoot"]["fleets"][1] = {
+        "enabled": True,
+        "levels": 3,
+        "hours": [],
+        "participationMode": "always",
+        "departureProgressMax": 99,
+        "maxPersonalProgress": 100,
+        "repeatAttack": True,
+    }
+    now_ms = 1_798_275_900_000
+    h = build_contract_offline_context(
+        frames=[synthesize_non_hud_frame(with_red_back=False)],
+        registry=reg,
+        desired_config=cfg,
+        runtime_state={
+            "cooldowns": {
+                f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_DUE_AT_KEY}": now_ms
+            }
+        },
+        start_wall_ms=now_ms,
+        account_id=1,
+    )
+
+    state: dict[str, Any] = {
+        "fleet1_marching": True,
+        "detail_open": False,
+        "repair_clicked": [],
+        "repaired_fleets": set(),
+        "selected_idx": 0,
+    }
+
+    def _fake_bar(ctx: Any, frame: Any = None) -> WorldFleetStatus:
+        _ = (ctx, frame)
+        return WorldFleetStatus(
+            frame_id="bar",
+            slots=(
+                FleetSlot(index=0, state=FleetState.IDLE, march_remaining_s=None),
+                FleetSlot(
+                    index=1,
+                    state=FleetState.MARCHING
+                    if state["fleet1_marching"]
+                    else FleetState.IDLE,
+                    march_remaining_s=38 if state["fleet1_marching"] else None,
+                ),
+            ),
+            coarse_gasoline=50_000,
+        )
+
+    def _fake_ocr(
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        **kwargs: Any,
+    ) -> list[OcrLine]:
+        _ = (frame_bgr, roi, kwargs)
+        if not state["detail_open"]:
+            return []
+        if state["selected_idx"] in state["repaired_fleets"]:
+            return [
+                OcrLine(text="耐久度 1200/2000", confidence=1.0, bbox=(50, 50, 200, 30)),
+                OcrLine(text="正在维修中", confidence=1.0, bbox=(50, 200, 150, 30)),
+            ]
+        return [
+            OcrLine(text="耐久度 1200/2000", confidence=1.0, bbox=(50, 50, 200, 30)),
+            OcrLine(text="维修", confidence=1.0, bbox=(120, 800, 80, 40)),
+        ]
+
+    def _fake_click(x: float, y: float, **kwargs: Any) -> None:
+        label = str(kwargs.get("label") or "")
+        if "select_fleet_" in label:
+            state["selected_idx"] = int(label.rsplit("_", 1)[-1]) - 1
+        elif "view_fleet_" in label:
+            state["detail_open"] = True
+        elif abs(x - FLEET_DETAIL_REPAIR_SAFE_PT[0]) < 5 and abs(
+            y - FLEET_DETAIL_REPAIR_SAFE_PT[1]
+        ) < 5:
+            state["repair_clicked"].append(state["selected_idx"] + 1)
+            state["repaired_fleets"].add(state["selected_idx"])
+        elif abs(x - FLEET_DETAIL_SAFE_DISMISS_PT[0]) < 5:
+            state["detail_open"] = False
+
+    fleet_svc.read_world_fleet_bar = _fake_bar  # type: ignore[method-assign]
+    h.bundle.ports.vision.ocr_roi = _fake_ocr  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click = _fake_click  # type: ignore[method-assign]
+
+    # 第一轮：舰队 1 空闲直接修，舰队 2 返航剩余 38s -> 43s 后补修
+    draft1 = asyncio.run(repair_task.execute(h.ctx))
+    assert state["repair_clicked"] == [1]
+    assert draft1.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert draft1.claimed_made_progress is True
+    assert draft1.wake_at_ms is not None
+    assert now_ms + 38_000 <= draft1.wake_at_ms <= now_ms + 50_000
+
+    # 第二轮：舰队 2 返航归港 -> 补修舰队 2 并记录本小时完成、清除待修标记
+    state["fleet1_marching"] = False
+    draft2 = asyncio.run(repair_task.execute(h.ctx))
+    assert state["repair_clicked"] == [1, 2]
+    assert draft2.status is TaskOutcomeStatus.COMPLETED
+    cds = h.ctx.runtime_state.get("cooldowns", {})
+    assert int(cds[f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_DUE_AT_KEY}"]) == 0
+    assert int(
+        cds[f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_DONE_HOUR_KEY}"]
+    ) == shanghai_hour_key(now_ms)
+
+
+def test_treasure_loot_default_tier_is_p0_and_manual_trigger_preempts_same_tier() -> None:
+    """实机改进：货轮抢船默认 P0；且用户手动优先直启允许软抢占同档可抢占任务。"""
+    from backend.engine.core.contracts import (
+        BaseAutonomousTask,
+        BaseGameplayModule,
+        ModuleDescriptor,
+        PriorityTier,
+        TaskDescriptor,
+        TaskRole,
+    )
+    from backend.engine.core.scheduler import TaskScheduler
+
+    assert WorldTreasureLootTask.descriptor.default_tier is PriorityTier.P0
+    assert WorldTreasureLootTask.descriptor.default_order == 10
+
+    class _DummyTask(BaseAutonomousTask):
+        def __init__(self, tid: str, tier: PriorityTier) -> None:
+            self.descriptor = TaskDescriptor(
+                task_id=tid,
+                display_name=tid,
+                role=TaskRole.STANDALONE,
+                default_tier=tier,
+                default_order=10,
+                preemptible=True,
+                leaves_clean_hud=False,
+                min_dwell_s=15.0,
+            )
+
+        def evaluate_eligibility(self, view: EligibilityView) -> Any:
+            _ = view
+            from backend.engine.core.contracts import TaskEligibility
+
+            return TaskEligibility.runnable()
+
+        def execute(self, ctx: TaskExecutionContext, *, entry: Any = None, session: Any = None) -> Any:
+            _ = (ctx, entry, session)
+            raise NotImplementedError
+
+    class _DummyMod(BaseGameplayModule):
+        descriptor = ModuleDescriptor(module_id="dummy.preempt", target_card="世界")
+
+        def __init__(self) -> None:
+            self.units = (
+                _DummyTask("dummy.preempt:a", PriorityTier.P1),
+                _DummyTask("dummy.preempt:b", PriorityTier.P1),
+            )
+
+    reg = ModuleRegistry([_DummyMod()])
+    now_ms = 1_798_275_900_000
+    sched = TaskScheduler(registry=reg, clock_fn=lambda: now_ms)
+    cycle_ctx = CycleContext(
+        account_id=1,
+        epoch="ep-preempt",
+        day_key="2026-12-26",
+        desired_config={},
+        projection=None,
+        sink=None,
+        runtime_state={},
+    )
+    asyncio.run(sched.refresh_eligibility(cycle_ctx))
+    slot_a = sched._slots["dummy.preempt:a"]
+    slot_a.is_running = True
+    slot_a.running_started_at_ms = now_ms
+    slot_a.dwell_started_at_ms = now_ms
+
+    # 未手动直启：同档 P1 绝不互相抢占
+    assert sched.should_preempt_running(now_ms=now_ms + 1_000) is False
+
+    # 手动直启 dummy.preempt:b：即使同档 P1 且处于 15s 最小驻留防抖窗内，也立即触发软抢占
+    sched.request_manual_trigger("dummy.preempt:b", now_ms=now_ms + 1_000)
+    assert sched.should_preempt_running(now_ms=now_ms + 1_000) is True
+
+
+def _build_treasure_loot_repair_contract_harness(
+    *,
+    damaged: bool = True,
+    fail_entry: bool = False,
+    preempt_after_first_fleet: bool = False,
+) -> tuple[Any, ModuleRegistry, ContractTestHarness]:
+    from backend.engine.modules.world.treasure_loot_repair import (
+        WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
+    )
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_REPAIR_DUE_AT_KEY,
+    )
+    from backend.vision.templates import VisionTemplateStore
+    from tests.test_city_war_contract import _synth_world_frame, make_clean_hud_frame
+
+    tpl_store = VisionTemplateStore()
+    desired = _sample_loot_cfg()
+    desired["world"]["fleet"] = {"repair": True}
+    desired["world"]["treasureLoot"]["fleets"][1] = {
+        "enabled": True,
+        "levels": 3,
+        "hours": [],
+        "participationMode": "always",
+        "departureProgressMax": 99,
+        "maxPersonalProgress": 100,
+        "repeatAttack": True,
+    }
+    mod = WorldTreasureLootModule()
+    reg = ModuleRegistry([mod])
+    unit = reg.get_task_unit(WORLD_TREASURE_LOOT_REPAIR_TASK_ID)
+    assert unit is not None
+
+    clean_hud = make_clean_hud_frame(tpl_store)
+    world_frame = _synth_world_frame(tpl_store)
+    now_ms = 1_798_275_900_000
+    state: dict[str, Any] = {
+        "screen": "base",
+        "repaired": not damaged,
+        "preempt": False,
+        "seq": 0,
+    }
+    harness = build_contract_offline_context(
+        frames=[("hud", clean_hud)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=desired,
+        runtime_state={
+            "cooldowns": {
+                f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_DUE_AT_KEY}": now_ms
+            }
+        },
+        start_wall_ms=now_ms,
+        preempt_check_fn=lambda: bool(state["preempt"]),
+    )
+
+    def _cap() -> CapturedFrame:
+        state["seq"] += 1
+        fid = f"tl-repair-{state['seq']}"
+        img = clean_hud.copy() if state["screen"] == "base" else world_frame.copy()
+        return CapturedFrame(
+            frame_bgr=img, timestamp_s=float(state["seq"]), frame_id=fid
+        )
+
+    def _clk(x: float, y: float, **kw: Any) -> None:
+        label = str(kw.get("label") or "")
+        if state["screen"] == "base" and y >= 1630.0:
+            if not fail_entry:
+                state["screen"] = "world"
+        elif label.startswith("treasure_loot_repair:view_fleet_"):
+            state["screen"] = "detail"
+        elif label.startswith("treasure_loot_repair:repair_fleet_"):
+            state["repaired"] = True
+            if preempt_after_first_fleet:
+                state["preempt"] = True
+        elif label.startswith("treasure_loot_repair:close_fleet_") or label.startswith(
+            "treasure_loot_repair:withdraw_close_detail"
+        ):
+            state["screen"] = "world"
+        elif state["screen"] == "world" and y >= 1630.0:
+            state["screen"] = "base"
+
+    def _ocr(
+        _img: np.ndarray,
+        roi: tuple[int, int, int, int],
+        frame_id: str | None = None,
+        roi_name: str | None = None,
+    ) -> list[OcrLine]:
+        _ = (roi, frame_id, roi_name)
+        if state["screen"] == "detail":
+            if state["repaired"]:
+                return [
+                    OcrLine("耐久度:2500/2500", 0.99, (10, 10, 100, 30)),
+                    OcrLine("正在维修中", 0.99, (10, 50, 100, 70)),
+                ]
+            return [
+                OcrLine("耐久度:1700/2500", 0.99, (10, 10, 100, 30)),
+                OcrLine("维修", 0.99, (10, 80, 60, 100)),
+            ]
+        return []
+
+    harness.bundle.ports.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.ports.input_driver.click = _clk  # type: ignore[method-assign]
+    harness.bundle.ports.vision.ocr_roi = _ocr  # type: ignore[method-assign]
+    return unit, reg, harness
+
+
+def _build_treasure_loot_repair_scenario() -> TaskContractScenario:
+    from backend.engine.modules.world.treasure_loot_repair import (
+        WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
+    )
+
+    def _normal() -> ContractCaseSetup:
+        unit, reg, h = _build_treasure_loot_repair_contract_harness(damaged=True)
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
+            expect_made_progress=True,
+        )
+
+    def _noop() -> ContractCaseSetup:
+        unit, reg, h = _build_treasure_loot_repair_contract_harness(damaged=False)
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
+            expect_made_progress=False,
+        )
+
+    def _false_pos() -> ContractCaseSetup:
+        unit, reg, h = _build_treasure_loot_repair_contract_harness(fail_entry=True)
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.DEGRADED,
+            expect_made_progress=False,
+            expect_degraded_on_false_positive=True,
+        )
+
+    def _soft_preempt() -> ContractCaseSetup:
+        unit, reg, h = _build_treasure_loot_repair_contract_harness(
+            damaged=True, preempt_after_first_fleet=True
+        )
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.PREEMPTED,
+            expect_made_progress=True,
+        )
+
+    def _hard_interrupt() -> ContractCaseSetup:
+        unit, reg, h = _build_treasure_loot_repair_contract_harness(damaged=True)
+        return ContractCaseSetup(unit=unit, harness=h, registry=reg)
+
+    return TaskContractScenario(
+        task_id=WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
+        normal_flow=_normal,
+        verified_noop=_noop,
+        false_positive=_false_pos,
+        missing_facts=None,
+        soft_preempt_and_recovery=_soft_preempt,
+        hard_interrupt=_hard_interrupt,
+    )
+
+
+@pytest.mark.parametrize("case_id", CONTRACT_MATRIX_CASE_IDS)
+def test_treasure_loot_repair_contract_matrix_6_invariants(case_id: str) -> None:
+    run_contract_matrix_case(_build_treasure_loot_repair_scenario(), case_id)

@@ -89,9 +89,14 @@ LOOT_LIST_CLOSE_PT: tuple[float, float] = (825.0, 323.0)
 LOOT_MODAL_SAFE_DISMISS_PT: tuple[float, float] = (32.0, 800.0)
 
 LOOT_COOLDOWN_KEY = "loot_next_due_at"
+LOOT_REPAIR_DUE_AT_KEY = "loot_repair_due_at"
+LOOT_REPAIR_DONE_HOUR_KEY = "loot_repair_done_hour"
 LOOT_DEFAULT_RETRY_COOLDOWN_S = 600
 LOOT_REFRESH_BUFFER_MS = 5_000
 LOOT_REPEAT_RECHECK_S = 60
+LOOT_TRANSIENT_RETRY_S = 30
+LOOT_MIN_RETURN_RECHECK_S = 20
+LOOT_MAX_RETURN_RECHECK_S = 300
 
 # 档位标准编码（与 schema.json `lootLevels` 对齐）
 LOOT_LEVEL_SMALL = "small"
@@ -479,8 +484,9 @@ def observe_treasure_loot_overview(
         ctx, frame, LOOT_LIST_TITLE_ROI, roi_name="loot_list_title_guard"
     )
     list_title_text = " ".join(ln.text for ln in list_title_lines)
+    compact_list_title = re.sub(r"\s+", "", list_title_text)
 
-    if "货轮列表" in list_title_text:
+    if "货轮列表" in compact_list_title:
         return TreasureLootOverview(
             is_overview_panel=False, raw_texts=(list_title_text,)
         )
@@ -538,7 +544,8 @@ def observe_treasure_loot_list(
     """解析「货轮列表」弹窗内当前可见的最多 4 条货轮记录。"""
     title_lines = ocr_roi(ctx, frame, LOOT_LIST_TITLE_ROI, roi_name="loot_list_title")
     title_text = " ".join(ln.text for ln in title_lines)
-    if "货轮列表" not in title_text:
+    compact_title = re.sub(r"\s+", "", title_text)
+    if "货轮列表" not in compact_title:
         return TreasureLootListObservation(is_list_panel=False)
 
     rows: list[TreasureLootListRow] = []

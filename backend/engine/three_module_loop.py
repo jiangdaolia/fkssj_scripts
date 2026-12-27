@@ -617,8 +617,17 @@ def resolve_earliest_treasure_loot_due_ms(
         runtime_state=runtime_state,
         now_ms=now_ms,
     )
-    if stored_due is not None:
-        return stored_due
+    repair_due = _resolve_module_cooldown_due_ms(
+        ctx,
+        module_id="world.treasureLoot",
+        output_key="world.treasureLoot:repair",
+        cooldown_key="loot_repair_due_at",
+        runtime_state=runtime_state,
+        now_ms=now_ms,
+    )
+    candidates = [ts for ts in (stored_due, repair_due) if ts is not None]
+    if candidates:
+        return min(candidates)
 
     # 冷启动无持久化冷却且当前不在任何启用舰队允许整点内时，给出下个允许整点唤醒时刻
     if (

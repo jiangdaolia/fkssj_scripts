@@ -68,12 +68,14 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(isDefaultTaskPriorities({})).toBe(true)
     const defaultView = resolveEffectiveTaskPriorityView({})
     expect(defaultView.isDefault).toBe(true)
-    expect(defaultView.tiers.P0.map((x) => x.id)).toEqual(['cityWar.core:battle'])
+    expect(defaultView.tiers.P0.map((x) => x.id)).toEqual([
+      'cityWar.core:battle',
+      'world.treasureLoot:loot',
+    ])
     expect(defaultView.tiers.P1.map((x) => x.id)).toEqual([
       'island.cargo',
       'guild.order:recruit',
       'island.resident:deliver',
-      'world.treasureLoot:loot',
     ])
     expect(defaultView.tiers.P2.map((x) => x.id)).toEqual([
       'island.factory:produce',
@@ -108,7 +110,11 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     // 跨档调序：将 battle.trial:sweep 从 P3 调至 P0，再在 P1 内上移 guild.order:recruit
     const movedToP0 = moveTaskPriorityItem({}, 'battle.trial:sweep', 'P0')
     expect(isDefaultTaskPriorities(movedToP0)).toBe(false)
-    expect(movedToP0.P0).toEqual(['cityWar.core:battle', 'battle.trial:sweep'])
+    expect(movedToP0.P0).toEqual([
+      'cityWar.core:battle',
+      'world.treasureLoot:loot',
+      'battle.trial:sweep',
+    ])
     expect(movedToP0.P3).not.toContain('battle.trial:sweep')
 
     const viewAfterMove = resolveEffectiveTaskPriorityView(movedToP0)
@@ -153,12 +159,12 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
       'island.cargo',
       'cityWar.core:battle',
       'world.crossServer:war',
+      'world.treasureLoot:loot',
       'world.boss:fight',
     ])
     expect(view.tiers.P1.map((x) => x.id)).toEqual([
       'guild.order:recruit',
       'island.resident:deliver',
-      'world.treasureLoot:loot',
     ])
   })
 

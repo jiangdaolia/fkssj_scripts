@@ -2324,6 +2324,14 @@ class TaskScheduler:
             else running_tier.rank
         )
 
+        # 手动优先直启任务允许打断同档或低档可抢占任务（豁免最小驻留防抖窗），但绝不打断更高档 P0 强时效任务
+        if best.manual_trigger_pending:
+            if best_tier.rank <= running_eff_rank:
+                if running.preempt_requested_at_ms is None:
+                    running.preempt_requested_at_ms = ts
+                return True
+            return False
+
         # 同大档位绝不互相抢占，仅严格跨大档位触发
         if best_tier.rank >= running_eff_rank:
             return False
