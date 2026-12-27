@@ -35,7 +35,19 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.modules.island._museum_card import MUSEUM_CARD_NAME, build_museum_card
+from backend.engine.modules.island._museum_card import (
+    MUSEUM_CARD_NAME,
+    build_museum_card,
+)
+from backend.engine.modules.island._fulfillment_helpers import (
+    clear_consumer_demands,
+    set_consumer_demands,
+)
+from backend.engine.modules.island._shortage_modal import (
+    SHORTAGE_LIST_ROI,
+    close_shortage_modal_verified,
+    parse_shortage_modal_deficits,
+)
 from backend.engine.modules.island._museum_vision import (
     MUSEUM_BUILDING_FALLBACK_PTS,
     MUSEUM_COMPLETE_CLAIM_BTN_PT,
@@ -98,7 +110,14 @@ _MUSEUM_OUTPUT_KEY = "island.museum:explore"
 
 _CLAIM_BTN_KEYWORDS: tuple[str, ...] = ("领取奖励", "领取", "领奖", "结算")
 _FORM_TEAM_BTN_KEYWORDS: tuple[str, ...] = ("组建小队", "组队")
-_AUTO_FILL_BTN_KEYWORDS: tuple[str, ...] = ("一键派遣", "一键上阵", "一键选择", "一键", "自动选择", "推荐")
+_AUTO_FILL_BTN_KEYWORDS: tuple[str, ...] = (
+    "一键派遣",
+    "一键上阵",
+    "一键选择",
+    "一键",
+    "自动选择",
+    "推荐",
+)
 _START_DISPATCH_BTN_KEYWORDS: tuple[str, ...] = (
     "开始探险",
     "开始探索",
@@ -107,7 +126,14 @@ _START_DISPATCH_BTN_KEYWORDS: tuple[str, ...] = (
     "出发",
     "探索",
 )
-_FORBIDDEN_ACTION_KEYWORDS: tuple[str, ...] = ("加速", "购买", "钻石", "充值", "解锁", "VIP")
+_FORBIDDEN_ACTION_KEYWORDS: tuple[str, ...] = (
+    "加速",
+    "购买",
+    "钻石",
+    "充值",
+    "解锁",
+    "VIP",
+)
 _SHORTAGE_MODAL_KEYWORDS: tuple[str, ...] = ("不足", "所需产品不足", "缺少", "材料不足")
 _EXPLORING_STATUS_KEYWORDS: tuple[str, ...] = ("英雄探索中", "探索中", "探险中")
 _MAD_CHANGE_THRESHOLD = 2.0
@@ -135,7 +161,9 @@ def _configured_explore_factor(cfg_source: Any) -> int:
     return normalize_museum_factor(museum_cfg.get("factor", 1))
 
 
-def _read_stored_next_due_ms(runtime_state: Mapping[str, Any] | None, module_id: str) -> int | None:
+def _read_stored_next_due_ms(
+    runtime_state: Mapping[str, Any] | None, module_id: str
+) -> int | None:
     if not isinstance(runtime_state, Mapping):
         return None
     cooldowns = runtime_state.get("cooldowns")
@@ -165,7 +193,11 @@ async def _persist_museum_cooldown(
     updated_rt = dict(ctx.runtime_state)
     updated_rt["cooldowns"] = cooldowns
     ctx.runtime_state = updated_rt
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
+    legacy = (
+        ctx.as_legacy_cycle_context()
+        if hasattr(ctx, "as_legacy_cycle_context")
+        else None
+    )
     if legacy is not None:
         legacy.runtime_state = dict(updated_rt)
 
@@ -175,6 +207,23 @@ async def _persist_museum_cooldown(
                 module_id,
                 {MUSEUM_COOLDOWN_KEY: int(next_due_at_ms)},
             )
+
+
+def _build_museum_modal_table_demands(
+    ctx: TaskExecutionContext,
+    deficits: Mapping[str, int],
+) -> dict[str, int]:
+    """博物馆「所需产品不足」缺货弹窗过渡口径：已知物理库存时按 `stock + deficit` 折算总需量，未知则写 `deficit`。"""
+    stock_map = ctx.ledger.stock if ctx.ledger is not None else {}
+    totals: dict[str, int] = {}
+    for raw_item, raw_def in deficits.items():
+        item = str(raw_item or "").strip()
+        deficit_qty = max(0, int(raw_def))
+        if not item or deficit_qty <= 0:
+            continue
+        known_stock = max(0, int(stock_map.get(item, 0) or 0))
+        totals[item] = known_stock + deficit_qty if known_stock > 0 else deficit_qty
+    return totals
 
 
 def _extract_min_remaining_s(
@@ -301,7 +350,9 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     if ports is not None:
                         try:
                             has_red_back = bool(
-                                ports.vision.check_clean_hud(hall_frame.frame_bgr).has_red_back_button
+                                ports.vision.check_clean_hud(
+                                    hall_frame.frame_bgr
+                                ).has_red_back_button
                             )
                         except RuntimeError:
                             has_red_back = False
@@ -394,14 +445,16 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
             return True, ev, after_dismiss
 
         # 情况 2：实机标准路径——弹出「探险完成!」进度动画层，轮询等待蓝色「领取奖励」按钮浮现
-        in_complete, claim_ready, complete_text = is_explore_complete_overlay_frame(ctx, after_open)
+        in_complete, claim_ready, complete_text = is_explore_complete_overlay_frame(
+            ctx, after_open
+        )
         if in_complete and not claim_ready and wait_s > 0.0:
             for _poll in range(5):
                 raise_if_interrupted(ctx)
                 sleep_interruptible(ctx, 0.5)
                 after_open = capture_frame(ctx)
-                in_complete, claim_ready, complete_text = is_explore_complete_overlay_frame(
-                    ctx, after_open
+                in_complete, claim_ready, complete_text = (
+                    is_explore_complete_overlay_frame(ctx, after_open)
                 )
                 if claim_ready:
                     break
@@ -436,9 +489,14 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
 
         # 情况 3：兜底——打开了地图详情弹窗，识别底部免费「领取/领奖」按钮（严禁点击加速/购买）
         action_lines = ocr_roi(
-            ctx, after_open, MUSEUM_MAP_DETAIL_ACTION_ROI, roi_name="museum_claim_action"
+            ctx,
+            after_open,
+            MUSEUM_MAP_DETAIL_ACTION_ROI,
+            roi_name="museum_claim_action",
         )
-        action_text = " ".join(line.text.strip() for line in action_lines if line.text.strip())
+        action_text = " ".join(
+            line.text.strip() for line in action_lines if line.text.strip()
+        )
         raw_claim_pt = find_ocr_button_center(
             action_lines,
             MUSEUM_MAP_DETAIL_ACTION_ROI,
@@ -455,7 +513,9 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 )
             return False, None, after_open
 
-        claim_pt = clamp_safe_lower_button_point(raw_claim_pt, MUSEUM_COMPLETE_CLAIM_BTN_PT)
+        claim_pt = clamp_safe_lower_button_point(
+            raw_claim_pt, MUSEUM_COMPLETE_CLAIM_BTN_PT
+        )
         safe_click(
             ctx,
             claim_pt[0],
@@ -480,9 +540,12 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 label=f"{label_prefix}:close_after_claim",
                 settle_s=max(0.4, wait_s) if wait_s > 0.0 else 0.0,
             )
-        if congrats_ok3 or claim_mad >= _MAD_CHANGE_THRESHOLD or frame_mad(
-            before_frame.frame_bgr, after_claim.frame_bgr
-        ) >= _MAD_CHANGE_THRESHOLD:
+        if (
+            congrats_ok3
+            or claim_mad >= _MAD_CHANGE_THRESHOLD
+            or frame_mad(before_frame.frame_bgr, after_claim.frame_bgr)
+            >= _MAD_CHANGE_THRESHOLD
+        ):
             ev = ActionEvidence(
                 kind="museum_claim_modal",
                 summary=f"详情弹窗领取探宝奖励 ({(congrats_text3 or action_text)[:40]})",
@@ -594,7 +657,11 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         if fallback == desired:
             return fallback, cur_frame, ""
         if proof_missing:
-            return fallback, cur_frame, f"factor_proof_unavailable_{desired}_to_{fallback}"
+            return (
+                fallback,
+                cur_frame,
+                f"factor_proof_unavailable_{desired}_to_{fallback}",
+            )
         return fallback, cur_frame, f"factor_fallback_{desired}_to_{fallback}"
 
     def _try_dispatch_on_map(
@@ -604,6 +671,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         map_node: MuseumMapNodeState,
         target_factor: int = 1,
         wait_s: float,
+        collected_deficits: dict[str, int] | None = None,
     ) -> tuple[bool, int | None, ActionEvidence | None, CapturedFrame, str, int]:
         """打开目标已解锁地图，经「组建小队」→ 选择探宝时长 → 缺料预检 →「开始探险」委派空闲英雄出发。"""
         desired_factor = normalize_museum_factor(target_factor)
@@ -619,13 +687,23 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         )
         detail_frame = capture_frame(ctx)
         title_lines = ocr_roi(
-            ctx, detail_frame, MUSEUM_MAP_DETAIL_TITLE_ROI, roi_name="museum_map_detail_title"
+            ctx,
+            detail_frame,
+            MUSEUM_MAP_DETAIL_TITLE_ROI,
+            roi_name="museum_map_detail_title",
         )
         action_lines = ocr_roi(
-            ctx, detail_frame, MUSEUM_MAP_DETAIL_ACTION_ROI, roi_name="museum_map_detail_action"
+            ctx,
+            detail_frame,
+            MUSEUM_MAP_DETAIL_ACTION_ROI,
+            roi_name="museum_map_detail_action",
         )
-        title_text = " ".join(line.text.strip() for line in title_lines if line.text.strip())
-        action_text = " ".join(line.text.strip() for line in action_lines if line.text.strip())
+        title_text = " ".join(
+            line.text.strip() for line in title_lines if line.text.strip()
+        )
+        action_text = " ".join(
+            line.text.strip() for line in action_lines if line.text.strip()
+        )
 
         # 若该地图当前其实正在探索中：记录真实倒计时并安全关闭，绝不点击「加速」
         existing_rem = parse_countdown_seconds(action_text)
@@ -637,7 +715,14 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 label=f"museum:close_exploring_map_{map_node.map_index}",
                 settle_s=max(0.4, wait_s) if wait_s > 0.0 else 0.0,
             )
-            return False, existing_rem, None, after_close, "map_already_exploring", effective_factor
+            return (
+                False,
+                existing_rem,
+                None,
+                after_close,
+                "map_already_exploring",
+                effective_factor,
+            )
 
         # 实机二段式路径：若地图详情底部为「组建小队」，先点安全下半部进入组队确认弹窗
         raw_form_pt = find_ocr_button_center(
@@ -649,7 +734,9 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         in_form_team = False
         if raw_form_pt is not None:
             raise_if_interrupted(ctx)
-            form_pt = clamp_safe_lower_button_point(raw_form_pt, MUSEUM_FORM_TEAM_BTN_PT)
+            form_pt = clamp_safe_lower_button_point(
+                raw_form_pt, MUSEUM_FORM_TEAM_BTN_PT
+            )
             safe_click(
                 ctx,
                 form_pt[0],
@@ -661,12 +748,14 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
             detail_frame = capture_frame(ctx)
             in_form_team = True
             # 先按目标倍数切换 4/8/12 小时（未解锁时自动回落至最高可用档位），再按最终倍数核验探险物资
-            effective_factor, detail_frame, duration_note = self._select_form_team_duration(
-                ctx,
-                detail_frame,
-                target_factor=desired_factor,
-                map_index=map_node.map_index,
-                wait_s=wait_s,
+            effective_factor, detail_frame, duration_note = (
+                self._select_form_team_duration(
+                    ctx,
+                    detail_frame,
+                    target_factor=desired_factor,
+                    map_index=map_node.map_index,
+                    wait_s=wait_s,
+                )
             )
             # 组建小队弹窗：只读校验探险物资 `拥有量/需求量`，若任一物资不足直接安全关闭跳过
             supply_lines = ocr_roi(
@@ -675,9 +764,44 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 MUSEUM_FORM_TEAM_SUPPLIES_ROI,
                 roi_name="museum_form_team_supplies",
             )
-            supply_text = " ".join(line.text.strip() for line in supply_lines if line.text.strip())
-            supplies_ok, shortage_desc = parse_form_team_supplies_sufficient(supply_text)
+            supply_text = " ".join(
+                line.text.strip() for line in supply_lines if line.text.strip()
+            )
+            supplies_ok, shortage_desc = parse_form_team_supplies_sufficient(
+                supply_text
+            )
             if not supplies_ok:
+                # 物资不足时，先安全点一次「开始探险」下半部触发「所需产品不足」弹窗，
+                # 复用 179 项词典一屏读取具体缺口物品名写入共享模块需求表，再安全关闭弹窗
+                if collected_deficits is not None:
+                    safe_click(
+                        ctx,
+                        MUSEUM_START_EXPLORE_BTN_PT[0],
+                        MUSEUM_START_EXPLORE_BTN_PT[1],
+                        label=f"museum:probe_supply_shortage_{map_node.map_index}",
+                        safe_radius_px=4.0,
+                        settle_s=max(0.6, wait_s) if wait_s > 0.0 else 0.0,
+                    )
+                    probe_frame = capture_frame(ctx)
+                    shortage_lines = ocr_roi(
+                        ctx,
+                        probe_frame,
+                        SHORTAGE_LIST_ROI,
+                        roi_name="shortage_modal_list",
+                    )
+                    parsed_deficits, _invalid = parse_shortage_modal_deficits(
+                        shortage_lines
+                    )
+                    if parsed_deficits:
+                        for item_name, qty in parsed_deficits.items():
+                            collected_deficits[item_name] = (
+                                collected_deficits.get(item_name, 0) + qty
+                            )
+                        close_shortage_modal_verified(
+                            ctx,
+                            probe_frame,
+                            label=f"museum:close_shortage_modal_{map_node.map_index}",
+                        )
                 after_close = dismiss_museum_modal_if_open(
                     ctx,
                     label=f"museum:close_supply_shortage_{map_node.map_index}",
@@ -698,13 +822,20 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 MUSEUM_FORM_TEAM_START_BTN_ROI,
                 roi_name="museum_form_team_start_btn",
             )
-            action_text = " ".join(line.text.strip() for line in action_lines if line.text.strip())
+            action_text = " ".join(
+                line.text.strip() for line in action_lines if line.text.strip()
+            )
             if not action_text:
                 # 回退扫描全动作区
                 action_lines = ocr_roi(
-                    ctx, detail_frame, MUSEUM_MAP_DETAIL_ACTION_ROI, roi_name="museum_map_detail_action"
+                    ctx,
+                    detail_frame,
+                    MUSEUM_MAP_DETAIL_ACTION_ROI,
+                    roi_name="museum_map_detail_action",
                 )
-                action_text = " ".join(line.text.strip() for line in action_lines if line.text.strip())
+                action_text = " ".join(
+                    line.text.strip() for line in action_lines if line.text.strip()
+                )
         else:
             # 兼容直派或带「一键派遣」按钮的界面形态
             auto_pt = find_ocr_button_center(
@@ -725,12 +856,21 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 )
                 detail_frame = capture_frame(ctx)
                 action_lines = ocr_roi(
-                    ctx, detail_frame, MUSEUM_MAP_DETAIL_ACTION_ROI, roi_name="museum_map_detail_action"
+                    ctx,
+                    detail_frame,
+                    MUSEUM_MAP_DETAIL_ACTION_ROI,
+                    roi_name="museum_map_detail_action",
                 )
-                action_text = " ".join(line.text.strip() for line in action_lines if line.text.strip())
+                action_text = " ".join(
+                    line.text.strip() for line in action_lines if line.text.strip()
+                )
 
         # 识别并点击黄色「开始探险」按钮安全下半部 (447, 1378)，严禁命中加速/钻石
-        search_roi = MUSEUM_FORM_TEAM_START_BTN_ROI if in_form_team else MUSEUM_MAP_DETAIL_ACTION_ROI
+        search_roi = (
+            MUSEUM_FORM_TEAM_START_BTN_ROI
+            if in_form_team
+            else MUSEUM_MAP_DETAIL_ACTION_ROI
+        )
         raw_dispatch_pt = find_ocr_button_center(
             action_lines,
             search_roi,
@@ -740,9 +880,14 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         if raw_dispatch_pt is None and in_form_team:
             # 若顶部确认在「组建小队」页且无禁用词，允许使用实机标定安全下半部兜底
             ft_lines = ocr_roi(
-                ctx, detail_frame, MUSEUM_FORM_TEAM_TITLE_ROI, roi_name="museum_form_team_title"
+                ctx,
+                detail_frame,
+                MUSEUM_FORM_TEAM_TITLE_ROI,
+                roi_name="museum_form_team_title",
             )
-            ft_text = " ".join(line.text.strip() for line in ft_lines if line.text.strip())
+            ft_text = " ".join(
+                line.text.strip() for line in ft_lines if line.text.strip()
+            )
             if "组建小队" in ft_text:
                 raw_dispatch_pt = MUSEUM_START_EXPLORE_BTN_PT
 
@@ -752,9 +897,18 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 label=f"museum:close_no_dispatch_btn_{map_node.map_index}",
                 settle_s=max(0.4, wait_s) if wait_s > 0.0 else 0.0,
             )
-            return False, None, None, after_close, "no_dispatch_button", effective_factor
+            return (
+                False,
+                None,
+                None,
+                after_close,
+                "no_dispatch_button",
+                effective_factor,
+            )
 
-        dispatch_pt = clamp_safe_lower_button_point(raw_dispatch_pt, MUSEUM_START_EXPLORE_BTN_PT)
+        dispatch_pt = clamp_safe_lower_button_point(
+            raw_dispatch_pt, MUSEUM_START_EXPLORE_BTN_PT
+        )
         raise_if_interrupted(ctx)
         before_dispatch_frame = detail_frame
         safe_click(
@@ -769,10 +923,35 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
 
         # 检查是否弹出缺料提示（绝不点钻石补齐，安全关闭并跳过该图）
         after_lines = ocr_roi(
-            ctx, after_dispatch, MUSEUM_MAP_DETAIL_ACTION_ROI, roi_name="museum_after_dispatch"
+            ctx,
+            after_dispatch,
+            MUSEUM_MAP_DETAIL_ACTION_ROI,
+            roi_name="museum_after_dispatch",
         )
-        after_text = " ".join(line.text.strip() for line in after_lines if line.text.strip())
+        after_text = " ".join(
+            line.text.strip() for line in after_lines if line.text.strip()
+        )
         if any(kw in after_text for kw in _SHORTAGE_MODAL_KEYWORDS):
+            if collected_deficits is not None:
+                shortage_lines = ocr_roi(
+                    ctx,
+                    after_dispatch,
+                    SHORTAGE_LIST_ROI,
+                    roi_name="shortage_modal_list",
+                )
+                parsed_deficits, _invalid = parse_shortage_modal_deficits(
+                    shortage_lines
+                )
+                for item_name, qty in parsed_deficits.items():
+                    collected_deficits[item_name] = (
+                        collected_deficits.get(item_name, 0) + qty
+                    )
+                if parsed_deficits:
+                    close_shortage_modal_verified(
+                        ctx,
+                        after_dispatch,
+                        label=f"museum:close_shortage_modal_{map_node.map_index}",
+                    )
             after_close = dismiss_museum_modal_if_open(
                 ctx,
                 label=f"museum:dismiss_shortage_{map_node.map_index}",
@@ -811,7 +990,9 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 kind="museum_hero_dispatched",
                 summary=f"委派探宝小队前往 {title_text or map_node.name}（{hours_tag}小时）",
                 before="idle",
-                after=f"exploring({new_rem}s)" if new_rem else f"exploring({hours_tag}h)",
+                after=f"exploring({new_rem}s)"
+                if new_rem
+                else f"exploring({hours_tag}h)",
                 delta=1,
                 frame_id=after_dispatch.frame_id,
             )
@@ -910,6 +1091,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
             maps = observe_map_nodes(ctx, cur_frame, preferred_map_names=preferred_maps)
 
         # 阶段 2：仅为明确识别为空闲（`idle`）的探险小队重新委派英雄出发，严禁对未知/锁定槽位盲探地图
+        museum_deficits: dict[str, int] = {}
         if not preempted:
             idle_slots = [s for s in teams if s.status == "idle"]
             candidate_maps = [m for m in maps if m.unlocked and not m.exploring]
@@ -923,11 +1105,14 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     preempted = True
                     notes.append("preempted_during_dispatch")
                     break
-                ok, rem_s, ev, cur_frame, reason, used_factor = self._try_dispatch_on_map(
-                    ctx,
-                    map_node=map_node,
-                    target_factor=target_factor,
-                    wait_s=wait_s,
+                ok, rem_s, ev, cur_frame, reason, used_factor = (
+                    self._try_dispatch_on_map(
+                        ctx,
+                        map_node=map_node,
+                        target_factor=target_factor,
+                        wait_s=wait_s,
+                        collected_deficits=museum_deficits,
+                    )
                 )
                 if rem_s is not None and rem_s > 0:
                     extra_remaining_s.append(rem_s)
@@ -939,12 +1124,31 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     if reason and reason != "dispatched":
                         notes.append(f"map_{map_node.map_index}:{reason}")
                 elif reason:
-                    if reason.startswith("supply_shortage") or reason == "shortage_skipped":
+                    if (
+                        reason.startswith("supply_shortage")
+                        or reason == "shortage_skipped"
+                    ):
                         has_unmet_order = True
                     notes.append(f"map_{map_node.map_index}:{reason}")
 
         if dispatched_factors:
             effective_factor = min(dispatched_factors)
+
+        # 同步共享模块需求表（`demand_source="museum"`）：缺料写表驱动工厂/农田按 `demandPriority` 优先供货，无缺料清行
+        if museum_deficits:
+            table_demands = _build_museum_modal_table_demands(ctx, museum_deficits)
+            set_consumer_demands(
+                ctx,
+                self.descriptor.task_id,
+                table_demands,
+                demand_source="museum",
+            )
+            notes.append(
+                "demands="
+                + ",".join(f"{k}x{v}" for k, v in sorted(museum_deficits.items()))
+            )
+        elif not has_unmet_order:
+            clear_consumer_demands(ctx, self.descriptor.task_id)
 
         if preempted:
             made_progress = (claimed_count > 0) or (dispatched_count > 0)
@@ -1076,9 +1280,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     else f"仍有探宝物资不足，将于 {effective_wait_minutes} 分钟后再次唤醒检查"
                 )
             else:
-                event_desc = (
-                    f"探索中 {exploring_count} 队（{cycle_hours}小时档），将在约 {max(1, (min_rem_s or fallback_cycle_s) // 60)} 分钟后再次巡检"
-                )
+                event_desc = f"探索中 {exploring_count} 队（{cycle_hours}小时档），将在约 {max(1, (min_rem_s or fallback_cycle_s) // 60)} 分钟后再次巡检"
             event = TaskEventContribution(
                 module=MUSEUM_CARD_NAME,
                 title=f"博物馆探宝：领奖 {claimed_count} 队，委派 {dispatched_count} 队",
@@ -1118,11 +1320,11 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     else f"探宝订单物资不足，将于 {effective_wait_minutes} 分钟后重试"
                 )
             elif slots_unrecognized:
-                wait_summary = f"探险小队槽位状态未识别，将于 {effective_wait_minutes} 分钟后重试"
-            elif exploring_count > 0:
                 wait_summary = (
-                    f"探索中 {exploring_count} 队，预计约 {max(1, (min_rem_s or fallback_cycle_s) // 60)} 分钟后返航"
+                    f"探险小队槽位状态未识别，将于 {effective_wait_minutes} 分钟后重试"
                 )
+            elif exploring_count > 0:
+                wait_summary = f"探索中 {exploring_count} 队，预计约 {max(1, (min_rem_s or fallback_cycle_s) // 60)} 分钟后返航"
             else:
                 wait_summary = f"等待下一轮 {cycle_hours} 小时探宝巡检"
             return TaskExecutionDraft.waiting_schedule(
@@ -1145,7 +1347,11 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 else (
                     "探宝队伍均在探索中，已按实测倒计时刷新冷却"
                     if (not made_progress and exploring_count > 0)
-                    else ("博物馆探宝界面已验真，当前无待领奖或可派遣队伍" if not made_progress else "")
+                    else (
+                        "博物馆探宝界面已验真，当前无待领奖或可派遣队伍"
+                        if not made_progress
+                        else ""
+                    )
                 )
             ),
             event=event,
@@ -1199,8 +1405,8 @@ class IslandMuseumModule(BaseGameplayModule):
         target_card=MUSEUM_CARD_NAME,
         domain="island",
         priority=55,
-        demand_source=None,
-        establishes_reservation=False,
+        demand_source="museum",
+        establishes_reservation=True,
         capability_status="partial",
     )
 

@@ -16,7 +16,10 @@ from backend.engine.core.contracts import (
     TaskOutcomeStatus,
 )
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
-from backend.engine.modules.island._museum_card import MUSEUM_CARD_NAME, build_museum_card
+from backend.engine.modules.island._museum_card import (
+    MUSEUM_CARD_NAME,
+    build_museum_card,
+)
 from backend.engine.modules.island._museum_vision import (
     MUSEUM_COMPLETE_CLAIM_BTN_PT,
     MUSEUM_COOLDOWN_KEY,
@@ -93,10 +96,14 @@ def test_parse_countdown_seconds_and_4h_cooldown_math() -> None:
 
     now_ms = 1_781_500_000_000
     # 有实测最短倒计时 -> 剩余秒数 + 15s 缓冲
-    due_live = compute_next_museum_due_ms(now_ms, min_remaining_s=1800, dispatched_count=0)
+    due_live = compute_next_museum_due_ms(
+        now_ms, min_remaining_s=1800, dispatched_count=0
+    )
     assert due_live == now_ms + 1800 * 1000 + MUSEUM_RETURN_BUFFER_MS
     # 无精确倒计时但已完成派遣 -> 兜底 4 小时整周期
-    due_fallback = compute_next_museum_due_ms(now_ms, min_remaining_s=None, dispatched_count=1)
+    due_fallback = compute_next_museum_due_ms(
+        now_ms, min_remaining_s=None, dispatched_count=1
+    )
     assert due_fallback == now_ms + MUSEUM_DEFAULT_CYCLE_MS
     # 订单物资不满足 -> 每 5 分钟唤醒一次（即便另一支队还有 3 小时返航也不被拖延）
     due_unmet = compute_next_museum_due_ms(
@@ -222,8 +229,12 @@ def _install_museum_screen_driver(
     store = harness.template_store
     hud_frame = synthesize_clean_hud_frame(store)
     panned_hud_frame = synthesize_clean_hud_frame(store, bg_color_bgr=(165, 115, 45))
-    equip_panel_frame = synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(60, 50, 75))
-    hall_frame = synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(70, 80, 105))
+    equip_panel_frame = synthesize_non_hud_frame(
+        store, with_red_back=True, bg_color_bgr=(60, 50, 75)
+    )
+    hall_frame = synthesize_non_hud_frame(
+        store, with_red_back=True, bg_color_bgr=(70, 80, 105)
+    )
     explore_claimable_frame = synthesize_non_hud_frame(
         store, with_red_back=True, bg_color_bgr=(85, 95, 120)
     )
@@ -251,9 +262,9 @@ def _install_museum_screen_driver(
 
     state: dict[str, Any] = {
         "screen": "hud",
-        "team1": "claimable" if mode == "claim_and_dispatch" else (
-            "exploring" if mode == "noop_exploring" else "idle"
-        ),
+        "team1": "claimable"
+        if mode == "claim_and_dispatch"
+        else ("exploring" if mode == "noop_exploring" else "idle"),
         "clicks": [],
         "capture_idx": 0,
     }
@@ -312,7 +323,10 @@ def _install_museum_screen_driver(
                 OcrLine("寻宝", 0.98, (650, 1540, 710, 1580)),
                 OcrLine("文物", 0.98, (790, 1540, 845, 1580)),
             ]
-        if roi_name in ("museum_explore_title", "museum_explore_tray") and scr == "explore":
+        if (
+            roi_name in ("museum_explore_title", "museum_explore_tray")
+            and scr == "explore"
+        ):
             if roi_name == "museum_explore_title":
                 return [OcrLine("探险寻宝", 0.98, (15, 100, 210, 160))]
             return [OcrLine("探险小队", 0.98, (500, 1340, 590, 1410))]
@@ -324,7 +338,10 @@ def _install_museum_screen_driver(
             if state["team1"] == "idle":
                 return [OcrLine("空闲", 0.98, (60, 1360, 140, 1400))]
             return [OcrLine("03:59:50", 0.98, (45, 1365, 155, 1395))]
-        if roi_name in ("museum_team_slot_2", "museum_team_slot_3") and scr == "explore":
+        if (
+            roi_name in ("museum_team_slot_2", "museum_team_slot_3")
+            and scr == "explore"
+        ):
             return [OcrLine("未解锁", 0.95, (10, 10, 80, 40))]
         if roi_name == "museum_map_node_1" and scr == "explore":
             if state["team1"] == "claimable":
@@ -427,7 +444,9 @@ def _build_museum_harness(
     account_id: int = 1,
     sink: Any | None = None,
     preempt_after_claim: bool = False,
-) -> tuple[IslandMuseumExploreTask, ModuleRegistry, ContractTestHarness, dict[str, Any]]:
+) -> tuple[
+    IslandMuseumExploreTask, ModuleRegistry, ContractTestHarness, dict[str, Any]
+]:
     cfg: dict[str, Any] = (
         dict(desired_config)
         if desired_config is not None
@@ -538,7 +557,9 @@ def test_museum_explore_6_item_contract_matrix(case_id: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_museum_explore_persists_4h_cooldown_and_skips_until_due(tmp_path: Path) -> None:
+async def test_museum_explore_persists_4h_cooldown_and_skips_until_due(
+    tmp_path: Path,
+) -> None:
     """完成领奖+派遣后将倒计时持久化到 SQLite；未到期零点击等待，到期后重新可运行。"""
     cfg: dict[str, Any] = {"island": {"museum": {"enabled": True, "maps": []}}}
     store = StateStore(tmp_path / "museum_cd.db")
@@ -574,7 +595,11 @@ async def test_museum_explore_persists_4h_cooldown_and_skips_until_due(tmp_path:
     persisted = store.get_module_cooldowns(account_id, MUSEUM_MODULE_ID)
     next_due = persisted[MUSEUM_COOLDOWN_KEY]
     expected_delta = (3 * 3600 + 59 * 60 + 50) * 1000 + MUSEUM_RETURN_BUFFER_MS
-    assert now_ms + expected_delta <= next_due <= harness.bundle.clock.now_ms() + expected_delta
+    assert (
+        now_ms + expected_delta
+        <= next_due
+        <= harness.bundle.clock.now_ms() + expected_delta
+    )
 
     # 未到期时纯资格评估必须返回 WAITING_SCHEDULE（零点击跳过）
     from backend.engine.core.contracts import EligibilityView
@@ -607,7 +632,9 @@ async def test_museum_explore_persists_4h_cooldown_and_skips_until_due(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_museum_explore_shortage_never_clicks_paid_and_exits_cleanly(tmp_path: Path) -> None:
+async def test_museum_explore_shortage_never_clicks_paid_and_exits_cleanly(
+    tmp_path: Path,
+) -> None:
     """派遣遭遇材料不足时：安全关闭退回干净 HUD、写入 5 分钟重试冷却并驱动主循环每 5 分钟唤醒一次。"""
     cfg: dict[str, Any] = {"island": {"museum": {"enabled": True, "maps": []}}}
     store = StateStore(tmp_path / "museum_shortage_5m.db")
@@ -648,7 +675,11 @@ async def test_museum_explore_shortage_never_clicks_paid_and_exits_cleanly(tmp_p
     persisted = store.get_module_cooldowns(account_id, MUSEUM_MODULE_ID)
     due_ms = persisted[MUSEUM_COOLDOWN_KEY]
     assert due_ms == out.next_due_at_ms
-    assert now_ms + MUSEUM_SHORTAGE_RETRY_MS <= due_ms <= harness.bundle.clock.now_ms() + MUSEUM_SHORTAGE_RETRY_MS
+    assert (
+        now_ms + MUSEUM_SHORTAGE_RETRY_MS
+        <= due_ms
+        <= harness.bundle.clock.now_ms() + MUSEUM_SHORTAGE_RETRY_MS
+    )
 
     # 验证卡片状态文案
     snap_ctx = CycleContext.for_snapshot(
@@ -706,7 +737,9 @@ async def test_museum_explore_runs_after_three_module_loop_and_respects_cooldown
     tmp_path: Path,
 ) -> None:
     """控制台默认策略允许 `island.museum` 在三模块之后执行，并在 4h 冷却期内零点击跳过。"""
-    app = create_app(db_path=tmp_path / "app_museum.db", enable_mock_background_loop=False)
+    app = create_app(
+        db_path=tmp_path / "app_museum.db", enable_mock_background_loop=False
+    )
     real_eng = app.state.engines["wechat_vision"]
     assert isinstance(real_eng, RealExecutionEngine)
     policy = real_eng._scheduler_config.cycle_loop_policy
@@ -743,7 +776,9 @@ async def test_museum_explore_runs_after_three_module_loop_and_respects_cooldown
     # 独立策略测试：未显式传入 include_museum 时严格维持纯净三模块白名单
     pure_cfg = RealSchedulerConfig.for_three_module_loop()
     assert pure_cfg.cycle_loop_policy is not None
-    assert pure_cfg.cycle_loop_policy.allowed_module_ids == THREE_MODULE_ALLOWED_MODULE_IDS
+    assert (
+        pure_cfg.cycle_loop_policy.allowed_module_ids == THREE_MODULE_ALLOWED_MODULE_IDS
+    )
 
 
 @pytest.mark.asyncio
@@ -768,16 +803,36 @@ async def test_museum_explore_live_two_step_complete_overlay_and_form_team_flow(
     frames_map = {
         "hud": synthesize_clean_hud_frame(store),
         "panned": synthesize_clean_hud_frame(store, bg_color_bgr=(165, 115, 45)),
-        "equip": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(60, 50, 75)),
-        "hall": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(70, 80, 105)),
-        "explore_done": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(80, 90, 115)),
-        "complete_overlay": synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(50, 40, 60)),
-        "congrats": synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(35, 30, 50)),
-        "explore_idle": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(92, 102, 128)),
-        "map_detail_idle": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(112, 108, 138)),
-        "form_team": synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(120, 115, 145)),
-        "map_detail_exploring": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(132, 128, 152)),
-        "explore_running": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(98, 108, 134)),
+        "equip": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(60, 50, 75)
+        ),
+        "hall": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(70, 80, 105)
+        ),
+        "explore_done": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(80, 90, 115)
+        ),
+        "complete_overlay": synthesize_non_hud_frame(
+            store, with_red_back=False, bg_color_bgr=(50, 40, 60)
+        ),
+        "congrats": synthesize_non_hud_frame(
+            store, with_red_back=False, bg_color_bgr=(35, 30, 50)
+        ),
+        "explore_idle": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(92, 102, 128)
+        ),
+        "map_detail_idle": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(112, 108, 138)
+        ),
+        "form_team": synthesize_non_hud_frame(
+            store, with_red_back=False, bg_color_bgr=(120, 115, 145)
+        ),
+        "map_detail_exploring": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(132, 128, 152)
+        ),
+        "explore_running": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(98, 108, 134)
+        ),
     }
     st: dict[str, Any] = {"screen": "hud", "seq": 0, "clicks": []}
 
@@ -789,12 +844,21 @@ async def test_museum_explore_live_two_step_complete_overlay_and_form_team_flow(
             frame_id=f"{st['screen']}_{st['seq']}",
         )
 
-    def _ocr(_img: np.ndarray, _roi: tuple[int, int, int, int], *, roi_name: str = "", **_kw: Any) -> list[OcrLine]:
+    def _ocr(
+        _img: np.ndarray,
+        _roi: tuple[int, int, int, int],
+        *,
+        roi_name: str = "",
+        **_kw: Any,
+    ) -> list[OcrLine]:
         scr = st["screen"]
         if roi_name == "museum_building_sign" and scr == "panned":
             return [OcrLine("MUSEUM", 0.96, (380, 740, 480, 800))]
         if roi_name == "museum_hall_footer" and scr == "hall":
-            return [OcrLine("寻宝", 0.98, (656, 1505, 710, 1535)), OcrLine("文物", 0.98, (790, 1505, 844, 1535))]
+            return [
+                OcrLine("寻宝", 0.98, (656, 1505, 710, 1535)),
+                OcrLine("文物", 0.98, (790, 1505, 844, 1535)),
+            ]
         if roi_name == "museum_explore_title" and scr.startswith("explore"):
             return [OcrLine("探险寻宝", 0.98, (10, 100, 220, 165))]
         if roi_name == "museum_team_slot_1":
@@ -804,7 +868,9 @@ async def test_museum_explore_live_two_step_complete_overlay_and_form_team_flow(
                 return [OcrLine("空闲", 0.98, (65, 1285, 140, 1325))]
             if scr == "explore_running":
                 return [OcrLine("03:59:58", 0.98, (50, 1340, 150, 1375))]
-        if roi_name in ("museum_team_slot_2", "museum_team_slot_3") and scr.startswith("explore"):
+        if roi_name in ("museum_team_slot_2", "museum_team_slot_3") and scr.startswith(
+            "explore"
+        ):
             return [OcrLine("未解锁", 0.95, (10, 10, 60, 35))]
         if roi_name == "museum_complete_banner" and scr == "complete_overlay":
             return [OcrLine("探险完成!", 0.98, (252, 240, 606, 340))]
@@ -813,7 +879,11 @@ async def test_museum_explore_live_two_step_complete_overlay_and_form_team_flow(
         if roi_name == "museum_congrats_footer" and scr == "congrats":
             return [OcrLine("点击空白区域关闭", 0.98, (334, 1515, 551, 1550))]
         if roi_name == "museum_map_node_1" and scr.startswith("explore"):
-            return [OcrLine("03:59:58", 0.97, (250, 495, 380, 530))] if scr == "explore_running" else []
+            return (
+                [OcrLine("03:59:58", 0.97, (250, 495, 380, 530))]
+                if scr == "explore_running"
+                else []
+            )
         if roi_name.startswith("museum_map_node_") and scr.startswith("explore"):
             return [OcrLine("未解锁", 0.95, (10, 10, 60, 35))]
         if roi_name == "museum_map_detail_title" and scr.startswith("map_detail"):
@@ -823,7 +893,11 @@ async def test_museum_explore_live_two_step_complete_overlay_and_form_team_flow(
         if roi_name == "museum_form_team_title" and scr == "form_team":
             return [OcrLine("组建小队", 0.98, (352, 300, 540, 355))]
         if roi_name == "museum_form_team_supplies" and scr == "form_team":
-            return [OcrLine("16/1", 0.98, (218, 1105, 284, 1138)), OcrLine("29/1", 0.98, (408, 1105, 472, 1138)), OcrLine("50/1", 0.98, (599, 1105, 665, 1138))]
+            return [
+                OcrLine("16/1", 0.98, (218, 1105, 284, 1138)),
+                OcrLine("29/1", 0.98, (408, 1105, 472, 1138)),
+                OcrLine("50/1", 0.98, (599, 1105, 665, 1138)),
+            ]
         if roi_name == "museum_form_team_start_btn" and scr == "form_team":
             return [OcrLine("开始探险", 0.98, (342, 1320, 539, 1385))]
         if roi_name == "museum_after_dispatch" and scr == "map_detail_exploring":
@@ -890,7 +964,10 @@ async def test_museum_explore_live_two_step_complete_overlay_and_form_team_flow(
     assert out.min_remaining_s == 3 * 3600 + 59 * 60 + 58
     # 验证全部点击零命中黑名单，且三处底部大按钮均落于安全下半区 y>1350
     for _x, y, lbl in st["clicks"]:
-        if any(k in lbl for k in ("click_complete_claim_btn", "_form_team", "_confirm_dispatch")):
+        if any(
+            k in lbl
+            for k in ("click_complete_claim_btn", "_form_team", "_confirm_dispatch")
+        ):
             assert y > 1350.0, f"{lbl} clicked inside forbidden band y={y}"
 
 
@@ -941,7 +1018,8 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
                 finish_scope=FinishScope.CYCLE,
                 supplies_categories=supplies_categories,
                 provides_facts=tuple(
-                    FactProvision(fact_key=fk, scope=FactScope.WAVE) for fk in provides_facts
+                    FactProvision(fact_key=fk, scope=FactScope.WAVE)
+                    for fk in provides_facts
                 ),
                 requires_facts=requires_facts,
                 leaves_clean_hud=False,
@@ -1033,13 +1111,18 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
         )
     )
     policy = build_three_module_loop_policy(
-        extra_allowed_module_ids=(*REWARDED_AD_ALLOWED_MODULE_IDS, *MUSEUM_ALLOWED_MODULE_IDS),
+        extra_allowed_module_ids=(
+            *REWARDED_AD_ALLOWED_MODULE_IDS,
+            *MUSEUM_ALLOWED_MODULE_IDS,
+        ),
     )
 
     now_box = [1_781_500_000_000]
 
     # 场景 1：未定制 basic.taskPriorities ({})，撞车时走默认序，且博物馆(55)排在激励广告(110)之前
-    sched_default = TaskScheduler(registry=reg, clock_fn=lambda: now_box[0], cycle_loop_policy=policy)
+    sched_default = TaskScheduler(
+        registry=reg, clock_fn=lambda: now_box[0], cycle_loop_policy=policy
+    )
     cfg_default: dict[str, Any] = {"basic": {"taskPriorities": {}}}
     ctx_default = CycleContext.for_snapshot(
         account_id=1,
@@ -1069,7 +1152,9 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
 
     # 场景 2：用户定制优先级（博物馆 P0、工厂 P1、农田 P3），多模块撞车时严格按优先级插队且跨模块软依赖不反插队
     log.clear()
-    sched_custom = TaskScheduler(registry=reg, clock_fn=lambda: now_box[0], cycle_loop_policy=policy)
+    sched_custom = TaskScheduler(
+        registry=reg, clock_fn=lambda: now_box[0], cycle_loop_policy=policy
+    )
     cfg_custom: dict[str, Any] = {
         "basic": {
             "taskPriorities": {
@@ -1100,7 +1185,11 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
         "welfare.adShop:claim",
     ]
     # 且 P0 定时等待槽位可直接暴露给休眠唤醒截断（earliest_p0_schedule_wake_ms == now + 5m）
-    assert sched_custom.earliest_p0_schedule_wake_ms(now_ms=now_box[0]) == now_box[0] + 300_000
+    assert (
+        sched_custom.earliest_p0_schedule_wake_ms(now_ms=now_box[0])
+        == now_box[0] + 300_000
+    )
+
 
 def test_museum_dual_source_vision_status_pill_fallback_badge_and_padlock() -> None:
     """双源视觉观测：整槽 1x OCR 为空时回退底部胶囊 OCR、紧缩卡槽白锁识锁、地图右上绿勾与中央暗化锁头正交判定。"""
@@ -1124,24 +1213,38 @@ def test_museum_dual_source_vision_status_pill_fallback_badge_and_padlock() -> N
         x1, y1, x2, y2 = slot_roi
         cv2.rectangle(frame_bgr, (x1, y1), (x2, y2), (110, 108, 112), -1)
         cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-        cv2.rectangle(frame_bgr, (cx - 24, cy - 26), (cx + 24, cy + 28), (235, 232, 236), -1)
+        cv2.rectangle(
+            frame_bgr, (cx - 24, cy - 26), (cx + 24, cy + 28), (235, 232, 236), -1
+        )
 
     # 给地图 1 绘制彩色风景 + 右上角白底绿色对勾完成徽章
     m1_x1, m1_y1, m1_x2, m1_y2 = MUSEUM_MAP_CARD_BOUNDS[1]
-    cv2.rectangle(frame_bgr, (m1_x1 + 6, m1_y1 + 6), (m1_x2 - 6, m1_y2 - 20), (220, 160, 40), -1)
+    cv2.rectangle(
+        frame_bgr, (m1_x1 + 6, m1_y1 + 6), (m1_x2 - 6, m1_y2 - 20), (220, 160, 40), -1
+    )
     cv2.circle(frame_bgr, (m1_x2 - 8, m1_y1 + 10), 22, (250, 250, 250), -1)
-    cv2.line(frame_bgr, (m1_x2 - 19, m1_y1 + 10), (m1_x2 - 10, m1_y1 + 20), (30, 210, 45), 6)
-    cv2.line(frame_bgr, (m1_x2 - 10, m1_y1 + 20), (m1_x2 + 6, m1_y1 + 1), (30, 210, 45), 6)
+    cv2.line(
+        frame_bgr, (m1_x2 - 19, m1_y1 + 10), (m1_x2 - 10, m1_y1 + 20), (30, 210, 45), 6
+    )
+    cv2.line(
+        frame_bgr, (m1_x2 - 10, m1_y1 + 20), (m1_x2 + 6, m1_y1 + 1), (30, 210, 45), 6
+    )
 
     # 给地图 2..8 绘制暗化遮罩 + 中央白紫锁身（三维正交锁头特征）
     for mid in range(2, 9):
         mx1, my1, mx2, my2 = MUSEUM_MAP_CARD_BOUNDS[mid]
-        cv2.rectangle(frame_bgr, (mx1 + 4, my1 + 4), (mx2 - 4, my2 - 4), (48, 42, 46), -1)
+        cv2.rectangle(
+            frame_bgr, (mx1 + 4, my1 + 4), (mx2 - 4, my2 - 4), (48, 42, 46), -1
+        )
         icx = (mx1 + mx2) // 2
         icy = (my1 + min(my1 + 104, my2)) // 2
-        cv2.rectangle(frame_bgr, (icx - 20, icy - 20), (icx + 20, icy + 22), (236, 224, 228), -1)
+        cv2.rectangle(
+            frame_bgr, (icx - 20, icy - 20), (icx + 20, icy + 22), (236, 224, 228), -1
+        )
 
-    frame = CapturedFrame(frame_bgr=frame_bgr, timestamp_s=0.0, frame_id="dual_vision_test")
+    frame = CapturedFrame(
+        frame_bgr=frame_bgr, timestamp_s=0.0, frame_id="dual_vision_test"
+    )
     seen_rois: list[str] = []
 
     class _MockVision:
@@ -1199,7 +1302,11 @@ def test_museum_map_node_sorting_prefers_highest_unlocked_or_configured_maps() -
             **_kw: Any,
         ) -> list[OcrLine]:
             # 仅解锁地图 1、3、5，其余返回未解锁
-            if roi_name in ("museum_map_node_1", "museum_map_node_3", "museum_map_node_5"):
+            if roi_name in (
+                "museum_map_node_1",
+                "museum_map_node_3",
+                "museum_map_node_5",
+            ):
                 return []
             return [OcrLine("未解锁", 0.95, (10, 10, 60, 35))]
 
@@ -1224,7 +1331,9 @@ def test_museum_map_node_sorting_prefers_highest_unlocked_or_configured_maps() -
 
 
 @pytest.mark.asyncio
-async def test_museum_shortage_uses_basic_reconnect_interval_from_config(tmp_path: Path) -> None:
+async def test_museum_shortage_uses_basic_reconnect_interval_from_config(
+    tmp_path: Path,
+) -> None:
     """缺料重试冷却遵循 ADR-0027 复用 `basic.reconnectInterval`（如 10 分钟 = 600_000ms），不硬编码 5 分钟。"""
     custom_interval_ms = 600_000
     cfg: dict[str, Any] = {
@@ -1258,7 +1367,11 @@ async def test_museum_shortage_uses_basic_reconnect_interval_from_config(tmp_pat
     assert report.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
     persisted = store.get_module_cooldowns(account_id, MUSEUM_MODULE_ID)
     due_ms = persisted[MUSEUM_COOLDOWN_KEY]
-    assert now_ms + custom_interval_ms <= due_ms <= harness.bundle.clock.now_ms() + custom_interval_ms
+    assert (
+        now_ms + custom_interval_ms
+        <= due_ms
+        <= harness.bundle.clock.now_ms() + custom_interval_ms
+    )
 
 
 @pytest.mark.asyncio
@@ -1298,9 +1411,15 @@ async def test_museum_all_unknown_slots_backs_off_with_reconnect_interval_and_wa
     orig_ocr = harness.bundle.ports.vision.ocr_roi
 
     def _blind_slots_ocr(
-        img: np.ndarray, roi: tuple[int, int, int, int], *, roi_name: str = "", **kw: Any
+        img: np.ndarray,
+        roi: tuple[int, int, int, int],
+        *,
+        roi_name: str = "",
+        **kw: Any,
     ) -> list[OcrLine]:
-        if roi_name.startswith("museum_team_slot_") or roi_name.startswith("museum_map_node_"):
+        if roi_name.startswith("museum_team_slot_") or roi_name.startswith(
+            "museum_map_node_"
+        ):
             return []
         return orig_ocr(img, roi, roi_name=roi_name, **kw)
 
@@ -1318,7 +1437,11 @@ async def test_museum_all_unknown_slots_backs_off_with_reconnect_interval_and_wa
     assert out.slots_unrecognized is True
     assert out.skipped_reason == "slots_unrecognized_retry"
     persisted = store.get_module_cooldowns(account_id, MUSEUM_MODULE_ID)
-    assert now_ms + retry_ms <= persisted[MUSEUM_COOLDOWN_KEY] <= harness.bundle.clock.now_ms() + retry_ms
+    assert (
+        now_ms + retry_ms
+        <= persisted[MUSEUM_COOLDOWN_KEY]
+        <= harness.bundle.clock.now_ms() + retry_ms
+    )
 
     snap_ctx = CycleContext.for_snapshot(
         account_id=account_id,
@@ -1360,9 +1483,13 @@ def test_museum_team_slot_noise_ocr_falls_back_to_status_pill_and_padlock() -> N
         x1, y1, x2, y2 = slot_roi
         cv2.rectangle(frame_bgr, (x1, y1), (x2, y2), (110, 108, 112), -1)
         cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-        cv2.rectangle(frame_bgr, (cx - 24, cy - 26), (cx + 24, cy + 28), (235, 232, 236), -1)
+        cv2.rectangle(
+            frame_bgr, (cx - 24, cy - 26), (cx + 24, cy + 28), (235, 232, 236), -1
+        )
 
-    frame = CapturedFrame(frame_bgr=frame_bgr, timestamp_s=0.0, frame_id="noise_fallback_test")
+    frame = CapturedFrame(
+        frame_bgr=frame_bgr, timestamp_s=0.0, frame_id="noise_fallback_test"
+    )
 
     class _NoisyVision:
         def ocr_roi(
@@ -1374,7 +1501,11 @@ def test_museum_team_slot_noise_ocr_falls_back_to_status_pill_and_padlock() -> N
             **_kw: Any,
         ) -> list[OcrLine]:
             # 整槽 1x 对 1/2/3 号槽都返回背景误识噪点
-            if roi_name in ("museum_team_slot_1", "museum_team_slot_2", "museum_team_slot_3"):
+            if roi_name in (
+                "museum_team_slot_1",
+                "museum_team_slot_2",
+                "museum_team_slot_3",
+            ):
                 return [OcrLine("快仏", 0.42, (20, 20, 60, 45))]
             # 底部胶囊 1x 准确读出槽位 1 的「已完成」
             if roi_name == "museum_team_slot_1_status":
@@ -1393,7 +1524,9 @@ def test_museum_team_slot_noise_ocr_falls_back_to_status_pill_and_padlock() -> N
 
 
 @pytest.mark.asyncio
-async def test_museum_multi_team_claim_falls_back_to_remaining_map_badge_after_slot_claim() -> None:
+async def test_museum_multi_team_claim_falls_back_to_remaining_map_badge_after_slot_claim() -> (
+    None
+):
     """多队完成时：托盘槽位 1 领完后，阶段 1b 须补扫地图 2 残余可领奖绿勾节点，不短路漏领。"""
     unit, _reg, harness, state = _build_museum_harness(mode="claim_and_dispatch")
     multi_st = {"map2_claimable": True}
@@ -1402,7 +1535,11 @@ async def test_museum_multi_team_claim_falls_back_to_remaining_map_badge_after_s
     orig_click = harness.bundle.ports.input_driver.click
 
     def _ocr_multi(
-        img: np.ndarray, roi: tuple[int, int, int, int], *, roi_name: str = "", **kw: Any
+        img: np.ndarray,
+        roi: tuple[int, int, int, int],
+        *,
+        roi_name: str = "",
+        **kw: Any,
     ) -> list[OcrLine]:
         # 模拟槽位 2 OCR 漏识（返回空），但地图 2 处于可领奖态
         if roi_name == "museum_team_slot_2" and state["screen"] == "explore":
@@ -1470,7 +1607,11 @@ async def test_museum_shortage_with_earlier_exploring_team_uses_min_wake_and_mat
     orig_ocr = harness.bundle.ports.vision.ocr_roi
 
     def _ocr_with_slot2_returning(
-        img: np.ndarray, roi: tuple[int, int, int, int], *, roi_name: str = "", **kw: Any
+        img: np.ndarray,
+        roi: tuple[int, int, int, int],
+        *,
+        roi_name: str = "",
+        **kw: Any,
     ) -> list[OcrLine]:
         # 槽位 2 正在探索，仅剩 00:03:00（180s < 10m）
         if roi_name == "museum_team_slot_2":
@@ -1486,7 +1627,11 @@ async def test_museum_shortage_with_earlier_exploring_team_uses_min_wake_and_mat
     expected_delta_ms = 180 * 1000 + 15_000
     persisted = store.get_module_cooldowns(account_id, MUSEUM_MODULE_ID)
     due_ms = persisted[MUSEUM_COOLDOWN_KEY]
-    assert now_ms + expected_delta_ms <= due_ms <= harness.bundle.clock.now_ms() + expected_delta_ms
+    assert (
+        now_ms + expected_delta_ms
+        <= due_ms
+        <= harness.bundle.clock.now_ms() + expected_delta_ms
+    )
     assert "3 分钟" in report.pipeline_report.outcome.wait_summary
     assert "10 分钟" not in report.pipeline_report.outcome.wait_summary
 
@@ -1521,7 +1666,11 @@ async def test_museum_failed_claim_does_not_misclassify_as_slots_unrecognized() 
     orig_click = harness.bundle.ports.input_driver.click
 
     def _ocr_with_unknown_slot2(
-        img: np.ndarray, roi: tuple[int, int, int, int], *, roi_name: str = "", **kw: Any
+        img: np.ndarray,
+        roi: tuple[int, int, int, int],
+        *,
+        roi_name: str = "",
+        **kw: Any,
     ) -> list[OcrLine]:
         # 槽位 1 仍为 claimable，槽位 2 识别为空（unknown）
         if roi_name == "museum_team_slot_2" and state["screen"] == "explore":
@@ -1573,7 +1722,9 @@ def test_pan_to_museum_building_invalidates_stage1_camera_reset_cache() -> None:
     assert harness.ctx.get_module_output(_FARM_CAMERA_PAN_DONE_KEY) is False
 
 
-def test_museum_building_anchor_uses_open_sign_offset_and_avoids_forbidden_zones() -> None:
+def test_museum_building_anchor_uses_open_sign_offset_and_avoids_forbidden_zones() -> (
+    None
+):
     """实机仅识出相邻黄船 OPEN 招牌时自动偏移锁定博物馆核心，且全部默认/备选/推导点击点零重叠 10 类黑名单。"""
     from backend.engine.modules.island._museum_vision import (
         MUSEUM_BUILDING_DEFAULT_PT,
@@ -1703,15 +1854,20 @@ def test_museum_factor_normalization_and_radio_dot_observation() -> None:
     assert museum_cycle_ms_for_factor(3) == 12 * 3600 * 1000
 
     uniform = np.full((REF_WIN_H, REF_WIN_W, 3), 180, dtype=np.uint8)
-    assert observe_form_team_selected_factor(
-        CapturedFrame(frame_bgr=uniform, timestamp_s=0.0, frame_id="uniform")
-    ) is None
+    assert (
+        observe_form_team_selected_factor(
+            CapturedFrame(frame_bgr=uniform, timestamp_s=0.0, frame_id="uniform")
+        )
+        is None
+    )
 
     for expected_fac in (1, 2, 3):
         painted = _paint_form_team_duration_dots(uniform, selected_factor=expected_fac)
         assert (
             observe_form_team_selected_factor(
-                CapturedFrame(frame_bgr=painted, timestamp_s=0.0, frame_id=f"fac_{expected_fac}")
+                CapturedFrame(
+                    frame_bgr=painted, timestamp_s=0.0, frame_id=f"fac_{expected_fac}"
+                )
             )
             == expected_fac
         )
@@ -1733,7 +1889,9 @@ def test_museum_factor_normalization_and_radio_dot_observation() -> None:
             ref_img[REF_TITLE_H : REF_TITLE_H + raw.shape[0], : raw.shape[1]] = raw
         assert (
             observe_form_team_selected_factor(
-                CapturedFrame(frame_bgr=ref_img, timestamp_s=0.0, frame_id="live_form_team")
+                CapturedFrame(
+                    frame_bgr=ref_img, timestamp_s=0.0, frame_id="live_form_team"
+                )
             )
             == 1
         )
@@ -1748,11 +1906,15 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
     assert "museum_form_team_duration" in STRONG_CONTEXT_KINDS
 
     audit = _RecordingAuditSink()
-    dummy_store = build_offline_platform_ports(frames=[("boot", np.zeros((1674, 894, 3), dtype=np.uint8))])
+    dummy_store = build_offline_platform_ports(
+        frames=[("boot", np.zeros((1674, 894, 3), dtype=np.uint8))]
+    )
     store = dummy_store.template_store
     hud_img = synthesize_clean_hud_frame(store)
     modal_img = _paint_form_team_duration_dots(
-        synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(230, 210, 200)),
+        synthesize_non_hud_frame(
+            store, with_red_back=False, bg_color_bgr=(230, 210, 200)
+        ),
         selected_factor=1,
     )
 
@@ -1776,7 +1938,9 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
             OcrLine("8小时", 0.98, (415, 1240, 495, 1274)),
             OcrLine("12小时", 0.98, (620, 1240, 718, 1274)),
         ],
-        "museum_form_team_start_btn": [OcrLine("开始探险", 0.99, (345, 1320, 540, 1385))],
+        "museum_form_team_start_btn": [
+            OcrLine("开始探险", 0.99, (345, 1320, 540, 1385))
+        ],
     }
     for roi_k, lines_v in ocr_map.items():
         bundle.ocr.register(None, roi_k, lines_v)
@@ -1807,7 +1971,9 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
 
     # 4. 反例 B：「所需产品不足」缺货弹窗 -> 拒签
     bundle.ocr.register(
-        None, "shortage_modal_title", [OcrLine("所需产品不足", 0.99, (330, 405, 560, 455))]
+        None,
+        "shortage_modal_title",
+        [OcrLine("所需产品不足", 0.99, (330, 405, 560, 455))],
     )
     assert (
         bundle.vision.issue_museum_form_team_duration_proof(
@@ -1819,7 +1985,9 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
 
     # 5. 反例 C：包含付费关键词（购买/钻石/加速）-> 拒签
     bundle.ocr.register(
-        None, "museum_form_team_start_btn", [OcrLine("钻石购买", 0.99, (345, 1320, 540, 1385))]
+        None,
+        "museum_form_team_start_btn",
+        [OcrLine("钻石购买", 0.99, (345, 1320, 540, 1385))],
     )
     assert (
         bundle.vision.issue_museum_form_team_duration_proof(
@@ -1828,7 +1996,9 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
         is None
     )
     bundle.ocr.register(
-        None, "museum_form_team_start_btn", [OcrLine("开始探险", 0.99, (345, 1320, 540, 1385))]
+        None,
+        "museum_form_team_start_btn",
+        [OcrLine("开始探险", 0.99, (345, 1320, 540, 1385))],
     )
 
     # 6. 反例 D：缺少标题或时长行锚点 -> 拒签
@@ -1847,16 +2017,27 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
     textured_modal = modal_img.copy()
     cv2.rectangle(textured_modal, (300, 1300), (600, 1410), (40, 195, 250), -1)
     cv2.putText(
-        textured_modal, "START", (340, 1370), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (20, 20, 20), 4
+        textured_modal,
+        "START",
+        (340, 1370),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.4,
+        (20, 20, 20),
+        4,
     )
     bundle.ocr.register(
         None,
         "museum_form_team_duration",
-        [OcrLine("8小时", 0.5, (415, 1240, 495, 1274)), OcrLine("12小时", 0.3, (620, 1240, 718, 1274))],
+        [
+            OcrLine("8小时", 0.5, (415, 1240, 495, 1274)),
+            OcrLine("12小时", 0.3, (620, 1240, 718, 1274)),
+        ],
     )
     bundle.ocr.register(None, "museum_form_team_start_btn", [])
     bundle.ocr.register(
-        None, "museum_form_team_start_btn_2x", [OcrLine("开始探险", 1.0, (140, 88, 524, 198))]
+        None,
+        "museum_form_team_start_btn_2x",
+        [OcrLine("开始探险", 1.0, (140, 88, 524, 198))],
     )
     proof_2x = bundle.vision.issue_museum_form_team_duration_proof(
         textured_modal, frame_id="modal_1x_fallback_ok", factor=2
@@ -1866,7 +2047,9 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
 
     # 若 1x 存在付费词，2x 不得覆盖绕过拦截
     bundle.ocr.register(
-        None, "museum_form_team_start_btn", [OcrLine("钻石购买", 0.99, (345, 1320, 540, 1385))]
+        None,
+        "museum_form_team_start_btn",
+        [OcrLine("钻石购买", 0.99, (345, 1320, 540, 1385))],
     )
     assert (
         bundle.vision.issue_museum_form_team_duration_proof(
@@ -1901,16 +2084,30 @@ def _run_form_team_factor_scenario(
     harness.bundle.humanized_input.set_context_click_audit_sink(audit)
     store = harness.template_store
 
-    form_base = synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(230, 210, 200))
+    form_base = synthesize_non_hud_frame(
+        store, with_red_back=False, bg_color_bgr=(230, 210, 200)
+    )
     frames_map = {
         "hud": synthesize_clean_hud_frame(store),
         "panned": synthesize_clean_hud_frame(store, bg_color_bgr=(165, 115, 45)),
-        "equip": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(60, 50, 75)),
-        "hall": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(70, 80, 105)),
-        "explore_idle": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(92, 102, 128)),
-        "map_detail_idle": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(112, 108, 138)),
-        "map_detail_exploring": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(132, 128, 152)),
-        "explore_running": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(98, 108, 134)),
+        "equip": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(60, 50, 75)
+        ),
+        "hall": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(70, 80, 105)
+        ),
+        "explore_idle": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(92, 102, 128)
+        ),
+        "map_detail_idle": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(112, 108, 138)
+        ),
+        "map_detail_exploring": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(132, 128, 152)
+        ),
+        "explore_running": synthesize_non_hud_frame(
+            store, with_red_back=True, bg_color_bgr=(98, 108, 134)
+        ),
     }
     st: dict[str, Any] = {
         "screen": "hud",
@@ -1969,7 +2166,9 @@ def _run_form_team_factor_scenario(
                     if emit_countdown
                     else []
                 )
-        if roi_name in ("museum_team_slot_2", "museum_team_slot_3") and scr.startswith("explore"):
+        if roi_name in ("museum_team_slot_2", "museum_team_slot_3") and scr.startswith(
+            "explore"
+        ):
             return [OcrLine("未解锁", 0.95, (10, 10, 60, 35))]
         if roi_name == "museum_map_node_1" and scr.startswith("explore"):
             if scr == "explore_running" and emit_countdown:
@@ -2088,7 +2287,9 @@ async def test_museum_explore_dispatches_8h_factor_and_checks_2x_supplies() -> N
     assert out.target_factor == 2
     assert out.effective_factor == 2
     assert out.min_remaining_s == 7 * 3600 + 59 * 60 + 58
-    assert any("8小时" in ev.summary for ev in report.pipeline_report.evidence.action_evidences)
+    assert any(
+        "8小时" in ev.summary for ev in report.pipeline_report.evidence.action_evidences
+    )
     assert report.pipeline_report.outcome.event is not None
     assert report.pipeline_report.outcome.event.meta["effectiveFactor"] == 2
 
@@ -2153,3 +2354,63 @@ async def test_museum_explore_factor_3_falls_back_to_8h_when_12h_locked() -> Non
     assert out.next_due_at_ms >= start_ms + 8 * 3600 * 1000
 
 
+@pytest.mark.asyncio
+async def test_museum_explore_writes_and_clears_shared_demand_table_on_shortage() -> (
+    None
+):
+    """博物馆参与共享需求表排队：物资不足时触发缺货弹窗写表（demand_source='museum'），高优阻止贸易抢料。"""
+    from backend.engine.core.demand_table import (
+        ModuleDemandTable,
+        compute_higher_priority_forbidden_items,
+    )
+
+    assert IslandMuseumModule.descriptor.demand_source == "museum"
+    assert IslandMuseumModule.descriptor.establishes_reservation is True
+
+    supplies = {
+        1: [OcrLine("0/2", 0.98, (218, 1105, 284, 1138))],
+    }
+    harness, st, _audit = _run_form_team_factor_scenario(
+        configured_factor=1,
+        max_unlocked_factor=1,
+        supplies_by_factor=supplies,
+        emit_countdown=False,
+    )
+    demand_table = ModuleDemandTable()
+    harness.ctx.demand_table = demand_table
+
+    orig_ocr = harness.bundle.ports.vision.ocr_roi
+
+    def _ocr_with_shortage(frame_bgr: Any, roi: Any, **kwargs: Any) -> list[OcrLine]:
+        if kwargs.get("roi_name") == "shortage_modal_list":
+            return [OcrLine("鱼皮风筝还需: 2", 0.99, (120, 520, 420, 560))]
+        return orig_ocr(frame_bgr, roi, **kwargs)
+
+    harness.bundle.ports.vision.ocr_roi = _ocr_with_shortage  # type: ignore[method-assign]
+
+    unit = IslandMuseumExploreTask()
+    report = await harness.runner.run_task_unit(unit, harness.ctx)
+    assert report.ok is True
+
+    row = demand_table.get_entry("island.museum:explore")
+    assert row is not None
+    assert row.demand_source == "museum"
+    assert row.demands.get("鱼皮风筝", 0) >= 2
+
+    # museum 排在 trade 之前时，trade 必须礼让 鱼皮风筝
+    from backend.engine.core.demand_table import OrderedDemandRow
+
+    ordered_rows = (
+        OrderedDemandRow(
+            source_id=row.source_id,
+            module_id="island.museum",
+            demand_source=row.demand_source,
+            priority_rank=0,
+            demands=row.demands,
+        ),
+    )
+    forbidden_for_trade = compute_higher_priority_forbidden_items(
+        ordered_rows,
+        caller_rank=1,
+    )
+    assert "鱼皮风筝" in forbidden_for_trade
