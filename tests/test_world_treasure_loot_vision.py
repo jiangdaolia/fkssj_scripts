@@ -421,3 +421,30 @@ def test_verify_world_treasure_loot_list_close_context_proof() -> None:
         pipeline.verify_world_treasure_loot_list_close(frame, frame_id="not_list")
         is None
     )
+
+
+def test_verify_world_treasure_loot_entry_ocr_fallback_when_red_dot_lowers_template() -> (
+    None
+):
+    """实机回归：货轮图标带红点 `!` 压低模板分时，右侧栏 OCR 命中「搁浅的货轮」仍能签发合法入口证明。"""
+    pipeline = OpenCVVisionPipeline()
+    frame = np.zeros((1674, 894, 3), dtype=np.uint8)
+
+    def _fake_ocr(crop, **kw):
+        name = str(kw.get("roi_name") or "")
+        if "bottom" in name:
+            return [OcrLine(text="世界", confidence=1.0, bbox=(200, 30, 60, 30))]
+        if name == "loot_entry_right_col":
+            return [
+                OcrLine(text="搁浅的货轮", confidence=0.98, bbox=(32, 627, 142, 655))
+            ]
+        return []
+
+    pipeline.ocr_backend = SimpleNamespace(recognize=_fake_ocr)
+    proof = pipeline.verify_world_treasure_loot_entry(frame, frame_id="red_dot_entry")
+    assert proof is not None
+    assert proof.context_kind == "world_treasure_loot_entry"
+    assert 832.0 <= proof.x <= 868.0
+    assert 920.0 <= proof.y <= 950.0
+    assert proof.exempted_zones == frozenset({"right_shop_and_packs_col"})
+    assert "treasure_loot_ocr_label" in proof.anchor_scores

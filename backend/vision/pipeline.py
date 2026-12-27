@@ -968,15 +968,44 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         res_edge = cv2.matchTemplate(roi_edges, tpl_edges, cv2.TM_CCOEFF_NORMED)
         _min_b, max_b, _ml_b, loc_b = cv2.minMaxLoc(res_bgr)
         _min_e, max_e, _ml_e, loc_e = cv2.minMaxLoc(res_edge)
+        best_score: float = 0.0
+        tx: float | None = None
+        ty: float | None = None
+        anchor_key = "treasure_loot_ship_icon"
         if float(max_b) >= float(min_score):
             best_score, best_loc = float(max_b), loc_b
+            tx = float(x1 + best_loc[0] + tw * 0.5)
+            ty = float(y1 + best_loc[1] + th * 0.5)
         elif float(max_e) >= 0.48:
             best_score, best_loc = float(max_e), loc_e
+            tx = float(x1 + best_loc[0] + tw * 0.5)
+            ty = float(y1 + best_loc[1] + th * 0.5)
         else:
+            # 红点 `!` 角标会压低模板边缘匹配分：用右侧活动栏 OCR 精确文字「搁浅的货轮」兜底定位图标中心
+            try:
+                col_lines = self._ocr_abs_lines(
+                    frame_ref,
+                    (740, 340, 894, 1180),
+                    frame_id=fid,
+                    roi_name="loot_entry_right_col",
+                )
+            except RuntimeError:
+                col_lines = []
+            for ln in col_lines:
+                compact = "".join(str(ln.text or "").split())
+                if "搁浅的货轮" in compact or "搁浅货轮" in compact:
+                    bx1, by1, bx2, _by2 = ln.bbox
+                    cx = (bx1 + bx2) * 0.5 if bx2 > bx1 else (bx1 + 40.0)
+                    # x>=832 严格避开 material_selectable_pack_use (x2=825)，稳落货轮图标中心带
+                    tx = max(832.0, min(868.0, float(cx)))
+                    ty = float(by1 - 32.0)
+                    best_score = max(0.85, float(ln.confidence or 0.9))
+                    anchor_key = "treasure_loot_ocr_label"
+                    break
+
+        if tx is None or ty is None:
             return None
 
-        tx = float(x1 + best_loc[0] + tw * 0.5)
-        ty = float(y1 + best_loc[1] + th * 0.5)
         # 不做越界强钳位；仅当真实匹配中心落在右侧活动栏合理带且仅命中 right_shop_and_packs_col 时签发
         if not (785.0 <= tx <= 885.0 and 350.0 <= ty <= 1140.0):
             return None
@@ -991,7 +1020,7 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             y=ty,
             anchor_scores={
                 "main_bottom_nav": 1.0,
-                "treasure_loot_ship_icon": round(best_score, 4),
+                anchor_key: round(best_score, 4),
             },
             exempted_zones=exempted,
             action_word="搁浅的货轮",

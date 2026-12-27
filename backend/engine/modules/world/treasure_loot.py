@@ -584,17 +584,29 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 verified_noop=True,
                 verified_noop_reason="treasure_loot_waiting_refresh",
             )
+        has_repeat_plan = any(p.repeat_attack for p in eligible_by_daily)
+        evidences = (
+            ActionEvidence(
+                kind="world_treasure_loot",
+                summary=f"dispatched={dispatched_count}, next_due={next_due_ms}",
+                delta=dispatched_count,
+                verified=True,
+            ),
+        )
+        if has_repeat_plan:
+            # 开启 repeatAttack 时返回 WAITING_SCHEDULE(persistent=True) 而非 COMPLETED(CYCLE)，
+            # 确保 60 秒后在同波次内准点按 P1 唤醒补刀，不被拾荒/竞技场等长波次阻塞
+            return TaskExecutionDraft.waiting_schedule(
+                next_due_ms,
+                wait_summary=f"已出征 {dispatched_count} 支舰队，等待 60 秒后复查补刀",
+                persistent=True,
+                claimed_made_progress=True,
+                action_evidences=evidences,
+            )
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
             claimed_made_progress=True,
-            action_evidences=(
-                ActionEvidence(
-                    kind="world_treasure_loot",
-                    summary=f"dispatched={dispatched_count}, next_due={next_due_ms}",
-                    delta=dispatched_count,
-                    verified=True,
-                ),
-            ),
+            action_evidences=evidences,
         )
 
     def _scan_list_and_dispatch(
