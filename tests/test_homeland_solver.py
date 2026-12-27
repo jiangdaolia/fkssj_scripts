@@ -63,13 +63,13 @@ class TestHomelandChainsCatalog:
 
         expected_chains = {
             "fish_main": ("fishing", False, 5, 11),
-            "fish_sub": ("fishing", True, 3, 7),
+            "fish_sub": ("fishing", True, 5, 7),
             "filter": ("salvage", False, 5, 5),
             "water": ("salvage", False, 3, 10),
             "cloth_main": ("sewing", False, 5, 10),
-            "paper_sub": ("sewing", True, 3, 7),
+            "paper_sub": ("sewing", True, 5, 7),
             "wood_main": ("woodworking", False, 5, 10),
-            "toy_sub": ("woodworking", True, 3, 8),
+            "toy_sub": ("woodworking", True, 5, 8),
             "coral_main": ("coral", False, 5, 10),
             "stamina_bottle": ("consumable", False, 5, 5),
             "coin": ("consumable", False, 5, 5),
@@ -484,15 +484,15 @@ class TestPlanDisjointMergeWave:
             ("礼品盒", "风筝", 5),
         ]
 
-        # 6. 盘面空位 <= 4 格时，数量 <= 2 仍仅对低阶 (< safetyCap) 腾格，不把 2 件高阶瞎合上去
+        # 6. 盘面空位 <= 4 格时，副产不再卡 3 级（鱼油 Lv3 可继续合为鱼胶 Lv4 腾格），达安全封顶（如净化水 Lv3 / 烤鱼丸 Lv5）仍保留不合
         state_tight_caps = WorkshopBoardState(
             cells=_board(
-                # 允许归并（< 3 级）
+                # 允许归并（< 5 级）
                 BoardCell(0, 0, "NORMAL", "鱼皮", 1),
                 BoardCell(0, 1, "NORMAL", "鱼皮", 1),
-                # 仅 2 件且已达安全封顶 -> 保留不合
                 BoardCell(1, 0, "NORMAL", "鱼油", 3),
                 BoardCell(1, 1, "NORMAL", "鱼油", 3),
+                # 仅 2 件且已达安全封顶 -> 保留不合
                 BoardCell(2, 0, "NORMAL", "净化水", 3),
                 BoardCell(2, 1, "NORMAL", "净化水", 3),
                 BoardCell(3, 0, "NORMAL", "烤鱼丸", 5),
@@ -502,9 +502,10 @@ class TestPlanDisjointMergeWave:
             orders=(),
         )
         wave_tight = plan_disjoint_merge_wave(state_tight_caps, cfg)
-        assert len(wave_tight) == 1
-        assert wave_tight[0].item_name == "鱼皮"
-        assert wave_tight[0].result_name == "鱼露"
+        assert [(s.item_name, s.result_name) for s in wave_tight] == [
+            ("鱼皮", "鱼露"),
+            ("鱼油", "鱼胶"),
+        ]
 
     def test_max_one_lv5_seawater_filter_cap_even_within_single_wave(self) -> None:
         cfg = WorkshopSolverConfig(auto_compose=True)
@@ -1220,14 +1221,14 @@ class TestPlanNextActionAndConsumables:
             bottle_level=5,
         )
 
-        # 0 空位，有 2 件 5 级衣服（受安全封顶保护禁合）与 2 件 3 级鱼油（副产封顶禁合）、无就绪订单、无达标道具 -> 判定满盘死锁
+        # 0 空位，有 2 件 5 级衣服与 2 件 5 级鱼胶汤（均已达安全封顶禁合）、无就绪订单、无达标道具 -> 判定满盘死锁
         deadlock_state = WorkshopBoardState(
             cells=_board(
                 BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
                 BoardCell(0, 1, "NORMAL", "衣服", 5),
                 BoardCell(0, 2, "NORMAL", "衣服", 5),
-                BoardCell(0, 3, "NORMAL", "鱼油", 3),
-                BoardCell(0, 4, "NORMAL", "鱼油", 3),
+                BoardCell(0, 3, "NORMAL", "鱼胶汤", 5),
+                BoardCell(0, 4, "NORMAL", "鱼胶汤", 5),
                 BoardCell(0, 5, "CONSUMABLE", "一叠家园币", 4),
                 BoardCell(0, 6, "BUBBLE", "时间泡泡", 1),
                 empty_count=0,
@@ -1383,12 +1384,12 @@ class TestPlanNextActionAndConsumables:
             plan_coral.burst_tap.taps,
         ) == ("珊瑚礁", "coral_main", 1)
 
-        # 木工副产玩具链：2 个 3 级鱼皮风筝保留不合；3 个 3 级鱼皮风筝合 1 对出 4 级海洋球（留 1 个）
+        # 木工副产玩具链：宽裕盘面 2 个 3 级鱼皮风筝保留不合；盘面紧张或达到 3 个时向上合并出 4 级海洋球
         state_toy_two = WorkshopBoardState(
             cells=_board(
                 BoardCell(0, 0, "NORMAL", "鱼皮风筝", 3),
                 BoardCell(0, 1, "NORMAL", "鱼皮风筝", 3),
-                empty_count=2,
+                empty_count=8,
             ),
             orders=(),
         )

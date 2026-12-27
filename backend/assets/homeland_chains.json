@@ -81,7 +81,7 @@
         "捕鱼"
       ],
       "isByproduct": true,
-      "safetyCapLevel": 3,
+      "safetyCapLevel": 5,
       "consumableProducer": false,
       "maxBurstTaps": 18
     },
@@ -190,7 +190,7 @@
         "缝纫机"
       ],
       "isByproduct": true,
-      "safetyCapLevel": 3,
+      "safetyCapLevel": 5,
       "consumableProducer": false,
       "maxBurstTaps": 18
     },
@@ -243,7 +243,7 @@
         "木工台"
       ],
       "isByproduct": true,
-      "safetyCapLevel": 3,
+      "safetyCapLevel": 5,
       "consumableProducer": false,
       "maxBurstTaps": 18
     },
