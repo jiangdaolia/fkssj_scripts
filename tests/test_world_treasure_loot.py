@@ -2141,3 +2141,166 @@ def test_treasure_loot_dispatch_event_includes_observed_durability_pcts() -> Non
     ev = rep.pipeline_report.outcome.event
     assert ev is not None
     assert "舰队1(92%)" in str(ev.desc)
+
+
+def test_fleet_repair_uses_left_arrow_to_switch_fleets_without_reopening_detail() -> None:
+    """实机提速：多队维修从最大编号舰队点开一次详情后，复用零黑名单左侧 `<` 箭头倒序连切 3->2->1（含跳过中间非目标队与异常回退兜底）。"""
+    import random
+    from backend.engine.modules.world.fleet_repair import (
+        FLEET_DETAIL_PREV_FLEET_PT,
+        FLEET_DETAIL_REPAIR_SAFE_PT,
+        FLEET_DETAIL_SAFE_DISMISS_PT,
+        repair_world_fleets_on_map,
+    )
+    from backend.vision.humanized_input import HumanizedInputConfig, HumanizedInputDriver
+    from backend.vision.testing import RecordingInputDriver, VirtualClock
+
+    # 1. 左侧 `<` 箭头 (24, 296) 在完整拟人抖动下 0 命中任何黑名单
+    inner = RecordingInputDriver()
+    driver = HumanizedInputDriver(
+        inner=inner,
+        clock=VirtualClock(),
+        config=HumanizedInputConfig(jitter_scale=1.0, default_safe_radius_px=8.0),
+        rng=random.Random(20261227),
+    )
+    for idx in range(200):
+        driver.click(
+            FLEET_DETAIL_PREV_FLEET_PT[0],
+            FLEET_DETAIL_PREV_FLEET_PT[1],
+            label=f"prev_arrow_{idx}",
+        )
+    assert len(driver.interceptions) == 0
+
+    # 2. 全员 3 队维修：仅点开舰队 3 一次，随后点 2 次 `<` 箭头切至舰队 2、舰队 1，全程仅关闭 1 次
+    _unit, _reg, h = _build_treasure_loot_repair_contract_harness(damaged=True)
+    titles = {0: "远征舰队一", 1: "远征舰队二", 2: "远征舰队三"}
+    sim: dict[str, Any] = {
+        "detail_open": False,
+        "cur_idx": 0,
+        "repaired": set(),
+        "full": {2},  # 舰队 3 已满血，舰队 2/1 残血
+        "labels": [],
+    }
+
+    def _sim_click(x: float, y: float, **kwargs: Any) -> None:
+        label = str(kwargs.get("label") or "")
+        sim["labels"].append(label)
+        if "select_fleet_" in label:
+            sim["cur_idx"] = int(label.rsplit("_", 1)[-1]) - 1
+        elif "view_fleet_" in label:
+            sim["detail_open"] = True
+        elif abs(x - FLEET_DETAIL_PREV_FLEET_PT[0]) < 5 and abs(
+            y - FLEET_DETAIL_PREV_FLEET_PT[1]
+        ) < 5:
+            sim["cur_idx"] = max(0, sim["cur_idx"] - 1)
+        elif abs(x - FLEET_DETAIL_REPAIR_SAFE_PT[0]) < 5 and abs(
+            y - FLEET_DETAIL_REPAIR_SAFE_PT[1]
+        ) < 5:
+            sim["repaired"].add(sim["cur_idx"])
+        elif abs(x - FLEET_DETAIL_SAFE_DISMISS_PT[0]) < 5:
+            sim["detail_open"] = False
+
+    def _sim_ocr(
+        _img: np.ndarray,
+        _roi: tuple[int, int, int, int],
+        **_kw: Any,
+    ) -> list[OcrLine]:
+        if not sim["detail_open"]:
+            return []
+        idx = sim["cur_idx"]
+        if idx in sim["full"]:
+            return [
+                OcrLine(titles[idx], 1.0, (300, 15, 200, 35)),
+                OcrLine("耐久度:2500/2500", 1.0, (50, 50, 200, 30)),
+            ]
+        if idx in sim["repaired"]:
+            return [
+                OcrLine(titles[idx], 1.0, (300, 15, 200, 35)),
+                OcrLine("耐久度:1700/2500", 1.0, (50, 50, 200, 30)),
+                OcrLine("正在维修中", 1.0, (50, 200, 150, 30)),
+            ]
+        return [
+            OcrLine(titles[idx], 1.0, (300, 15, 200, 35)),
+            OcrLine("耐久度:1700/2500", 1.0, (50, 50, 200, 30)),
+            OcrLine("维修", 1.0, (120, 800, 80, 40)),
+        ]
+
+    h.bundle.ports.input_driver.click = _sim_click  # type: ignore[method-assign]
+    h.bundle.ports.vision.ocr_roi = _sim_ocr  # type: ignore[method-assign]
+
+    res = repair_world_fleets_on_map(
+        h.ctx,
+        (0, 1, 2),
+        label_prefix="treasure_loot_repair",
+        evidence_kind="test_arrow",
+        evidence_summary_prefix="测试",
+    )
+    assert res.repaired_fleets == (1, 2)
+    assert res.full_fleets == (3,)
+    assert res.observed_max_durabilities == {0: 2500, 1: 2500, 2: 2500}
+    assert sim["detail_open"] is False
+    # 仅打开过 1 次肖像/查看（舰队 3），关闭 1 次，中间全靠 `<` 箭头切换
+    assert [lb for lb in sim["labels"] if "view_fleet_" in lb] == [
+        "treasure_loot_repair:view_fleet_3"
+    ]
+    assert len([lb for lb in sim["labels"] if "prev_fleet_" in lb]) == 2
+    assert len([lb for lb in sim["labels"] if "close_fleet" in lb]) == 1
+
+    # 3. 跨队子集 (0, 2) 跳过忙碌舰队 2：从舰队 3 连续左切 2 次跳过舰队 2 直达舰队 1，绝不误修舰队 2
+    sim["detail_open"] = False
+    sim["repaired"] = set()
+    sim["full"] = set()
+    sim["labels"] = []
+    res_sparse = repair_world_fleets_on_map(
+        h.ctx,
+        (0, 2),
+        label_prefix="treasure_loot_repair",
+        evidence_kind="test_arrow_sparse",
+        evidence_summary_prefix="测试",
+    )
+    assert res_sparse.repaired_fleets == (1, 3)
+    assert sim["repaired"] == {0, 2}
+    assert [lb for lb in sim["labels"] if "view_fleet_" in lb] == [
+        "treasure_loot_repair:view_fleet_3"
+    ]
+    assert len([lb for lb in sim["labels"] if "prev_fleet_" in lb]) == 2
+
+    # 4. 异常回退兜底：若 `<` 箭头未切动标题（如模拟失灵），自动关窗并回退至目标舰队肖像+查看
+    sim["detail_open"] = False
+    sim["repaired"] = set()
+    sim["full"] = set()
+    sim["labels"] = []
+    sim["arrow_broken"] = True
+
+    def _broken_arrow_click(x: float, y: float, **kwargs: Any) -> None:
+        label = str(kwargs.get("label") or "")
+        sim["labels"].append(label)
+        if "select_fleet_" in label:
+            sim["cur_idx"] = int(label.rsplit("_", 1)[-1]) - 1
+        elif "view_fleet_" in label:
+            sim["detail_open"] = True
+        elif abs(x - FLEET_DETAIL_PREV_FLEET_PT[0]) < 5 and abs(
+            y - FLEET_DETAIL_PREV_FLEET_PT[1]
+        ) < 5:
+            # 模拟 `<` 点击被吞、cur_idx 不变
+            return
+        elif abs(x - FLEET_DETAIL_REPAIR_SAFE_PT[0]) < 5 and abs(
+            y - FLEET_DETAIL_REPAIR_SAFE_PT[1]
+        ) < 5:
+            sim["repaired"].add(sim["cur_idx"])
+        elif abs(x - FLEET_DETAIL_SAFE_DISMISS_PT[0]) < 5:
+            sim["detail_open"] = False
+
+    h.bundle.ports.input_driver.click = _broken_arrow_click  # type: ignore[method-assign]
+    res_fallback = repair_world_fleets_on_map(
+        h.ctx,
+        (0, 1),
+        label_prefix="treasure_loot_repair",
+        evidence_kind="test_arrow_fallback",
+        evidence_summary_prefix="测试",
+    )
+    assert res_fallback.repaired_fleets == (1, 2)
+    assert [lb for lb in sim["labels"] if "view_fleet_" in lb] == [
+        "treasure_loot_repair:view_fleet_2",
+        "treasure_loot_repair:view_fleet_1",
+    ]
