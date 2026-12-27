@@ -95,10 +95,14 @@ GATHER_VERIFIED_AUTO_MAX_CONSECUTIVE_FAILURES: int = 3
 GATHER_AUTO_CONSECUTIVE_FAILURES_KEY: str = "island.gather:_auto_consecutive_failures"
 
 GATHER_SUBSCENE_RED_BACK_PT: tuple[float, float] = (65.0, 1515.0)
-GATHER_SETTLEMENT_DISMISS_PT: tuple[float, float] = CONGRATS_SAFE_BLANK_PT  # (560.0, 1545.0)
+GATHER_SETTLEMENT_DISMISS_PT: tuple[float, float] = (
+    CONGRATS_SAFE_BLANK_PT  # (560.0, 1545.0)
+)
 DEFAULT_GATHER_EXIT_SETTLE_S: float = 0.5
 MAX_GATHER_SETTLEMENT_DISMISS_CLICKS: int = 3
-DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD: float = 0.80  # 工厂后置低水位补采占比门槛（严格 < 80%）
+DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD: float = (
+    0.80  # 工厂后置低水位补采占比门槛（严格 < 80%）
+)
 
 DEFAULT_GATHER_STOP_REASON_LABELS: dict[str, str] = {
     "full": "满仓撤回",
@@ -143,7 +147,7 @@ SALVAGE_NAV_SPEC = GatherSubsceneNavSpec(
     config_key="salvage",
     module_id="island.gather.salvage",
     materials=("木材", "塑料", "碎布"),
-    storage_get_pt=(720.0, 724.0),       # 第 3 行木材「获取」左中安全点
+    storage_get_pt=(720.0, 724.0),  # 第 3 行木材「获取」左中安全点
     facility_action_pt=(525.0, 1010.0),  # 居中拾荒船右圆钮「拾荒」
     storage_row_label="row3_wood",
 )
@@ -153,7 +157,7 @@ FISHING_NAV_SPEC = GatherSubsceneNavSpec(
     config_key="fishing",
     module_id="island.gather.fishing",
     materials=("鱼",),
-    storage_get_pt=(720.0, 444.0),       # 第 1 行鱼「获取」左中安全点
+    storage_get_pt=(720.0, 444.0),  # 第 1 行鱼「获取」左中安全点
     facility_action_pt=(520.0, 1008.0),  # 居中钓鱼椅右圆钮「钓鱼」
     storage_row_label="row1_fish",
 )
@@ -163,7 +167,10 @@ DIVING_NAV_SPEC = GatherSubsceneNavSpec(
     config_key="diving",
     module_id="island.gather.diving",
     materials=("废金属", "玻璃", "海藻"),
-    storage_get_pt=(718.0, 1144.0),      # 第 6 行玻璃「获取」左中安全点（避开第 5/7 行付费黑名单）
+    storage_get_pt=(
+        718.0,
+        1144.0,
+    ),  # 第 6 行玻璃「获取」左中安全点（避开第 5/7 行付费黑名单）
     facility_action_pt=(523.0, 1005.0),  # 居中潜水船坞右圆钮「打捞」
     storage_row_label="row6_glass",
 )
@@ -288,7 +295,9 @@ def _sync_statuses_with_ledger(
                 out[m] = replace(st, owned=cur_qty, ratio=now_ratio, is_full=now_full)
                 changed = True
     if changed:
-        set_basic_material_statuses(ctx, out, producer_task_id="island.gather.ledger_sync")
+        set_basic_material_statuses(
+            ctx, out, producer_task_id="island.gather.ledger_sync"
+        )
     return out
 
 
@@ -297,7 +306,9 @@ def _are_spec_materials_full(
     statuses: Mapping[str, BasicMaterialStatus],
 ) -> bool:
     mat_statuses = [statuses[m] for m in spec.materials if m in statuses]
-    return len(mat_statuses) == len(spec.materials) and all(st.is_full for st in mat_statuses)
+    return len(mat_statuses) == len(spec.materials) and all(
+        st.is_full for st in mat_statuses
+    )
 
 
 def should_trigger_gather_for_spec(
@@ -463,7 +474,11 @@ async def navigate_to_gather_subscene(
         line.text.strip()
         for line in ocr_roi(ctx, go_get_frame, GO_GET_BTN_ROI, roi_name="go_get_btn")
     )
-    if ("获取途径" not in go_get_title) and ("前往" not in go_get_btn_text) and ("前往" not in go_get_title):
+    if (
+        ("获取途径" not in go_get_title)
+        and ("前往" not in go_get_btn_text)
+        and ("前往" not in go_get_title)
+    ):
         # 若仍停留在「资源储量」弹窗，先签发锚点证明安全关闭右上角 × 再复核干净 HUD
         still_storage_title = "".join(
             line.text.strip()
@@ -916,7 +931,10 @@ async def exit_gather_subscene_to_clean_hud(
             else post_back_frame
         )
     else:
-        if settlement_dismissed and not ports.vision.check_clean_hud(post_back_frame.frame_bgr).is_clean_hud:
+        if (
+            settlement_dismissed
+            and not ports.vision.check_clean_hud(post_back_frame.frame_bgr).is_clean_hud
+        ):
             clean_hud_frame = capture_frame(ctx)
         else:
             clean_hud_frame = post_back_frame
@@ -943,7 +961,11 @@ async def run_gather_subscene(
     before_owned: dict[str, int | None] = {
         mat_name: st.owned for mat_name, st in cur_statuses.items()
     }
-    ledger_stock = getattr(ctx.ledger, "stock", {}) if getattr(ctx, "ledger", None) is not None else {}
+    ledger_stock = (
+        getattr(ctx.ledger, "stock", {})
+        if getattr(ctx, "ledger", None) is not None
+        else {}
+    )
     for mat_name in spec.materials:
         if mat_name not in before_owned and mat_name in ledger_stock:
             before_owned[mat_name] = int(ledger_stock[mat_name])
@@ -1066,10 +1088,18 @@ async def run_gather_subscene(
         gained=dict(real_gained),
         hud_gate_passed_on_return=True,
     )
-    prev_runs = ctx.get_output("island.gather:_scene_runs") if hasattr(ctx, "get_output") else None
+    prev_runs = (
+        ctx.get_output("island.gather:_scene_runs")
+        if hasattr(ctx, "get_output")
+        else None
+    )
     runs_tuple = tuple(prev_runs) if isinstance(prev_runs, (list, tuple)) else ()
     ctx.set_output("island.gather:_scene_runs", (*runs_tuple, run_record))
-    prev_scenes = ctx.get_output("island.gather:_scenes_entered") if hasattr(ctx, "get_output") else None
+    prev_scenes = (
+        ctx.get_output("island.gather:_scenes_entered")
+        if hasattr(ctx, "get_output")
+        else None
+    )
     scenes_list = list(prev_scenes) if isinstance(prev_scenes, (list, tuple)) else []
     if spec.scene not in scenes_list:
         scenes_list.append(spec.scene)
@@ -1137,9 +1167,10 @@ async def _navigate_for_unit_entry(
             )
             if "资源储量" in storage_title_text:
                 break
-        if "资源储量" not in storage_title_text and ports.vision.check_clean_hud(
-            storage_frame.frame_bgr
-        ).is_clean_hud:
+        if (
+            "资源储量" not in storage_title_text
+            and ports.vision.check_clean_hud(storage_frame.frame_bgr).is_clean_hud
+        ):
             _click_with_tuning(
                 ctx,
                 RESOURCE_STORAGE_OPEN_PT[0],
@@ -1205,13 +1236,19 @@ async def _navigate_for_unit_entry(
     go_get_title = "".join(
         line.text.strip()
         for line in ocr_roi(
-            ctx, go_get_frame, GO_GET_TITLE_ROI, roi_name="go_get_modal_title"  # type: ignore[arg-type]
+            ctx,
+            go_get_frame,
+            GO_GET_TITLE_ROI,
+            roi_name="go_get_modal_title",  # type: ignore[arg-type]
         )
     )
     go_get_btn_text = "".join(
         line.text.strip()
         for line in ocr_roi(
-            ctx, go_get_frame, GO_GET_BTN_ROI, roi_name="go_get_btn"  # type: ignore[arg-type]
+            ctx,
+            go_get_frame,
+            GO_GET_BTN_ROI,
+            roi_name="go_get_btn",  # type: ignore[arg-type]
         )
     )
     if (
@@ -1226,13 +1263,19 @@ async def _navigate_for_unit_entry(
             go_get_title = "".join(
                 line.text.strip()
                 for line in ocr_roi(
-                    ctx, go_get_frame, GO_GET_TITLE_ROI, roi_name="go_get_modal_title"  # type: ignore[arg-type]
+                    ctx,
+                    go_get_frame,
+                    GO_GET_TITLE_ROI,
+                    roi_name="go_get_modal_title",  # type: ignore[arg-type]
                 )
             )
             go_get_btn_text = "".join(
                 line.text.strip()
                 for line in ocr_roi(
-                    ctx, go_get_frame, GO_GET_BTN_ROI, roi_name="go_get_btn"  # type: ignore[arg-type]
+                    ctx,
+                    go_get_frame,
+                    GO_GET_BTN_ROI,
+                    roi_name="go_get_btn",  # type: ignore[arg-type]
                 )
             )
             if (
@@ -1329,7 +1372,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         return self._trigger_ratio_threshold
 
     @staticmethod
-    def _is_enabled_in_config(config_key: str, desired_config: Mapping[str, Any] | None) -> bool:
+    def _is_enabled_in_config(
+        config_key: str, desired_config: Mapping[str, Any] | None
+    ) -> bool:
         if not isinstance(desired_config, Mapping):
             return False
         gather_cfg = desired_config.get("gather")
@@ -1337,7 +1382,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             return False
         return bool(gather_cfg.get(config_key, False))
 
-    def _record_skipped_run(self, ctx: TaskExecutionContext, reason: str) -> GatherSceneRun:
+    def _record_skipped_run(
+        self, ctx: TaskExecutionContext, reason: str
+    ) -> GatherSceneRun:
         run = GatherSceneRun(
             scene=self.nav_spec.scene,
             config_key=self.nav_spec.config_key,
@@ -1360,7 +1407,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         return run
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
-        if not self._is_enabled_in_config(self.nav_spec.config_key, view.desired_config):
+        if not self._is_enabled_in_config(
+            self.nav_spec.config_key, view.desired_config
+        ):
             return TaskEligibility.disabled("switch_disabled")
         fact = view.get_fact(FACT_HUD_BASIC_MATERIALS)
         if fact is not None and isinstance(fact.value, Mapping):
@@ -1384,7 +1433,11 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         if isinstance(raw_out, GatherSceneRun):
             if raw_out.skipped_reason in ("warehouse_full", "above_threshold"):
                 return False
-            if raw_out.stop_reason in ("oxygen_depleted", "max_dwell_reached", "no_progress"):
+            if raw_out.stop_reason in (
+                "oxygen_depleted",
+                "max_dwell_reached",
+                "no_progress",
+            ):
                 return False
             if raw_out.entered and not any(int(v) > 0 for v in raw_out.gained.values()):
                 return False
@@ -1457,7 +1510,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             statuses = _sync_statuses_with_ledger(ctx, statuses)
 
         threshold = (
-            None if ctx.is_manual_trigger else self._resolve_trigger_ratio_threshold(ctx)
+            None
+            if ctx.is_manual_trigger
+            else self._resolve_trigger_ratio_threshold(ctx)
         )
         should_run, skip_reason = should_trigger_gather_for_spec(
             self.nav_spec,
@@ -1493,7 +1548,11 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         }
         ledger = getattr(ctx, "ledger", None)
         for mat_name in self.nav_spec.materials:
-            if before_owned.get(mat_name) is None and ledger is not None and mat_name in ledger.stock:
+            if (
+                before_owned.get(mat_name) is None
+                and ledger is not None
+                and mat_name in ledger.stock
+            ):
                 before_owned[mat_name] = int(ledger.stock[mat_name])
 
         callbacks = self._callbacks_factory(ctx)
@@ -1579,7 +1638,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
                 sleep_interruptible(ctx, DEFAULT_GATHER_ENTRY_STABILIZE_S)  # type: ignore[arg-type]
                 auto_entry_frame = capture_frame(ctx)  # type: ignore[arg-type]
                 self._run_state["entry_frame"] = auto_entry_frame
-            is_verified_auto = self.nav_spec.config_key in _get_verified_auto_gather_scenes(ctx)
+            is_verified_auto = (
+                self.nav_spec.config_key in _get_verified_auto_gather_scenes(ctx)
+            )
             auto_outcome = ensure_subscene_auto_enabled(
                 ctx,
                 self.nav_spec,
@@ -1597,7 +1658,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
                     else auto_outcome.initial_mad
                 )
                 if is_verified_auto:
-                    failures = _increment_scene_auto_failures(ctx, self.nav_spec.config_key)
+                    failures = _increment_scene_auto_failures(
+                        ctx, self.nav_spec.config_key
+                    )
                     max_failures = GATHER_VERIFIED_AUTO_MAX_CONSECUTIVE_FAILURES
                     if failures < max_failures:
                         self._run_state["stop_reason"] = "auto_transient_retry"
@@ -1619,7 +1682,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
                                 "consecutiveFailures": failures,
                                 "maxConsecutiveFailures": max_failures,
                                 "recheckMad": round(float(recheck_val), 3),
-                                "recoveryReclicked": bool(auto_outcome.recovery_reclicked),
+                                "recoveryReclicked": bool(
+                                    auto_outcome.recovery_reclicked
+                                ),
                             },
                         )
                         return TaskExecutionDraft.completed(
@@ -1665,7 +1730,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
                     stop_reason = "max_dwell_reached"
                     break
 
-                wait_s = min(poll_interval_s, remaining_s) if poll_interval_s > 0.0 else 0.0
+                wait_s = (
+                    min(poll_interval_s, remaining_s) if poll_interval_s > 0.0 else 0.0
+                )
                 if sleep_preemptible(ctx, wait_s, slice_s=0.05):  # type: ignore[arg-type]
                     stop_reason = "preempted"
                     break
@@ -1705,7 +1772,10 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         if stop_reason == "preempted":
             return TaskExecutionDraft.preempted(
                 claimed_made_progress=False,
-                resume_context={"stopReason": "preempted", "pollsExecuted": polls_executed},
+                resume_context={
+                    "stopReason": "preempted",
+                    "pollsExecuted": polls_executed,
+                },
             )
 
         return TaskExecutionDraft.completed(
@@ -1732,7 +1802,10 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         storage_title = "".join(
             line.text.strip()
             for line in ocr_roi(
-                ctx, cur_frame, RESOURCE_STORAGE_TITLE_ROI, roi_name="resource_storage_title"  # type: ignore[arg-type]
+                ctx,
+                cur_frame,
+                RESOURCE_STORAGE_TITLE_ROI,
+                roi_name="resource_storage_title",  # type: ignore[arg-type]
             )
         )
         if "资源储量" in storage_title:
@@ -1748,21 +1821,30 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             if closed_storage:
                 return
 
-        # 统一点击左下红返回 (65, 1515)，若弹出「恭喜获得」结算层（含潜水过场 LOADING 后延迟弹出或动画吞首击）则点安全空白 (560, 1545) 关闭直至回到干净 HUD
-        _click_with_tuning(
-            ctx,
-            GATHER_SUBSCENE_RED_BACK_PT[0],
-            GATHER_SUBSCENE_RED_BACK_PT[1],
-            label=f"gather:{self.nav_spec.config_key}:exit_red_back",
-            safe_radius_px=4.0,
-            settle_s=self._exit_settle_s,
-        )
-        _poll_and_dismiss_gather_settlement(
-            ctx,
-            config_key=self.nav_spec.config_key,
-            click_fn=_click_with_tuning,
-            exit_settle_s=self._exit_settle_s,
-        )
+        # 统一点击左下红返回 (65, 1515)，若弹出「恭喜获得」结算层（含潜水过场 LOADING 后延迟弹出或动画吞首击）则点安全空白 (560, 1545) 关闭直至回到干净 HUD；
+        # 若首击被动画吞掉仍停留在子场景（左下红返回仍在），自动补点 1 次避免外层 HudGate 记降级。
+        for attempt in range(2):
+            _click_with_tuning(
+                ctx,
+                GATHER_SUBSCENE_RED_BACK_PT[0],
+                GATHER_SUBSCENE_RED_BACK_PT[1],
+                label=(
+                    f"gather:{self.nav_spec.config_key}:exit_red_back"
+                    if attempt == 0
+                    else f"gather:{self.nav_spec.config_key}:exit_red_back_retry"
+                ),
+                safe_radius_px=4.0,
+                settle_s=self._exit_settle_s,
+            )
+            post_frame, _ = _poll_and_dismiss_gather_settlement(
+                ctx,
+                config_key=self.nav_spec.config_key,
+                click_fn=_click_with_tuning,
+                exit_settle_s=self._exit_settle_s,
+            )
+            post_hud = ports.vision.check_clean_hud(post_frame.frame_bgr)
+            if post_hud.is_clean_hud or not post_hud.has_red_back_button:
+                break
 
     async def post_withdraw_sync(
         self,
@@ -1820,7 +1902,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             ),
         )
         prev_scenes = ctx.get_output("island.gather:_scenes_entered")
-        scenes_list = list(prev_scenes) if isinstance(prev_scenes, (list, tuple)) else []
+        scenes_list = (
+            list(prev_scenes) if isinstance(prev_scenes, (list, tuple)) else []
+        )
         if self.nav_spec.scene not in scenes_list:
             scenes_list.append(self.nav_spec.scene)
         ctx.set_output("island.gather:_scenes_entered", tuple(scenes_list))
@@ -1871,7 +1955,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
                 f"{cfg_key}Polls": polls_executed,
                 f"{cfg_key}Gained": dict(real_gained),
                 "gained": (
-                    dict(gained_acc) if isinstance(gained_acc, Mapping) else dict(real_gained)
+                    dict(gained_acc)
+                    if isinstance(gained_acc, Mapping)
+                    else dict(real_gained)
                 ),
                 "scenesEntered": list(scenes_list),
             }
@@ -1886,7 +1972,10 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
                 return TaskExecutionDraft.preempted(
                     claimed_made_progress=True,
                     action_evidences=evidences,
-                    resume_context={"stopReason": "preempted", "pollsExecuted": polls_executed},
+                    resume_context={
+                        "stopReason": "preempted",
+                        "pollsExecuted": polls_executed,
+                    },
                     event=ev,
                 )
             return TaskExecutionDraft.completed(
@@ -1900,7 +1989,10 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         if stop_reason == "preempted":
             return TaskExecutionDraft.preempted(
                 claimed_made_progress=False,
-                resume_context={"stopReason": "preempted", "pollsExecuted": polls_executed},
+                resume_context={
+                    "stopReason": "preempted",
+                    "pollsExecuted": polls_executed,
+                },
                 event=None,
             )
         return TaskExecutionDraft.completed(
@@ -1987,7 +2079,9 @@ class BaseActiveGatherModule(BaseGameplayModule):
         run = raw_out if isinstance(raw_out, GatherSceneRun) else None
         primary_tid = self._primary_task_id()
         is_task_deg = ctx.degradation.is_task_degraded(primary_tid)
-        is_degraded = ctx.degradation.is_module_degraded(self.descriptor.module_id) or is_task_deg
+        is_degraded = (
+            ctx.degradation.is_module_degraded(self.descriptor.module_id) or is_task_deg
+        )
         skip_reason = (
             run.skipped_reason
             if (run is not None and run.skipped_reason)
@@ -2053,11 +2147,7 @@ class BaseActiveGatherModule(BaseGameplayModule):
             },
             {
                 "label": "本轮主动补采场景",
-                "value": (
-                    "、".join(scenes_entered)
-                    if scenes_entered
-                    else "未触发"
-                ),
+                "value": ("、".join(scenes_entered) if scenes_entered else "未触发"),
             },
             {"label": f"{scene}补采", "value": detail_text},
         ]

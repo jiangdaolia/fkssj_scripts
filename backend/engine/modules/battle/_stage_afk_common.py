@@ -38,7 +38,9 @@ STAGE_HANGUP_TV_PT: tuple[float, float] = (95.0, 1300.0)
 HANGUP_FREE_CLAIM_BTN_PT: tuple[float, float] = (628.0, 1353.0)
 # 覆盖右侧商城列，必须经 VerifiedAnchorProof("hangup_close_x") 验签点击，严禁裸点
 HANGUP_CLOSE_X_PT: tuple[float, float] = (822.0, 355.0)
-HANGUP_CONGRATS_DISMISS_PT: tuple[float, float] = SAFE_MODAL_DISMISS_PT  # (447.0, 1480.0)
+HANGUP_CONGRATS_DISMISS_PT: tuple[float, float] = (
+    SAFE_MODAL_DISMISS_PT  # (447.0, 1480.0)
+)
 
 HANGUP_TITLE_ROI: tuple[int, int, int, int] = (320, 315, 570, 395)
 HANGUP_TIMER_ROI: tuple[int, int, int, int] = (140, 1195, 720, 1260)
@@ -56,27 +58,38 @@ HANGUP_CONGRATS_KEYWORDS: tuple[str, ...] = ("恭喜获得", "点击任意区域
 _TIMER_HMS_RE = re.compile(
     r"(?<!\d)(\d{1,2})(?:\s*[:：.]\s*(\d{2})\s*[:：.\s]\s*|\s+(\d{2})\s*[:：.]\s*)(\d{2})(?!\d)"
 )
+# 实机 OCR 偶发将 `00:00:01` 两个冒号全部漏读为 `挂机时间:00 00 01(最多9小时)`，仅在锚定「挂机时间」前缀时兜底匹配
+_TIMER_HMS_SPACE_RE = re.compile(
+    r"挂机时间\s*[:：]?\s*(\d{1,2})\s+(\d{2})\s+(\d{2})(?!\d)"
+)
 
 
 def parse_hangup_timer_seconds(ocr_text: str) -> int | None:
-    """解析挂机时间文案为总秒数（兼容 `00:10:24`、`00:10 24` 与 `02 28:20`）。"""
+    """解析挂机时间文案为总秒数（兼容 `00:10:24`、`00:10 24`、`02 28:20` 与 `挂机时间:00 00 01`）。"""
     clean = str(ocr_text or "").strip()
     if not clean:
         return None
     m = _TIMER_HMS_RE.search(clean)
-    if m is None:
-        return None
-    hours = int(m.group(1))
-    minutes = int(m.group(2) if m.group(2) is not None else m.group(3))
-    seconds = int(m.group(4))
+    if m is not None:
+        hours = int(m.group(1))
+        minutes = int(m.group(2) if m.group(2) is not None else m.group(3))
+        seconds = int(m.group(4))
+    else:
+        m_space = _TIMER_HMS_SPACE_RE.search(clean)
+        if m_space is None:
+            return None
+        hours = int(m_space.group(1))
+        minutes = int(m_space.group(2))
+        seconds = int(m_space.group(3))
     if minutes >= 60 or seconds >= 60:
         return None
     return hours * 3600 + minutes * 60 + seconds
 
 
 def strip_hangup_timer_text(ocr_text: str) -> str:
-    """剔除挂机时间 `HH:MM:SS`（含实机 OCR `HH:MM SS`）走秒数字并归一化空白，避免自然走表造成假阳性文本变化。"""
+    """剔除挂机时间 `HH:MM:SS`（含实机 OCR `HH:MM SS` 与 `挂机时间:HH MM SS`）走秒数字并归一化空白，避免自然走表造成假阳性文本变化。"""
     stripped = _TIMER_HMS_RE.sub("", str(ocr_text or ""))
+    stripped = _TIMER_HMS_SPACE_RE.sub("挂机时间:", stripped)
     return re.sub(r"\s+", " ", stripped).strip()
 
 
@@ -147,8 +160,12 @@ def withdraw_from_stage_hangup_modal(
         if match_ui_anchor(ctx, live_frame, "hangup_close_x"):
             allow_close = True
             if require_title_for_close:
-                title_lines = ocr_roi(ctx, live_frame, HANGUP_TITLE_ROI, roi_name=title_roi_name)
-                title_text = " ".join(ln.text.strip() for ln in title_lines if ln.text.strip())
+                title_lines = ocr_roi(
+                    ctx, live_frame, HANGUP_TITLE_ROI, roi_name=title_roi_name
+                )
+                title_text = " ".join(
+                    ln.text.strip() for ln in title_lines if ln.text.strip()
+                )
                 allow_close = is_hangup_title_verified(title_text)
             if allow_close:
                 closed = click_verified_modal_control(
