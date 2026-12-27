@@ -29,6 +29,9 @@ from backend.engine.modules.island.factory_unified.skip_gate import (
 
 DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S: float = 300.0
 DEFAULT_FARM_WAKEUP_DELAY_S: float = 120.0  # 农田第 1 波成熟后再延迟 2 分钟启动
+DEFAULT_FARM_MAX_SINGLE_CHECK_WAIT_S: float = (
+    1800.0  # 农田单次复查最长等待上限（30 分钟）
+)
 DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD: float = (
     0.80  # 工厂后置基础原料采补占比触发门槛（严格 < 80%）
 )
@@ -418,7 +421,13 @@ def resolve_earliest_farm_due_ms(
     )
     mature_wake = compute_farm_wakeup_at_ms(mature_ms)
     if mature_wake is not None and (now_ms is None or mature_wake > now_i):
-        candidates.append(int(mature_wake))
+        clamped_mature_wake = int(mature_wake)
+        if now_ms is not None:
+            max_wait_ms = now_i + int(
+                round(DEFAULT_FARM_MAX_SINGLE_CHECK_WAIT_S * 1000.0)
+            )
+            clamped_mature_wake = min(clamped_mature_wake, max_wait_ms)
+        candidates.append(clamped_mature_wake)
 
     return min(candidates) if candidates else None
 
@@ -1149,16 +1158,18 @@ def compute_farm_independent_wake_at_ms(
     earliest_farm_ms: int | None,
     fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     farm_wakeup_delay_s: float = DEFAULT_FARM_WAKEUP_DELAY_S,
+    max_single_check_wait_s: float = DEFAULT_FARM_MAX_SINGLE_CHECK_WAIT_S,
 ) -> tuple[int, str]:
-    """计算农作物单模块独立下次唤醒时刻：第 1 波成熟 + 2 分钟，无在田作物或已过期回退保底 5 分钟。"""
+    """计算农作物单模块独立下次唤醒时刻：min(第 1 波成熟 + 2 分钟, 30 分钟单查上限)，无在田作物或已过期回退保底 5 分钟。"""
     now_i = int(now_ms)
     fallback_ms = now_i + int(round(max(1.0, float(fallback_cooldown_s)) * 1000.0))
+    max_wait_ms = now_i + int(round(max(1.0, float(max_single_check_wait_s)) * 1000.0))
     farm_target_ms = compute_farm_wakeup_at_ms(
         earliest_farm_ms, delay_s=farm_wakeup_delay_s
     )
     if farm_target_ms is not None and farm_target_ms > now_i:
-        return farm_target_ms, "farm_shortest"
-    return fallback_ms, "farm_fallback_5m"
+        return min(farm_target_ms, max_wait_ms), "farm_shortest"
+    return min(fallback_ms, max_wait_ms), "farm_fallback_5m"
 
 
 def compute_factory_independent_wake_at_ms(

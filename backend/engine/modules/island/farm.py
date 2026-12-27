@@ -177,8 +177,10 @@ _FARM_LAST_FRAME_KEY = "island.farm:_last_frame"
 _FARM_SKIP_GATE_KEY = "island.farm:_skip_gate_state"
 _FARM_FRESH_PLANTED_META_KEY = "island.farm:_fresh_planted_meta"
 FARM_COOLDOWN_NEXT_MATURE_AT_KEY = "nextMatureAt"
-# 单茬作物成熟倒计时合理上限（12 小时）：防止 OCR 粘连数字（如 500 小时）把农田休眠到几十天后
+# 单茬作物成熟倒计时合理上限（12 小时）：防止 OCR 粘连数字（如 500 小时）污染成熟时刻
 FARM_MAX_VALID_MATURE_REMAINING_S: int = 12 * 3600
+# 农田单查最长休眠上限（30 分钟）：无论作物生长多久，最多隔 30 分钟必复查一次防漏收
+FARM_MAX_SINGLE_CHECK_WAIT_S: int = 30 * 60
 FARM_COOLDOWN_NEXT_WAKE_AT_KEY = "nextWakeAt"
 FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY = "nextWakeCfgSig"
 
@@ -569,6 +571,7 @@ def resolve_stored_farm_wake_at_ms(
 
     now_i = int(now_ms)
     max_valid_wake_ms = now_i + (FARM_MAX_VALID_MATURE_REMAINING_S + 600) * 1000
+    max_single_check_ms = now_i + FARM_MAX_SINGLE_CHECK_WAIT_S * 1000
     candidates: list[tuple[int, str]] = []
     raw_mature = _read_farm_cooldown_value(
         runtime_state, FARM_COOLDOWN_NEXT_MATURE_AT_KEY
@@ -576,10 +579,12 @@ def resolve_stored_farm_wake_at_ms(
     if isinstance(raw_mature, int) and raw_mature > 0:
         mature_wake = compute_farm_wakeup_at_ms(raw_mature)
         if mature_wake is not None and now_i < mature_wake <= max_valid_wake_ms:
-            candidates.append((int(mature_wake), "farm_shortest"))
+            candidates.append(
+                (min(int(mature_wake), max_single_check_ms), "farm_shortest")
+            )
     raw_wake = _read_farm_cooldown_value(runtime_state, FARM_COOLDOWN_NEXT_WAKE_AT_KEY)
     if isinstance(raw_wake, int) and now_i < raw_wake <= max_valid_wake_ms:
-        candidates.append((int(raw_wake), "farm_fallback_5m"))
+        candidates.append((min(int(raw_wake), max_single_check_ms), "farm_fallback_5m"))
     if not candidates:
         return None, ""
     return min(candidates, key=lambda item: item[0])
@@ -646,6 +651,10 @@ async def _persist_farm_cooldowns(
         if (next_wake_at_ms is not None and int(next_wake_at_ms) > 0)
         else None
     )
+    # 统一将持久化唤醒时间钳制在「单查上限 30 分钟」内
+    now_cap_ms = live_now_ms(ctx) + FARM_MAX_SINGLE_CHECK_WAIT_S * 1000
+    if wake_val is not None and wake_val > now_cap_ms:
+        wake_val = now_cap_ms
     updates: dict[str, int | None] = {
         FARM_COOLDOWN_NEXT_MATURE_AT_KEY: mature_val,
         FARM_COOLDOWN_NEXT_WAKE_AT_KEY: wake_val,

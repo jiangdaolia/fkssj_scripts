@@ -69,7 +69,9 @@ def _find_schema_field(assets: Any, path: str) -> dict[str, Any]:
     raise AssertionError(f"schema.json 缺少字段: {path}")
 
 
-def test_farm_dual_switches_linked_in_schema_normalizer_projector_and_share_codec() -> None:
+def test_farm_dual_switches_linked_in_schema_normalizer_projector_and_share_codec() -> (
+    None
+):
     """控制台自动收割与开启种植双开关在 schema 说明、后端归一化、调度投影与分享码全链路保持严格联动。"""
     assets = load_static_asset_bundle()
     catalog = assets.seed_catalog
@@ -100,7 +102,11 @@ def test_farm_dual_switches_linked_in_schema_normalizer_projector_and_share_code
 
     # 2. normalizer：带 previous_config 单边开启 plantingEnabled -> 同步开启 harvest
     m_on = normalize_desired_config(
-        {"island": {"farm": {"enabled": True, "harvest": False, "plantingEnabled": True}}},
+        {
+            "island": {
+                "farm": {"enabled": True, "harvest": False, "plantingEnabled": True}
+            }
+        },
         assets,
         catalog,
         previous_config=m_off,
@@ -110,7 +116,11 @@ def test_farm_dual_switches_linked_in_schema_normalizer_projector_and_share_code
 
     # 3. normalizer：无 previous_config 历史冲突 (True, False) -> 取逻辑与 False
     m_legacy = normalize_desired_config(
-        {"island": {"farm": {"enabled": True, "harvest": True, "plantingEnabled": False}}},
+        {
+            "island": {
+                "farm": {"enabled": True, "harvest": True, "plantingEnabled": False}
+            }
+        },
         assets,
         catalog,
     )
@@ -119,13 +129,21 @@ def test_farm_dual_switches_linked_in_schema_normalizer_projector_and_share_code
 
     # 4. scheduling_projector：裸 dict 任一显式为 False 即联动关闭
     proj_off_h = project_scheduling_config(
-        {"island": {"farm": {"enabled": True, "harvest": False, "plantingEnabled": True}}}
+        {
+            "island": {
+                "farm": {"enabled": True, "harvest": False, "plantingEnabled": True}
+            }
+        }
     )
     assert proj_off_h.farm.harvest_enabled is False
     assert proj_off_h.farm.planting_enabled is False
 
     proj_off_p = project_scheduling_config(
-        {"island": {"farm": {"enabled": True, "harvest": True, "plantingEnabled": False}}}
+        {
+            "island": {
+                "farm": {"enabled": True, "harvest": True, "plantingEnabled": False}
+            }
+        }
     )
     assert proj_off_p.farm.harvest_enabled is False
     assert proj_off_p.farm.planting_enabled is False
@@ -146,7 +164,9 @@ def test_farm_dual_switches_linked_in_schema_normalizer_projector_and_share_code
         requested_tabs=None,
         share_schema=assets.share_schema,
     )
-    sanitized, stripped, ignored = prepare_sanitized_import_payload(parsed, assets, catalog)
+    sanitized, stripped, ignored = prepare_sanitized_import_payload(
+        parsed, assets, catalog
+    )
     target_cfg = assets.clone_default_desired_config()
     target_cfg["island"]["farm"]["enabled"] = True
     preview = preview_apply_to_target(
@@ -182,7 +202,10 @@ def test_farm_atomic_descriptor_decoupled_from_factory_and_other_modules() -> No
     assert replant is not None
     assert replant.display_name == "农田收割与补种"
     assert replant.role is TaskRole.PRODUCER
-    assert any(p.fact_key == FACT_FARM_PLOTS and p.scope is FactScope.WAVE for p in replant.provides_facts)
+    assert any(
+        p.fact_key == FACT_FARM_PLOTS and p.scope is FactScope.WAVE
+        for p in replant.provides_facts
+    )
     assert not any(r.fact_key == FACT_FARM_PLOTS for r in replant.requires_facts)
     assert "island.farm.harvest" in replant.implemented_config_paths
     assert "island.farm.plantingEnabled" in replant.implemented_config_paths
@@ -204,7 +227,9 @@ def test_farm_atomic_descriptor_decoupled_from_factory_and_other_modules() -> No
         assert "island.farm:replant" not in stage
 
 
-def test_farm_persistent_eligibility_static_snapshot_and_cfg_fingerprint_bypass() -> None:
+def test_farm_persistent_eligibility_static_snapshot_and_cfg_fingerprint_bypass() -> (
+    None
+):
     """持久化冷却在 evaluate_eligibility 与停机静态快照生效，配置指纹变更时即时穿透冷却。"""
     assets = load_static_asset_bundle()
     cfg = assets.clone_default_desired_config()
@@ -262,7 +287,9 @@ def test_farm_persistent_eligibility_static_snapshot_and_cfg_fingerprint_bypass(
         registry=reg,
     )
     assert static_snap["bootstrapTasks"] == []
-    farm_rows = [t for t in static_snap["tasks"] if t["taskId"] == "island.farm:replant"]
+    farm_rows = [
+        t for t in static_snap["tasks"] if t["taskId"] == "island.farm:replant"
+    ]
     assert len(farm_rows) == 1
     assert farm_rows[0]["displayName"] == "农田收割与补种"
     assert farm_rows[0]["state"] == "waiting"
@@ -282,7 +309,9 @@ def test_farm_persistent_eligibility_static_snapshot_and_cfg_fingerprint_bypass(
         projection=proj_changed,
         runtime_state=runtime_state,
     )
-    assert unit.evaluate_eligibility(view_changed).status is TaskEligibilityStatus.RUNNABLE
+    assert (
+        unit.evaluate_eligibility(view_changed).status is TaskEligibilityStatus.RUNNABLE
+    )
 
     # 4. 休眠汇聚辅助函数在开启时返回 expected_wake，在关闭双开关时返回 None
     assert (
@@ -320,11 +349,15 @@ async def test_farm_manual_trigger_runs_atomically_during_cooldown_and_recompute
     cfg["island"]["farm"]["harvest"] = True
     cfg["island"]["farm"]["plantingEnabled"] = True
     cfg["island"]["farm"]["plantMode"] = "custom"
-    cfg["island"]["farm"]["cropSettings"] = [{"itemId": "玉米", "priority": 1, "stock": 10}]
+    cfg["island"]["farm"]["cropSettings"] = [
+        {"itemId": "玉米", "priority": 1, "stock": 10}
+    ]
 
     tpl_store = VisionTemplateStore()
     hud_frame = synthesize_clean_hud_frame(tpl_store)
-    farm_frame = synthesize_non_hud_frame(tpl_store, with_red_back=False, bg_color_bgr=(65, 110, 72))
+    farm_frame = synthesize_non_hud_frame(
+        tpl_store, with_red_back=False, bg_color_bgr=(65, 110, 72)
+    )
 
     reg = ModuleRegistry([IslandFarmModule()])
     harness = build_contract_offline_context(
@@ -378,7 +411,9 @@ async def test_farm_manual_trigger_runs_atomically_during_cooldown_and_recompute
             sidebar_expanded=False,
         )
 
-    def _click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+    def _click(
+        x: float, y: float, *, safe_radius_px: float | None = None, label: str = ""
+    ) -> None:
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
         if "open_farm" in label or "farm:open" in label:
             ui["screen"] = "farm"
@@ -393,11 +428,17 @@ async def test_farm_manual_trigger_runs_atomically_during_cooldown_and_recompute
 
     def _drag(sx: float, sy: float, ex: float, ey: float, **kwargs: Any) -> None:
         orig_drag(sx, sy, ex, ey, **kwargs)
-        if "farm_plant:" in str(kwargs.get("label") or "") and ui["empty"] > 0 and ui["seeds"] > 0:
+        if (
+            "farm_plant:" in str(kwargs.get("label") or "")
+            and ui["empty"] > 0
+            and ui["seeds"] > 0
+        ):
             ui["empty"] -= 1
             ui["seeds"] -= 1
 
-    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+    def _ocr(
+        _roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any
+    ) -> list[OcrLine]:
         if ui["screen"] != "farm":
             return []
         if roi_name == "farm_header":
@@ -437,23 +478,30 @@ async def test_farm_manual_trigger_runs_atomically_during_cooldown_and_recompute
     )
     await sched.hydrate(ctx)
 
-    # 水合后处于持久化 WAITING_SCHEDULE（1 小时后）
+    # 水合后处于持久化 WAITING_SCHEDULE（预置 1 小时冷却受单查 30 分钟上限钳制）
     v0 = sched.get_task_view("island.farm:replant", now_ms=now_ms)
     assert v0.state is TaskState.WAITING and v0.reason == "waiting_schedule"
-    assert v0.wake_at_ms == now_ms + 3_600_000
+    assert v0.wake_at_ms == now_ms + 1_800_000
 
     # 一键直接启动：绝不被缺失/冷却中的前置事实阻塞，单步原子完成收割 + 补种并重算 5 分钟保底持久化倒计时
     sched.request_manual_trigger("island.farm:replant", ctx=ctx, now_ms=now_ms)
-    assert sched.prepare_for_manual_trigger_wave(
-        task_id="island.farm:replant", now_ms=now_ms, ctx=ctx
-    ) is True
-    rec = await sched.step_once(ctx, only_task_id="island.farm:replant", manual_trigger=True)
+    assert (
+        sched.prepare_for_manual_trigger_wave(
+            task_id="island.farm:replant", now_ms=now_ms, ctx=ctx
+        )
+        is True
+    )
+    rec = await sched.step_once(
+        ctx, only_task_id="island.farm:replant", manual_trigger=True
+    )
     assert rec is not None
     assert rec.task_id == "island.farm:replant"
     assert rec.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
     assert rec.outcome.persistent_schedule is True
     assert rec.outcome.made_progress is True
-    assert rec.state_after is TaskState.WAITING and rec.reason_after == "waiting_schedule"
+    assert (
+        rec.state_after is TaskState.WAITING and rec.reason_after == "waiting_schedule"
+    )
 
     # 验证单次原子任务内同时完成了收割 1 块与补种 1 块，并落盘新冷却（覆盖原 1 小时旧值）
     h_out = ctx.get_module_output("island.farm:harvest")
@@ -490,7 +538,9 @@ async def test_farm_manual_trigger_runs_atomically_during_cooldown_and_recompute
     )
 
 
-def test_farm_due_ms_respects_cfg_sig_and_hash_reader_prefers_authoritative_flat_source() -> None:
+def test_farm_due_ms_respects_cfg_sig_and_hash_reader_prefers_authoritative_flat_source() -> (
+    None
+):
     """审查边界回归：resolve_earliest_farm_due_ms 同步校验配置指纹，且指纹读取不按哈希数值取 max。"""
     assets = load_static_asset_bundle()
     cfg_custom = assets.clone_default_desired_config()
@@ -582,7 +632,9 @@ async def test_farm_atomic_replant_enter_failure_returns_degraded_and_preempt_do
     tctx = harness.ctx
     tctx.current_task_id = "island.farm:replant"
 
-    async def _fake_harvest_execute(_ctx: Any, *, entry: Any = None, session: Any = None) -> TaskExecutionDraft:
+    async def _fake_harvest_execute(
+        _ctx: Any, *, entry: Any = None, session: Any = None
+    ) -> TaskExecutionDraft:
         _ = (entry, session)
         return TaskExecutionDraft.completed(
             claimed_made_progress=False,
@@ -590,11 +642,15 @@ async def test_farm_atomic_replant_enter_failure_returns_degraded_and_preempt_do
             verified_noop_reason="no_mature",
         )
 
-    async def _fake_harvest_withdraw(_ctx: Any, *, reason: Any, session: Any = None) -> None:
+    async def _fake_harvest_withdraw(
+        _ctx: Any, *, reason: Any, session: Any = None
+    ) -> None:
         _ = (reason, session)
 
     async def _fake_enter_replant_fail(_ctx: Any) -> EntryVerificationResult:
-        return EntryVerificationResult.failed("补种面板正交验真失败模拟", target_name="农田")
+        return EntryVerificationResult.failed(
+            "补种面板正交验真失败模拟", target_name="农田"
+        )
 
     monkeypatch.setattr(unit._harvest_phase, "execute", _fake_harvest_execute)
     monkeypatch.setattr(unit._harvest_phase, "withdraw", _fake_harvest_withdraw)
@@ -606,7 +662,9 @@ async def test_farm_atomic_replant_enter_failure_returns_degraded_and_preempt_do
         panel_session={
             "_atomic_mode": "atomic_harvest_replant",
             "harvest_entry": EntryVerificationResult.ok(
-                target_name="农田", ocr_summary="ok", panel_session={"lattice_walk": True}
+                target_name="农田",
+                ocr_summary="ok",
+                panel_session={"lattice_walk": True},
             ),
             "skip_gate_hit": False,
         },
@@ -617,7 +675,9 @@ async def test_farm_atomic_replant_enter_failure_returns_degraded_and_preempt_do
 
     # 2. 中途抢占时返回 PREEMPTED 且绝不提前落盘 nextMatureAt / nextWakeAt
     async def _fake_enter_replant_ok(_ctx: Any) -> EntryVerificationResult:
-        return EntryVerificationResult.ok(target_name="农田", ocr_summary="ok", panel_session={})
+        return EntryVerificationResult.ok(
+            target_name="农田", ocr_summary="ok", panel_session={}
+        )
 
     async def _fake_replant_preempt(_ctx: Any, *, entry: Any) -> TaskExecutionDraft:
         _ = entry
@@ -629,5 +689,11 @@ async def test_farm_atomic_replant_enter_failure_returns_degraded_and_preempt_do
     preempt_draft = await unit.execute(tctx, entry=atomic_entry)
     assert preempt_draft.status is TaskOutcomeStatus.PREEMPTED
     assert preempt_draft.daily_commit_fn is None
-    assert _read_farm_cooldown_value(tctx.runtime_state, FARM_COOLDOWN_NEXT_MATURE_AT_KEY) is None
-    assert _read_farm_cooldown_value(tctx.runtime_state, FARM_COOLDOWN_NEXT_WAKE_AT_KEY) is None
+    assert (
+        _read_farm_cooldown_value(tctx.runtime_state, FARM_COOLDOWN_NEXT_MATURE_AT_KEY)
+        is None
+    )
+    assert (
+        _read_farm_cooldown_value(tctx.runtime_state, FARM_COOLDOWN_NEXT_WAKE_AT_KEY)
+        is None
+    )
