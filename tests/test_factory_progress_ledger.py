@@ -1069,6 +1069,13 @@ def test_estimate_queue_known_remaining_s_and_top_up_short_non_empty_skip_gate()
         "长品": RecipeNode("长品", "crafted", building_official="材料厂", duration_seconds=600),
         "未知品": RecipeNode("未知品", "crafted", building_official="材料厂"),
         "淡水": RecipeNode("淡水", "crafted", building_official="材料厂", duration_seconds=0),
+        "下游成品": RecipeNode(
+            "下游成品",
+            "crafted",
+            building_official="家具作坊",
+            duration_seconds=600,
+            ingredients=(("短品", 1),),
+        ),
     }
     daily = FactoryDailyCalibration(
         day_key="2026-12-18",
@@ -1874,6 +1881,99 @@ def test_daily_slot1_duration_refresh_once_per_day_and_persistence(tmp_path):
     loaded_legacy = store.load(22, current_day_key="2026-12-01")
     assert loaded_legacy.daily.duration_refreshed_day_by_item == {}
     assert needs_daily_slot1_duration_refresh(loaded_legacy, "食盐") is True
+
+
+def test_is_terminal_factory_building_and_skip_gate_overshoot_with_instant_guard():
+    """验证动态无下游厂识别、残余 < 周期续排至跨周期，以及混有秒产缺口时不续杯护栏。"""
+    from backend.engine.factory_progress_ledger import is_terminal_factory_building
+
+    unlocked_snapshot = {
+        "农作物厨房": ("仰望星空", "爆米花", "酒精", "面包"),
+        "切鱼厂": ("生鱼片", "鱼油", "鱼皮", "鱼肠线", "鱼胶", "鱼骨"),
+        "家具作坊": ("吊床", "吊灯", "桌子", "橱柜", "躺椅"),
+        "建材厂": ("墙纸", "木板", "电线", "防风门窗"),
+        "日用品厂": ("卷纸", "日用品", "晾衣架", "煎锅", "马克杯"),
+        "服装作坊": ("救生衣", "渔夫帽", "睡袋", "衣服", "鱼皮鞋", "鱼皮风衣"),
+        "材料厂": ("布匹", "粗纸", "螺丝", "长绳", "隔热棉", "预制板"),
+        "海产厨房": ("刺身拼盘", "海藻汁", "海藻酒", "烤鱼", "香煎鱼排"),
+        "海水提取厂": ("海藻泥", "淡水", "珍珠", "食盐", "黏土"),
+        "玩具厂": ("冲浪板", "彩陶黏土", "漂流瓶", "鱼皮风筝", "鱼骨象棋"),
+        "药品厂": ("急救包", "钙片", "鱼油胶囊"),
+        "选种厂": ("小麦种子", "玉米种子", "土豆种子"),
+        "金属厂": ("粗铁", "铜锭"),
+        "饰品厂": ("珍珠手环",),
+    }
+
+    # 1) 当前已解锁快照下：6 座无下游厂返回 True，其余有下游厂返回 False
+    for b in ("服装作坊", "家具作坊", "药品厂", "饰品厂", "日用品厂", "玩具厂"):
+        assert is_terminal_factory_building(b, unlocked_items_by_building=unlocked_snapshot) is True
+    for b in ("海产厨房", "农作物厨房", "选种厂", "海水提取厂", "切鱼厂", "材料厂", "金属厂", "建材厂"):
+        assert is_terminal_factory_building(b, unlocked_items_by_building=unlocked_snapshot) is False
+
+    # 2) 一旦解锁对应下游配方（豆浆 / 琉璃瓦），日用品厂与玩具厂自动转为有下游
+    with_doujiang = dict(unlocked_snapshot, 农作物厨房=(*unlocked_snapshot["农作物厨房"], "豆浆"))
+    assert is_terminal_factory_building("日用品厂", unlocked_items_by_building=with_doujiang) is False
+    with_liuliwa = dict(unlocked_snapshot, 建材厂=(*unlocked_snapshot["建材厂"], "琉璃瓦"))
+    assert is_terminal_factory_building("玩具厂", unlocked_items_by_building=with_liuliwa) is False
+
+    # 3) 下游建筑未收录或为空集时保守返回 False
+    missing_dst = {k: v for k, v in unlocked_snapshot.items() if k != "农作物厨房"}
+    assert is_terminal_factory_building("日用品厂", unlocked_items_by_building=missing_dst) is False
+    empty_dst = dict(unlocked_snapshot, 建材厂=())
+    assert is_terminal_factory_building("玩具厂", unlocked_items_by_building=empty_dst) is False
+
+    # 4) skip_gate：无下游厂剩余 < 900s 且同厂无秒产缺口 -> 即使剩余预算塞不下单件也放行进厂续排
+    now_ms = 5_000_000
+    state = AccountFactoryProgressState(
+        account_id=1,
+        daily=FactoryDailyCalibration(
+            day_key="2026-12-27",
+            observed_effective_durations_s={"鱼皮鞋": 3071.0, "渔夫帽": 195.0, "鱼油胶囊": 1740.0},
+            daily_non_instant_items={"鱼皮鞋", "渔夫帽", "鱼油胶囊"},
+            unlocked_items_by_building=dict(unlocked_snapshot),
+        ),
+        dynamic=FactoryDynamicProgress(
+            calibrated=True,
+            stock={"救生衣": 50, "衣服": 50, "鱼皮鞋": 10, "渔夫帽": 50, "鱼油胶囊": 10},
+            buildings={
+                "服装作坊": BuildingQueueState(
+                    official_name="服装作坊",
+                    queue_slots=("鱼皮鞋",),
+                    slot1_remaining_s=500.0,
+                    recorded_at_ms=now_ms,
+                    queue_capacity=6,
+                    level=6,
+                    next_claim_at_ms=now_ms + 500_000,
+                )
+            },
+        ),
+        permanent=FactoryPermanentCalibration({"救生衣", "衣服"}),
+    )
+    dec_topup = should_skip_factory_visit(
+        state,
+        now_ms=now_ms,
+        target_items_by_building={"服装作坊": ("救生衣", "衣服", "鱼皮鞋")},
+        stock_targets={"救生衣": 50, "衣服": 50, "鱼皮鞋": 50},
+        fill_non_empty_instant_slots=False,
+        top_up_short_non_empty=True,
+        min_batch_seconds=900.0,
+    )
+    assert dec_topup.should_skip is False
+    assert dec_topup.buildings_needing_visit == ("服装作坊",)
+
+    # 5) 混有秒产的无下游厂若同厂秒产（衣服）有缺口 -> 0 点击跳过不续杯，等跑空原地刷秒产
+    state.dynamic.stock["衣服"] = 10
+    dec_yield_instant = should_skip_factory_visit(
+        state,
+        now_ms=now_ms,
+        target_items_by_building={"服装作坊": ("救生衣", "衣服", "鱼皮鞋")},
+        stock_targets={"救生衣": 50, "衣服": 50, "鱼皮鞋": 50},
+        fill_non_empty_instant_slots=False,
+        top_up_short_non_empty=True,
+        min_batch_seconds=900.0,
+    )
+    assert dec_yield_instant.should_skip is True
+
 
 
 

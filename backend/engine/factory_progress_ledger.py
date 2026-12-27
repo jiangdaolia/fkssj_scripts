@@ -78,6 +78,89 @@ def is_single_unlocked_item_building(
     return True
 
 
+def is_terminal_factory_building(
+    building: str,
+    *,
+    unlocked_items_by_building: Mapping[str, Collection[str]] | None,
+    recipes: Mapping[str, RecipeNode] | None = None,
+) -> bool:
+    """判断生产建筑在当前已解锁配方 DAG 中是否为「无下游工厂」。
+
+    判定规则：
+    - 仅当 `unlocked_items_by_building` 非空且显式收录了目标建筑（支持官方名与短名），
+      且该建筑下至少有 1 个合法已解锁 `crafted` 物品时才返回 `True` 候选；否则保守返回 `False`。
+    - 遍历 `recipes` 中所有消耗目标建筑任意已解锁 `crafted` 物品的潜在下游配方：
+      - 若下游为 `crop`（农田作物）：只要对应种子全部已解锁或选种厂未收录，即视为存在下游返回 `False`；
+      - 若下游为 `crafted`：若下游建筑未显式收录于 `unlocked_items_by_building`（未知其解锁状态）
+        或该下游物品已在其已解锁集合中，即视为存在下游返回 `False`。
+    - 仅当全图无下游边，或全部潜在下游建筑均已显式收录且对应下游配方均未解锁时返回 `True`。
+    """
+    norm_bldg = normalize_factory_to_official(str(building))
+    if not norm_bldg or not unlocked_items_by_building:
+        return False
+    catalog = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
+
+    unlocked_by_official: dict[str, set[str]] = {}
+    for raw_bldg, items in unlocked_items_by_building.items():
+        ob = normalize_factory_to_official(str(raw_bldg))
+        if not ob:
+            continue
+        bucket = unlocked_by_official.setdefault(ob, set())
+        for raw_item in items:
+            item_name = str(raw_item).strip()
+            if not item_name:
+                continue
+            node = catalog.get(item_name)
+            if (
+                node is not None
+                and node.category == "crafted"
+                and normalize_factory_to_official(node.building_official) == ob
+            ):
+                bucket.add(item_name)
+
+    bldg_items = unlocked_by_official.get(norm_bldg)
+    if not bldg_items:
+        return False
+
+    # 若配方表中该建筑存在 1 级产品，但解锁集未包含任何 1 级产品（局部漏扫子集），保守视为有下游。
+    has_level1_in_catalog = any(
+        node.category == "crafted"
+        and normalize_factory_to_official(node.building_official) == norm_bldg
+        and node.unlock_level == 1
+        for node in catalog.values()
+    )
+    if has_level1_in_catalog and not any(
+        catalog[it].unlock_level == 1 for it in bldg_items
+    ):
+        return False
+
+    all_unlocked_crafted: set[str] = set()
+    for items_set in unlocked_by_official.values():
+        all_unlocked_crafted.update(items_set)
+
+    for node in catalog.values():
+        if not node.ingredients:
+            continue
+        if not any(ing in bldg_items for ing, qty in node.ingredients if qty > 0):
+            continue
+        if node.category == "crop":
+            if not unlocked_by_official.get("选种厂") or all(
+                ing in all_unlocked_crafted
+                for ing, qty in node.ingredients
+                if qty > 0
+            ):
+                return False
+            continue
+        if node.category == "crafted":
+            dst_bldg = normalize_factory_to_official(node.building_official)
+            dst_unlocked = unlocked_by_official.get(dst_bldg) if dst_bldg else None
+            if not dst_unlocked:
+                return False
+            if node.item in dst_unlocked:
+                return False
+    return True
+
+
 FACTORY_MAX_VALID_COUNTDOWN_S: float = 12 * 3600.0
 FACTORY_COUNTDOWN_RECIPE_TOLERANCE_S: float = 60.0
 FACTORY_COUNTDOWN_MIN_RECIPE_CAP_S: float = 1800.0
@@ -1193,28 +1276,38 @@ def should_skip_factory_visit(
                     batch_cap_s = max(1.0, float(min_batch_seconds))
                     if not has_unknown_slot and rem_known_s < batch_cap_s - 1e-9:
                         remaining_budget_s = batch_cap_s - rem_known_s
-                        allow_overshoot_cycle = is_single_unlocked_item_building(
+                        is_single = is_single_unlocked_item_building(
                             building,
                             unlocked_items_by_building=state.daily.unlocked_items_by_building,
                             recipes=catalog,
                         )
-                        can_fit_under_budget = any(
-                            (
+                        is_terminal = is_terminal_factory_building(
+                            building,
+                            unlocked_items_by_building=state.daily.unlocked_items_by_building,
+                            recipes=catalog,
+                        )
+                        # 混有秒产的无下游厂若同厂秒产存在缺口，本轮不续杯，让其自然跑空以便原地刷满秒产。
+                        if is_terminal and has_instant_gap and not is_single:
+                            can_fit_under_budget = False
+                        else:
+                            allow_overshoot_cycle = is_single or is_terminal
+                            can_fit_under_budget = any(
                                 (
-                                    dur
-                                    := state.daily.observed_effective_durations_s.get(
-                                        cand
+                                    (
+                                        dur
+                                        := state.daily.observed_effective_durations_s.get(
+                                            cand
+                                        )
+                                    )
+                                    is not None
+                                    and float(dur) > 0.0
+                                    and (
+                                        allow_overshoot_cycle
+                                        or float(dur) <= remaining_budget_s + 1e-9
                                     )
                                 )
-                                is not None
-                                and float(dur) > 0.0
-                                and (
-                                    allow_overshoot_cycle
-                                    or float(dur) <= remaining_budget_s + 1e-9
-                                )
+                                for cand in long_gap_items
                             )
-                            for cand in long_gap_items
-                        )
                         if can_fit_under_budget:
                             needed.append(building)
             elif usable_free > 0 and (has_instant_gap or has_long_gap):

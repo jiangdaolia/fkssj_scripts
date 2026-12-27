@@ -35,6 +35,7 @@ from backend.engine.factory_progress_ledger import (
     EntryQueueClassification as EntryQueueClassification,
     classify_entry_queue_snapshot as classify_entry_queue_snapshot,
     is_single_unlocked_item_building as is_single_unlocked_item_building,
+    is_terminal_factory_building as is_terminal_factory_building,
 )
 from backend.engine.factory_wave2_planner import (
     DEFAULT_RESTOCK_BOTTOM_TIER_WEIGHT as DEFAULT_RESTOCK_BOTTOM_TIER_WEIGHT,
@@ -46,6 +47,7 @@ from backend.engine.factory_wave2_planner import (
     compute_ring_shortest_distance as compute_ring_shortest_distance,
     list_unfulfilled_building_instant_items as list_unfulfilled_building_instant_items,
     plan_wave2_buildings as plan_wave2_buildings,
+    resolve_cycle_overshoot_policy as resolve_cycle_overshoot_policy,
 )
 from backend.engine.recipe_dag import (
     DEFAULT_NATIVE_STOCK_CAP,
@@ -1323,9 +1325,8 @@ def plan_empty_building_cycle(
 ) -> EmptyBuildingCyclePlan:
     """完整规划/模拟单座常规厂排产循环及跨厂空队列秒产回补（ADR-0024 / ADR-0027）。
 
-    空厂第 1 槽无时长上限（耗时未知返回 `probe_slot1_item` 探测，已知超周期排 1 件即停）；
-    第 2~6 槽及短剩余非空厂空槽：多品厂严守 `accumulated_s + dur <= min_batch_seconds`，
-    仅解锁 1 个 1 级产品的单品厂允许再排 1 件刚好覆盖 `min_batch_seconds` 即停（仍要求已知正耗时）。
+    空厂第 1 槽无时长上限；第 2~6 槽及短剩余非空厂：有下游多品厂严守 `<= min_batch_seconds`，
+    单品厂或已解锁无下游厂允许排至刚好覆盖 `min_batch_seconds` 即停（混有秒产且非空有缺口时不续杯）。
     """
     norm_bldg = normalize_factory_to_official(building)
     work_raw = _normalize_item_int_map(raw_inventory)
@@ -1339,25 +1340,14 @@ def plan_empty_building_cycle(
     threshold_s = max(0.0, float(min_batch_seconds))
     has_initial_unknown = bool(initial_has_unknown_slot) and occupied_slots > 0
 
-    if (
-        not norm_bldg
-        or norm_bldg in EXCLUDED_REGULAR_FACTORY_BUILDINGS
-        or norm_bldg in disabled_set
-    ):
+    if not norm_bldg or norm_bldg in EXCLUDED_REGULAR_FACTORY_BUILDINGS or norm_bldg in disabled_set:
         return EmptyBuildingCyclePlan(
-            building=norm_bldg or str(building),
-            steps=(),
-            probe_slot1_item=None,
-            probe_slot1_decision=None,
-            stopped_on_unknown_slot=False,
-            stop_reason="no_more_candidates",
-            estimated_claim_duration_s=accumulated_s,
-            occupied_slots_before_instant_fill=occupied_slots,
-            consumed_ingredients={},
-            same_building_instant_fills=(),
-            other_empty_buildings_to_refill={},
-            projected_raw_inventory=dict(work_raw),
-            projected_in_progress=dict(work_in_prog),
+            building=norm_bldg or str(building), steps=(), probe_slot1_item=None,
+            probe_slot1_decision=None, stopped_on_unknown_slot=False,
+            stop_reason="no_more_candidates", estimated_claim_duration_s=accumulated_s,
+            occupied_slots_before_instant_fill=occupied_slots, consumed_ingredients={},
+            same_building_instant_fills=(), other_empty_buildings_to_refill={},
+            projected_raw_inventory=dict(work_raw), projected_in_progress=dict(work_in_prog),
         )
 
     steps: list[PlannedQueueStep] = []
@@ -1374,13 +1364,31 @@ def plan_empty_building_cycle(
     elif occupied_slots > 0 and accumulated_s >= threshold_s - 1e-9:
         stop_reason = "duration_threshold_reached"
 
-    allow_overshoot_cycle = is_single_unlocked_item_building(
-        norm_bldg,
+    targets = resolve_regular_factory_targets(
+        recipes,
         unlocked_items_by_building=unlocked_items_by_building,
-        recipes=recipes,
+        disabled_factories=disabled_factories,
+        keep_stock=keep_stock,
+        fresh_water_stock=fresh_water_stock,
+        stock_cap=stock_cap,
     )
 
-    while occupied_slots < cap_slots and not stopped_on_unknown_slot:
+    allow_overshoot_cycle, yield_for_instant = resolve_cycle_overshoot_policy(
+        norm_bldg,
+        occupied_slots=occupied_slots,
+        recipes=recipes,
+        targets=targets,
+        raw_inventory=work_raw,
+        in_progress_by_item=work_in_prog,
+        permanent_instant_items=permanent_instant_items,
+        unlocked_items_by_building=unlocked_items_by_building,
+        disabled_factories=disabled_factories,
+        stock_cap=stock_cap,
+        demand_rows=rows_tuple,
+        demand_produce_enabled=demand_produce_enabled,
+    )
+
+    while occupied_slots < cap_slots and not stopped_on_unknown_slot and not yield_for_instant:
         if occupied_slots > 0 and accumulated_s >= threshold_s - 1e-9:
             stop_reason = "duration_threshold_reached"
             break
@@ -1454,14 +1462,6 @@ def plan_empty_building_cycle(
             break
 
     occupied_before_instant = occupied_slots
-    targets = resolve_regular_factory_targets(
-        recipes,
-        unlocked_items_by_building=unlocked_items_by_building,
-        disabled_factories=disabled_factories,
-        keep_stock=keep_stock,
-        fresh_water_stock=fresh_water_stock,
-        stock_cap=stock_cap,
-    )
 
     # 非空厂队尾不再补本厂秒产；仅保留按实际消耗精准触发其他空厂秒产定向回补
     refill_plan = collect_consumed_instant_refills(

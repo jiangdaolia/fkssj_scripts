@@ -24,7 +24,8 @@ from backend.engine.factory_production_planner import (
     EXCLUDED_REGULAR_FACTORY_BUILDINGS,
     compute_higher_priority_forbidden_items,
     compute_restock_forbidden_items,
-    is_single_unlocked_item_building,
+    resolve_cycle_overshoot_policy,
+    resolve_regular_factory_targets,
     select_next_item_for_empty_building,
 )
 from backend.engine.factory_progress_bridge import persist_factory_progress_state
@@ -528,13 +529,33 @@ def _execute_single_wave2_building(
     bldg_skipped_items: set[str] = set()
     last_selected_item: str | None = None
     stopped_on_unknown_slot = False
-    # 基于该厂真实解锁表（不受本轮临时跳过项影响）判断是否仅解锁 1 个产品：
-    # 单解锁品不存在同厂秒产阻塞或同厂竞品抢槽，允许在未覆盖周期前多排 1 件刚好覆盖循环周期。
-    allow_overshoot_cycle = is_single_unlocked_item_building(
-        bldg,
-        unlocked_items_by_building=runtime.current_unlocked_map() or None,
-        recipes=runtime.ctx.recipes,
+    # 基于该厂真实解锁表（不受本轮临时跳过项影响）判断是否允许跨周期填充：
+    # 1) 单解锁品厂；2) 当前已解锁配方 DAG 中无下游的终端厂（混有秒产且非空续排遇同厂秒产缺口时不续杯）。
+    full_unlocked_map = runtime.current_unlocked_map() or None
+    bldg_targets = resolve_regular_factory_targets(
+        runtime.ctx.recipes,
+        unlocked_items_by_building=full_unlocked_map,
+        disabled_factories=runtime.disabled_factories,
+        keep_stock=runtime.fac_proj.effective_keep_stock,
+        fresh_water_stock=fw_stock_cfg,
+        stock_cap=runtime.proj.native_stock_cap,
     )
+    allow_overshoot_cycle, yield_for_instant = resolve_cycle_overshoot_policy(
+        bldg,
+        occupied_slots=occupied_slots,
+        recipes=runtime.ctx.recipes,
+        targets=bldg_targets,
+        raw_inventory=runtime.raw_inventory,
+        in_progress_by_item=runtime.in_progress_by_item,
+        permanent_instant_items=runtime.effective_instant_items,
+        unlocked_items_by_building=full_unlocked_map,
+        disabled_factories=runtime.disabled_factories,
+        stock_cap=runtime.proj.native_stock_cap,
+        demand_rows=runtime.demand_rows,
+        demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
+    )
+    if yield_for_instant:
+        return
 
     # ── 统一 `<= 5 分钟` 封顶排货循环（保障 #1 实机缺料/满仓动态回退 + 保障 #2 探测晋升新秒产后继续选非秒产） ──
     for _cycle_iter in range(24):

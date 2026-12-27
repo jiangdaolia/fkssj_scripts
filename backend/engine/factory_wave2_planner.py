@@ -660,3 +660,61 @@ def plan_wave2_buildings(
         replace(p, dependency_rank=final_layers.get(p.building, 0))
         for p in planned_results
     )
+
+
+def resolve_cycle_overshoot_policy(
+    building: str,
+    *,
+    occupied_slots: int,
+    recipes: Mapping[str, RecipeNode],
+    targets: Mapping[str, int],
+    raw_inventory: Mapping[str, int],
+    in_progress_by_item: Mapping[str, int] | None,
+    permanent_instant_items: Collection[str],
+    unlocked_items_by_building: Mapping[str, Collection[str]] | None,
+    disabled_factories: Collection[str],
+    stock_cap: int,
+    demand_rows: Sequence[OrderedDemandRow] | None,
+    demand_produce_enabled: bool,
+) -> tuple[bool, bool]:
+    """返回 `(allow_overshoot_cycle, yield_for_same_building_instant)`。
+
+    - 单解锁品厂或当前已解锁 DAG 无下游终端厂允许排至恰好覆盖周期即停；
+    - 混有秒产的无下游多品厂在非空续排时若同厂存在秒产缺口，本轮不续杯以便跑空原地刷秒产。
+    """
+    from backend.engine.factory_progress_ledger import (
+        is_single_unlocked_item_building,
+        is_terminal_factory_building,
+    )
+
+    is_single = is_single_unlocked_item_building(
+        building,
+        unlocked_items_by_building=unlocked_items_by_building,
+        recipes=recipes,
+    )
+    is_terminal = is_terminal_factory_building(
+        building,
+        unlocked_items_by_building=unlocked_items_by_building,
+        recipes=recipes,
+    )
+    yield_for_instant = (
+        occupied_slots > 0
+        and is_terminal
+        and not is_single
+        and bool(
+            list_unfulfilled_building_instant_items(
+                building,
+                recipes=recipes,
+                targets=targets,
+                raw_inventory=raw_inventory,
+                in_progress_by_item=in_progress_by_item,
+                permanent_instant_items=permanent_instant_items,
+                unlocked_items_by_building=unlocked_items_by_building,
+                disabled_factories=disabled_factories,
+                stock_cap=stock_cap,
+                demand_rows=demand_rows,
+                demand_produce_enabled=demand_produce_enabled,
+            )
+        )
+    )
+    return (is_single or is_terminal), yield_for_instant

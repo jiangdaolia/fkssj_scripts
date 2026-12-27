@@ -976,6 +976,130 @@ def test_single_unlocked_item_building_covers_cycle_with_one_overshoot_slot() ->
     assert [s.item for s in partial_high_level.steps] == ["墙纸"]
 
 
+def test_terminal_factory_overshoots_cycle_with_order_first_weight_second_and_instant_guard() -> None:
+    """无下游厂先订单后权重排至恰好跨过 15m（满 6 槽即停）；混有秒产且非空有缺口时不续杯；有下游厂严守 <= 15m。"""
+    inv = _abundant_external_inventory()
+    inv.update(
+        {
+            "布匹": 500,
+            "鱼肠线": 500,
+            "鱼皮": 500,
+            "鱼油": 500,
+            "粗纸": 500,
+            "黏土": 500,
+            "海藻泥": 500,
+            "救生衣": 50,
+            "衣服": 50,
+            "渔夫帽": 10,
+            "鱼皮鞋": 10,
+            "漂流瓶": 10,
+            "鱼皮风筝": 10,
+            "烤鱼": 50,
+            "海藻汁": 10,
+            "刺身拼盘": 10,
+        }
+    )
+    unlocked = {
+        "服装作坊": ("救生衣", "衣服", "渔夫帽", "鱼皮鞋"),
+        "玩具厂": ("漂流瓶", "彩陶黏土", "鱼皮风筝"),
+        "建材厂": ("木板", "墙纸"),
+        "海产厨房": ("烤鱼", "海藻汁", "刺身拼盘"),
+        "农作物厨房": ("仰望星空", "爆米花"),
+    }
+
+    # 1) 无下游厂（玩具厂）：先满足订单（彩陶黏土需 11 现有 10 -> 净缺 1，耗时 300s），
+    #    再按闲时权重排漂流瓶（250s x 3 = 750s）至总计 1050s >= 900s 恰好跨过周期即停
+    inv["彩陶黏土"] = 10
+    order_row = OrderedDemandRow(
+        source_id="trade_port_1",
+        demand_source="trade",
+        module_id="island.cargo",
+        priority_rank=0,
+        demands={"彩陶黏土": 11},
+    )
+    plan_toy = plan_empty_building_cycle(
+        "玩具厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=50,
+        raw_inventory=inv,
+        demand_rows=(order_row,),
+        daily_known_durations_s={"彩陶黏土": 300.0, "漂流瓶": 250.0, "鱼皮风筝": 600.0},
+        daily_non_instant_items={"彩陶黏土", "漂流瓶", "鱼皮风筝"},
+        min_batch_seconds=900.0,
+    )
+    assert plan_toy.steps[0].item == "彩陶黏土"
+    assert plan_toy.steps[0].is_order_demand is True
+    assert all(s.is_order_demand is False for s in plan_toy.steps[1:])
+    assert plan_toy.estimated_claim_duration_s >= 900.0
+    assert plan_toy.estimated_claim_duration_s - (plan_toy.steps[-1].known_duration_s or 0.0) < 900.0
+    assert plan_toy.stop_reason == "duration_threshold_reached"
+
+    # 2) 无下游厂单件极短（120s）：6 槽塞满 = 720s < 900s，满 6 槽即停
+    plan_full6 = plan_empty_building_cycle(
+        "玩具厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=50,
+        raw_inventory=inv,
+        daily_known_durations_s={"漂流瓶": 120.0, "彩陶黏土": 120.0, "鱼皮风筝": 120.0},
+        daily_non_instant_items={"漂流瓶", "彩陶黏土", "鱼皮风筝"},
+        min_batch_seconds=900.0,
+    )
+    assert len(plan_full6.steps) == 6
+    assert plan_full6.estimated_claim_duration_s == 720.0
+    assert plan_full6.stop_reason == "queue_full"
+
+    # 3) 混有秒产的无下游厂非空续排：秒产满仓 -> 续排 1 件刚好覆盖 900s；秒产有缺口 -> 本轮不续杯
+    non_empty_ok = plan_empty_building_cycle(
+        "服装作坊",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=50,
+        raw_inventory=inv,
+        permanent_instant_items={"救生衣", "衣服"},
+        daily_known_durations_s={"渔夫帽": 600.0, "鱼皮鞋": 3071.0},
+        daily_non_instant_items={"渔夫帽", "鱼皮鞋"},
+        initial_occupied_slots=1,
+        initial_accumulated_s=500.0,
+        min_batch_seconds=900.0,
+    )
+    assert [s.item for s in non_empty_ok.steps] == ["渔夫帽"]
+    assert non_empty_ok.estimated_claim_duration_s == 1100.0
+    assert non_empty_ok.stop_reason == "duration_threshold_reached"
+
+    non_empty_instant_gap = plan_empty_building_cycle(
+        "服装作坊",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=50,
+        raw_inventory=dict(inv, 衣服=10),
+        permanent_instant_items={"救生衣", "衣服"},
+        daily_known_durations_s={"渔夫帽": 600.0, "鱼皮鞋": 3071.0},
+        daily_non_instant_items={"渔夫帽", "鱼皮鞋"},
+        initial_occupied_slots=1,
+        initial_accumulated_s=500.0,
+        min_batch_seconds=900.0,
+    )
+    assert non_empty_instant_gap.steps == ()
+
+    # 4) 有下游厂（海产厨房，烤鱼被农作物厨房「仰望星空」消耗）：仍严格 <= 900s 不跨周期
+    plan_upstream = plan_empty_building_cycle(
+        "海产厨房",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=50,
+        raw_inventory=inv,
+        permanent_instant_items={"烤鱼"},
+        daily_known_durations_s={"海藻汁": 500.0, "刺身拼盘": 500.0},
+        daily_non_instant_items={"海藻汁", "刺身拼盘"},
+        min_batch_seconds=900.0,
+    )
+    assert len(plan_upstream.steps) == 1
+    assert plan_upstream.estimated_claim_duration_s == 500.0
+
+
+
 def test_cycle_multi_priority_deduction_math_and_no_reserved_inventory_parameter() -> None:
     """核心数学边界（Issue #204）：实有木板 3、在产 0，高优需 5、低优需 3 -> 需造 5；合计达 8 停产，且无数字预留参数。"""
     import inspect
