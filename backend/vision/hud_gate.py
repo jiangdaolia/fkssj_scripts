@@ -44,6 +44,9 @@ POSTER_BANNER_ROI: tuple[int, int, int, int] = (150, 260, 860, 580)
 POSTER_LOWER_NOTE_ROI: tuple[int, int, int, int] = (150, 1200, 760, 1420)
 MODAL_FOOTER_ROI: tuple[int, int, int, int] = (180, 1440, 720, 1650)
 CROSS_DAY_CHECKBOX_ROI: tuple[int, int, int, int] = (220, 1550, 660, 1660)
+MID_BANNER_CHECKBOX_ROI: tuple[int, int, int, int] = (220, 1050, 680, 1180)
+MID_BANNER_CLOSE_X_ROI: tuple[int, int, int, int] = (810, 610, 888, 705)
+MID_BANNER_CLOSE_X_FALLBACK: tuple[float, float] = (864.0, 663.0)
 
 # 经实证与 9 类付费硬黑名单核验的默认白名单安全点击点（全部避开 8 类直接付费区）
 SHORTAGE_CLOSE_X_FALLBACK: tuple[float, float] = (782.0, 425.0)
@@ -91,6 +94,7 @@ CONGRATS_OVERLAY_KEYWORDS: tuple[str, ...] = (
 
 CROSS_DAY_NO_POPUP_KEYWORDS: tuple[str, ...] = (
     "今日不再弹出",
+    "今日内不再弹出",
     "不再弹出",
     "今日不再提示",
 )
@@ -300,6 +304,26 @@ class HudGate:
                 panel_verified=panel_verified,
             )
         return None
+
+    @staticmethod
+    def _locate_mid_banner_close_x(frame_bgr: np.ndarray) -> tuple[float, float]:
+        """定位居中活动横幅弹窗右上角白色圆形 ✕ 中心；未检出足够高亮白像素时回退标定坐标。"""
+        x1, y1, x2, y2 = MID_BANNER_CLOSE_X_ROI
+        h, w = frame_bgr.shape[:2]
+        cx1, cy1 = max(0, min(w, x1)), max(0, min(h, y1))
+        cx2, cy2 = max(cx1, min(w, x2)), max(cy1, min(h, y2))
+        if cx2 > cx1 and cy2 > cy1 and frame_bgr.ndim == 3 and frame_bgr.shape[2] >= 3:
+            roi = frame_bgr[cy1:cy2, cx1:cx2]
+            white_mask = (roi[:, :, 0] > 235) & (roi[:, :, 1] > 235) & (roi[:, :, 2] > 235)
+            ys, xs = np.where(white_mask)
+            if len(xs) >= 300:
+                cx = float(cx1 + xs.mean())
+                cy = float(cy1 + ys.mean())
+                # 严守 8 类直接付费红线：避开 trial_sweep_diamond_btn (x2=855 + 8px 边距)
+                if cx < 864.0 and float(cx1 + xs.max()) >= 864.0:
+                    cx = 864.0
+                return (cx, cy)
+        return MID_BANNER_CLOSE_X_FALLBACK
 
     def _safe_ocr_text(
         self,
@@ -573,6 +597,26 @@ class HudGate:
                     "dismiss_promo_poster_dim_margin",
                     f"点击安全边缘暗区收起推广/首充海报（命中：{kw}）",
                     ((CROSS_DAY_LEFT_DIM_PT[0], CROSS_DAY_LEFT_DIM_PT[1], None),),
+                )
+
+        # P2c: 居中活动横幅弹窗（下方中部带「今日内不再弹出」且右上角带白色圆形 ✕）
+        mid_banner_text, _ = self._safe_ocr_text(
+            frame, MID_BANNER_CHECKBOX_ROI, roi_name="mid_banner_checkbox"
+        )
+        if any(kw in mid_banner_text for kw in CROSS_DAY_NO_POPUP_KEYWORDS):
+            close_pt = self._locate_mid_banner_close_x(frame.frame_bgr)
+            proof = self._issue_modal_proof(
+                frame,
+                anchor_name="modal_close_x",
+                expected_pt=close_pt,
+                panel_verified=True,
+            )
+            if proof is not None:
+                return (
+                    "P2",
+                    "dismiss_mid_activity_banner",
+                    f"点击居中活动横幅弹窗右上角白色 ✕ 关闭（OCR={mid_banner_text!r}）",
+                    ((proof.x, proof.y, proof),),
                 )
 
         # P1w: 已实证零付费世界/海图浮层（海图底卡 / [i] 规则卡 / 大地图目标弹窗 / 选择舰队 / 远征舰队详情）；

@@ -20,6 +20,10 @@ from backend.engine.protocol import (
     merge_circuit_breaker_meta,
 )
 from backend.engine.rewarded_ad_ledger import extract_external_jump_fault
+from backend.engine.minigame_recovery import (
+    compute_wechat_reload_ref_points,
+    detect_black_screen,
+)
 from backend.vision.artifacts import RollingJsonlTrajectoryLogger, SanitizedSnapshotStore
 from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.hud_gate import FaultCode, HudGate, HudGateConfig
@@ -56,8 +60,10 @@ KICKOFF_KEYWORDS: tuple[str, ...] = (
     "异地登录",
     "顶号",
     "已在别处登录",
+    "别处登录",
     "另一台设备",
     "在其他地方登录",
+    "其他地方登录",
     "被挤下线",
 )
 
@@ -395,10 +401,15 @@ class SafetyRuntimeConfig:
     disconnect_base_backoff_s: float = 5.0
     disconnect_max_backoff_s: float = 120.0
     max_disconnect_retries: int = 5
-    default_reconnect_interval_ms: int = 300_000
-    max_kickoff_retries: int = 3
+    default_reconnect_interval_ms: int = 600_000
+    max_kickoff_retries: int | None = None
     reconnect_jitter_ratio: float = 0.08
     post_reconnect_settle_s: float = 1.50
+    black_screen_debounce_s: float = 1.0
+    max_black_screen_reloads: int = 3
+    black_screen_menu_settle_s: float = 0.8
+    black_screen_reload_wait_s: float = 30.0
+    black_screen_reload_poll_s: float = 1.0
     poll_slice_s: float = 0.05
     wait_poll_step_s: float = 0.25
     foreground_retry_backoff_s: float = 0.8
@@ -532,6 +543,7 @@ class SafetyRuntime:
 
         self.disconnect_attempts: int = 0
         self.kickoff_attempts: int = 0
+        self.black_screen_reload_attempts: int = 0
         self.last_clean_hud_frame: CapturedFrame | None = None
         self.last_window_raised: bool = False
 
@@ -624,6 +636,7 @@ class SafetyRuntime:
         self._requires_clean_hud_restart = True
         self.disconnect_attempts = 0
         self.kickoff_attempts = 0
+        self.black_screen_reload_attempts = 0
 
     def _apply_jitter(self, base_s: float) -> float:
         ratio = max(0.0, float(self.config.reconnect_jitter_ratio))
@@ -1971,6 +1984,96 @@ class SafetyRuntime:
             notified=True,
         )
 
+    async def _reload_black_screen_miniprogram(
+        self,
+        frame: CapturedFrame,
+    ) -> tuple[bool, CircuitBreakerReport | None]:
+        """检测到微信小游戏画布黑屏且防抖复检仍黑屏时，立刻经由右上角胶囊菜单「重新进入小程序」自动重载。"""
+        if self.black_screen_reload_attempts >= self.config.max_black_screen_reloads:
+            breaker = await self.trigger_circuit_breaker(
+                fault_code=FaultCode.RECONNECT_EXHAUSTED,
+                reason=(
+                    f"小游戏画布连续黑屏自动重载 {self.black_screen_reload_attempts} 次均未恢复，"
+                    "耗尽重试上限并触发安全熔断"
+                ),
+                stage="black_screen_reload",
+                frame_bgr=frame.frame_bgr,
+            )
+            return False, breaker
+
+        self.black_screen_reload_attempts += 1
+        geom = frame.geometry or await self._run_sync(self.ports.window.locate_window)
+        more_pt, reload_pt = compute_wechat_reload_ref_points(geom)
+
+        self._log_trajectory(
+            stage="connectivity",
+            action="black_screen_reload",
+            outcome="retrying",
+            detail=(
+                f"检测到小游戏画布持续黑屏（第 {self.black_screen_reload_attempts}/"
+                f"{self.config.max_black_screen_reloads} 次），立刻点击右上角胶囊「重新进入小程序」自动重载"
+            ),
+            meta={
+                "attempt": self.black_screen_reload_attempts,
+                "morePt": [round(more_pt[0], 1), round(more_pt[1], 1)],
+                "reloadPt": [round(reload_pt[0], 1), round(reload_pt[1], 1)],
+            },
+        )
+
+        # 1. 点击右上角胶囊 `•••` 展开菜单
+        await self._run_sync(
+            self.ports.input_driver.click,
+            more_pt[0],
+            more_pt[1],
+            label="recovery:wechat_capsule_more",
+        )
+        await self._sleep_nonblocking(
+            self.config.black_screen_menu_settle_s,
+            interrupt_check=self.check_interrupt,
+            slice_s=self.config.poll_slice_s,
+        )
+
+        # 2. 点击下拉菜单中的「重新进入小程序」
+        await self._run_sync(
+            self.ports.input_driver.click,
+            reload_pt[0],
+            reload_pt[1],
+            label="recovery:wechat_reload_miniprogram",
+        )
+
+        # 3. 重载会销毁旧窗口并新建窗口，轮询 locate_window 直到新窗口出现且画布脱离纯黑
+        waited_s = 0.0
+        max_wait_s = max(
+            self.config.black_screen_reload_poll_s,
+            self.config.black_screen_reload_wait_s,
+        )
+        while waited_s < max_wait_s:
+            slept = await self._sleep_nonblocking(
+                self.config.black_screen_reload_poll_s,
+                interrupt_check=self.check_interrupt,
+                slice_s=self.config.poll_slice_s,
+            )
+            waited_s += slept
+            new_geom = await self._run_sync(self.ports.window.locate_window)
+            if new_geom is None or new_geom.w_pt <= 0.0 or new_geom.h_pt <= 0.0:
+                continue
+            try:
+                await self._run_sync(self.ports.window.raise_window, new_geom)
+                probe_frame = await self._run_sync(self.ports.window.capture_frame)
+            except RuntimeError:
+                continue
+            if not detect_black_screen(probe_frame.frame_bgr).is_black_screen:
+                self._log_trajectory(
+                    stage="connectivity",
+                    action="black_screen_reload_recovered",
+                    outcome="recovered",
+                    detail=f"小游戏重载后新窗口已恢复画面（耗时 {waited_s:.1f}s）",
+                    meta={"waitedSec": round(waited_s, 2), "windowId": new_geom.window_id},
+                )
+                return True, None
+
+        return True, None
+
     async def resolve_connectivity_and_hud(
         self,
         *,
@@ -1987,6 +2090,22 @@ class SafetyRuntime:
                 raise OperationInterruptedError(pending, signal_kind=pending)
 
             frame = await self._run_sync(self.ports.window.capture_frame)
+            black_check = detect_black_screen(frame.frame_bgr)
+            if black_check.is_black_screen:
+                if self.config.black_screen_debounce_s > 0.0:
+                    await self._sleep_nonblocking(
+                        self.config.black_screen_debounce_s,
+                        interrupt_check=self.check_interrupt,
+                        slice_s=self.config.poll_slice_s,
+                    )
+                    frame = await self._run_sync(self.ports.window.capture_frame)
+                    black_check = detect_black_screen(frame.frame_bgr)
+                if black_check.is_black_screen:
+                    reloaded, breaker = await self._reload_black_screen_miniprogram(frame)
+                    if not reloaded:
+                        return False, breaker
+                    continue
+
             conn_issue = await self._run_sync(self.detect_connectivity_issue, frame)
 
             if conn_issue is not None:
@@ -2017,7 +2136,10 @@ class SafetyRuntime:
                     continue
 
                 if issue_kind == "kickoff":
-                    if self.kickoff_attempts >= self.config.max_kickoff_retries:
+                    if (
+                        self.config.max_kickoff_retries is not None
+                        and self.kickoff_attempts >= self.config.max_kickoff_retries
+                    ):
                         breaker = await self.trigger_circuit_breaker(
                             fault_code=FaultCode.RECONNECT_EXHAUSTED,
                             reason=(
@@ -2032,12 +2154,17 @@ class SafetyRuntime:
                     self.kickoff_attempts += 1
                     base_interval_s = self._resolve_reconnect_interval_s(desired_config)
                     cooldown_s = self._apply_jitter(base_interval_s)
+                    attempt_label = (
+                        f"第 {self.kickoff_attempts}/{self.config.max_kickoff_retries} 次"
+                        if self.config.max_kickoff_retries is not None
+                        else f"第 {self.kickoff_attempts} 次（持续等待）"
+                    )
                     self._log_trajectory(
                         stage="connectivity",
                         action="kickoff_cooldown_reconnect",
                         outcome="retrying",
                         detail=(
-                            f"检测到异地/手机顶号（第 {self.kickoff_attempts}/{self.config.max_kickoff_retries} 次），"
+                            f"检测到异地/手机顶号（{attempt_label}），"
                             f"消费 basic.reconnectInterval 冷却 {cooldown_s:.1f}s 后重连"
                         ),
                         meta={"attempt": self.kickoff_attempts, "cooldownSec": round(cooldown_s, 2)},
@@ -2120,9 +2247,10 @@ class SafetyRuntime:
             if gate_res.passed:
                 self._requires_clean_hud_restart = False
                 self.last_clean_hud_frame = gate_res.last_frame
-                # 重连/门禁成功后立即清零断线与顶号连续重试计数
+                # 重连/门禁成功后立即清零断线、顶号与黑屏重载连续重试计数
                 self.disconnect_attempts = 0
                 self.kickoff_attempts = 0
+                self.black_screen_reload_attempts = 0
                 return True, None
 
             breaker = await self.trigger_circuit_breaker(
