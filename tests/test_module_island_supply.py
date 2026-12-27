@@ -1347,6 +1347,7 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
         frames=[("hud_gate", f_hud), ("hud_bar", f_hud)],
         template_store=tpl_store,
         jitter_scale=0.0,
+        start_wall_ms=int(datetime(2025, 12, 13, 14, 35, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000),
         repeat_last=True,
     )
     for fid in ("hud_gate", "hud_bar"):
@@ -1991,7 +1992,7 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     f_salvage_a[gy1:gy2, gx1:gx2] = (50, 50, 50)
     f_salvage_b[gy1:gy2, gx1:gx2] = (210, 210, 210)
 
-    t0_ms = int(datetime(2025, 12, 13, 14, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    t0_ms = int(datetime(2025, 12, 13, 14, 35, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
     bundle = build_offline_platform_ports(
         frames=[("hud", f_hud)],
         template_store=tpl_store,

@@ -720,7 +720,7 @@ async def test_welfare_daily_module_redeem_codes_four_states_global_expire_retry
     f_hud = _make_clean_hud_frame(tpl_store)
     f_redeem_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (68, 54, 72), dtype=np.uint8)
     _paste_anchor(f_redeem_modal, tpl_store, "red_back_btn")
-    t0_ms = _shanghai_ms(2025, 12, 13, 15, 0)
+    t0_ms = _shanghai_ms(2025, 12, 13, 15, 35)
     bundle = build_offline_platform_ports(
         frames=[("hud", f_hud)],
         template_store=tpl_store,
@@ -896,7 +896,7 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     from backend.engine.modules.island.floater import FLOATER_COOLDOWN_MS, IslandFloaterModule
     from backend.engine.pipeline_types import BasicMaterialStatus
 
-    assert FLOATER_COOLDOWN_MS == 60 * 60 * 1000
+    assert FLOATER_COOLDOWN_MS == 3 * 60 * 60 * 1000
 
     floater_mod = IslandFloaterModule()
     assert floater_mod.descriptor.module_id == "island.floater"
@@ -923,7 +923,7 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     f_sea = _make_sea_frame_with_floater(tpl_store, 470, 960)
     f_empty_sea = _make_clean_hud_frame(tpl_store)
 
-    t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
+    t0_ms = _shanghai_ms(2025, 12, 13, 14, 35)
     bundle = build_offline_platform_ports(
         frames=[
             ("hud_stub_in", f_empty_sea),
@@ -1020,7 +1020,7 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
 
     rt = store.get_real_engine_runtime_state(acc_id)
     assert rt["floaterLastScannedAt"] is not None
-    assert rt["floaterNextDueAt"] - rt["floaterLastScannedAt"] == 60 * 60 * 1000
+    assert rt["floaterNextDueAt"] - rt["floaterLastScannedAt"] == 3 * 60 * 60 * 1000
 
     cards_scan = assembler.assemble_cards(ctx_scan)
     assert set(cards_scan.keys()) == {"资源"}
@@ -1030,8 +1030,8 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     assert flt_events[0]["module"] == "资源"
     assert "打捞外海漂浮物" in flt_events[0]["desc"]
 
-    # Round 3: 仅推进 30 分钟 (< 1 小时) -> 冷却跳过、不开流
-    bundle.clock.advance(30 * 60.0)
+    # Round 3: 仅推进 120 分钟 (< 3 小时) -> 冷却跳过、不开流
+    bundle.clock.advance(120 * 60.0)
     out_cd, _ = await _run_flat_guarded_round(
         registry=registry,
         bundle=bundle,
@@ -1049,8 +1049,8 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     assert cd_view.state == TaskState.WAITING and cd_view.reason == "waiting_schedule"
     assert bundle.window.stream_start_count == 1
 
-    # Round 4: 再推进 31 分钟 (共 61 分钟 >= 1 小时) -> 冷却到期重扫
-    bundle.clock.advance(31 * 60.0)
+    # Round 4: 再推进 61 分钟 (共 181 分钟 >= 3 小时) -> 冷却到期重扫
+    bundle.clock.advance(61 * 60.0)
     out_again, _ = await _run_flat_guarded_round(
         registry=registry,
         bundle=bundle,
@@ -1096,7 +1096,7 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
     f_redeem_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (68, 54, 72), dtype=np.uint8)
     _paste_anchor(f_redeem_modal, tpl_store, "red_back_btn")
 
-    t_2015_ms = _shanghai_ms(2025, 12, 13, 20, 15)
+    t_2015_ms = _shanghai_ms(2025, 12, 13, 20, 35)
     bundle = build_offline_platform_ports(
         frames=[("sea_hud", f_sea_hud)],
         template_store=tpl_store,
@@ -1366,7 +1366,7 @@ async def test_island_floater_stream_interrupt_cleans_up_stream_and_restarts_wit
 
     tpl_store = VisionTemplateStore()
     f_sea_hud = _make_sea_frame_with_floater(tpl_store, 470, 960)
-    t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
+    t0_ms = _shanghai_ms(2025, 12, 13, 14, 35)
     bundle = build_offline_platform_ports(
         frames=[("sea_hud", f_sea_hud)],
         template_store=tpl_store,
@@ -1437,7 +1437,7 @@ async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switc
 
     tpl_store = VisionTemplateStore()
     f_sea_hud = _make_sea_frame_with_floater(tpl_store, 470, 960)
-    t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
+    t0_ms = _shanghai_ms(2025, 12, 13, 14, 35)
 
     bundle_full = build_offline_platform_ports(
         frames=[("sea_hud_full", f_sea_hud)],
@@ -1579,7 +1579,7 @@ async def test_island_floater_solo_resource_card_includes_base_header_stats_and_
 
     tpl_store = VisionTemplateStore()
     f_sea_hud = _make_sea_frame_with_floater(tpl_store, 470, 960)
-    t0_ms = _shanghai_ms(2025, 12, 13, 15, 0)
+    t0_ms = _shanghai_ms(2025, 12, 13, 15, 35)
     bundle = build_offline_platform_ports(
         frames=[("sea_hud_solo", f_sea_hud)],
         template_store=tpl_store,

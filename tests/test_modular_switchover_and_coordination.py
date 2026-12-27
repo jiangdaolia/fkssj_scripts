@@ -355,7 +355,7 @@ async def test_gather_and_floater_resource_card_dedup_across_all_checkpoints_and
     cfg["welfare"]["redeemCode"] = False
     cfg["battle"]["stage"]["afk"]["enabled"] = False
 
-    t0_ms = _shanghai_ms(2025, 12, 13, 10, 0)
+    t0_ms = _shanghai_ms(2025, 12, 13, 10, 35)
     store.update_real_engine_daily_ledger(
         acc_id,
         now_ms=t0_ms,
@@ -515,7 +515,7 @@ async def test_resource_composite_card_single_module_degradation_alert_isolation
     cv2.rectangle(f_hud, (cx - 22, cy - 18), (cx + 22, cy + 14), (25, 25, 25), -1)
     cv2.rectangle(f_hud, (cx - 17, cy - 13), (cx + 17, cy + 9), (40, 85, 235), -1)
 
-    t0_ms = _shanghai_ms(2025, 12, 13, 10, 0)
+    t0_ms = _shanghai_ms(2025, 12, 13, 10, 35)
     bundle = build_offline_platform_ports(
         frames=[("hud", f_hud)],
         template_store=tpl_store,

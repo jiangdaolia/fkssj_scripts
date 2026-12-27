@@ -667,7 +667,7 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
     f_trial_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 56, 78), dtype=np.uint8)
     _paste_anchor(f_trial_panel, tpl_store, "red_back_btn")
     f_trial_congrats = np.full((REF_WIN_H, REF_WIN_W, 3), (96, 82, 52), dtype=np.uint8)
-    t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
+    t0_ms = _shanghai_ms(2025, 12, 13, 14, 35)
     # P0 事件定在 t0 + 0.1s，在 trial 第一次扫荡关闭恭喜后触发软抢占
     p0_wake_ms = t0_ms + 100
     bundle = build_offline_platform_ports(

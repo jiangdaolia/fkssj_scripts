@@ -89,7 +89,7 @@ HOMELAND_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.homeland",)
 # 联盟情报循环模块（ADR-0013 / ADR-0025）：受 `world.radar.enabled` 与带正向随机抖动的刷新周期持久化冷却门控
 RADAR_ALLOWED_MODULE_IDS: tuple[str, ...] = ("world.radar",)
 
-# 基地外海漂浮物 1 小时环海平移打捞模块（ADR-0033）：受 `gather.floater` 与 1h 持久化冷却门控
+# 基地外海漂浮物 3 小时环海平移打捞模块（ADR-0033）：受 `gather.floater` 与 3h 持久化冷却门控
 FLOATER_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.floater",)
 
 # 城战自动出征与在线宝箱模块：受 `world.cityWar.enabled`、`online` / 舰队开关与 20:00–21:00 时间窗门控
@@ -973,8 +973,11 @@ def resolve_earliest_floater_due_ms(
     desired_config: Mapping[str, Any] | None = None,
     now_ms: int | None = None,
 ) -> int | None:
-    """读取基地外海漂浮物打捞（`island.floater:scan`，1 小时冷却）下一次计划唤醒时间戳；仅在 `gather.floater` 开启时生效。"""
-    from backend.engine.modules.island.floater import FLOATER_COOLDOWN_MS
+    """读取基地外海漂浮物打捞（`island.floater:scan`，3 小时冷却，优先按上次巡海时间推算并对齐至小时后半小时）下一次计划唤醒时间戳；仅在 `gather.floater` 开启时生效。"""
+    from backend.engine.modules.island.floater import (
+        FLOATER_COOLDOWN_MS,
+        align_floater_due_to_second_half_hour_ms,
+    )
 
     cfg = desired_config
     if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
@@ -999,11 +1002,18 @@ def resolve_earliest_floater_due_ms(
     if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
         rt_map = ctx.runtime_state
     if isinstance(rt_map, Mapping):
-        rt_due = _extract_positive_int(rt_map.get("floaterNextDueAt"))
-        if rt_due is None:
-            last_scanned = _extract_positive_int(rt_map.get("floaterLastScannedAt"))
-            if last_scanned is not None:
-                rt_due = last_scanned + FLOATER_COOLDOWN_MS
+        last_scanned = _extract_positive_int(rt_map.get("floaterLastScannedAt"))
+        if last_scanned is not None:
+            rt_due: int | None = align_floater_due_to_second_half_hour_ms(
+                last_scanned + FLOATER_COOLDOWN_MS
+            )
+        else:
+            raw_due = _extract_positive_int(rt_map.get("floaterNextDueAt"))
+            rt_due = (
+                align_floater_due_to_second_half_hour_ms(raw_due)
+                if raw_due is not None
+                else None
+            )
         if rt_due is not None:
             candidates.append(rt_due)
 

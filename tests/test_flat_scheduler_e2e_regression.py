@@ -1750,7 +1750,7 @@ async def test_e2e_scenario5_hosting_rest_50ms_interrupt_p0_window_open_human_yi
     await engine_a.stop(acc_a)
 
     # --- 5B: 人工退让恢复清场重算（清空贸易船内存返航倒计时 + 零流泄漏） ---
-    t_1500 = _shanghai_ms(2025, 12, 13, 15, 0)
+    t_1500 = _shanghai_ms(2025, 12, 13, 15, 35)
     bundle_b = build_offline_platform_ports(
         frames=[("hud", f_hud)],
         template_store=tpl_store,

@@ -1,9 +1,10 @@
-"""基地大地图外海漂浮物 1 小时零缩放环海平移打捞模块（`island.floater`，ADR-0009 / ADR-0011 / ADR-0014 / ADR-0033）。
+"""基地大地图外海漂浮物 3 小时零缩放环海平移打捞模块（`island.floater`，ADR-0009 / ADR-0011 / ADR-0014 / ADR-0033）。
 
 职责边界：
 - 归属九大玩法域 `island`，以自身一等能力键 `island.floater` 参与 `island:采集` 与「资源」复合能力聚合；
 - 作为扁平调度自治任务单元 `island.floater:scan`（`P3`, `preemptible=True`, `leaves_clean_hud=False`），
-  开启 `gather.floater` 后每 1 小时冷却到期即无条件执行全外海巡航打捞（不再因基础原料满仓跳过，避免遗漏宝箱/浮标/广告浮物）；
+  开启 `gather.floater` 后每 3 小时冷却到期即无条件执行全外海巡航打捞（不再因基础原料满仓跳过，避免遗漏宝箱/浮标/广告浮物），
+  并持久化记录上次巡海完成时间戳 `floaterLastScannedAt`，以此动态推算下次巡海时间；
 - 实机经装备厂确定性复位后先快速归位至西北角（左上角），随后沿左上到右下小步幅 S 型（蛇形往复行）
   全图覆盖平移（严禁滚轮缩放，针对四边 HUD 图标遮挡保留高重叠率，每步滑完截一帧即判别），
   并结合全海面孤立漂浮物检测、微平移避 10 类付费硬黑名单（打捞后自动回正防行漂移）与四态打捞闭环；
@@ -53,10 +54,10 @@ from backend.engine.pipeline_types import BasicMaterialStatus, FloaterScanResult
 from backend.vision.ports import CapturedFrame
 
 # ---------------------------------------------------------------------------
-# 外海漂浮物 1 小时巡航打捞常量
+# 外海漂浮物 3 小时巡航打捞常量
 # ---------------------------------------------------------------------------
 
-FLOATER_COOLDOWN_MS = 60 * 60 * 1000
+FLOATER_COOLDOWN_MS = 3 * 60 * 60 * 1000
 FLOATER_STREAM_FPS = 6.0
 FLOATER_STREAM_TIMEOUT_S = 0.5
 FLOATER_CLICK_SETTLE_S = 0.05
@@ -80,13 +81,43 @@ def _is_floater_enabled_from_config(desired_config: Mapping[str, Any] | None) ->
     return bool(gather_cfg.get("floater", False))
 
 
-def _resolve_next_due_from_runtime(runtime_state: Mapping[str, Any] | None) -> int | None:
+def _resolve_last_scanned_from_runtime(runtime_state: Mapping[str, Any] | None) -> int | None:
     if not isinstance(runtime_state, Mapping):
         return None
+    raw = runtime_state.get("floaterLastScannedAt")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+def align_floater_due_to_second_half_hour_ms(ts_ms: int) -> int:
+    """将时间戳对齐至 Asia/Shanghai 小时后半小时（:30~:59）；落在前半小时（:00~:29）则顺延至本小时 :30:00，避开整点万吨抢船。"""
+    dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=SHANGHAI_TZ)
+    if dt.minute >= 30:
+        return int(ts_ms)
+    aligned = dt.replace(minute=30, second=0, microsecond=0)
+    return int(aligned.timestamp() * 1000)
+
+
+def _resolve_next_due_from_runtime(runtime_state: Mapping[str, Any] | None) -> int | None:
+    """优先依据持久化的上次完成时间 `floaterLastScannedAt + FLOATER_COOLDOWN_MS` 并对齐至后半小时计算下次时间，缺失时再回退 `floaterNextDueAt`。"""
+    if not isinstance(runtime_state, Mapping):
+        return None
+    last_scanned = _resolve_last_scanned_from_runtime(runtime_state)
+    if last_scanned is not None:
+        return align_floater_due_to_second_half_hour_ms(last_scanned + FLOATER_COOLDOWN_MS)
     next_due = runtime_state.get("floaterNextDueAt")
-    if next_due is None and runtime_state.get("floaterLastScannedAt") is not None:
-        next_due = int(runtime_state["floaterLastScannedAt"]) + FLOATER_COOLDOWN_MS
-    return int(next_due) if next_due is not None else None
+    if isinstance(next_due, bool) or next_due is None:
+        return None
+    try:
+        val = int(next_due)
+    except (TypeError, ValueError):
+        return None
+    return align_floater_due_to_second_half_hour_ms(val) if val > 0 else None
 
 
 def _resolve_material_statuses(
@@ -122,7 +153,7 @@ def _sample_raw_owned_map(
 
 
 class IslandFloaterScanTask(BaseAutonomousTask):
-    """基地大地图外海漂浮物 1 小时零缩放环海平移打捞任务单元（`island.floater:scan`，ADR-0033）。"""
+    """基地大地图外海漂浮物 3 小时零缩放环海平移打捞任务单元（`island.floater:scan`，ADR-0033）。"""
 
     descriptor = TaskDescriptor(
         task_id="island.floater:scan",
@@ -162,7 +193,15 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 reason="cooldown_active",
                 persistent=True,
             )
-        # ADR-0033：每 1 小时无条件巡海打捞全量目标（含特殊漂浮物/浮标/激励广告浮物），不再因基础原料满仓跳过
+        # 仅在每小时后半小时（:30~:59）执行，前半小时顺延至本小时 :30:00 避开整点万吨抢船
+        window_start = align_floater_due_to_second_half_hour_ms(view.now_ms)
+        if view.now_ms < window_start:
+            return TaskEligibility.waiting_schedule(
+                window_start,
+                reason="second_half_hour_window",
+                persistent=True,
+            )
+        # ADR-0033：每 3 小时无条件巡海打捞全量目标（含特殊漂浮物/浮标/激励广告浮物），不再因基础原料满仓跳过
         return TaskEligibility.runnable()
 
     @staticmethod
@@ -212,6 +251,24 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 claimed_made_progress=False,
             )
 
+        window_start = align_floater_due_to_second_half_hour_ms(now_ms)
+        if not ctx.is_manual_trigger and now_ms < window_start:
+            self._record_result(
+                ctx,
+                FloaterScanResult(
+                    enabled=True,
+                    scanned=False,
+                    skipped_reason="second_half_hour_window",
+                    next_due_at_ms=window_start,
+                ),
+            )
+            return TaskExecutionDraft.waiting_schedule(
+                window_start,
+                persistent=True,
+                wait_summary=f"避开前半小时抢船，下次 {_format_shanghai_hhmmss(window_start)}",
+                claimed_made_progress=False,
+            )
+
         before_owned = _sample_raw_owned_map(ctx, ctx.last_clean_hud_frame)
         patrol = run_sea_patrol_salvage(
             ctx,
@@ -243,7 +300,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 },
             )
 
-        # ADR-0033：0 帧采集、0 视口扫描或归位/巡航中途异常中止严禁伪装为 no_floater_detected 或写入 1h 冷却
+        # ADR-0033：0 帧采集、0 视口扫描或归位/巡航中途异常中止严禁伪装为 no_floater_detected 或写入 3h 冷却
         if patrol.frames_processed == 0 or patrol.viewports_visited == 0 or bool(patrol.aborted_reason):
             skip_reason = (
                 "no_frames_captured"
@@ -272,7 +329,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 no_change_attempts=max(1, patrol.no_change_attempts),
             )
 
-        # 检测到目标并尝试点击但全部无变化 -> 假阳性拦截，不写 1h 冷却，不标 made_progress=True
+        # 检测到目标并尝试点击但全部无变化 -> 假阳性拦截，不写 3h 冷却，不标 made_progress=True
         if patrol.floaters_clicked == 0 and patrol.no_change_attempts > 0:
             res = FloaterScanResult(
                 enabled=True,
@@ -291,7 +348,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             )
 
         scanned_at = ctx.now_ms()
-        new_next_due = scanned_at + FLOATER_COOLDOWN_MS
+        new_next_due = align_floater_due_to_second_half_hour_ms(scanned_at + FLOATER_COOLDOWN_MS)
         if ctx.sink is not None:
             saved_rt = await ctx.sink.update_runtime_state(
                 ctx.account_id,
@@ -320,7 +377,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
         self._record_result(ctx, res)
 
         if patrol.floaters_clicked == 0:
-            # 已实帧巡海验真外海当前无未标记漂浮物 -> 合法静默完结并暴露 1 小时持久化冷却
+            # 已实帧巡海验真外海当前无未标记漂浮物 -> 合法静默完结并暴露 3 小时持久化冷却
             return TaskExecutionDraft.waiting_schedule(
                 new_next_due,
                 persistent=True,
@@ -367,7 +424,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
 
 
 class IslandFloaterModule(BaseGameplayModule):
-    """基地外海动态漂浮物 1 小时环海平移打捞一等玩法模块（`island.floater`，贡献「资源」卡片，薄宿主）。"""
+    """基地外海动态漂浮物 3 小时环海平移打捞一等玩法模块（`island.floater`，贡献「资源」卡片，薄宿主）。"""
 
     descriptor = ModuleDescriptor(
         module_id="island.floater",
@@ -395,16 +452,17 @@ class IslandFloaterModule(BaseGameplayModule):
         res: FloaterScanResult | None = (
             raw_out if isinstance(raw_out, FloaterScanResult) else None
         )
+        last_scanned = _resolve_last_scanned_from_runtime(ctx.runtime_state)
         next_due = (
             res.next_due_at_ms
-            if res is not None
+            if res is not None and res.next_due_at_ms is not None
             else _resolve_next_due_from_runtime(ctx.runtime_state)
         )
 
         floater_label = "待巡海"
         latest_status = "info"
         latest_title = "外海漂浮物打捞子模块待命"
-        latest_desc = "每 1 小时零缩放环海平移打捞全量海面漂浮物（含浮标与广告浮物）"
+        latest_desc = "每 3 小时零缩放环海平移打捞全量海面漂浮物（含浮标与广告浮物）"
 
         if res is not None:
             if res.scanned:
@@ -447,9 +505,13 @@ class IslandFloaterModule(BaseGameplayModule):
                 {
                     "label": "外海漂浮物冷却",
                     "value": (
-                        f"下次巡海 {_format_shanghai_hhmmss(next_due)}"
-                        if next_due
-                        else floater_label
+                        f"上次 {_format_shanghai_hhmmss(last_scanned)} · 下次巡海 {_format_shanghai_hhmmss(next_due)}"
+                        if (last_scanned and next_due)
+                        else (
+                            f"下次巡海 {_format_shanghai_hhmmss(next_due)}"
+                            if next_due
+                            else floater_label
+                        )
                     ),
                 }
             ],
@@ -466,4 +528,5 @@ __all__ = [
     "FLOATER_STREAM_TIMEOUT_S",
     "IslandFloaterModule",
     "IslandFloaterScanTask",
+    "align_floater_due_to_second_half_hour_ms",
 ]

@@ -50,7 +50,7 @@ from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
 from tests.helpers.task_contract_matrix import synthesize_clean_hud_frame, synthesize_non_hud_frame
 
-_T0_MS = 1_765_605_600_000
+_T0_MS = 1_765_605_600_000 + 35 * 60 * 1000  # 2025-12-13 14:35:00+08:00（后半小时窗口内）
 
 
 def _draw_floater(
@@ -370,6 +370,54 @@ def test_unconditional_15m_eligibility_ignores_full_warehouse() -> None:
         facts=facts_map,
     )
     assert unit.evaluate_eligibility(view_cd).status is TaskEligibilityStatus.WAITING_SCHEDULE
+
+    # 记住上次完成时间 floaterLastScannedAt：即使旧记录残留 1h 的 floaterNextDueAt，仍严格按 上次+3h 计算下次时间
+    last_done_ms = _T0_MS - 60 * 60 * 1000  # 1 小时前完成（13:35，后半小时内）
+    view_from_last = EligibilityView(
+        account_id=1,
+        day_key="2026-12-20",
+        now_ms=_T0_MS,
+        desired_config={"gather": {"floater": True, "floaterCollectWhenFull": False}},
+        runtime_state={
+            "floaterLastScannedAt": last_done_ms,
+            "floaterNextDueAt": last_done_ms + 60 * 60 * 1000,  # 旧 1h 时间已过期
+        },
+        facts=facts_map,
+    )
+    elig_last = unit.evaluate_eligibility(view_from_last)
+    assert elig_last.status is TaskEligibilityStatus.WAITING_SCHEDULE
+    assert elig_last.persistent_schedule is True
+    assert elig_last.wake_at_ms == last_done_ms + FLOATER_COOLDOWN_MS
+
+    # 前半小时（:00~:29）顺延至本小时 :30:00，避开整点万吨抢船
+    first_half_ms = 1_765_605_600_000 + 15 * 60 * 1000  # 14:15:00
+    expected_half_ms = 1_765_605_600_000 + 30 * 60 * 1000  # 14:30:00
+    view_first_half = EligibilityView(
+        account_id=1,
+        day_key="2026-12-20",
+        now_ms=first_half_ms,
+        desired_config={"gather": {"floater": True, "floaterCollectWhenFull": False}},
+        runtime_state={},
+        facts=facts_map,
+    )
+    elig_fh = unit.evaluate_eligibility(view_first_half)
+    assert elig_fh.status is TaskEligibilityStatus.WAITING_SCHEDULE
+    assert elig_fh.reason == "second_half_hour_window"
+    assert elig_fh.persistent_schedule is True
+    assert elig_fh.wake_at_ms == expected_half_ms
+
+    # 若上次完成落在前半小时（如手动触发于 14:15），+3h 落在 17:15 -> 自动对齐至 17:30:00
+    view_last_fh = EligibilityView(
+        account_id=1,
+        day_key="2026-12-20",
+        now_ms=first_half_ms + 2 * 60 * 60 * 1000,  # 16:15
+        desired_config={"gather": {"floater": True, "floaterCollectWhenFull": False}},
+        runtime_state={"floaterLastScannedAt": first_half_ms},
+        facts=facts_map,
+    )
+    elig_last_fh = unit.evaluate_eligibility(view_last_fh)
+    assert elig_last_fh.status is TaskEligibilityStatus.WAITING_SCHEDULE
+    assert elig_last_fh.wake_at_ms == expected_half_ms + FLOATER_COOLDOWN_MS
 
 
 @pytest.mark.asyncio
@@ -804,7 +852,8 @@ def test_console_default_single_module_loop_allows_floater_and_resolves_wakeup(
     assert "island.floater" in policy.allowed_module_ids
     assert policy.is_task_allowed("island.floater", "island.floater:scan") is True
 
-    # 3. 唤醒解析遵循 gather.floater 开关门控，并支持 floaterNextDueAt 与 floaterLastScannedAt+1h 兜底
+    # 3. 唤醒解析遵循 gather.floater 开关门控：优先依据持久化的 floaterLastScannedAt + 3h 计算，缺失时再回退 floaterNextDueAt
+    assert FLOATER_COOLDOWN_MS == 3 * 60 * 60 * 1000
     now_ms = 1_781_600_000_000
     floater_due = now_ms + 5 * 60_000
     cfg_on = {"gather": {"floater": True}}
@@ -819,14 +868,19 @@ def test_console_default_single_module_loop_allows_floater_and_resolves_wakeup(
         )
         == floater_due
     )
+    last_scanned_ms = now_ms - 5 * 60_000
     assert (
         resolve_earliest_floater_due_ms(
             None,
-            runtime_state={"floaterLastScannedAt": now_ms - 5 * 60_000},
+            runtime_state={
+                "floaterLastScannedAt": last_scanned_ms,
+                # 即使旧记录里残留 1h 周期写下的 floaterNextDueAt，也必须以 floaterLastScannedAt + 3h 为准
+                "floaterNextDueAt": last_scanned_ms + 60 * 60_000,
+            },
             desired_config=cfg_on,
             now_ms=now_ms,
         )
-        == now_ms - 5 * 60_000 + FLOATER_COOLDOWN_MS
+        == last_scanned_ms + FLOATER_COOLDOWN_MS
     )
     assert (
         resolve_earliest_floater_due_ms(

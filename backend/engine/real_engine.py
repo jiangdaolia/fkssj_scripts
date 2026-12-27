@@ -229,7 +229,7 @@ class RealSchedulerConfig:
         当 `include_stage_afk=True` 时，按任务级白名单精准放行 `welfare.daily:idle_chest`（主线闯关 5h±20% 免费挂机奖励）；
         当 `include_league=True` 时，额外放行跨服积分赛 5h±20% 挂机奖励模块（受 `battle.league.enabled && hangupReward` 门控）；
         当 `include_arena=True` 时，额外放行竞技场每 9 小时定时扫荡模块（受 `battle.arena.enabled && sweep` 门控）；
-        当 `include_floater=True` 时，额外放行基地外海漂浮物 1 小时巡海打捞模块（受 `gather.floater` 与 1h 持久化冷却门控）；
+        当 `include_floater=True` 时，额外放行基地外海漂浮物 3 小时巡海打捞模块（受 `gather.floater` 与 3h 持久化冷却门控）；
         当 `include_trial=True` / `include_order_modules=True` / `include_building=True` / `include_daily_tasks=True` 时，
         分别按各自控制台开关放行试炼免费扫荡、贸易/居民/联盟订单、基地建筑气泡与晚间任务/兑换码。
         """

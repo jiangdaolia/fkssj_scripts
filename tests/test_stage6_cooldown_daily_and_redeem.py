@@ -196,7 +196,7 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
     f_sea = _make_clean_sea_frame(tpl_store, with_floater=True, cx=470, cy=960)
     f_empty_sea = _make_clean_sea_frame(tpl_store, with_floater=False)
 
-    t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
+    t0_ms = _shanghai_ms(2025, 12, 13, 14, 35)
     bundle = build_offline_platform_ports(
         frames=[
             ("hud_scan_entry", f_empty_sea),
@@ -240,10 +240,10 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
 
     rt = store.get_real_engine_runtime_state(acc_id)
     assert rt["floaterLastScannedAt"] is not None
-    assert rt["floaterNextDueAt"] - rt["floaterLastScannedAt"] == 60 * 60 * 1000
+    assert rt["floaterNextDueAt"] - rt["floaterLastScannedAt"] == 3 * 60 * 60 * 1000
 
-    # 3. 仅推进 30 分钟 (< 1 小时) -> 冷却命中跳过
-    bundle.clock.advance(30 * 60.0)
+    # 3. 仅推进 120 分钟 (< 3 小时) -> 冷却命中跳过
+    bundle.clock.advance(120 * 60.0)
     ctx_cd = await _run_modular_stage6(
         bundle=bundle,
         safety=safety,
@@ -256,8 +256,8 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
     assert "island.floater:scan" not in ctx_cd.executed_tasks
     assert bundle.window.stream_start_count == 1
 
-    # 4. 再推进 31 分钟（总计 61 分钟 >= 1 小时）-> 冷却到期重新开流扫描
-    bundle.clock.advance(31 * 60.0)
+    # 4. 再推进 61 分钟（总计 181 分钟 >= 3 小时）-> 冷却到期重新开流扫描
+    bundle.clock.advance(61 * 60.0)
     ctx_again = await _run_modular_stage6(
         bundle=bundle,
         safety=safety,

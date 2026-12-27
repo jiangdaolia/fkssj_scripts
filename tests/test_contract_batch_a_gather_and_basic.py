@@ -63,7 +63,7 @@ from tests.helpers.task_contract_matrix import (
 )
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-_T0_MS = int(datetime(2026, 12, 16, 10, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+_T0_MS = int(datetime(2026, 12, 16, 10, 35, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
 
 
 # ---------------------------------------------------------------------------
