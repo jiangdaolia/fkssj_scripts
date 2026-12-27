@@ -1056,8 +1056,8 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         if not any(tok in bottom_text for tok in ("世界", "基地", "联盟")):
             return None
 
-        # x=868 严格避开 trial_sweep_diamond_btn (x2=855) 与 material_selectable_pack_use (x2=825)
-        sx, ex = 868.0, 868.0
+        # x=858 严格避开 trial_sweep_diamond_btn (x2=855) 与 material_selectable_pack_use (x2=825)，且稳落活动栏可滚动区内部
+        sx, ex = 858.0, 858.0
         sy = max(420.0, min(1050.0, float(start_y)))
         ey = max(420.0, min(1050.0, float(end_y)))
         ex_start = self._exempted_zones_for_target(sx, sy)

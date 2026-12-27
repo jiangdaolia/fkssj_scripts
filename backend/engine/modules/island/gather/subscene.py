@@ -59,6 +59,7 @@ from backend.engine.modules.island.gather.materials import (
     RESOURCE_STORAGE_CLOSE_X_PT,
     RESOURCE_STORAGE_OPEN_PT,
     RESOURCE_STORAGE_TITLE_ROI,
+    RESOURCE_STORAGE_TITLE_TIGHT_ROI,
     build_basic_material_grid,
     build_resource_card_base_header_stats,
     ensure_basic_material_statuses,
@@ -1141,30 +1142,39 @@ async def _navigate_for_unit_entry(
         label=f"gather:{spec.config_key}:open_resource_storage",
         safe_radius_px=4.0,
     )
-    storage_frame = capture_frame(ctx)  # type: ignore[arg-type]
-    storage_title_text = "".join(
-        line.text.strip()
-        for line in ocr_roi(
-            ctx,  # type: ignore[arg-type]
-            storage_frame,
-            RESOURCE_STORAGE_TITLE_ROI,
-            roi_name="resource_storage_title",
-        )
-    )
-    if "资源储量" not in storage_title_text and is_live_clock:
-        # 真机弹窗展开耗时 ~0.3~0.6s，轮询等待；若仍停在干净 HUD（首击被前序关闭动画吞掉），补点 1 次原料栏
-        for _wait_s1 in range(4):
-            sleep_interruptible(ctx, 0.25)  # type: ignore[arg-type]
-            storage_frame = capture_frame(ctx)  # type: ignore[arg-type]
-            storage_title_text = "".join(
-                line.text.strip()
-                for line in ocr_roi(
-                    ctx,  # type: ignore[arg-type]
-                    storage_frame,
-                    RESOURCE_STORAGE_TITLE_ROI,
-                    roi_name="resource_storage_title",
-                )
+
+    def _read_storage_title(f: CapturedFrame) -> str:
+        txt = "".join(
+            line.text.strip()
+            for line in ocr_roi(
+                ctx,  # type: ignore[arg-type]
+                f,
+                RESOURCE_STORAGE_TITLE_ROI,
+                roi_name="resource_storage_title",
             )
+        )
+        if "资源储量" in txt or not is_live_clock:
+            return txt
+        # 全服广播横幅（如「恭喜...成功占领万吨货轮」）偶发压在标题 ROI 下沿，用收紧 ROI 避开横幅复检
+        tight_txt = "".join(
+            line.text.strip()
+            for line in ocr_roi(
+                ctx,  # type: ignore[arg-type]
+                f,
+                RESOURCE_STORAGE_TITLE_TIGHT_ROI,
+                roi_name="resource_storage_title",
+            )
+        )
+        return tight_txt if "资源储量" in tight_txt else txt
+
+    storage_frame = capture_frame(ctx)  # type: ignore[arg-type]
+    storage_title_text = _read_storage_title(storage_frame)
+    if "资源储量" not in storage_title_text and is_live_clock:
+        # 真机弹窗展开耗时 ~0.3~0.6s（或临时全服广播横幅遮挡），轮询等待；若仍停在干净 HUD（首击被前序关闭动画吞掉），补点 1 次原料栏
+        for _wait_s1 in range(6):
+            sleep_interruptible(ctx, 0.35)  # type: ignore[arg-type]
+            storage_frame = capture_frame(ctx)  # type: ignore[arg-type]
+            storage_title_text = _read_storage_title(storage_frame)
             if "资源储量" in storage_title_text:
                 break
         if (
@@ -1178,20 +1188,12 @@ async def _navigate_for_unit_entry(
                 label=f"gather:{spec.config_key}:open_resource_storage_retry",
                 safe_radius_px=4.0,
             )
-            for _wait_s1_r in range(4):
+            for _wait_s1_r in range(6):
                 storage_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                storage_title_text = "".join(
-                    line.text.strip()
-                    for line in ocr_roi(
-                        ctx,  # type: ignore[arg-type]
-                        storage_frame,
-                        RESOURCE_STORAGE_TITLE_ROI,
-                        roi_name="resource_storage_title",
-                    )
-                )
+                storage_title_text = _read_storage_title(storage_frame)
                 if "资源储量" in storage_title_text:
                     break
-                sleep_interruptible(ctx, 0.25)  # type: ignore[arg-type]
+                sleep_interruptible(ctx, 0.35)  # type: ignore[arg-type]
     if "资源储量" not in storage_title_text:
         return None, "点击原料栏后未识别到「资源储量」标题", ""
 

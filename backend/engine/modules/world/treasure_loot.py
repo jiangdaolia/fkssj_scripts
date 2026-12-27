@@ -110,7 +110,7 @@ WORLD_TREASURE_LOOT_MODULE_ID = "world.treasureLoot"
 WORLD_TREASURE_LOOT_TASK_ID = "world.treasureLoot:loot"
 _LOOT_OUTPUT_KEY = "world.treasureLoot:loot"
 _ENTRY_OVERVIEW_KEY = "world.treasureLoot:_entry_overview"
-_MAX_RIGHT_COL_SCROLLS = 3
+_MAX_RIGHT_COL_SCROLLS = 4
 _MAX_LIST_SCROLLS = 3
 _MAX_DISPATCH_ATTEMPTS_PER_RUN = 3
 _MAX_RECENT_OPS = 10
@@ -364,9 +364,9 @@ class WorldTreasureLootTask(BaseAutonomousTask):
 
             if scroll_step >= _MAX_RIGHT_COL_SCROLLS:
                 break
-            # 双向有界滚动：前 2 次上滑（980->720），第 3 次下滑（720->980），覆盖动态活动上下位移
+            # 双向有界滚动：前 3 次上滑（960->560，幅度 400px 覆盖多活动图标压底），第 4 次下滑（560->960）兜底
             scroll_start_y, scroll_end_y = (
-                (980.0, 720.0) if scroll_step < 2 else (720.0, 980.0)
+                (960.0, 560.0) if scroll_step < 3 else (560.0, 960.0)
             )
             scroll_verifier = getattr(
                 ports.vision, "verify_world_right_col_scroll", None
