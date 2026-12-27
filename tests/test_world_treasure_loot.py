@@ -1119,8 +1119,8 @@ def test_treasure_loot_dispatch_uses_world_fleet_bar_march_countdown_for_repeat_
     )
     wake_at = outcome.wake_at_ms
     assert wake_at is not None
-    # 单程 72s -> 按单程抵达 + 10s = 82s 首次复查（打仗时长随机，抵达后靠实时倒计时接力）
-    assert start_ms + 77_000 <= wake_at <= start_ms + 92_000
+    # 单程 72s -> 零多余 +10s 缓冲，按单程抵达 72s 精准到点复查
+    assert start_ms + 67_000 <= wake_at <= start_ms + 77_000
 
 
 def test_treasure_loot_empty_stock_arms_post_loot_repair_once_per_hour() -> None:
@@ -1874,3 +1874,270 @@ def test_treasure_loot_repair_never_wakes_on_loot_next_and_waits_for_garrisoned_
         )
         == 0
     )
+
+
+def test_fleet_repair_safe_pt_never_hits_forbidden_zone_under_jitter() -> None:
+    """实机回归（15:08 现场）：大世界修船蓝钮安全点收紧 safe_radius_px=2.0 后，在完整拟人抖动下 100% 落入蓝钮且 0 命中禁区。"""
+    import random
+    from backend.engine.modules.world.fleet_repair import (
+        FLEET_DETAIL_REPAIR_SAFE_PT,
+        FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX,
+        repair_world_fleets_on_map,
+    )
+    from backend.vision.humanized_input import HumanizedInputConfig, HumanizedInputDriver
+    from backend.vision.testing import RecordingInputDriver, VirtualClock
+
+    inner = RecordingInputDriver()
+    clock = VirtualClock()
+    driver = HumanizedInputDriver(
+        inner=inner,
+        clock=clock,
+        config=HumanizedInputConfig(jitter_scale=1.0, default_safe_radius_px=8.0),
+        rng=random.Random(20261227),
+    )
+    for idx in range(500):
+        driver.click(
+            FLEET_DETAIL_REPAIR_SAFE_PT[0],
+            FLEET_DETAIL_REPAIR_SAFE_PT[1],
+            safe_radius_px=FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX,
+            label=f"repair_jitter_trial_{idx}",
+        )
+    assert len(driver.interceptions) == 0
+    assert len(inner.clicks) == 500
+    for click in inner.clicks:
+        # 实测蓝钮实心区 y=[1207..1297]，shortage_modal_buy_diamond y1=1215
+        assert 1207.0 <= click.y < 1215.0
+
+    # 验证 repair_world_fleets_on_map 调用点击「维修」时显式传入收紧后的 safe_radius_px
+    _unit, _reg, h = _build_treasure_loot_repair_contract_harness(damaged=True)
+    orig_click = h.bundle.ports.input_driver.click
+    recorded_repair_radii: list[float | None] = []
+
+    def _capture_click(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        if "repair_fleet_" in label:
+            recorded_repair_radii.append(kwargs.get("safe_radius_px"))
+        return orig_click(x, y, **kwargs)
+
+    h.bundle.ports.input_driver.click = _capture_click  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click(447.0, 1640.0, label="enter_world")
+    res = repair_world_fleets_on_map(
+        h.ctx,
+        (0,),
+        label_prefix="treasure_loot_repair",
+        evidence_kind="test_repair",
+        evidence_summary_prefix="测试",
+    )
+    assert res.repaired_fleets == (1,)
+    assert recorded_repair_radii == [FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX]
+
+
+def test_treasure_loot_battle_polls_every_5s_on_world_map_until_return_countdown() -> None:
+    """实机优化：多舰队混合态（一队打仗、一队行军）须进入大地图原位 5s 快查，且部分槽位漏识时不提前退出，全员进返航后精准卡点。"""
+    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_BATTLE_POLL_INTERVAL_S,
+    )
+
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][0]["repeatAttack"] = True
+    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][1] = {
+        "enabled": True,
+        "levels": 3,
+        "hours": [],
+        "participationMode": "always",
+        "departureProgressMax": 99,
+        "maxPersonalProgress": 100,
+        "repeatAttack": True,
+    }
+    h.bundle.ports.vision.ocr_roi = _wrap_long_refresh_ocr(
+        h.bundle.ports.vision.ocr_roi, 40
+    )  # type: ignore[method-assign]
+
+    def _mixed_battling_fleet_select(ctx: Any, frame: Any) -> FleetSelectSnapshot:
+        _ = (ctx, frame)
+        if state["screen"] != "fleet_select":
+            return FleetSelectSnapshot(
+                frame_id="none", rows=(), gasoline_balance=None, gasoline_cost=None
+            )
+        # 舰队 0 正在打仗无倒计时，舰队 1 已开始返航 50s -> 仍须进入 5s 原位快查
+        return FleetSelectSnapshot(
+            frame_id="fs_battle",
+            rows=(
+                FleetSelectRow(
+                    index=0,
+                    name="舰队一",
+                    state=FleetState.GARRISONED,
+                    power=8_248_000,
+                    checkbox=CheckboxState.UNCHECKED,
+                    march_remaining_s=None,
+                ),
+                FleetSelectRow(
+                    index=1,
+                    name="舰队二",
+                    state=FleetState.MARCHING,
+                    power=2_600_000,
+                    checkbox=CheckboxState.UNCHECKED,
+                    march_remaining_s=50,
+                ),
+            ),
+            gasoline_balance=50_000,
+            gasoline_cost=500,
+        )
+
+    poll_calls = {"n": 0}
+    poll_times: list[int] = []
+
+    def _poll_world_status(ctx: Any, frame: Any = None) -> WorldFleetStatus:
+        _ = (ctx, frame)
+        poll_calls["n"] += 1
+        poll_times.append(h.bundle.ports.clock.now_ms())
+        if poll_calls["n"] == 1:
+            # 仅识出 1 队返航（漏识舰队 0）-> 不得误判全员返航而提前退出
+            return WorldFleetStatus(
+                frame_id="poll_1",
+                slots=(FleetSlot(index=1, state=FleetState.MARCHING, march_remaining_s=48),),
+                coarse_gasoline=50_000,
+            )
+        if poll_calls["n"] == 2:
+            return WorldFleetStatus(
+                frame_id="poll_2",
+                slots=(
+                    FleetSlot(index=0, state=FleetState.GARRISONED, march_remaining_s=None),
+                    FleetSlot(index=1, state=FleetState.MARCHING, march_remaining_s=43),
+                ),
+                coarse_gasoline=50_000,
+            )
+        # 第 3 次：两队全部进入返航 -> 立即按最早剩余 38s 精准卡点
+        return WorldFleetStatus(
+            frame_id="poll_3",
+            slots=(
+                FleetSlot(index=0, state=FleetState.MARCHING, march_remaining_s=62),
+                FleetSlot(index=1, state=FleetState.MARCHING, march_remaining_s=38),
+            ),
+            coarse_gasoline=50_000,
+        )
+
+    orig_click = h.bundle.ports.input_driver.click
+
+    def _close_click(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        if label == "treasure_loot:close_fleet_select_no_idle":
+            state["screen"] = "target"
+        elif label == "treasure_loot:dismiss_target_for_battle_poll":
+            state["screen"] = "world_map"
+        return orig_click(x, y, **kwargs)
+
+    unit._fleet_service.read_fleet_select = _mixed_battling_fleet_select  # type: ignore[method-assign]
+    unit._fleet_service.read_world_status = _poll_world_status  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click = _close_click  # type: ignore[method-assign]
+
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    finish_ms = h.bundle.ports.clock.now_ms()
+    assert poll_calls["n"] == 3
+    step_ms = LOOT_BATTLE_POLL_INTERVAL_S * 1000
+    assert poll_times[1] - poll_times[0] == step_ms
+    assert poll_times[2] - poll_times[1] == step_ms
+    assert rep.pipeline_report is not None
+    outcome = rep.pipeline_report.outcome
+    assert outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert outcome.wake_at_ms is not None
+    assert finish_ms + 36_000 <= outcome.wake_at_ms <= finish_ms + 40_000
+
+
+def test_treasure_loot_battle_poll_wakes_promptly_on_idle_and_propagates_hard_interrupt() -> None:
+    """原位 5s 快查期间舰队归港转 IDLE 时按防活锁最小退避（2s）唤醒，且硬中断在底栏读数期间原样穿透绝不被吞。"""
+    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.modules.world.treasure_loot_vision import LOOT_IDLE_RECHECK_MIN_S
+    from backend.vision.ports import OperationInterruptedError
+
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][0]["repeatAttack"] = True
+    h.bundle.ports.vision.ocr_roi = _wrap_long_refresh_ocr(
+        h.bundle.ports.vision.ocr_roi, 40
+    )  # type: ignore[method-assign]
+    poll_n = {"n": 0}
+    unit._fleet_service.read_fleet_select = lambda _c, _f: (  # type: ignore[method-assign]
+        FleetSelectSnapshot(
+            frame_id="fs_b2",
+            rows=(
+                FleetSelectRow(
+                    index=0,
+                    name="舰队一",
+                    state=FleetState.GARRISONED,
+                    power=8_248_000,
+                    checkbox=CheckboxState.UNCHECKED,
+                    march_remaining_s=None,
+                ),
+            ),
+            gasoline_balance=50_000,
+            gasoline_cost=500,
+        )
+        if state["screen"] == "fleet_select"
+        else FleetSelectSnapshot(frame_id="none", rows=(), gasoline_balance=None, gasoline_cost=None)
+    )
+
+    def _poll_to_idle(ctx: Any, frame: Any = None) -> WorldFleetStatus:
+        _ = (ctx, frame)
+        poll_n["n"] += 1
+        st = FleetState.IDLE if poll_n["n"] >= 2 else FleetState.GARRISONED
+        return WorldFleetStatus(
+            frame_id=f"poll2_{poll_n['n']}",
+            slots=(FleetSlot(index=0, state=st, march_remaining_s=None),),
+            coarse_gasoline=50_000,
+        )
+
+    orig_click = h.bundle.ports.input_driver.click
+
+    def _close_click(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        if label == "treasure_loot:close_fleet_select_no_idle":
+            state["screen"] = "world_map"
+        return orig_click(x, y, **kwargs)
+
+    unit._fleet_service.read_world_status = _poll_to_idle  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click = _close_click  # type: ignore[method-assign]
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    finish_ms = h.bundle.ports.clock.now_ms()
+    assert poll_n["n"] == 2
+    assert rep.pipeline_report is not None
+    wake_at = rep.pipeline_report.outcome.wake_at_ms
+    assert wake_at is not None
+    assert finish_ms + (LOOT_IDLE_RECHECK_MIN_S - 1) * 1000 <= wake_at <= finish_ms + (LOOT_IDLE_RECHECK_MIN_S + 2) * 1000
+
+    # 硬中断穿透校验：_read_world_status_safe 绝不得吞掉 OperationInterruptedError
+    def _raise_interrupt(_c: Any, _f: Any = None) -> Any:
+        raise OperationInterruptedError("human_activity", signal_kind="human_activity")
+
+    unit._fleet_service.read_world_status = _raise_interrupt  # type: ignore[method-assign]
+    with pytest.raises(OperationInterruptedError):
+        unit._read_world_status_safe(h.ctx)
+
+
+def test_treasure_loot_dispatch_event_includes_observed_durability_pcts() -> None:
+    """出征事件附带实测血条百分比，便于实机巡检复盘。"""
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    unit._fleet_service.read_fleet_select = lambda _c, _f: (  # type: ignore[method-assign]
+        FleetSelectSnapshot(
+            frame_id="fs_dur",
+            rows=(
+                FleetSelectRow(
+                    index=0,
+                    name="舰队一",
+                    state=FleetState.IDLE,
+                    power=8_248_000,
+                    checkbox=CheckboxState.CHECKED,
+                    durability_ratio=0.92,
+                ),
+            ),
+            gasoline_balance=50_000,
+            gasoline_cost=500,
+        )
+        if state["screen"] == "fleet_select"
+        else FleetSelectSnapshot(frame_id="none", rows=(), gasoline_balance=None, gasoline_cost=None)
+    )
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert rep.pipeline_report is not None
+    ev = rep.pipeline_report.outcome.event
+    assert ev is not None
+    assert "舰队1(92%)" in str(ev.desc)

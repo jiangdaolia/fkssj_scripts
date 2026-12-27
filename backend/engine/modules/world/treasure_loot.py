@@ -24,11 +24,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
     ActionEvidence,
@@ -58,6 +59,7 @@ from backend.engine.modules.island._vision_helpers import (
     post_click_settle_s,
     raise_if_interrupted,
     safe_click,
+    sleep_preemptible,
 )
 from backend.engine.modules.world._treasure_loot_card import (
     LOOT_RUNTIME_SNAPSHOT_KEY,
@@ -91,9 +93,12 @@ from backend.engine.modules.world.treasure_loot_repair import (
     shanghai_hour_key,
 )
 from backend.engine.modules.world.treasure_loot_vision import (
+    LOOT_BATTLE_POLL_INTERVAL_S,
+    LOOT_BATTLE_POLL_MAX_DWELL_S,
     LOOT_COOLDOWN_KEY,
     LOOT_DEFAULT_RETRY_COOLDOWN_S,
     LOOT_DEPART_ARRIVAL_BUFFER_S,
+    LOOT_IDLE_RECHECK_MIN_S,
     LOOT_LEVEL_MEDIUM,
     LOOT_LEVEL_MEGA1,
     LOOT_LEVEL_MEGA2,
@@ -113,6 +118,7 @@ from backend.engine.modules.world.treasure_loot_vision import (
     LOOT_REPAIR_MID_RUN_MASK_KEY,
     LOOT_REPAIR_TRIGGER_HOUR_KEY,
     LOOT_REPEAT_RECHECK_S,
+    LOOT_RETURN_EXACT_MIN_S,
     LOOT_TARGET_GO_BTN_PT,
     LOOT_TARGET_RANK_BTN_PT,
     LOOT_TRANSIENT_RETRY_S,
@@ -259,6 +265,13 @@ def _is_world_map_frame(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool
 
 
 @dataclass(frozen=True)
+class _BattlePollOutcome:
+    remaining_s: int | None = None
+    became_idle: bool = False
+    preempted: bool = False
+
+
+@dataclass(frozen=True)
 class _FleetDispatchOutcome:
     sent_indices: tuple[int, ...] = ()
     reason: str = ""
@@ -267,6 +280,9 @@ class _FleetDispatchOutcome:
     transient_retry: bool = False
     dispatched_one_way_s: int | None = None
     low_durability_indices: tuple[int, ...] = ()
+    durability_pcts: tuple[tuple[int, int], ...] = ()
+    became_idle: bool = False
+    preempted: bool = False
 
 
 @dataclass(frozen=True)
@@ -280,13 +296,33 @@ class _LootScanOutcome:
     transient_retry: bool = False
     dispatched_one_way_s: int | None = None
     low_durability_indices: tuple[int, ...] = ()
+    became_idle: bool = False
+
+
+def _format_fleet_list_with_durability(
+    fleet_indices: Sequence[int],
+    durability_pcts: Mapping[int, int] | None = None,
+) -> str:
+    if not durability_pcts:
+        return ",".join(str(i + 1) for i in fleet_indices)
+    return ",".join(
+        f"{i + 1}({durability_pcts[i]}%)" if i in durability_pcts else str(i + 1)
+        for i in fleet_indices
+    )
 
 
 def _build_dispatch_event(result: TreasureLootResult) -> TaskEventContribution:
-    desc = "、".join(
-        f"{e['targetName']}(舰队{','.join(str(i + 1) for i in e['fleetIndices'])})"
-        for e in result.dispatched_entries
-    )
+    parts: list[str] = []
+    for e in result.dispatched_entries:
+        raw_durs = e.get("durabilityPcts")
+        dur_map = (
+            {int(k): int(v) for k, v in raw_durs.items()}
+            if isinstance(raw_durs, Mapping) and raw_durs
+            else None
+        )
+        fleets_str = _format_fleet_list_with_durability(e["fleetIndices"], dur_map)
+        parts.append(f"{e['targetName']}(舰队{fleets_str})")
+    desc = "、".join(parts)
     return TaskEventContribution(
         module=WORLD_CARD_NAME,
         title=f"搁浅的货轮：成功出征 {result.dispatched_count} 支舰队",
@@ -564,6 +600,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         transient_retry = scan_outcome.transient_retry
         dispatched_one_way_s = scan_outcome.dispatched_one_way_s
         low_durability_indices = scan_outcome.low_durability_indices
+        became_idle = scan_outcome.became_idle
 
         # 3. 多等待源取 min(...) 排程下次精准唤醒
         finish_now_ms = live_now_ms(ctx)
@@ -587,7 +624,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             has_repeat_plan = any(p.repeat_attack for p in eligible_by_daily)
             if dispatched_count > 0 and has_repeat_plan:
                 if dispatched_one_way_s is not None and dispatched_one_way_s > 0:
-                    # 战斗/占领时长随机：按单程行军抵达 + 10s 首次复查（[20s..120s]），抵达后靠实时倒计时精准接力
+                    # 按单程行军倒计时 T 精准到点复查（零额外 +10s 延迟，钳制 [15s..120s]），到点后原位每 5s 快查打完状态
                     repeat_wait_s = max(
                         LOOT_MIN_RETURN_RECHECK_S,
                         min(
@@ -601,13 +638,20 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 # 全员空闲舰队均低于维修阈值 -> 交由同模块 repair 立刻点修，30s 后复查（若仍在维修中则读维修倒计时接力）
                 wake_candidates.append(finish_now_ms + LOOT_TRANSIENT_RETRY_S * 1000)
             elif dispatched_count == 0 and has_wanted_stock and fleet_busy:
-                # 货轮仍在但目标舰队正行军/返航：按最早返航倒计时 + 5s 精准唤醒抢船/补刀，无倒计时则 60s 兜底
-                if busy_remaining_s is not None and busy_remaining_s > 0:
+                # 货轮仍在但目标舰队正行军/打仗/返航：
+                # - 原位快查已见归港空闲 -> 立刻唤醒出征；
+                # - 已见精准返航倒计时 -> 按倒计时精准卡点归港（不加多余缓冲）；
+                # - 仍在打仗无返航倒计时 -> 按 5s 短间隔复查（不再 60s 盲等）
+                if became_idle:
                     wake_candidates.append(
-                        finish_now_ms + busy_remaining_s * 1000 + LOOT_REFRESH_BUFFER_MS
+                        finish_now_ms + LOOT_IDLE_RECHECK_MIN_S * 1000
                     )
+                elif busy_remaining_s is not None and busy_remaining_s > 0:
+                    wake_candidates.append(finish_now_ms + busy_remaining_s * 1000)
                 else:
-                    wake_candidates.append(finish_now_ms + LOOT_REPEAT_RECHECK_S * 1000)
+                    wake_candidates.append(
+                        finish_now_ms + LOOT_BATTLE_POLL_INTERVAL_S * 1000
+                    )
             elif dispatched_count == 0 and has_wanted_stock and transient_retry:
                 # 目标档位仍有货轮，仅因列表/详情/选队弹窗瞬态未验真未能出征 -> 30s 短冷却重试，绝不跳过整轮刷新
                 wake_candidates.append(finish_now_ms + LOOT_TRANSIENT_RETRY_S * 1000)
@@ -731,7 +775,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             # 开启 repeatAttack 时返回 WAITING_SCHEDULE(persistent=True) 而非 COMPLETED(CYCLE)，
             # 确保按行军往返倒计时（或 60s 兜底）在同波次内准点按 P0 唤醒补刀
             wait_text = (
-                f"已出征 {dispatched_count} 支舰队，按行军倒计时等待 {repeat_wait_s} 秒后复查补刀"
+                f"已出征 {dispatched_count} 支舰队，按单程行军倒计时 {repeat_wait_s} 秒到点复查"
                 if repeat_wait_from_march
                 else f"已出征 {dispatched_count} 支舰队，等待 {repeat_wait_s} 秒后复查补刀"
             )
@@ -813,6 +857,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         transient_retry = False
         dispatched_one_way_s: int | None = None
         low_durability_indices: tuple[int, ...] = ()
+        became_idle = False
 
         for scroll_idx in range(_MAX_LIST_SCROLLS + 3):
             raise_if_interrupted(ctx)
@@ -956,21 +1001,40 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             busy_remaining_s = dispatch.busy_remaining_s
             dispatched_one_way_s = dispatch.dispatched_one_way_s
             low_durability_indices = dispatch.low_durability_indices
+            became_idle = dispatch.became_idle
+            if dispatch.preempted:
+                return _LootScanOutcome(
+                    dispatched_count=dispatched_count,
+                    dispatched_entries=tuple(dispatched_entries),
+                    skipped_reason=dispatch.reason or skipped_reason,
+                    preempted=True,
+                    fleet_busy=fleet_busy,
+                    busy_remaining_s=busy_remaining_s,
+                    transient_retry=transient_retry,
+                    dispatched_one_way_s=dispatched_one_way_s,
+                    low_durability_indices=low_durability_indices,
+                    became_idle=became_idle,
+                )
             if dispatch.sent_indices:
                 dispatched_count += len(dispatch.sent_indices)
-                dispatched_entries.append(
-                    {
-                        "targetName": target_obs.name,
-                        "levelCode": target_obs.level_code,
-                        "fleetIndices": list(dispatch.sent_indices),
-                    }
+                dur_dict = dict(dispatch.durability_pcts)
+                entry_payload: dict[str, Any] = {
+                    "targetName": target_obs.name,
+                    "levelCode": target_obs.level_code,
+                    "fleetIndices": list(dispatch.sent_indices),
+                }
+                if dur_dict:
+                    entry_payload["durabilityPcts"] = dur_dict
+                dispatched_entries.append(entry_payload)
+                fleets_detail = _format_fleet_list_with_durability(
+                    dispatch.sent_indices, dur_dict or None
                 )
                 recent_ops.insert(
                     0,
                     {
                         "time": _format_op_time(live_now_ms(ctx)),
                         "action": "抢船出征",
-                        "detail": f"{target_obs.name} · 舰队 {','.join(str(i + 1) for i in dispatch.sent_indices)}",
+                        "detail": f"{target_obs.name} · 舰队 {fleets_detail}",
                     },
                 )
                 skipped_reason = ""
@@ -994,6 +1058,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             transient_retry=transient_retry,
             dispatched_one_way_s=dispatched_one_way_s,
             low_durability_indices=low_durability_indices,
+            became_idle=became_idle,
         )
 
     def _read_personal_progress_via_rank(
@@ -1030,6 +1095,99 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             settle_s=settle,
         )
         return pct
+
+    def _read_world_status_safe(
+        self,
+        ctx: TaskExecutionContext,
+        frame: CapturedFrame | None = None,
+    ) -> Any:
+        try:
+            return self._fleet_service.read_world_status(ctx, frame)
+        except FATAL_PASSTHROUGH_EXCEPTIONS:
+            raise
+        except RuntimeError:
+            return None
+
+    def _dismiss_target_popup_if_open(
+        self,
+        ctx: TaskExecutionContext,
+        frame: CapturedFrame,
+        *,
+        label: str,
+        settle: float,
+    ) -> CapturedFrame:
+        if observe_treasure_loot_target(ctx, frame).is_target_popup:
+            safe_click(
+                ctx,
+                LOOT_MODAL_SAFE_DISMISS_PT[0],
+                LOOT_MODAL_SAFE_DISMISS_PT[1],
+                label=label,
+                settle_s=settle,
+            )
+            return capture_frame(ctx)
+        return frame
+
+    def _poll_battle_on_world_map(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        wanted_indices: set[int],
+        settle: float,
+    ) -> _BattlePollOutcome:
+        """打仗/刚抵达期间留在大地图原位每 5 秒零点击扫一次左下角舰队栏。
+
+        - 任意目标舰队转 `IDLE` -> `became_idle=True`，2 秒快速唤醒出征（防底栏误判 0ms 活锁）；
+        - 全部目标舰队均已识出且全部进入返航且最早剩余 `> 10s` -> 返回 `min_s`，立刻退出按返航精准卡点；
+        - 软抢占即时（50ms 切片）返回 `preempted=True`，硬中断原样穿透；
+        - 首帧底栏无法识出目标槽位 -> 零多余等待直接返回，由外层按 5s 快查兜底。
+        """
+        bar_frame = self._dismiss_target_popup_if_open(
+            ctx,
+            capture_frame(ctx),
+            label="treasure_loot:dismiss_target_for_battle_poll",
+            settle=settle,
+        )
+        elapsed_s = 0
+        first_probe = True
+        while True:
+            raise_if_interrupted(ctx)
+            if ctx.should_preempt():
+                return _BattlePollOutcome(preempted=True)
+            status = self._read_world_status_safe(
+                ctx, bar_frame if first_probe else None
+            )
+            wanted_slots = (
+                [s for s in status.slots if s.index in wanted_indices]
+                if status is not None and status.slots
+                else []
+            )
+            if not wanted_slots:
+                return _BattlePollOutcome(
+                    remaining_s=None if first_probe else LOOT_BATTLE_POLL_INTERVAL_S
+                )
+            first_probe = False
+
+            if any(s.state is FleetState.IDLE for s in wanted_slots):
+                return _BattlePollOutcome(remaining_s=0, became_idle=True)
+
+            marching_secs = [
+                int(s.march_remaining_s)
+                for s in wanted_slots
+                if s.state is FleetState.MARCHING
+                and s.march_remaining_s is not None
+                and s.march_remaining_s > 0
+            ]
+            if (
+                len(marching_secs) == len(wanted_indices)
+                and min(marching_secs) > LOOT_RETURN_EXACT_MIN_S
+            ):
+                return _BattlePollOutcome(remaining_s=min(marching_secs))
+
+            if elapsed_s + LOOT_BATTLE_POLL_INTERVAL_S > LOOT_BATTLE_POLL_MAX_DWELL_S:
+                return _BattlePollOutcome(remaining_s=LOOT_BATTLE_POLL_INTERVAL_S)
+            if sleep_preemptible(ctx, float(LOOT_BATTLE_POLL_INTERVAL_S)):
+                return _BattlePollOutcome(preempted=True)
+            elapsed_s += LOOT_BATTLE_POLL_INTERVAL_S
 
     def _dispatch_eligible_fleets(
         self,
@@ -1081,6 +1239,31 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:close_fleet_select_no_idle",
                 settle_s=settle,
             )
+            if (
+                len(busy_secs) < len(wanted_indices)
+                or min_busy_s is None
+                or min_busy_s <= LOOT_RETURN_EXACT_MIN_S
+            ):
+                poll_res = self._poll_battle_on_world_map(
+                    ctx,
+                    wanted_indices=wanted_indices,
+                    settle=settle,
+                )
+                if poll_res.preempted:
+                    return _FleetDispatchOutcome(
+                        reason="货轮打仗原位巡检期间让权",
+                        fleet_busy=True,
+                        preempted=True,
+                    )
+                if poll_res.became_idle:
+                    return _FleetDispatchOutcome(
+                        reason="舰队已打完返航归港，立即出征补刀",
+                        fleet_busy=True,
+                        busy_remaining_s=0,
+                        became_idle=True,
+                    )
+                if poll_res.remaining_s is not None:
+                    min_busy_s = poll_res.remaining_s
             return _FleetDispatchOutcome(
                 reason="目标舰队当前均非空闲状态，等待返航补刀",
                 fleet_busy=True,
@@ -1096,7 +1279,12 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         )
         healthy_idle_targets: list[int] = []
         low_durability_indices: list[int] = []
+        durability_pcts_map: dict[int, int] = {}
         for row in idle_rows:
+            if row.durability_ratio is not None and 0 <= row.index < MAX_WORLD_FLEETS:
+                durability_pcts_map[row.index] = max(
+                    0, min(100, int(round(row.durability_ratio * 100.0)))
+                )
             if (
                 repair_enabled
                 and row.durability_ratio is not None
@@ -1109,6 +1297,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     continue
             healthy_idle_targets.append(row.index)
 
+        durability_pcts = tuple(sorted(durability_pcts_map.items()))
         if not healthy_idle_targets:
             safe_click(
                 ctx,
@@ -1117,9 +1306,13 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:close_fleet_select_low_durability",
                 settle_s=settle,
             )
+            low_desc = _format_fleet_list_with_durability(
+                low_durability_indices, durability_pcts_map or None
+            )
             return _FleetDispatchOutcome(
-                reason=f"空闲舰队 {[i + 1 for i in low_durability_indices]} 耐久低于维修阈值，优先中途普通维修",
+                reason=f"空闲舰队 [{low_desc}] 耐久低于维修阈值，优先中途普通维修",
                 low_durability_indices=tuple(low_durability_indices),
+                durability_pcts=durability_pcts,
             )
 
         # 精确同步勾选态：先取消非目标已勾选行，再勾选健康目标空闲行
@@ -1213,16 +1406,12 @@ class WorldTreasureLootTask(BaseAutonomousTask):
 
         # 弹窗已关闭回到大地图：若底层货轮详情弹窗仍压着先点左侧空白关掉（撤退本就要关，零额外点击），
         # 再从干净大地图读取左下角「我的舰队」单程行军倒计时
-        bar_frame = post_frame
-        if observe_treasure_loot_target(ctx, post_frame).is_target_popup:
-            safe_click(
-                ctx,
-                LOOT_MODAL_SAFE_DISMISS_PT[0],
-                LOOT_MODAL_SAFE_DISMISS_PT[1],
-                label="treasure_loot:dismiss_target_after_depart",
-                settle_s=settle,
-            )
-            bar_frame = capture_frame(ctx)
+        bar_frame = self._dismiss_target_popup_if_open(
+            ctx,
+            post_frame,
+            label="treasure_loot:dismiss_target_after_depart",
+            settle=settle,
+        )
         _marching, march_secs = read_busy_fleet_countdowns(
             self._fleet_service,
             ctx,
@@ -1244,6 +1433,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             sent_indices=checked_indices,
             dispatched_one_way_s=min_one_way_s,
             low_durability_indices=tuple(low_durability_indices),
+            durability_pcts=durability_pcts,
         )
 
     async def withdraw(
