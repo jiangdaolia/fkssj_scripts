@@ -77,9 +77,11 @@ def _read_slot1_countdown_from_frame(
         )
     )
     cd_raw = parse_duration_seconds_optional(cd_text)
-    if cd_raw is not None and cd_raw >= 0:
-        return float(cd_raw)
-    return None
+    from backend.engine.factory_progress_ledger import (
+        sanitize_factory_countdown_seconds,
+    )
+
+    return sanitize_factory_countdown_seconds(cd_raw)
 
 
 def _countdown_within_tolerance(
@@ -237,9 +239,7 @@ def _merge_unlocked_building_items(
     else:
         merged = (
             set(runtime.unlocked_by_building.get(official_name, ()))
-            | set(
-                runtime.state.daily.unlocked_items_by_building.get(official_name, ())
-            )
+            | set(runtime.state.daily.unlocked_items_by_building.get(official_name, ()))
             | set(observed_unlocked)
         )
     runtime.unlocked_by_building[official_name] = merged
@@ -385,19 +385,14 @@ def _service_special_building_wave1(
             )
             sp_slot1_rem_s = entry_res_sp.slot1_remaining_s
             cur_free = max(0, DEFAULT_QUEUE_CAPACITY - len(existing_sp_slots))
-            if (
-                prev_dyn_sp is not None
-                and existing_sp_slots != prev_dyn_sp.queue_slots
-            ):
+            if prev_dyn_sp is not None and existing_sp_slots != prev_dyn_sp.queue_slots:
                 preserved_sp_next_claim_ms = None
 
     # 用本建筑实时观测队列替换旧波次残留的 in_progress_by_item，防止已完工队列跨波次泄漏导致漏补产
     for r_node in bldg_ordered:
         runtime.in_progress_by_item.pop(r_node.item, None)
     for q_it in existing_sp_slots:
-        runtime.in_progress_by_item[q_it] = (
-            runtime.in_progress_by_item.get(q_it, 0) + 1
-        )
+        runtime.in_progress_by_item[q_it] = runtime.in_progress_by_item.get(q_it, 0) + 1
 
     if not produce_allowed:
         runtime.free_slots_by_building[official_name] = cur_free
@@ -502,20 +497,14 @@ async def run_wave1_ring_and_instant_convergence(
         frame = navigator.frame
 
         if official_name is None:
-            raw_clean = str(navigator.raw_title or "").strip()
-            # CODING_STANDARDS #1：仅当 OCR 读出非空未收录标题时上报降级留证；
-            # 面板过渡帧空标题仅按当步跳过，严禁构造「未知生产建筑#N」污染降级记录。
-            if raw_clean and runtime.ctx.safety is not None:
-                await runtime.ctx.safety.report_building_degraded(
-                    raw_clean,
-                    module_card="工厂",
-                    reason=(
-                        f"生产建筑 < / > 遍历第 {step_idx + 1} 步未能识别合法常驻工厂标题"
-                        f"（OCR={navigator.raw_title!r}），已局部降级跳过"
-                    ),
-                    stage="task_factory_produce",
-                    frame_bgr=frame.frame_bgr,
-                )
+            # 工厂只要能进入面板即可排产，单步标题 OCR 偶发未识出不触发建筑降级，直接跳过待下轮复扫
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "生产建筑 < / > 遍历第 %d 步未能识别工厂标题（OCR=%r），已跳过不降级",
+                step_idx + 1,
+                navigator.raw_title,
+            )
             if start_official is None and step_idx == 0:
                 break
             continue
@@ -564,12 +553,9 @@ async def run_wave1_ring_and_instant_convergence(
         bldg_ordered = fac.ordered_recipes_for_building(
             runtime.ctx.recipes, official_name
         )
-        need_inspect_cells = (
-            runtime.first_pass_uncalibrated
-            or (
-                official_name not in runtime.state.dynamic.buildings
-                and official_name not in runtime.stage1_factories
-            )
+        need_inspect_cells = runtime.first_pass_uncalibrated or (
+            official_name not in runtime.state.dynamic.buildings
+            and official_name not in runtime.stage1_factories
         )
         prev_dyn_bldg = runtime.state.dynamic.buildings.get(official_name)
         preserved_next_claim_ms: int | None = None
@@ -904,8 +890,7 @@ async def run_wave1_ring_and_instant_convergence(
             demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
         )
         if any(
-            a.item not in runtime.instant_shortage_items_this_run
-            for a in pending_acts
+            a.item not in runtime.instant_shortage_items_this_run for a in pending_acts
         ):
             runtime.pending_refill_empty_buildings.add(empty_b)
 

@@ -420,8 +420,8 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
     assert "金属厂" in factories
     assert "材料厂" in factories
     assert ledger.stock["布匹"] == 18
-    assert len(safety.degradation.list_degraded_buildings()) == 1
+    assert len(safety.degradation.list_degraded_buildings()) == 0
     assert safety.run_status != "error"
-    assert safety.degradation.build_module_alert("工厂") is not None
+    assert safety.degradation.build_module_alert("工厂") is None
     assert collector is not None and collector.claimed is True
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

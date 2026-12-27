@@ -18,7 +18,9 @@ from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
 )
 from backend.engine.modules.island._supply_helpers import live_now_ms
-from backend.engine.modules.island.factory_unified.click_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory_unified.click_ops import (
+    _FactoryRingNavigator,
+)
 from backend.engine.modules.island.factory_unified.runtime import UnifiedProduceRuntime
 from backend.engine.modules.island.factory_unified.skip_gate import (
     compute_earliest_factory_wakeup_ms,
@@ -99,7 +101,9 @@ def _publish_factory_snapshot_fact(
     prev_unlocked: dict[str, frozenset[str]] = (
         {
             str(b): frozenset(items)
-            for b, items in (prev_snap_raw.get("unlocked_items_by_building") or {}).items()
+            for b, items in (
+                prev_snap_raw.get("unlocked_items_by_building") or {}
+            ).items()
             if items
         }
         if isinstance(prev_snap_raw, Mapping)
@@ -136,7 +140,9 @@ def _publish_factory_snapshot_fact(
     if seed_cap is not None and "选种厂" not in merged_caps:
         merged_caps["选种厂"] = seed_cap
 
-    visited_tuple = tuple(visited_buildings) if visited_buildings else tuple(factories.keys())
+    visited_tuple = (
+        tuple(visited_buildings) if visited_buildings else tuple(factories.keys())
+    )
     payload: dict[str, Any] = {
         "factories": dict(factories),
         "visited_buildings": visited_tuple,
@@ -279,7 +285,9 @@ async def handle_step0_short_circuit(
             "long_restocked": {},
             "total_restocked": 0,
             "pending_unmet_gaps": dict(pending_long),
-            "visited_buildings": list(state.dynamic.buildings.keys() or sc_factories.keys()),
+            "visited_buildings": list(
+                state.dynamic.buildings.keys() or sc_factories.keys()
+            ),
             "nextWakeupMs": next_wakeup_ms,
             "skippedReason": skipped_reason,
         },
@@ -290,8 +298,15 @@ async def handle_step0_short_circuit(
         and next_wakeup_ms is not None
         and int(next_wakeup_ms) > now_ms
     ):
+        from backend.engine.three_module_loop import (
+            DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S,
+        )
+
+        max_wait_ms = now_ms + int(
+            round(DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S * 1000.0)
+        )
         return TaskExecutionDraft.waiting_schedule(
-            wake_at_ms=int(next_wakeup_ms),
+            wake_at_ms=min(int(next_wakeup_ms), max_wait_ms),
             persistent=False,
             wait_summary=f"全厂未到下次领取时间且无待排空厂，0 点击定点等待（{skipped_reason}）",
             claimed_made_progress=False,
@@ -382,7 +397,11 @@ async def finalize_step4(
         q_cap = (
             dyn_b.queue_capacity
             if dyn_b is not None
-            else (old_snap.queue_capacity if old_snap is not None else DEFAULT_QUEUE_CAPACITY)
+            else (
+                old_snap.queue_capacity
+                if old_snap is not None
+                else DEFAULT_QUEUE_CAPACITY
+            )
         )
 
         merged_b_in_prog: dict[str, int] = {}
@@ -414,9 +433,7 @@ async def finalize_step4(
             q_occ = 0
 
         free_after = (
-            b_res.free_slots_after
-            if b_res is not None
-            else max(0, q_cap - q_occ)
+            b_res.free_slots_after if b_res is not None else max(0, q_cap - q_occ)
         )
         # 队列槽位若更精确，以队列槽位为准对齐 free_slots / queue_occupied
         if b_name in runtime.queue_slots_by_building or dyn_b is not None:
@@ -541,17 +558,14 @@ async def finalize_step4(
         synced_in_progress: dict[str, int] = {
             k: int(v)
             for k, v in runtime.ctx.ledger.in_progress.items()
-            if (
-                (n := runtime.ctx.recipes.get(k)) is None
-                or n.category != "crafted"
-            )
+            if ((n := runtime.ctx.recipes.get(k)) is None or n.category != "crafted")
             and int(v) > 0
         }
         for b_snap in updated_factories.values():
             for q_it, q_cnt in b_snap.in_progress.items():
                 if int(q_cnt) > 0:
-                    synced_in_progress[q_it] = (
-                        synced_in_progress.get(q_it, 0) + int(q_cnt)
+                    synced_in_progress[q_it] = synced_in_progress.get(q_it, 0) + int(
+                        q_cnt
                     )
         runtime.ctx.ledger.set_inventory_snapshot(
             stock=runtime.raw_inventory,

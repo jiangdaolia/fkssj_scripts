@@ -963,7 +963,7 @@ async def test_island_factory_pass1_dynamic_ring_degradation_and_full_slot_short
     assert "饰品厂" in fac_fact.value["factories"]
     assert "兵工厂" in fac_fact.value["factories"]
     assert fac_fact.value["factories"]["兵工厂"].short_name == "军工厂"
-    assert safety.degradation.build_module_alert("工厂") is not None
+    assert safety.degradation.build_module_alert("工厂") is None
 
     # Round 1 单原子工厂闭环完成 15 座建筑巡检（全 6/6 满槽 -> 零排产点击）并写入进度账本
     produce_r1_out = ctx.get_module_output("island.factory:produce") or {}
@@ -982,7 +982,7 @@ async def test_island_factory_pass1_dynamic_ring_degradation_and_full_slot_short
     cards = assembler.assemble_cards(ctx)
     fac_card = cards["工厂"]
     assert "短路跳过" in fac_card["latest"]["title"]
-    assert fac_card["layout"]["alert"]["type"] == "warning"
+    assert "alert" not in fac_card["layout"]
     for fac_item in fac_card["layout"]["overview"]["factories"]:
         for slot in fac_item["slots"]:
             assert slot["endsAt"] is None

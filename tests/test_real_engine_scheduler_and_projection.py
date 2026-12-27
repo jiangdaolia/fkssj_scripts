@@ -1406,33 +1406,20 @@ async def test_slice4_degradation_alert_snapshot_preview_circuit_breaker_recover
             assert len(guild_sections) == 1
             assert guild_sections[0]["id"] == "guild_order"
 
-            # 建筑位移降级正确挂出 layout.alert
-            assert evt_state["modules"]["工厂"]["layout"]["alert"]["type"] == "warning"
-            assert "未知位移建筑" in evt_state["modules"]["工厂"]["layout"]["alert"]["message"]
-            assert evt_state["modules"]["建筑"]["layout"]["alert"]["type"] == "warning"
+            # 工厂不因标题未识别而降级（改为 5 分钟自动重试，零建筑/任务降级）
+            assert "alert" not in evt_state["modules"]["工厂"]["layout"]
 
-            # 校验 evt-history：全量事件 module 严限 10 类、阶段聚合事件每阶段至多 1 条、降级事件带可预览脱敏截图
+            # 校验 evt-history：全量事件 module 严限 10 类、阶段聚合事件每阶段至多 1 条
             hist_r1 = (
                 await client.get(f"/api/game-accounts/evt-history?id={aid1}&limit=50")
             ).json()["data"]["events"]
             stage_counts: dict[str, int] = {}
-            degraded_ev = None
             for ev in hist_r1:
                 assert ev["module"] in EXPECTED_10_CONNECTED_CARDS
                 st = (ev.get("meta") or {}).get("stage")
                 if st in {"stage0", "stage1", "stage2", "stage3", "stage4", "stage5", "stage6"}:
                     stage_counts[st] = stage_counts.get(st, 0) + 1
-                if ev["status"] == "warning" and (ev.get("meta") or {}).get("faultCode") == "BUILDING_LOCATION_DEGRADED":
-                    degraded_ev = ev
             assert all(cnt <= 1 for cnt in stage_counts.values())
-            assert degraded_ev is not None
-            assert degraded_ev["errorReason"]
-            deg_snap = degraded_ev["meta"]["snapshotPath"]
-            assert deg_snap
-            deg_img_resp = await client.get(f"/api/runtime-artifacts/snapshots/{aid1}/{deg_snap}")
-            assert deg_img_resp.status_code == 200
-            assert deg_img_resp.headers["content-type"].startswith("image/png")
-            assert deg_img_resp.content.startswith(b"\x89PNG")
 
             # 3. 推进时钟过冷却期，并将画面替换为未知全屏遮挡黑帧 -> 触发原子安全熔断
             rt_state = app.state.store.get_real_engine_runtime_state(aid1)
