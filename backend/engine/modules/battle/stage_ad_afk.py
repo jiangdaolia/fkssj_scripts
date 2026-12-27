@@ -523,8 +523,23 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
             settle_s=wait_s,
         )
 
+        def _retry_stage_ad_afk_trigger(probe_frame: CapturedFrame) -> bool:
+            retry_insp = self._inspect_live_modal(ctx, probe_frame)
+            if not (retry_insp.context_verified and retry_insp.bubble_ready):
+                return False
+            safe_click(
+                ctx,
+                HANGUP_AD_2H_SAFE_CLICK_PT[0],
+                HANGUP_AD_2H_SAFE_CLICK_PT[1],
+                label=f"{_LABEL_PREFIX}:click_2h_ad_bubble_retry",
+                safe_radius_px=HANGUP_AD_2H_SAFE_RADIUS_PX,
+                settle_s=wait_s,
+            )
+            return True
+
         ad_res = player.watch_rewarded_ad(
             settlement_mode="modal",
+            retry_trigger=_retry_stage_ad_afk_trigger,
             interrupt_check=interrupt_fn,
             raise_on_external_jump=True,
         )

@@ -320,9 +320,29 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
                 probe_cls = self._inspect_dungeon_frame(ctx, probe_frame, _tk)
                 return probe_cls.state is TrialTopRowState.DIAMOND_EXHAUSTED
 
+            def _retry_trial_ad_trigger(
+                probe_frame: CapturedFrame,
+                _tk: TrialKey = trial_key,
+            ) -> bool:
+                if is_clean_hud_frame(ctx, probe_frame):
+                    return False
+                probe_cls = self._inspect_dungeon_frame(ctx, probe_frame, _tk)
+                if probe_cls.state is not TrialTopRowState.AD_PURPLE_READY:
+                    return False
+                safe_click(
+                    ctx,
+                    TRIAL_AD_PURPLE_BUBBLE_PT[0],
+                    TRIAL_AD_PURPLE_BUBBLE_PT[1],
+                    label=f"{_LABEL_PREFIX}:click_purple_bubble_{_tk}_retry",
+                    safe_radius_px=TRIAL_AD_PURPLE_BUBBLE_SAFE_RADIUS_PX,
+                    settle_s=wait_s,
+                )
+                return True
+
             ad_res = player.watch_rewarded_ad(
                 settlement_mode="toast_only",
                 shortcut_probe=_shortcut_probe,
+                retry_trigger=_retry_trial_ad_trigger,
                 interrupt_check=interrupt_fn,
                 raise_on_external_jump=True,
             )

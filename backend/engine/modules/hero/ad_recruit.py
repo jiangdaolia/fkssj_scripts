@@ -764,10 +764,40 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
                 safe_radius_px=4.0,
                 settle_s=wait_s,
             )
+
+            def _retry_recruit_tv_trigger(
+                probe_frame: CapturedFrame,
+                _before_claimed: int | None = tv.claimed_count,
+            ) -> bool:
+                retry_ver = verify_recruit_panel_context(
+                    ctx, probe_frame, target=self.recruit_target
+                )
+                if not retry_ver.verified:
+                    return False
+                retry_tv = probe_recruit_tv(ctx, probe_frame)
+                if retry_tv.state != "available":
+                    return False
+                if (
+                    _before_claimed is not None
+                    and retry_tv.claimed_count is not None
+                    and retry_tv.claimed_count != _before_claimed
+                ):
+                    return False
+                safe_click(
+                    ctx,
+                    RECRUIT_TV_SAFE_CLICK_PT[0],
+                    RECRUIT_TV_SAFE_CLICK_PT[1],
+                    label=f"{self._module_id}:click_tv_retry",
+                    safe_radius_px=4.0,
+                    settle_s=wait_s,
+                )
+                return True
+
             ad_result: RewardedAdResult = player.watch_rewarded_ad(
                 settlement_mode="modal",
                 interrupt_check=interrupt_fn,
                 raise_on_external_jump=True,
+                retry_trigger=_retry_recruit_tv_trigger,
             )
             decision, now_ms = resolve_ad_player_outcome(
                 ctx,

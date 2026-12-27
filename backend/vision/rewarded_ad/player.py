@@ -358,6 +358,7 @@ class RewardedAdPlayerService:
         *,
         settlement_mode: SettlementMode = "modal",
         shortcut_probe: Callable[[CapturedFrame], bool] | None = None,
+        retry_trigger: Callable[[CapturedFrame], bool] | None = None,
         interrupt_check: InterruptCheck | None = None,
         raise_on_external_jump: bool = False,
         initial_frame: CapturedFrame | None = None,
@@ -367,6 +368,8 @@ class RewardedAdPlayerService:
         完成后停留在调用方原入口面板（绝不越权退回干净 HUD）。
         """
         start_s = self.ports.clock.monotonic()
+        loading_attempt_started_at_s = start_s
+        loading_retry_clicks = 0
         baseline_extras = self._snapshot_extra_windows()
         ad_started_at_s: float | None = None
         close_clicks = 0
@@ -450,6 +453,7 @@ class RewardedAdPlayerService:
                 "retentionContinueCount": retention_continue_count,
                 "settlementClicks": settlement_clicks,
                 "adStartedAtS": ad_started_at_s,
+                "loadingRetryClicks": loading_retry_clicks,
             }
             if extra_meta:
                 meta.update(extra_meta)
@@ -472,7 +476,8 @@ class RewardedAdPlayerService:
                 if sig.has_ad_chrome and ad_started_at_s is None:
                     ad_started_at_s = elapsed_s
 
-                # 1. LOADING：等待广告顶栏出现；加载期严禁重击入口触发钮
+                # 1. LOADING：等待广告顶栏出现；超过 loading_retry_after_s(默认 5s) 仍未弹出且调用方
+                # 提供正向验真 retry_trigger 时，最多受控补点 loading_retry_max(默认 1) 次
                 if state == "LOADING":
                     if sig.unavailable_reason:
                         return _make_result(
@@ -520,8 +525,13 @@ class RewardedAdPlayerService:
                         )
                         continue
 
+                    loading_elapsed_s = now_s - loading_attempt_started_at_s
+
                     # 免广短路通道 B：无模态飘字类（>=1.5s 稳定期 + 连续 2 帧 shortcut_probe 正向证实）
-                    if shortcut_probe is not None and elapsed_s + 1e-6 >= self.config.toast_shortcut_min_elapsed_s:
+                    if (
+                        shortcut_probe is not None
+                        and loading_elapsed_s + 1e-6 >= self.config.toast_shortcut_min_elapsed_s
+                    ):
                         if bool(shortcut_probe(frame)):
                             toast_shortcut_streak += 1
                             if toast_shortcut_streak >= self.config.toast_shortcut_confirm_frames:
@@ -533,11 +543,37 @@ class RewardedAdPlayerService:
                         else:
                             toast_shortcut_streak = 0
 
-                    if elapsed_s + 1e-6 >= self.config.loading_timeout_s:
+                    if loading_elapsed_s + 1e-6 >= self.config.loading_timeout_s:
+                        retry_note = (
+                            f"（已补点 {loading_retry_clicks} 次）" if loading_retry_clicks > 0 else ""
+                        )
                         return _make_result(
                             RewardedAdStatus.FAILED_TIMEOUT,
-                            f"广告加载超时（{self.config.loading_timeout_s:.1f}s）未检测到广告顶栏",
+                            f"广告加载超时（{self.config.loading_timeout_s:.1f}s）未检测到广告顶栏{retry_note}",
                         )
+
+                    # 点击广告后若 5s 仍未弹出，调用方经上下文+入口按钮正向验真后补点一次
+                    if (
+                        retry_trigger is not None
+                        and loading_retry_clicks < self.config.loading_retry_max
+                        and toast_shortcut_streak == 0
+                        and not sig.retention_modal_detected
+                        and loading_elapsed_s + 1e-6 >= self.config.loading_retry_after_s
+                    ):
+                        self._guard_before_step(
+                            interrupt_check=interrupt_check,
+                            baseline_extra_windows=baseline_extras,
+                        )
+                        if bool(retry_trigger(frame)):
+                            loading_retry_clicks += 1
+                            loading_attempt_started_at_s = self.ports.clock.monotonic()
+                            toast_shortcut_streak = 0
+                            self._sleep_guarded(
+                                self.config.poll_interval_s,
+                                interrupt_check=interrupt_check,
+                                baseline_extra_windows=baseline_extras,
+                            )
+                            continue
 
                     self._sleep_guarded(
                         self.config.poll_interval_s,

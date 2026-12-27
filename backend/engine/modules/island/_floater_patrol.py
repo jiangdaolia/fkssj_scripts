@@ -635,6 +635,31 @@ def _handle_non_hud_overlay_after_click(
             return ("dismissed_unknown", None, final_frame)
         safe_click(ctx, ax, ay, label="floater:trigger_rewarded_ad", settle_s=max(0.8, settle_s))
         after_trigger = _grab_stable_frame(ctx, prefer_stream=False, stream_timeout_s=0.5) or overlay_frame
+
+        def _retry_floater_ad_trigger(probe_frame: CapturedFrame) -> bool:
+            if is_clean_hud_frame(ctx, probe_frame):
+                return False
+            retry_lines = ocr_roi(ctx, probe_frame, _MODAL_BODY_OCR_ROI, roi_name="floater_overlay_body")
+            retry_joined = "".join(str(line.text or "") for line in retry_lines)
+            if any(kw in retry_joined for kw in _PAID_HAZARD_KEYWORDS):
+                return False
+            if any(kw in retry_joined for kw in _REWARD_CONGRATS_KEYWORDS):
+                return False
+            if any(kw in retry_joined for kw in _SEABEAST_PANEL_KEYWORDS):
+                return False
+            retry_btn = _find_safe_ocr_button(retry_lines, _MODAL_BODY_OCR_ROI, _AD_TRIGGER_KEYWORDS)
+            if retry_btn is None:
+                return False
+            rx, ry, _ = retry_btn
+            safe_click(
+                ctx,
+                rx,
+                ry,
+                label="floater:trigger_rewarded_ad_retry",
+                settle_s=max(0.8, settle_s),
+            )
+            return True
+
         return _play_rewarded_ad_for_floater(
             ctx,
             ad_player,
@@ -642,6 +667,7 @@ def _handle_non_hud_overlay_after_click(
             click_pt=click_pt,
             settle_s=settle_s,
             trigger_desc=akw,
+            retry_trigger=_retry_floater_ad_trigger,
         )
 
     # 6. 其他未知/误触面板（含红返回全屏建筑/海兽面板）-> 立即安全关闭退回干净 HUD，严禁误操作
@@ -658,6 +684,7 @@ def _play_rewarded_ad_for_floater(
     click_pt: tuple[float, float],
     settle_s: float,
     trigger_desc: str,
+    retry_trigger: Callable[[CapturedFrame], bool] | None = None,
 ) -> tuple[str, ActionEvidence | None, CapturedFrame]:
     """交由共享 `RewardedAdPlayerService` 播完激励广告并收敛回干净 HUD。"""
     ledger = getattr(ctx, "rewarded_ad_ledger", None)
@@ -668,6 +695,7 @@ def _play_rewarded_ad_for_floater(
     interrupt_fn = ctx.safety.check_interrupt if ctx.safety is not None else (lambda: None)
     res = ad_player.watch_rewarded_ad(
         settlement_mode="modal",
+        retry_trigger=retry_trigger,
         interrupt_check=interrupt_fn,
     )
     if ledger is not None:

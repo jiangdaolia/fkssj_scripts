@@ -193,6 +193,8 @@ class RewardedAdConfig:
     """激励广告播放器超时、重试、观察窗与防误触安全参数。"""
 
     loading_timeout_s: float = 14.0
+    loading_retry_after_s: float = 5.0
+    loading_retry_max: int = 1
     playback_timeout_s: float = 75.0
     closing_timeout_s: float | None = None
     poll_interval_s: float = 1.0
@@ -220,6 +222,12 @@ class RewardedAdConfig:
     def __post_init__(self) -> None:
         if self.loading_timeout_s <= 0.0:
             raise ValueError(f"loading_timeout_s must be > 0, got {self.loading_timeout_s}")
+        if self.loading_retry_after_s <= 0.0:
+            raise ValueError(
+                f"loading_retry_after_s must be > 0, got {self.loading_retry_after_s}"
+            )
+        if self.loading_retry_max < 0:
+            raise ValueError(f"loading_retry_max must be >= 0, got {self.loading_retry_max}")
         if self.playback_timeout_s <= 0.0:
             raise ValueError(f"playback_timeout_s must be > 0, got {self.playback_timeout_s}")
         if self.closing_timeout_s is not None and self.closing_timeout_s <= 0.0:

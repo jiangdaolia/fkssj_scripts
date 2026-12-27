@@ -62,3 +62,11 @@
   1. 全部 5 个常驻激励广告任务（`welfare.adShop:claim`、`hero.adRecruit:claim`、`antique.adRecruit:claim`、`battle.trial.adSweep:claim`、`battle.stage.adAfk:claim`）将 `TaskDescriptor.finish_scope` 演进为 `FinishScope.CYCLE`：正向验真本周期耗尽（并经 `withdraw + exit_gate` 完整通过后）不再锁死整个自然日，而是将 `ad_recheck_next_due_at = now_ms + 12h`（`AD_EXHAUSTED_RECHECK_COOLDOWN_MS = 12 * 3600 * 1000`，叠加 `P3` 轮间冷却自然约 12 小时）持久化写入 `real_engine_runtime_state.cooldowns_json` 并返回 `WAITING_SCHEDULE(persistent=True)`；
   2. 冷却到期后自动恢复 `READY` 重新巡检（其中 `battle.trial.adSweep` 重置上一周期 `dungeonsExhausted` 重扫全部 3 本试炼页签，`welfare.adShop` 保留玩家新增勾选商品可突破冷却立即重检的既有能力）；福利卡片在冷却期内展示「冷却复检 · 下次复检 HH:MM」，到期后回归「待巡检」；
   3. `hero.adRecruit:claim` 与 `antique.adRecruit:claim` 将进场首帧防抖由仅 `unknown` 扩展至 `unknown / absent`，首帧未见小电视时延迟重拍 1 帧复核，避免切页动画淡入竞态误判耗尽，且 0 次观看直接确认无小电视时不再将 `claimedCount` 虚报为 `3`。
+
+## 2026-12-27 局部演进：点击激励广告 5 秒未弹出受控补点（最多 1 次）
+
+- **背景**：实机点击各玩法激励广告触发按钮后存在偶发未拉起广告页（画面停留在原入口面板且无不可用提示）的情况，原 `LOADING` 阶段禁止重击会直接白等 `14.0s` 超时并退避 15 分钟。
+- **演进边界**：
+  1. `RewardedAdConfig` 新增 `loading_retry_after_s = 5.0` 与 `loading_retry_max = 1`，`RewardedAdPlayerService.watch_rewarded_ad` 新增可选回调 `retry_trigger: Callable[[CapturedFrame], bool] | None = None`（零 `backend.engine.*` 反向依赖）；
+  2. `LOADING` 持续满 `5.0s` 仍未检出广告顶栏、结算层、挽留弹窗、不可用提示且未处于 `shortcut_probe` 确认连帧时，经硬中断与防外跳复核后调用 `retry_trigger(frame)`：调用方**必须先在当前帧正向验真仍处于原入口面板且触发按钮依然可点（未售完/计数未变/气泡仍在/无付费高危词）**，方可执行最多 `1` 次零黑名单安全坐标补点并重置本轮 `14.0s` 加载计时窗；若画面已切走或处于加载过渡态，`retry_trigger` 零点击返回 `False`，严禁盲点；
+  3. 全部 6 处激励广告入口（`welfare.adShop`、`hero.adRecruit`、`antique.adRecruit`、`battle.trial.adSweep`、`battle.stage.adAfk`、`island.floater`）统一接入该正向验真补点回调；10 类付费硬黑名单零豁免与广告期三区域正向围栏保持不变。

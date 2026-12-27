@@ -795,10 +795,32 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
                 safe_radius_px=4.0,
                 settle_s=wait_s,
             )
+
+            def _retry_ad_shop_trigger(
+                probe_frame: CapturedFrame,
+                _spec: AdShopItemSpec = spec,
+            ) -> bool:
+                retry_proof = verify_ad_shop_context(ctx, probe_frame)
+                if not retry_proof.verified:
+                    return False
+                retry_state, _ = classify_ad_shop_slot(ctx, probe_frame, _spec)
+                if retry_state != "available":
+                    return False
+                safe_click(
+                    ctx,
+                    _spec.safe_click_pt[0],
+                    _spec.safe_click_pt[1],
+                    label=f"welfare:adShop:claim_{_spec.key}_retry",
+                    safe_radius_px=4.0,
+                    settle_s=wait_s,
+                )
+                return True
+
             ad_result: RewardedAdResult = player.watch_rewarded_ad(
                 settlement_mode="modal",
                 interrupt_check=interrupt_fn,
                 raise_on_external_jump=True,
+                retry_trigger=_retry_ad_shop_trigger,
             )
             decision, now_ms = resolve_ad_player_outcome(
                 ctx,
