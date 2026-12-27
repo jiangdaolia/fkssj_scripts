@@ -11,7 +11,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import re
 from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
@@ -19,6 +20,10 @@ from backend.engine.core.contracts import ActionEvidence
 from backend.engine.modules.world import _io
 from backend.engine.modules.world.fleet_service import WorldFleetService
 from backend.engine.modules.world.fleet_solver import FleetState
+from backend.engine.modules.world.treasure_loot_vision import (
+    FLEET_MAX_DURABILITY_MAX,
+    FLEET_MAX_DURABILITY_MIN,
+)
 from backend.vision.ports import CapturedFrame
 
 # 实机标定坐标（894×1674 基准坐标系，全部零命中黑名单）
@@ -35,6 +40,9 @@ FLEET_DETAIL_REPAIR_SAFE_PT: tuple[float, float] = (446.0, 1210.0)
 FLEET_DETAIL_SAFE_DISMISS_PT: tuple[float, float] = (25.0, 800.0)
 
 
+_DURABILITY_FRACTION_RE = re.compile(r"耐久度\s*[:：]?\s*(\d+)\s*/\s*(\d+)")
+
+
 @dataclass(frozen=True)
 class WorldFleetRepairBatchResult:
     """大世界舰队批量普通汽油维修执行结果。"""
@@ -43,6 +51,7 @@ class WorldFleetRepairBatchResult:
     full_fleets: tuple[int, ...] = ()
     evidences: tuple[ActionEvidence, ...] = ()
     preempted: bool = False
+    observed_max_durabilities: Mapping[int, int] = field(default_factory=dict)
 
 
 def repair_world_fleets_on_map(
@@ -57,6 +66,7 @@ def repair_world_fleets_on_map(
     repaired_fleets: list[int] = []
     full_fleets: list[int] = []
     evidences: list[ActionEvidence] = []
+    observed_max_durabilities: dict[int, int] = {}
 
     for idx in fleet_indices:
         _io.raise_if_interrupted(ctx)
@@ -66,6 +76,7 @@ def repair_world_fleets_on_map(
                 full_fleets=tuple(full_fleets),
                 evidences=tuple(evidences),
                 preempted=True,
+                observed_max_durabilities=observed_max_durabilities,
             )
         if idx < 0 or idx >= len(WORLD_FLEET_PORTRAIT_PTS):
             continue
@@ -89,6 +100,13 @@ def repair_world_fleets_on_map(
         )
         texts = [ln.compact for ln in lines]
         has_detail = any("耐久度" in t for t in texts)
+        for t in texts:
+            m_dur = _DURABILITY_FRACTION_RE.search(t)
+            if m_dur is not None:
+                max_val = int(m_dur.group(2))
+                if FLEET_MAX_DURABILITY_MIN <= max_val <= FLEET_MAX_DURABILITY_MAX:
+                    observed_max_durabilities[idx] = max_val
+                break
         has_repair_btn = any(t == "维修" for t in texts)
         already_repairing = any("正在维修" in t or "加速" in t for t in texts)
 
@@ -137,17 +155,19 @@ def repair_world_fleets_on_map(
         full_fleets=tuple(full_fleets),
         evidences=tuple(evidences),
         preempted=False,
+        observed_max_durabilities=observed_max_durabilities,
     )
 
 
-def read_marching_fleet_countdowns(
+def read_busy_fleet_countdowns(
     fleet_service: WorldFleetService,
     ctx: TaskExecutionContext,
     fleet_indices: Sequence[int],
     *,
     frame: CapturedFrame | None = None,
+    include_garrisoned: bool = False,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """零弹窗读取大世界左下角「我的舰队」栏，返回指定槽位中正行军舰队索引及有效剩余倒计时（秒）。"""
+    """零弹窗读取大世界左下角「我的舰队」栏，返回指定槽位中忙碌（行军/可选驻防交战）舰队索引及有效剩余倒计时（秒）。"""
     try:
         status = fleet_service.read_world_status(ctx, frame)
     except RuntimeError:
@@ -155,15 +175,23 @@ def read_marching_fleet_countdowns(
     if status is None or not status.slots:
         return (), ()
     slot_by_idx = {slot.index: slot for slot in status.slots}
-    marching_indices: list[int] = []
+    busy_states = (
+        (FleetState.MARCHING, FleetState.GARRISONED)
+        if include_garrisoned
+        else (FleetState.MARCHING,)
+    )
+    busy_indices: list[int] = []
     remaining_secs: list[int] = []
     for idx in fleet_indices:
         slot = slot_by_idx.get(idx)
-        if slot is not None and slot.state is FleetState.MARCHING:
-            marching_indices.append(idx)
+        if slot is not None and slot.state in busy_states:
+            busy_indices.append(idx)
             if slot.march_remaining_s is not None and slot.march_remaining_s > 0:
                 remaining_secs.append(int(slot.march_remaining_s))
-    return tuple(marching_indices), tuple(remaining_secs)
+    return tuple(busy_indices), tuple(remaining_secs)
+
+
+read_marching_fleet_countdowns = read_busy_fleet_countdowns
 
 
 async def persist_world_module_cooldowns(
@@ -219,6 +247,7 @@ __all__ = [
     "WorldFleetRepairBatchResult",
     "close_world_fleet_detail_if_open",
     "persist_world_module_cooldowns",
+    "read_busy_fleet_countdowns",
     "read_marching_fleet_countdowns",
     "repair_world_fleets_on_map",
 ]

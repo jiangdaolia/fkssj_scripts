@@ -154,6 +154,7 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "world.radar.refugee",
         "world.fleet.powerMarginPct",
         "world.fleet.repair",
+        "world.fleet.repairThresholds",
         # world.treasureLoot (22)
         "world.treasureLoot.enabled",
         "world.treasureLoot.fleets.0.enabled",
@@ -318,9 +319,9 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
     assert fields["world.fleet.powerMarginPct"] == "connected"
     assert section_progress["world:舰队设置"] == {
         "status": "partial",
-        "implementedCount": 2,
+        "implementedCount": 3,
         "totalCount": 6,
-        "label": "部分实现 2/6",
+        "label": "部分实现 3/6",
     }
     assert sections["world:舰队设置"] == "partial"
 
