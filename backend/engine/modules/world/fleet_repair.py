@@ -4,7 +4,7 @@
 - 大世界左下角三支舰队肖像：`(65, 1365)` / `(195, 1365)` / `(314, 1365)`；
 - 点肖像后地图居中出现「查看」圆钮：`(447, 955)`；
 - 舰队详情弹窗内出现普通汽油「维修」蓝钮（实机 bbox `x=[323..570], y=[1207..1296]`）时，
-  点击上沿安全点 `(446, 1210)`（严格 `< shortage_modal_buy_diamond y1=1215`，零命中黑名单、零钻石加速）；
+  点击上沿安全点 `(446, 1211)` 并收紧 `safe_radius_px=2.0`（落点严格锁在 `y∈[1209..1213]`，零命中黑名单、零钻石加速）；
 - 复采帧核验出现「正在维修中」/「停止维修」作为正交证据，随后点击左侧空白 `(25, 800)` 关闭详情。
 """
 
@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
+from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
 from backend.engine.modules.world import _io
@@ -35,8 +36,11 @@ WORLD_FLEET_PORTRAIT_PTS: tuple[tuple[float, float], ...] = (
 WORLD_FLEET_VIEW_BTN_PT: tuple[float, float] = (447.0, 955.0)
 FLEET_DETAIL_OCR_ROI: tuple[int, int, int, int] = (200, 410, 740, 1320)
 FLEET_DETAIL_AFTER_OCR_ROI: tuple[int, int, int, int] = (200, 900, 740, 1320)
-# 蓝色「维修」按钮上沿安全点（bbox y=[1207..1296]，严格避开 shortage_modal_buy_diamond y1=1215）
-FLEET_DETAIL_REPAIR_SAFE_PT: tuple[float, float] = (446.0, 1210.0)
+# 蓝色「维修」按钮上沿安全点（实测蓝钮实心区 y=[1207..1297]，下方 shortage_modal_buy_diamond y1=1215；
+# 配合 safe_radius_px=2.0 将抖动落点严格锁在 y=[1209..1213]，100% 必中蓝钮且数学隔离禁区）
+FLEET_DETAIL_REPAIR_SAFE_PT: tuple[float, float] = (446.0, 1211.0)
+FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX: float = 2.0
+FLEET_DETAIL_REPAIR_POST_SETTLE_S: float = 0.35
 FLEET_DETAIL_SAFE_DISMISS_PT: tuple[float, float] = (25.0, 800.0)
 
 
@@ -111,10 +115,18 @@ def repair_world_fleets_on_map(
         already_repairing = any("正在维修" in t or "加速" in t for t in texts)
 
         if has_detail and has_repair_btn and not already_repairing:
+            base_settle = _io.settle_s(ctx)
+            repair_settle = (
+                max(FLEET_DETAIL_REPAIR_POST_SETTLE_S, base_settle)
+                if base_settle > 0.0
+                else 0.0
+            )
             _io.click(
                 ctx,
                 FLEET_DETAIL_REPAIR_SAFE_PT,
                 label=f"{label_prefix}:repair_fleet_{idx + 1}",
+                safe_radius_px=FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX,
+                settle=repair_settle,
             )
             after_frame = _io.capture(ctx)
             after_lines = _io.ocr_lines(
@@ -170,6 +182,8 @@ def read_busy_fleet_countdowns(
     """零弹窗读取大世界左下角「我的舰队」栏，返回指定槽位中忙碌（行军/可选驻防交战）舰队索引及有效剩余倒计时（秒）。"""
     try:
         status = fleet_service.read_world_status(ctx, frame)
+    except FATAL_PASSTHROUGH_EXCEPTIONS:
+        raise
     except RuntimeError:
         return (), ()
     if status is None or not status.slots:
@@ -240,7 +254,9 @@ def close_world_fleet_detail_if_open(
 __all__ = [
     "FLEET_DETAIL_AFTER_OCR_ROI",
     "FLEET_DETAIL_OCR_ROI",
+    "FLEET_DETAIL_REPAIR_POST_SETTLE_S",
     "FLEET_DETAIL_REPAIR_SAFE_PT",
+    "FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX",
     "FLEET_DETAIL_SAFE_DISMISS_PT",
     "WORLD_FLEET_PORTRAIT_PTS",
     "WORLD_FLEET_VIEW_BTN_PT",

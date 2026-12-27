@@ -80,6 +80,7 @@ from backend.engine.protocol import EngineSink
 from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
 from backend.engine.safety_runtime import (
     STARTUP_GRACE_OVERLAY_LABEL,
+    GuardedCycleOutcome,
     SafetyRuntime,
     SafetyRuntimeConfig,
 )
@@ -147,7 +148,7 @@ from backend.vision.artifacts import (
 )
 from backend.vision.hud_gate import FaultCode, HudGateConfig
 from backend.vision.macos.overlay_bar import format_overlay_scheduler_label
-from backend.vision.ports import OverlayState, PlatformPorts
+from backend.vision.ports import ForbiddenClickError, OverlayState, PlatformPorts
 
 
 def default_platform_ports_factory() -> PlatformPorts:
@@ -4019,6 +4020,28 @@ class RealExecutionEngine:
                 outcome = await _execute_guarded()
             else:
                 outcome = await asyncio.to_thread(lambda: asyncio.run(_execute_guarded()))
+        except ForbiddenClickError as exc:
+            breaker = None
+            if session.safety is not None:
+                breaker = await session.safety.trigger_circuit_breaker(
+                    fault_code=FaultCode.FORBIDDEN_CLICK_BLOCKED,
+                    reason=(
+                        f"点击命中防误触硬黑名单禁区（{exc.zone_name}，stage={exc.stage}，"
+                        f"({exc.x:.0f},{exc.y:.0f})），已触发安全熔断停止托管"
+                    ),
+                    stage="round_execution",
+                    module="登录与连接",
+                    title="防误触禁区拦截熔断",
+                )
+            outcome = GuardedCycleOutcome(
+                status="circuit_breaker",
+                rounds_started=1,
+                hud_gate_runs=0,
+                yield_count=0,
+                pause_count=0,
+                reconnect_count=0,
+                breaker=breaker,
+            )
         finally:
             if is_manual_single_wave:
                 session.manual_single_bypass_hosting_window = False
@@ -4156,6 +4179,21 @@ class RealExecutionEngine:
                     await asyncio.sleep(0)
         except asyncio.CancelledError:
             raise
+        except ForbiddenClickError as exc:
+            session = self._sessions.get(account_id)
+            if session is not None and session.epoch == epoch:
+                if session.safety is not None:
+                    await session.safety.trigger_circuit_breaker(
+                        fault_code=FaultCode.FORBIDDEN_CLICK_BLOCKED,
+                        reason=(
+                            f"点击命中防误触硬黑名单禁区（{exc.zone_name}，stage={exc.stage}，"
+                            f"({exc.x:.0f},{exc.y:.0f})），已触发安全熔断停止托管"
+                        ),
+                        stage="round_execution",
+                        module="登录与连接",
+                        title="防误触禁区拦截熔断",
+                    )
+                await self._cleanup_after_circuit_breaker(account_id)
 
 
 WeChatVisionEngine = RealExecutionEngine

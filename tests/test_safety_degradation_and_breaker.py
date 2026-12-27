@@ -274,3 +274,50 @@ async def test_building_location_failure_degrades_only_within_current_epoch_and_
             runtime.reset_for_epoch("ep-new-session-2")
             assert runtime.degradation.is_building_degraded("材料厂") is False
             assert runtime.degradation.build_module_alert("工厂") is None
+
+
+def test_real_engine_duty_loop_converts_forbidden_click_to_circuit_breaker() -> None:
+    """实机回归（15:08 现场）：后台 _duty_loop 遇到穿透的 ForbiddenClickError 时必须用 FaultCode.FORBIDDEN_CLICK_BLOCKED 触发安全熔断与会话清理，绝不静默假死。"""
+    import asyncio
+    from types import SimpleNamespace
+    from typing import Any
+    from backend.engine.real_engine import RealExecutionEngine
+    from backend.vision.hud_gate import FaultCode
+    from backend.vision.ports import ForbiddenClickError
+
+    engine = RealExecutionEngine.__new__(RealExecutionEngine)
+    engine._scheduler_config = SimpleNamespace(idle_poll_s=0.01)  # type: ignore[assignment]
+    triggered: list[dict[str, Any]] = []
+    cleaned: list[int] = []
+
+    class _FakeSafety:
+        async def trigger_circuit_breaker(self, **kwargs: Any) -> Any:
+            triggered.append(kwargs)
+            return SimpleNamespace(**kwargs)
+
+    fake_session = SimpleNamespace(epoch="ep-test", safety=_FakeSafety())
+    engine._sessions = {2: fake_session}  # type: ignore[assignment]
+
+    async def _boom_step(_account_id: int) -> str:
+        raise ForbiddenClickError(
+            zone_name="shortage_modal_buy_diamond",
+            x=446.0,
+            y=1216.0,
+            original_x=446.0,
+            original_y=1210.0,
+            stage="post_jitter",
+            label="treasure_loot_repair:repair_fleet_1",
+        )
+
+    async def _fake_cleanup(account_id: int) -> None:
+        cleaned.append(account_id)
+        engine._sessions.pop(account_id, None)
+
+    engine.step_duty_cycle = _boom_step  # type: ignore[method-assign]
+    engine._cleanup_after_circuit_breaker = _fake_cleanup  # type: ignore[method-assign]
+
+    asyncio.run(engine._duty_loop(2, "ep-test"))
+    assert len(triggered) == 1
+    assert triggered[0]["fault_code"] is FaultCode.FORBIDDEN_CLICK_BLOCKED
+    assert "shortage_modal_buy_diamond" in triggered[0]["reason"]
+    assert cleaned == [2]
