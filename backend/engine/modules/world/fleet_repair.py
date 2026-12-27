@@ -5,7 +5,10 @@
 - 点肖像后地图居中出现「查看」圆钮：`(447, 955)`；
 - 舰队详情弹窗内出现普通汽油「维修」蓝钮（实机 bbox `x=[323..570], y=[1207..1296]`）时，
   点击上沿安全点 `(446, 1211)` 并收紧 `safe_radius_px=2.0`（落点严格锁在 `y∈[1209..1213]`，零命中黑名单、零钻石加速）；
-- 复采帧核验出现「正在维修中」/「停止维修」作为正交证据，随后点击左侧空白 `(25, 800)` 关闭详情。
+- 多队连续维修时，优先从编号最大的目标舰队点开一次详情，复用弹窗左侧零黑名单 `<` 切换箭头
+  `(24, 296)`（实机 bbox `x=[9..40], y=[253..339]`）倒序连续左切 `3 → 2 → 1` 并经标题 OCR 验真，
+  全程免去反复关窗重开肖像/查看（左切未命中时自动回退至肖像点开兜底）；
+- 复采帧核验出现「正在维修中」/「停止维修」作为正交证据，全部处理完成后点击左侧空白 `(25, 800)` 统一关闭详情。
 """
 
 from __future__ import annotations
@@ -41,10 +44,48 @@ FLEET_DETAIL_AFTER_OCR_ROI: tuple[int, int, int, int] = (200, 900, 740, 1320)
 FLEET_DETAIL_REPAIR_SAFE_PT: tuple[float, float] = (446.0, 1211.0)
 FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX: float = 2.0
 FLEET_DETAIL_REPAIR_POST_SETTLE_S: float = 0.35
+# 详情弹窗左侧 `<` 上一舰队切换箭头（实机 detail_fleet2/3.png 标定 bbox x=[9..40], y=[253..339]，零命中全部黑名单）
+FLEET_DETAIL_PREV_FLEET_PT: tuple[float, float] = (24.0, 296.0)
 FLEET_DETAIL_SAFE_DISMISS_PT: tuple[float, float] = (25.0, 800.0)
 
 
 _DURABILITY_FRACTION_RE = re.compile(r"耐久度\s*[:：]?\s*(\d+)\s*/\s*(\d+)")
+_FLEET_DETAIL_TITLE_RE = re.compile(r"远征舰队([一二三123])")
+_FLEET_TITLE_CHAR_TO_IDX: dict[str, int] = {
+    "一": 0,
+    "1": 0,
+    "二": 1,
+    "2": 1,
+    "三": 2,
+    "3": 2,
+}
+
+
+def _parse_fleet_detail_index(texts: Sequence[str]) -> int | None:
+    for t in texts:
+        m = _FLEET_DETAIL_TITLE_RE.search(t)
+        if m is not None:
+            return _FLEET_TITLE_CHAR_TO_IDX.get(m.group(1))
+    return None
+
+
+def _read_fleet_detail_state(
+    ctx: TaskExecutionContext,
+    *,
+    label_prefix: str,
+    tag: str,
+) -> tuple[list[str], bool, int | None]:
+    detail_frame = _io.capture(ctx)
+    lines = _io.ocr_lines(
+        ctx,
+        detail_frame,
+        FLEET_DETAIL_OCR_ROI,
+        roi_name=f"{label_prefix}_{tag}_detail",
+    )
+    texts = [ln.compact for ln in lines]
+    has_detail = any("耐久度" in t for t in texts)
+    detail_idx = _parse_fleet_detail_index(texts) if has_detail else None
+    return texts, has_detail, detail_idx
 
 
 @dataclass(frozen=True)
@@ -66,44 +107,100 @@ def repair_world_fleets_on_map(
     evidence_kind: str,
     evidence_summary_prefix: str,
 ) -> WorldFleetRepairBatchResult:
-    """在大世界主图依次点选指定空闲舰队肖像并触发普通汽油满血维修（绝不耗钻加速）。"""
+    """在大世界主图依次检修指定空闲舰队并触发普通汽油满血维修（多队优先倒序复用左侧 `<` 箭头连切，绝不耗钻加速）。"""
     repaired_fleets: list[int] = []
     full_fleets: list[int] = []
     evidences: list[ActionEvidence] = []
     observed_max_durabilities: dict[int, int] = {}
 
-    for idx in fleet_indices:
+    valid_unique: list[int] = []
+    for raw_idx in fleet_indices:
+        idx = int(raw_idx)
+        if 0 <= idx < len(WORLD_FLEET_PORTRAIT_PTS) and idx not in valid_unique:
+            valid_unique.append(idx)
+    # 多队时按降序（如 3->2->1）处理，从而只需点开一次详情并全程复用零黑名单左侧 `<` 箭头切换
+    ordered_targets = sorted(valid_unique, reverse=True)
+
+    detail_open = False
+    current_detail_idx: int | None = None
+
+    for idx in ordered_targets:
         _io.raise_if_interrupted(ctx)
         if ctx.should_preempt():
             return WorldFleetRepairBatchResult(
-                repaired_fleets=tuple(repaired_fleets),
-                full_fleets=tuple(full_fleets),
+                repaired_fleets=tuple(sorted(repaired_fleets)),
+                full_fleets=tuple(sorted(full_fleets)),
                 evidences=tuple(evidences),
                 preempted=True,
                 observed_max_durabilities=observed_max_durabilities,
             )
-        if idx < 0 or idx >= len(WORLD_FLEET_PORTRAIT_PTS):
+
+        texts: list[str] = []
+        has_detail = False
+        observed_idx: int | None = None
+
+        # 1. 若已在更大编号舰队详情内，优先点左侧零黑名单 `<` 箭头连续左切至目标舰队（有界最多步数 = 差值）
+        if (
+            detail_open
+            and current_detail_idx is not None
+            and current_detail_idx > idx
+        ):
+            max_steps = current_detail_idx - idx
+            for step in range(max_steps):
+                _io.raise_if_interrupted(ctx)
+                _io.click(
+                    ctx,
+                    FLEET_DETAIL_PREV_FLEET_PT,
+                    label=f"{label_prefix}:prev_fleet_{step + 1}_to_{idx + 1}",
+                )
+                texts, has_detail, observed_idx = _read_fleet_detail_state(
+                    ctx,
+                    label_prefix=label_prefix,
+                    tag=f"fleet_{idx + 1}_prev_{step + 1}",
+                )
+                if not has_detail:
+                    detail_open = False
+                    current_detail_idx = None
+                    break
+                if observed_idx is None or observed_idx >= current_detail_idx:
+                    # 箭头点击未切动标题 -> 回退肖像兜底
+                    break
+                current_detail_idx = observed_idx
+                if observed_idx <= idx:
+                    break
+
+        # 2. 若未借箭头精准切到目标舰队，则先关旧弹窗（如有）再通过大地图肖像 +「查看」兜底打开
+        if not (has_detail and observed_idx == idx):
+            if detail_open:
+                _io.click(
+                    ctx,
+                    FLEET_DETAIL_SAFE_DISMISS_PT,
+                    label=f"{label_prefix}:close_fleet_before_{idx + 1}",
+                )
+                detail_open = False
+                current_detail_idx = None
+            _io.click(
+                ctx,
+                WORLD_FLEET_PORTRAIT_PTS[idx],
+                label=f"{label_prefix}:select_fleet_{idx + 1}",
+            )
+            _io.click(
+                ctx,
+                WORLD_FLEET_VIEW_BTN_PT,
+                label=f"{label_prefix}:view_fleet_{idx + 1}",
+            )
+            texts, has_detail, observed_idx = _read_fleet_detail_state(
+                ctx,
+                label_prefix=label_prefix,
+                tag=f"fleet_{idx + 1}",
+            )
+            detail_open = has_detail
+            current_detail_idx = observed_idx
+
+        # 若标题明示为另一支非目标舰队（如地图漂移点错肖像），严禁误修目标外舰队
+        if has_detail and observed_idx is not None and observed_idx != idx:
             continue
 
-        _io.click(
-            ctx,
-            WORLD_FLEET_PORTRAIT_PTS[idx],
-            label=f"{label_prefix}:select_fleet_{idx + 1}",
-        )
-        _io.click(
-            ctx,
-            WORLD_FLEET_VIEW_BTN_PT,
-            label=f"{label_prefix}:view_fleet_{idx + 1}",
-        )
-        detail_frame = _io.capture(ctx)
-        lines = _io.ocr_lines(
-            ctx,
-            detail_frame,
-            FLEET_DETAIL_OCR_ROI,
-            roi_name=f"{label_prefix}_fleet_{idx + 1}_detail",
-        )
-        texts = [ln.compact for ln in lines]
-        has_detail = any("耐久度" in t for t in texts)
         for t in texts:
             m_dur = _DURABILITY_FRACTION_RE.search(t)
             if m_dur is not None:
@@ -155,16 +252,16 @@ def repair_world_fleets_on_map(
         elif has_detail:
             full_fleets.append(idx + 1)
 
-        if has_detail:
-            _io.click(
-                ctx,
-                FLEET_DETAIL_SAFE_DISMISS_PT,
-                label=f"{label_prefix}:close_fleet_{idx + 1}",
-            )
+    if detail_open:
+        _io.click(
+            ctx,
+            FLEET_DETAIL_SAFE_DISMISS_PT,
+            label=f"{label_prefix}:close_fleet_detail",
+        )
 
     return WorldFleetRepairBatchResult(
-        repaired_fleets=tuple(repaired_fleets),
-        full_fleets=tuple(full_fleets),
+        repaired_fleets=tuple(sorted(repaired_fleets)),
+        full_fleets=tuple(sorted(full_fleets)),
         evidences=tuple(evidences),
         preempted=False,
         observed_max_durabilities=observed_max_durabilities,
@@ -254,6 +351,7 @@ def close_world_fleet_detail_if_open(
 __all__ = [
     "FLEET_DETAIL_AFTER_OCR_ROI",
     "FLEET_DETAIL_OCR_ROI",
+    "FLEET_DETAIL_PREV_FLEET_PT",
     "FLEET_DETAIL_REPAIR_POST_SETTLE_S",
     "FLEET_DETAIL_REPAIR_SAFE_PT",
     "FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX",
