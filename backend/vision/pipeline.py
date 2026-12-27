@@ -980,6 +980,17 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             best_score, best_loc = float(max_e), loc_e
             tx = float(x1 + best_loc[0] + tw * 0.5)
             ty = float(y1 + best_loc[1] + th * 0.5)
+        elif (
+            float(max_b) >= 0.58
+            and float(max_e) >= 0.38
+            and abs(loc_b[0] - loc_e[0]) <= 8
+            and abs(loc_b[1] - loc_e[1]) <= 8
+        ):
+            # 图标底部被 `^` 折叠箭头轻度裁切时，RGB 与边缘双通道在 <=8px 内一致命中同一点 -> 确认货轮图标
+            best_score, best_loc = float(max_b), loc_b
+            tx = float(x1 + best_loc[0] + tw * 0.5)
+            ty = float(y1 + best_loc[1] + th * 0.5)
+            anchor_key = "treasure_loot_ship_dual_consensus"
         else:
             # 红点 `!` 角标会压低模板边缘匹配分：用右侧活动栏 OCR 精确文字「搁浅的货轮」兜底定位图标中心
             try:
@@ -1056,8 +1067,9 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         if not any(tok in bottom_text for tok in ("世界", "基地", "联盟")):
             return None
 
-        # x=858 严格避开 trial_sweep_diamond_btn (x2=855) 与 material_selectable_pack_use (x2=825)，且稳落活动栏可滚动区内部
-        sx, ex = 858.0, 858.0
+        # x=838 稳落右侧活动图标正中心（894 宽下图标横跨 x≈795~875）；
+        # 起终点选用 y=960/560/720 严格避开 trial_sweep_diamond_btn，确保小游戏 ScrollView 稳定响应上滑
+        sx, ex = 838.0, 838.0
         sy = max(420.0, min(1050.0, float(start_y)))
         ey = max(420.0, min(1050.0, float(end_y)))
         ex_start = self._exempted_zones_for_target(sx, sy)

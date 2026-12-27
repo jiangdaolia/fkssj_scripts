@@ -364,7 +364,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
 
             if scroll_step >= _MAX_RIGHT_COL_SCROLLS:
                 break
-            # 双向有界滚动：前 3 次上滑（960->560，幅度 400px 覆盖多活动图标压底），第 4 次下滑（560->960）兜底
+            # 双向有界滚动：前 3 次沿右侧活动栏正中心（x=838）稳速上滑（960->560）露出底部货轮，第 4 次下滑（560->960）兜底
             scroll_start_y, scroll_end_y = (
                 (960.0, 560.0) if scroll_step < 3 else (560.0, 960.0)
             )
@@ -385,6 +385,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             if scroll_proof is not None and callable(dragger):
                 dragger(
                     scroll_proof,
+                    duration_s=0.45,
                     label=f"treasure_loot:scroll_right_col_{scroll_step + 1}",
                 )
                 if settle > 0.0:
