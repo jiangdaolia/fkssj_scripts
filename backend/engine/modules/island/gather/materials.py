@@ -49,6 +49,8 @@ RAW_MATERIAL_BAR_ROW_PITCH_PX: float = 40.0
 RESOURCE_STORAGE_OPEN_PT: tuple[float, float] = (95.0, 340.0)
 RESOURCE_STORAGE_CLOSE_X_PT: tuple[float, float] = (805.0, 298.0)
 RESOURCE_STORAGE_TITLE_ROI: tuple[int, int, int, int] = (300, 260, 600, 340)
+# 收紧下边界避开 y>=322 全服广播横幅压字
+RESOURCE_STORAGE_TITLE_TIGHT_ROI: tuple[int, int, int, int] = (300, 260, 600, 320)
 RESOURCE_STORAGE_LIST_ROI: tuple[int, int, int, int] = (60, 355, 690, 1330)
 
 LIVE_BASIC_MATERIAL_ORDER: tuple[str, ...] = (
@@ -335,9 +337,8 @@ def parse_basic_material_bar(
             item[1].bbox != (0, 0, 0, 0) for item in unnamed_numeric_lines
         )
         use_y_slot_alignment = False
-        if (
-            all_have_bbox
-            and 0 < len(unnamed_numeric_lines) < len(LIVE_BASIC_MATERIAL_ORDER)
+        if all_have_bbox and 0 < len(unnamed_numeric_lines) < len(
+            LIVE_BASIC_MATERIAL_ORDER
         ):
             y1_list = [int(item[1].bbox[1]) for item in unnamed_numeric_lines]
             has_top_skip = y1_list[0] > base_y0 + 24.0
@@ -352,7 +353,9 @@ def parse_basic_material_bar(
             used_slots: set[int] = set()
             for _orig_idx, line, cleaned_txt in unnamed_numeric_lines:
                 est = int(
-                    round((float(line.bbox[1]) - base_y0) / RAW_MATERIAL_BAR_ROW_PITCH_PX)
+                    round(
+                        (float(line.bbox[1]) - base_y0) / RAW_MATERIAL_BAR_ROW_PITCH_PX
+                    )
                 )
                 slot = max(0, min(len(LIVE_BASIC_MATERIAL_ORDER) - 1, est))
                 while slot in used_slots and slot + 1 < len(LIVE_BASIC_MATERIAL_ORDER):
@@ -432,9 +435,7 @@ def parse_basic_material_bar(
         if mat_name in parsed:
             ordered_out[mat_name] = parsed[mat_name]
         else:
-            owned_fb = (
-                max(0, int(stock_fb[mat_name])) if mat_name in stock_fb else None
-            )
+            owned_fb = max(0, int(stock_fb[mat_name])) if mat_name in stock_fb else None
             cap_fb = (
                 int(caps_cache[mat_name])
                 if (mat_name in caps_cache and int(caps_cache[mat_name]) > 0)
@@ -574,9 +575,7 @@ def read_and_sync_resource_storage_modal(
     if not modal_rows:
         return {}, {}
 
-    probed_caps = {
-        mat: cap for mat, (_own, cap) in modal_rows.items() if int(cap) > 0
-    }
+    probed_caps = {mat: cap for mat, (_own, cap) in modal_rows.items() if int(cap) > 0}
     if probed_caps:
         ctx.material_cap_cache.set_caps(probed_caps, epoch=ctx.epoch)
         ctx.material_cap_cache.mark_probed(epoch=ctx.epoch)
@@ -698,11 +697,7 @@ def _build_physical_stock_fallback(
     ledger = getattr(ctx, "ledger", None)
     if ledger is None or not getattr(ledger, "stock", None):
         return {}
-    return {
-        str(k): max(0, int(v))
-        for k, v in ledger.stock.items()
-        if str(k).strip()
-    }
+    return {str(k): max(0, int(v)) for k, v in ledger.stock.items() if str(k).strip()}
 
 
 def ensure_basic_material_statuses(
@@ -862,7 +857,11 @@ def refresh_basic_material_statuses_after_return(
             gap_demand=0,
         )
 
-    gained_acc = ctx.get_output("island.gather:_gained_materials") if hasattr(ctx, "get_output") else None
+    gained_acc = (
+        ctx.get_output("island.gather:_gained_materials")
+        if hasattr(ctx, "get_output")
+        else None
+    )
     if not isinstance(gained_acc, dict):
         gained_acc = {}
         if hasattr(ctx, "set_output"):
@@ -935,7 +934,9 @@ def build_resource_card_base_header_stats(
             tb = val
     if tb is None:
         stage0 = ctx.get_module_output("island.basic")
-        if stage0 is not None and isinstance(getattr(stage0, "top_bar", None), TopBarObservation):
+        if stage0 is not None and isinstance(
+            getattr(stage0, "top_bar", None), TopBarObservation
+        ):
             tb = stage0.top_bar
 
     raw_col = ctx.get_module_output("island.building:collector")
