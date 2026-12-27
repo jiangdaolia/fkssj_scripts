@@ -37,9 +37,12 @@ from backend.engine.factory_progress_ledger import (
     is_single_unlocked_item_building as is_single_unlocked_item_building,
 )
 from backend.engine.factory_wave2_planner import (
+    DEFAULT_RESTOCK_BOTTOM_TIER_WEIGHT as DEFAULT_RESTOCK_BOTTOM_TIER_WEIGHT,
+    DEFAULT_RESTOCK_TOP_TIER_WEIGHT as DEFAULT_RESTOCK_TOP_TIER_WEIGHT,
     Wave2BuildingPlan as Wave2BuildingPlan,
     Wave2BuildingSnapshot as Wave2BuildingSnapshot,
     Wave2SortBucket as Wave2SortBucket,
+    compute_building_restock_tier_weights as compute_building_restock_tier_weights,
     compute_ring_shortest_distance as compute_ring_shortest_distance,
     list_unfulfilled_building_instant_items as list_unfulfilled_building_instant_items,
     plan_wave2_buildings as plan_wave2_buildings,
@@ -199,11 +202,7 @@ class EmptyBuildingCyclePlan:
 def _normalize_building_set(raw: Collection[str] | None) -> frozenset[str]:
     if not raw:
         return frozenset()
-    return frozenset(
-        official
-        for name in raw
-        if (official := normalize_factory_to_official(str(name)))
-    )
+    return frozenset(o for name in raw if (o := normalize_factory_to_official(str(name))))
 
 
 def _normalize_building_item_sets(
@@ -213,8 +212,7 @@ def _normalize_building_item_sets(
         return {}
     out: dict[str, frozenset[str]] = {}
     for key, items in raw.items():
-        official = normalize_factory_to_official(str(key))
-        if not official:
+        if not (official := normalize_factory_to_official(str(key))):
             continue
         cleaned = frozenset(str(it).strip() for it in items if str(it).strip())
         out[official] = out[official] | cleaned if official in out else cleaned
@@ -222,11 +220,7 @@ def _normalize_building_item_sets(
 
 
 def _normalize_item_int_map(raw: Mapping[str, int] | None) -> dict[str, int]:
-    return (
-        {str(k).strip(): max(0, int(v)) for k, v in raw.items() if str(k).strip()}
-        if raw
-        else {}
-    )
+    return {str(k).strip(): max(0, int(v)) for k, v in raw.items() if str(k).strip()} if raw else {}
 
 
 def _normalize_item_set(raw: Collection[str] | None) -> frozenset[str]:
@@ -236,11 +230,7 @@ def _normalize_item_set(raw: Collection[str] | None) -> frozenset[str]:
 def _normalize_known_durations(raw: Mapping[str, float] | None) -> dict[str, float]:
     if not raw:
         return {}
-    return {
-        name: float(v)
-        for k, v in raw.items()
-        if (name := str(k).strip()) and v is not None and float(v) > 0.0
-    }
+    return {n: float(v) for k, v in raw.items() if (n := str(k).strip()) and v is not None and float(v) > 0.0}
 
 
 def compute_factory_demand_plan(
@@ -1106,7 +1096,8 @@ def select_next_item_for_empty_building(
        按最高关联需求优先级 `priority_rank` 升序 → 拓扑深度升序 → 净需量降序；
     2. 淡水优先补仓水位（`fresh_water_stock > 0` 且 `淡水` 低于水位）；
     3. 闲时补库水位缺口（`keep_stock > 0`，ADR-0026）：
-       按精确有理数相对水位 `Fraction(current_total, max(1, target + downstream_need))` 升序 →
+       对同厂已解锁非秒产按解锁阶位分配 `3:1` 线性递减底层权重 `w`（秒产剥离后权重自动顺延），
+       按精确有理数加权相对水位 `Fraction(current_total) / max(1, target * w + downstream_need)` 升序 →
        `downstream_need > 0` 优先 → `current_total`（`owned + in_progress`）升序 →
        拓扑深度 `depth` 升序 → 总缺口/下游需求/自身缺口降序 → 槽位升序。
 
@@ -1180,6 +1171,7 @@ def select_next_item_for_empty_building(
     eff_fw = max(0, int(fresh_water_stock))
     targets: dict[str, int] = {}
     restock_cascade: dict[str, tuple[int, int, int]] = {}
+    restock_tier_weights: dict[str, Fraction] = {}
     if eff_keep > 0:
         targets = resolve_regular_factory_targets(
             recipes,
@@ -1197,6 +1189,9 @@ def select_next_item_for_empty_building(
             permanent_instant_items=instant_set,
             depths=depths,
             forbidden_for_restock=forbidden_for_restock,
+        )
+        restock_tier_weights = compute_building_restock_tier_weights(
+            building_items, permanent_instant_items=instant_set
         )
 
     best_entry: tuple[tuple[object, ...], NextItemDecision] | None = None
@@ -1260,9 +1255,9 @@ def select_next_item_for_empty_building(
                 )
                 sort_key = (2, 0, depth, base_dur_key, slot_key, item)
             else:
-                relative_level = Fraction(
-                    current_total, max(1, targets.get(item, 0) + ds_need)
-                )
+                tier_weight = restock_tier_weights.get(item, Fraction(1, 1))
+                weighted_denom = Fraction(targets.get(item, 0)) * tier_weight + Fraction(ds_need)
+                relative_level = Fraction(current_total) / max(Fraction(1, 1), weighted_denom)
                 sort_key = (
                     2, 1, relative_level, 0 if ds_need > 0 else 1, current_total,
                     depth, -total_restock_need, -ds_need, -self_gap, slot_key, item,

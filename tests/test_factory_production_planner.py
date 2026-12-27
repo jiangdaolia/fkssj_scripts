@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from fractions import Fraction
 from pathlib import Path
 
 from backend.engine.core.demand_table import (
@@ -13,6 +14,8 @@ from backend.engine.factory_production_planner import (
     DEFAULT_ENTRY_EMPTY_THRESHOLD_S,
     DEFAULT_MIN_BATCH_DURATION_S,
     DEFAULT_QUEUE_CAPACITY,
+    DEFAULT_RESTOCK_BOTTOM_TIER_WEIGHT,
+    DEFAULT_RESTOCK_TOP_TIER_WEIGHT,
     EXCLUDED_REGULAR_FACTORY_BUILDINGS,
     FRESH_WATER_ITEM,
     EntryQueueClassification,
@@ -20,6 +23,7 @@ from backend.engine.factory_production_planner import (
     Wave2BuildingSnapshot,
     classify_entry_queue_snapshot,
     collect_consumed_instant_refills,
+    compute_building_restock_tier_weights,
     compute_crafted_depths,
     compute_factory_demand_plan,
     compute_restock_forbidden_items,
@@ -509,8 +513,9 @@ def test_select_next_item_priority_order_fresh_water_and_restock() -> None:
     assert dec_restock_zero.item == "海藻泥"
     assert dec_restock_zero.priority_tier == "restock"
 
-    # 3b. 当海藻泥=2 (2/20=10%) 高于黏土相对水位 (5/(20+40)=5/60≈8.33%) 时，自然倾斜选中有下游需求的黏土
-    inv_tilt = dict(inv_fw_ok, 海藻泥=2)
+    # 3b. 海水提取厂 3 个非秒产权重：淡水=3、海藻泥=2、黏土=1
+    # 当海藻泥=4 (4/(20*2)=10%) 高于黏土相对水位 (5/(20*1+40)=5/60≈8.33%) 时，自然倾斜选中有下游需求的黏土
+    inv_tilt = dict(inv_fw_ok, 海藻泥=4)
     dec_restock = select_next_item_for_empty_building(
         "海水提取厂",
         recipes=DEFAULT_RECIPE_CATALOG,
@@ -1654,11 +1659,13 @@ def test_plan_wave2_preserves_greedy_deduction_causal_order_when_shared_raw_trun
 
 
 def test_restock_relative_level_low_stock_tilt_and_tiebreak_at_equal_ratio() -> None:
-    """低库存倾斜：酒精 target=50, ds_need=150（分母 200）vs 面包 target=50, ds_need=0（分母 50）。
-
-    - 酒精=5/6/7 (2.5%/3.0%/3.5%) < 面包=2 (4.0%) -> 优先补酒精；
-    - 酒精=8 (8/200=4.0%) == 面包=2 (2/50=4.0%) -> 同相对水位按 `ds_need > 0` 破平，酒精胜出补至 9；
-    - 酒精=9 (9/200=4.5%) > 面包=2 (2/50=4.0%) -> 转选面包。
+    """低库存倾斜（含 3:1 底层阶位权重 + 下游 ds_need）：
+    农作物厨房解锁 ["酒精", "面包"] -> 酒精权重 3、面包权重 1：
+    - 酒精 target=50, w=3, ds_need=150（分母 50*3+150=300）
+    - 面包 target=50, w=1, ds_need=0（分母 50*1=50）
+    - 酒精=9/10/11 (3.0%/3.33%/3.67%) < 面包=2 (4.0%) -> 优先补酒精；
+    - 酒精=12 (12/300=4.0%) == 面包=2 (2/50=4.0%) -> 同相对水位按 `ds_need > 0` 破平，酒精胜出补至 13；
+    - 酒精=13 (13/300=4.33%) > 面包=2 (2/50=4.0%) -> 转选面包。
     """
     inv = _abundant_external_inventory()
     # 可可香氛需 鱼油x20 + 可可豆x4 + 酒精x4（25 件缺口 -> 100 酒精）；
@@ -1674,7 +1681,7 @@ def test_restock_relative_level_low_stock_tilt_and_tiebreak_at_equal_ratio() -> 
         "海产厨房": ["海藻酒"],
     }
 
-    for alcohol_stock in (5, 6, 7):
+    for alcohol_stock in (9, 10, 11):
         step_inv = dict(inv, 酒精=alcohol_stock)
         dec = select_next_item_for_empty_building(
             "农作物厨房",
@@ -1688,38 +1695,38 @@ def test_restock_relative_level_low_stock_tilt_and_tiebreak_at_equal_ratio() -> 
         assert dec.priority_tier == "restock"
         assert dec.downstream_need == 150
 
-    # 酒精=8 (8/200=4%) 与 面包=2 (2/50=4%) 精确有理数相对水位相等 -> ds_need > 0 破平，仍选酒精
+    # 酒精=12 (12/300=4%) 与 面包=2 (2/50=4%) 精确有理数相对水位相等 -> ds_need > 0 破平，仍选酒精
     dec_tie = select_next_item_for_empty_building(
         "农作物厨房",
         recipes=DEFAULT_RECIPE_CATALOG,
         unlocked_items_by_building=unlocked,
         keep_stock=50,
-        raw_inventory=dict(inv, 酒精=8),
+        raw_inventory=dict(inv, 酒精=12),
     )
     assert dec_tie is not None
     assert dec_tie.item == "酒精"
     assert dec_tie.downstream_need == 150
 
-    # 酒精=9 (9/200=4.5%) > 面包=2 (2/50=4.0%) -> 严格转选面包
+    # 酒精=13 (13/300=4.33%) > 面包=2 (2/50=4.0%) -> 严格转选面包
     dec_switch = select_next_item_for_empty_building(
         "农作物厨房",
         recipes=DEFAULT_RECIPE_CATALOG,
         unlocked_items_by_building=unlocked,
         keep_stock=50,
-        raw_inventory=dict(inv, 酒精=9),
+        raw_inventory=dict(inv, 酒精=13),
     )
     assert dec_switch is not None
     assert dec_switch.item == "面包"
     assert dec_switch.priority_tier == "restock"
     assert dec_switch.downstream_need == 0
 
-    # 单次多槽排产闭环：5 槽（每件 60s 共 300s）精准先补 4 件酒精 (5->9) 再第 5 槽切换面包
+    # 单次多槽排产闭环：5 槽（每件 60s 共 300s）精准先补 4 件酒精 (9->13) 再第 5 槽切换面包
     cycle = plan_empty_building_cycle(
         "农作物厨房",
         recipes=DEFAULT_RECIPE_CATALOG,
         unlocked_items_by_building=unlocked,
         keep_stock=50,
-        raw_inventory=dict(inv, 酒精=5),
+        raw_inventory=dict(inv, 酒精=9),
         daily_known_durations_s={"酒精": 60.0, "面包": 60.0},
         min_batch_seconds=300.0,
     )
@@ -1806,7 +1813,7 @@ def test_restock_relative_level_low_depth_never_starves_high_depth() -> None:
 
 
 def test_restock_equal_relative_level_tiebreak_order() -> None:
-    """同相对水位破平顺序：ds_need > 0 -> current_total 升序 -> depth 升序 -> 槽位顺序。"""
+    """同加权相对水位破平顺序：ds_need > 0 -> current_total 升序 -> depth 升序 -> 槽位顺序。"""
     base_raw = RecipeNode(item="木材", category="gatherable", gather_method="拾荒")
     ext_mid = RecipeNode(
         item="上游件",
@@ -1817,8 +1824,8 @@ def test_restock_equal_relative_level_tiebreak_order() -> None:
     )
 
     # 1) ds_need > 0 优先于 current_total / depth / slot
-    # 品A: cur=2, target=50, ds_need=50 -> 2/100 = 1/50 (depth=1, slot=2, ds_need>0)
-    # 品B: cur=1, target=50, ds_need=0  -> 1/50         (depth=0, slot=0, ds_need==0)
+    # 品B (slot=0, w=3): cur=3, target=50, ds_need=0   -> 3/150 = 1/50 (depth=0, slot=0, ds_need==0)
+    # 品A (slot=2, w=1): cur=4, target=50, ds_need=150 -> 4/200 = 1/50 (depth=1, slot=2, ds_need>0)
     recipes_ds = {
         "木材": base_raw,
         "上游件": ext_mid,
@@ -1842,7 +1849,7 @@ def test_restock_equal_relative_level_tiebreak_order() -> None:
             item="下游消耗A",
             category="crafted",
             building_official="建材厂",
-            ingredients=(("品A", 1),),
+            ingredients=(("品A", 3),),
             slot=0,
             stock_cap=50,
         ),
@@ -1852,14 +1859,16 @@ def test_restock_equal_relative_level_tiebreak_order() -> None:
         recipes=recipes_ds,
         unlocked_items_by_building={"材料厂": ["品A", "品B"], "建材厂": ["下游消耗A"]},
         keep_stock=50,
-        raw_inventory={"木材": 500, "上游件": 500, "品A": 2, "品B": 1, "下游消耗A": 0},
+        raw_inventory={"木材": 500, "上游件": 500, "品A": 4, "品B": 3, "下游消耗A": 0},
     )
     assert dec1 is not None
     assert dec1.item == "品A"
-    assert dec1.downstream_need == 50
+    assert dec1.downstream_need == 150
 
     # 2) 同相对水位且同 ds_need > 0 标志时：current_total 升序优先于 depth / slot
-    # (a) 双方均 ds_need == 0：品C (1/25, depth=1, slot=3) 胜过 品D (2/50=1/25, depth=0, slot=0)
+    # (a) 双方均 ds_need == 0：
+    # 品D (slot=0, w=3, target=25 -> 分母 75): cur=3 -> 3/75 = 1/25 (depth=0, slot=0)
+    # 品C (slot=3, w=1, target=25 -> 分母 25): cur=1 -> 1/25        (depth=1, slot=3)
     recipes_cur = {
         "木材": base_raw,
         "上游件": ext_mid,
@@ -1877,7 +1886,7 @@ def test_restock_equal_relative_level_tiebreak_order() -> None:
             building_official="材料厂",
             ingredients=(("木材", 1),),
             slot=0,
-            stock_cap=50,
+            stock_cap=25,
         ),
     }
     dec2a = select_next_item_for_empty_building(
@@ -1885,12 +1894,14 @@ def test_restock_equal_relative_level_tiebreak_order() -> None:
         recipes=recipes_cur,
         unlocked_items_by_building={"材料厂": ["品C", "品D"]},
         keep_stock=50,
-        raw_inventory={"木材": 500, "上游件": 500, "品C": 1, "品D": 2},
+        raw_inventory={"木材": 500, "上游件": 500, "品C": 1, "品D": 3},
     )
     assert dec2a is not None
     assert dec2a.item == "品C"
 
-    # (b) 双方均 ds_need > 0：品C (cur=1, target=25, ds_need=25 -> 1/50) 胜过 品D (cur=2, target=50, ds_need=50 -> 2/100=1/50)
+    # (b) 双方均 ds_need > 0：
+    # 品D (slot=0, w=3, target=25, ds_need=25 -> 分母 100): cur=2 -> 2/100 = 1/50
+    # 品C (slot=3, w=1, target=25, ds_need=25 -> 分母 50):  cur=1 -> 1/50
     recipes_cur_ds = dict(
         recipes_cur,
         下游消耗C=RecipeNode(
@@ -1907,7 +1918,7 @@ def test_restock_equal_relative_level_tiebreak_order() -> None:
             building_official="建材厂",
             ingredients=(("品D", 1),),
             slot=1,
-            stock_cap=50,
+            stock_cap=25,
         ),
     )
     dec2b = select_next_item_for_empty_building(
@@ -1932,7 +1943,8 @@ def test_restock_equal_relative_level_tiebreak_order() -> None:
     assert dec2b.downstream_need == 25
 
     # 3) 同相对水位、同 ds_need 标志、同 current_total 时：depth 升序优先于 slot
-    # 品E (cur=5, target=50, depth=0, slot=5) 胜过 品F (cur=5, target=50, depth=1, slot=0)
+    # 品F (slot=0, w=3, target=15 -> 分母 45, cur=5, depth=1)
+    # 品E (slot=5, w=1, target=45 -> 分母 45, cur=5, depth=0) -> depth 升序，品E 胜出
     recipes_depth = {
         "木材": base_raw,
         "上游件": ext_mid,
@@ -1942,7 +1954,7 @@ def test_restock_equal_relative_level_tiebreak_order() -> None:
             building_official="材料厂",
             ingredients=(("木材", 1),),
             slot=5,
-            stock_cap=50,
+            stock_cap=45,
         ),
         "品F": RecipeNode(
             item="品F",
@@ -1950,7 +1962,7 @@ def test_restock_equal_relative_level_tiebreak_order() -> None:
             building_official="材料厂",
             ingredients=(("上游件", 1),),
             slot=0,
-            stock_cap=50,
+            stock_cap=15,
         ),
     }
     dec3 = select_next_item_for_empty_building(
@@ -1965,6 +1977,7 @@ def test_restock_equal_relative_level_tiebreak_order() -> None:
     assert dec3.depth == 0
 
     # 4) 同相对水位、同 ds_need 标志、同 current_total、同 depth、同缺口时：槽位 slot 升序优先
+    # 双方均 cur=0 (relative_level 均为 0), target=50, depth=0 -> slot=1 (品Z) 胜过 slot=2 (品A)
     recipes_slot = {
         "木材": base_raw,
         "品Z": RecipeNode(
@@ -1989,11 +2002,168 @@ def test_restock_equal_relative_level_tiebreak_order() -> None:
         recipes=recipes_slot,
         unlocked_items_by_building={"材料厂": ["品Z", "品A"]},
         keep_stock=50,
-        raw_inventory={"木材": 500, "品Z": 5, "品A": 5},
+        raw_inventory={"木材": 500, "品Z": 0, "品A": 0},
     )
     assert dec4 is not None
     assert dec4.item == "品Z"
     assert dec4.slot == 1
+
+
+def test_restock_tier_weights_linear_3_to_1_and_instant_exclusion() -> None:
+    """3:1 底层阶位权重：线性递减、单品返回 1、已知秒产剥离后权重自动顺延给下一批非秒产。"""
+    assert DEFAULT_RESTOCK_BOTTOM_TIER_WEIGHT == Fraction(3, 1)
+    assert DEFAULT_RESTOCK_TOP_TIER_WEIGHT == Fraction(1, 1)
+
+    bldg_items = [
+        (name, DEFAULT_RECIPE_CATALOG[name])
+        for name in ("琉璃瓦", "木板", "墙纸", "电线", "防风门窗")
+    ]
+    # 无秒产时 5 项按 unlock_level 顺序：木板(1)->3, 墙纸(2)->5/2, 电线(3)->2, 防风门窗(4)->3/2, 琉璃瓦(9)->1
+    w_all = compute_building_restock_tier_weights(bldg_items)
+    assert w_all == {
+        "木板": Fraction(3, 1),
+        "墙纸": Fraction(5, 2),
+        "电线": Fraction(2, 1),
+        "防风门窗": Fraction(3, 2),
+        "琉璃瓦": Fraction(1, 1),
+    }
+
+    # 木板与墙纸变秒产后：剥离秒产，剩余 3 项自动顺延 -> 电线=3, 防风门窗=2, 琉璃瓦=1
+    w_after_instant = compute_building_restock_tier_weights(
+        bldg_items,
+        permanent_instant_items={"木板", "墙纸"},
+    )
+    assert w_after_instant == {
+        "电线": Fraction(3, 1),
+        "防风门窗": Fraction(2, 1),
+        "琉璃瓦": Fraction(1, 1),
+    }
+
+    # 仅剩 1 个非秒产时权重为 1
+    w_single = compute_building_restock_tier_weights(
+        bldg_items,
+        permanent_instant_items={"木板", "墙纸", "电线", "防风门窗"},
+    )
+    assert w_single == {"琉璃瓦": Fraction(1, 1)}
+
+
+def test_restock_bottom_tier_tilt_for_terminal_building_and_never_starves_top() -> None:
+    """无下游终极成品厂（服装作坊）：底层 3:1 倾斜优先拉厚、高库存底层绝不饿死顶层、底层满仓后切顶层。"""
+    inv = _abundant_external_inventory()
+    inv.update(
+        {
+            "布匹": 500,
+            "长绳": 500,
+            "鱼皮": 500,
+            "鱼肠线": 500,
+            "胶水": 500,
+            "防水漆": 500,
+            "橡胶圈": 500,
+            "阻燃剂": 500,
+            "救生衣": 5,
+            "鱼皮风衣": 5,
+            "防化服": 5,
+        }
+    )
+    unlocked = {"服装作坊": ["救生衣", "鱼皮风衣", "防化服"]}
+
+    # 3 项非秒产权重：救生衣=3 (分母 90), 鱼皮风衣=2 (分母 60), 防化服=1 (分母 30)
+    # 1) 均为 5 件时：救生衣 5/90 < 鱼皮风衣 5/60 < 防化服 5/30 -> 优先救生衣
+    dec1 = select_next_item_for_empty_building(
+        "服装作坊",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=30,
+        raw_inventory=inv,
+    )
+    assert dec1 is not None
+    assert dec1.item == "救生衣"
+
+    # 2) 救生衣拉到 16 (16/90=0.178) > 鱼皮风衣 10 (10/60=0.167) -> 轮到中层鱼皮风衣
+    dec2 = select_next_item_for_empty_building(
+        "服装作坊",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=30,
+        raw_inventory=dict(inv, 救生衣=16, 鱼皮风衣=10, 防化服=6),
+    )
+    assert dec2 is not None
+    assert dec2.item == "鱼皮风衣"
+
+    # 3) 救生衣=24 (24/90=0.267), 鱼皮风衣=16 (16/60=0.267), 防化服=5 (5/30=0.167) -> 绝不饿死顶层防化服
+    dec3 = select_next_item_for_empty_building(
+        "服装作坊",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=30,
+        raw_inventory=dict(inv, 救生衣=24, 鱼皮风衣=16, 防化服=5),
+    )
+    assert dec3 is not None
+    assert dec3.item == "防化服"
+
+    # 4) 底层救生衣满 30 封顶后，继续补齐鱼皮风衣与防化服（统一上限仍为 30）
+    dec4 = select_next_item_for_empty_building(
+        "服装作坊",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=30,
+        raw_inventory=dict(inv, 救生衣=30, 鱼皮风衣=30, 防化服=29),
+    )
+    assert dec4 is not None
+    assert dec4.item == "防化服"
+
+
+def test_restock_tier_weight_combined_with_downstream_need_and_instant_rollover() -> None:
+    """建材厂实景：木板与墙纸已为秒产，电线顺延拿满 3 倍权重并叠加下游 ds_need，优先于防风门窗与琉璃瓦。"""
+    inv = _abundant_external_inventory()
+    inv.update(
+        {
+            "木板": 30,
+            "墙纸": 30,
+            "粗铁": 500,
+            "铜锭": 500,
+            "银锭": 500,
+            "黏土": 500,
+            "防水漆": 500,
+            "颜料": 500,
+            "螺丝": 500,
+            "胶水": 500,
+            "电线": 11,
+            "防风门窗": 6,
+            "琉璃瓦": 6,
+            "吊灯": 0,  # 家具作坊吊灯缺 30 件，依赖电线 -> 为电线产生 ds_need = 30
+        }
+    )
+    unlocked = {
+        "建材厂": ["木板", "墙纸", "电线", "防风门窗", "琉璃瓦"],
+        "家具作坊": ["吊灯"],
+    }
+    instants = {"木板", "墙纸"}
+
+    # 电线顺延为第 1 非秒产 (w=3)，叠加吊灯 ds_need=30 -> 分母 30*3+30=120，11/120=9.17% < 防风门窗 6/60=10%
+    dec = select_next_item_for_empty_building(
+        "建材厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=30,
+        raw_inventory=inv,
+        permanent_instant_items=instants,
+    )
+    assert dec is not None
+    assert dec.item == "电线"
+    assert dec.downstream_need > 0
+
+    # 当下游吊灯满仓 (ds_need=0) 且电线囤到 15 (15/90=1/6) vs 防风门窗=6 (6/60=1/10) -> 切回防风门窗
+    dec_after_ds_full = select_next_item_for_empty_building(
+        "建材厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=30,
+        raw_inventory=dict(inv, 吊灯=30, 电线=15, 防风门窗=6, 琉璃瓦=6),
+        permanent_instant_items=instants,
+    )
+    assert dec_after_ds_full is not None
+    assert dec_after_ds_full.item == "防风门窗"
 
 
 def test_order_and_fresh_water_tiers_unaffected_by_lower_relative_restock_level() -> None:
