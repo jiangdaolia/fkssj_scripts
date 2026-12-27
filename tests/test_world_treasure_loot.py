@@ -675,3 +675,31 @@ def test_treasure_loot_repeat_attack_wakes_on_busy_fleet_return() -> None:
     assert wake_at is not None
     # 42s 返航 + 5s 缓冲 = 47s（显著早于 80s 刷新倒计时）
     assert start_ms + 42_000 <= wake_at <= start_ms + 55_000
+
+
+def test_treasure_loot_repeat_attack_dispatch_returns_waiting_schedule_for_same_wave_wake() -> (
+    None
+):
+    """实机回归：开启 repeatAttack 出征成功后须返回 WAITING_SCHEDULE(60s)，确保同波次内准点唤醒补刀。"""
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][0]["repeatAttack"] = True
+    start_ms = h.bundle.ports.clock.now_ms()
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert state["dispatched"] is True
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.pipeline_report.outcome.made_progress is True
+    wake_at = rep.pipeline_report.outcome.wake_at_ms
+    assert wake_at is not None
+    assert start_ms + 55_000 <= wake_at <= start_ms + 70_000
+
+
+def test_farm_growing_plot_info_clamps_absurd_ocr_duration() -> None:
+    """实机回归：农田 OCR 误读出 500 小时成熟倒计时须被丢弃为 0，绝不再休眠 21 天。"""
+    from backend.engine.modules.island.farm import _parse_growing_plot_info
+
+    crop_ok, rem_ok = _parse_growing_plot_info("胡萝卜 49分26秒 加速")
+    assert crop_ok == "胡萝卜" and rem_ok == 49 * 60 + 26
+
+    crop_bad, rem_bad = _parse_growing_plot_info("小麦 500小时12分 加速")
+    assert crop_bad == "小麦" and rem_bad == 0
