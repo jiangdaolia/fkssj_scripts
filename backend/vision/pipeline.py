@@ -994,9 +994,11 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             for ln in col_lines:
                 compact = "".join(str(ln.text or "").split())
                 if "搁浅的货轮" in compact or "搁浅货轮" in compact:
-                    bx, by, bw, _bh = ln.bbox
-                    tx = max(795.0, min(865.0, float(bx + bw * 0.5)))
-                    ty = float(by - 32.0)
+                    bx1, by1, bx2, _by2 = ln.bbox
+                    cx = (bx1 + bx2) * 0.5 if bx2 > bx1 else (bx1 + 40.0)
+                    # x>=832 严格避开 material_selectable_pack_use (x2=825)，稳落货轮图标中心带
+                    tx = max(832.0, min(868.0, float(cx)))
+                    ty = float(by1 - 32.0)
                     best_score = max(0.85, float(ln.confidence or 0.9))
                     anchor_key = "treasure_loot_ocr_label"
                     break

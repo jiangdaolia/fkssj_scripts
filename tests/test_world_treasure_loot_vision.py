@@ -436,7 +436,7 @@ def test_verify_world_treasure_loot_entry_ocr_fallback_when_red_dot_lowers_templ
             return [OcrLine(text="世界", confidence=1.0, bbox=(200, 30, 60, 30))]
         if name == "loot_entry_right_col":
             return [
-                OcrLine(text="搁浅的货轮", confidence=0.98, bbox=(32, 627, 110, 28))
+                OcrLine(text="搁浅的货轮", confidence=0.98, bbox=(32, 627, 142, 655))
             ]
         return []
 
@@ -444,7 +444,7 @@ def test_verify_world_treasure_loot_entry_ocr_fallback_when_red_dot_lowers_templ
     proof = pipeline.verify_world_treasure_loot_entry(frame, frame_id="red_dot_entry")
     assert proof is not None
     assert proof.context_kind == "world_treasure_loot_entry"
-    assert 795.0 <= proof.x <= 865.0
+    assert 832.0 <= proof.x <= 868.0
     assert 920.0 <= proof.y <= 950.0
     assert proof.exempted_zones == frozenset({"right_shop_and_packs_col"})
     assert "treasure_loot_ocr_label" in proof.anchor_scores

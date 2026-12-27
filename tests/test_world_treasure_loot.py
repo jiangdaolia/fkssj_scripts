@@ -134,7 +134,7 @@ def _build_loot_contract_harness(
     mod.units = (unit,)
     reg = ModuleRegistry([mod])
     preempt_flag = [False]
-    cfg = _sample_loot_cfg(repeat_attack=(mode == "dispatch_normal"))
+    cfg = _sample_loot_cfg(repeat_attack=False)
 
     h = build_contract_offline_context(
         frames=[synthesize_clean_hud_frame()],
