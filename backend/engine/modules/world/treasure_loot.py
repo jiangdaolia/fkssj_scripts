@@ -98,6 +98,7 @@ from backend.engine.modules.world.treasure_loot_vision import (
     LOOT_COOLDOWN_KEY,
     LOOT_DEFAULT_RETRY_COOLDOWN_S,
     LOOT_DEPART_ARRIVAL_BUFFER_S,
+    LOOT_DURABILITY_RATIO_TOLERANCE,
     LOOT_IDLE_RECHECK_MIN_S,
     LOOT_LEVEL_MEDIUM,
     LOOT_LEVEL_MEGA1,
@@ -1292,7 +1293,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             ):
                 max_dur = max_durs.get(row.index, DEFAULT_FLEET_MAX_DURABILITY)
                 threshold_ratio = min(1.0, thresholds[row.index] / float(max(1, max_dur)))
-                if row.durability_ratio < threshold_ratio:
+                if row.durability_ratio <= threshold_ratio + LOOT_DURABILITY_RATIO_TOLERANCE:
                     low_durability_indices.append(row.index)
                     continue
             healthy_idle_targets.append(row.index)
