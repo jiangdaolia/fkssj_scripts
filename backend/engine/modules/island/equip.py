@@ -161,7 +161,11 @@ async def _persist_equip_state(
     updated_rt["cooldowns"] = cooldowns
     updated_rt[EQUIP_RUNTIME_SNAPSHOT_KEY] = dict(snapshot_payload)
     ctx.runtime_state = updated_rt
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
+    legacy = (
+        ctx.as_legacy_cycle_context()
+        if hasattr(ctx, "as_legacy_cycle_context")
+        else None
+    )
     if legacy is not None:
         legacy.runtime_state = dict(updated_rt)
 
@@ -261,7 +265,11 @@ def _update_slots_from_obs(
             equip_type=effective_type,
             quality_code=q_code,
             material_name=obs.material_name
-            or (existing.material_name if existing else default_material_name(effective_type, q_code)),
+            or (
+                existing.material_name
+                if existing
+                else default_material_name(effective_type, q_code)
+            ),
             material_stock=(
                 obs.dedicated_stock
                 if obs.dedicated_stock is not None
@@ -373,7 +381,10 @@ class IslandEquipForgeTask(BaseAutonomousTask):
         wait_s = post_click_settle_s(ctx)
         hud_frame = capture_frame(ctx)
         if is_clean_hud_frame(ctx, hud_frame):
-            if has_equip_shortcut_ready_badge(hud_frame.frame_bgr) and not allow_collect:
+            if (
+                has_equip_shortcut_ready_badge(hud_frame.frame_bgr)
+                and not allow_collect
+            ):
                 ctx.set_module_output(_ENTRY_COLLECT_BLOCKED_KEY, True)
                 return EntryVerificationResult.ok(
                     target_name="equip_ready_but_collect_disabled",
@@ -459,13 +470,13 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             cfg.get("makeTypes") if isinstance(cfg.get("makeTypes"), list) else ()
         )
         make_qualities = normalize_equip_qualities(
-            cfg.get("makeQualities") if isinstance(cfg.get("makeQualities"), list) else ()
+            cfg.get("makeQualities")
+            if isinstance(cfg.get("makeQualities"), list)
+            else ()
         )
 
         prev_snap = _read_snapshot_dict(ctx.runtime_state)
-        last_forged_type = (
-            str(prev_snap.get("lastForgedType") or "").strip() or None
-        )
+        last_forged_type = str(prev_snap.get("lastForgedType") or "").strip() or None
         recent_ops: list[dict[str, Any]] = (
             list(prev_snap.get("recentOps"))
             if isinstance(prev_snap.get("recentOps"), list)
@@ -681,7 +692,9 @@ class IslandEquipForgeTask(BaseAutonomousTask):
 
         universal_by_quality: dict[str, int] = {}
         if current_obs.active_quality and current_obs.universal_stock is not None:
-            universal_by_quality[current_obs.active_quality] = current_obs.universal_stock
+            universal_by_quality[current_obs.active_quality] = (
+                current_obs.universal_stock
+            )
 
         for tab_name in scan_tabs:
             raise_if_interrupted(ctx)
@@ -708,7 +721,9 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                     gold = tab_obs.gold
                 _update_slots_from_obs(slots, tab_obs, tab_type=current_tab)
                 if tab_obs.active_quality and tab_obs.universal_stock is not None:
-                    universal_by_quality[tab_obs.active_quality] = tab_obs.universal_stock
+                    universal_by_quality[tab_obs.active_quality] = (
+                        tab_obs.universal_stock
+                    )
                     _sync_universal_for_quality(
                         slots,
                         quality_code=tab_obs.active_quality,
@@ -741,7 +756,10 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                     )
                     if not need_detail:
                         continue
-                    if current_obs.active_type == tab_name and current_obs.active_quality == q_code:
+                    if (
+                        current_obs.active_type == tab_name
+                        and current_obs.active_quality == q_code
+                    ):
                         continue
                     center = resolve_card_center(current_obs.card_fractions, q_code)
                     if center is None:
@@ -762,7 +780,9 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                         gold = q_obs.gold
                     _update_slots_from_obs(slots, q_obs, tab_type=tab_name)
                     if q_obs.active_quality and q_obs.universal_stock is not None:
-                        universal_by_quality[q_obs.active_quality] = q_obs.universal_stock
+                        universal_by_quality[q_obs.active_quality] = (
+                            q_obs.universal_stock
+                        )
                         _sync_universal_for_quality(
                             slots,
                             quality_code=q_obs.active_quality,
@@ -945,8 +965,10 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                 panel_state=after_obs.state,
                 collected_count=collected_count,
                 forge_level=after_obs.forge_level or current_obs.forge_level,
-                forge_exp_current=after_obs.forge_exp_current or current_obs.forge_exp_current,
-                forge_exp_total=after_obs.forge_exp_total or current_obs.forge_exp_total,
+                forge_exp_current=after_obs.forge_exp_current
+                or current_obs.forge_exp_current,
+                forge_exp_total=after_obs.forge_exp_total
+                or current_obs.forge_exp_total,
                 gold=after_obs.gold if after_obs.gold is not None else gold,
                 material_slots=dict(slots),
                 skipped_reason="点击开始锻造后未检测到进入锻造状态",
@@ -983,7 +1005,9 @@ class IslandEquipForgeTask(BaseAutonomousTask):
         used_slot = slots.get(used_key)
         if used_slot is not None and used_slot.material_stock is not None:
             ded_used = min(used_slot.material_stock, candidate.material_need)
-            univ_used = max(0, candidate.material_need - ded_used) if desired_checked else 0
+            univ_used = (
+                max(0, candidate.material_need - ded_used) if desired_checked else 0
+            )
             new_univ = (
                 max(0, (used_slot.universal_stock or 0) - univ_used)
                 if used_slot.universal_stock is not None
@@ -1016,7 +1040,8 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             remaining_s=rem_s,
             next_due_at_ms=next_due,
             forge_level=after_obs.forge_level or current_obs.forge_level,
-            forge_exp_current=after_obs.forge_exp_current or current_obs.forge_exp_current,
+            forge_exp_current=after_obs.forge_exp_current
+            or current_obs.forge_exp_current,
             forge_exp_total=after_obs.forge_exp_total or current_obs.forge_exp_total,
             gold=after_obs.gold if after_obs.gold is not None else gold,
             material_slots=dict(slots),
@@ -1078,7 +1103,7 @@ class IslandEquipForgeTask(BaseAutonomousTask):
     ) -> None:
         _ = (reason, session)
         wait_s = post_click_settle_s(ctx)
-        for step in range(4):
+        for step in range(6):
             frame = capture_frame(ctx)
             if is_clean_hud_frame(ctx, frame):
                 return
@@ -1123,7 +1148,9 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             )
             univ_tag = "（万能图纸补齐）" if result.used_universal else ""
             collect_tag = (
-                f"领取 {result.collected_count} 件并" if result.collected_count > 0 else ""
+                f"领取 {result.collected_count} 件并"
+                if result.collected_count > 0
+                else ""
             )
             rem_desc = (
                 f"预计 {result.remaining_s // 60} 分 {result.remaining_s % 60} 秒后完工"

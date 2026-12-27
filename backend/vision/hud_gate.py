@@ -78,6 +78,8 @@ CONGRATS_OVERLAY_KEYWORDS: tuple[str, ...] = (
     "恭喜获得",
     "获得奖励",
     "恭喜升级",
+    "锻造等级提升",
+    "等级提升",
     "点击空白区域",
     "点击任意区域",
     "点击空白处",
@@ -145,7 +147,9 @@ class HudGateConfig:
         if self.max_steps < 1:
             raise ValueError(f"max_steps must be >= 1, got {self.max_steps}")
         if self.max_unchanged_steps < 1:
-            raise ValueError(f"max_unchanged_steps must be >= 1, got {self.max_unchanged_steps}")
+            raise ValueError(
+                f"max_unchanged_steps must be >= 1, got {self.max_unchanged_steps}"
+            )
 
 
 @dataclass(frozen=True)
@@ -182,7 +186,9 @@ class HudGateResult:
     hud_check: HudAnchorCheckResult | None = None
 
 
-def compute_canvas_frame_mad(prev_frame_ref: np.ndarray, curr_frame_ref: np.ndarray) -> float:
+def compute_canvas_frame_mad(
+    prev_frame_ref: np.ndarray, curr_frame_ref: np.ndarray
+) -> float:
     """计算两帧基准 9:16 游戏画布区（去除顶栏）的平均绝对像素差，用于判断点击后画面是否变化。"""
     if prev_frame_ref.shape != curr_frame_ref.shape:
         return 255.0
@@ -269,7 +275,11 @@ class HudGate:
             if callable(record_verified):
                 record_verified(proof.x, proof.y, proof=proof, label=label)
             else:
-                driver.click(proof.x, proof.y, label=f"verified_anchor:{proof.anchor_name}:{proof.frame_id}|{label}")
+                driver.click(
+                    proof.x,
+                    proof.y,
+                    label=f"verified_anchor:{proof.anchor_name}:{proof.frame_id}|{label}",
+                )
 
     def _issue_modal_proof(
         self,
@@ -314,7 +324,9 @@ class HudGate:
         except KeyError:
             return None
 
-    def _classify_world_overlay(self, frame: CapturedFrame) -> WorldOverlayClassification | None:
+    def _classify_world_overlay(
+        self, frame: CapturedFrame
+    ) -> WorldOverlayClassification | None:
         classifier = getattr(self.ports.vision, "classify_world_overlay", None)
         if not callable(classifier):
             return None
@@ -424,14 +436,18 @@ class HudGate:
             return f"检测到白色引导手指模板（score={finger_match.score:.2f}）"
 
         # 2. 底部 NPC 对白框 OCR 检测
-        npc_text, _ = self._safe_ocr_text(frame, NPC_DIALOGUE_ROI, roi_name="npc_dialogue")
+        npc_text, _ = self._safe_ocr_text(
+            frame, NPC_DIALOGUE_ROI, roi_name="npc_dialogue"
+        )
         if npc_text:
             for kw in NPC_DIALOGUE_KEYWORDS:
                 if kw in npc_text:
                     return f"检测到升级强制引导 NPC 对白（命中关键词：{kw}）"
 
         # 3. 画面中部白色引导手指/新手引导 OCR 检测
-        guide_text, _ = self._safe_ocr_text(frame, TUTORIAL_GUIDE_ROI, roi_name="tutorial_guide")
+        guide_text, _ = self._safe_ocr_text(
+            frame, TUTORIAL_GUIDE_ROI, roi_name="tutorial_guide"
+        )
         if guide_text:
             for kw in TUTORIAL_FINGER_KEYWORDS:
                 if kw in guide_text:
@@ -442,7 +458,15 @@ class HudGate:
     def _classify_p0_to_p3(
         self,
         frame: CapturedFrame,
-    ) -> tuple[Literal["P0", "P1", "P2", "P3"], str, str, tuple[tuple[float, float, VerifiedAnchorProof | None], ...]] | None:
+    ) -> (
+        tuple[
+            Literal["P0", "P1", "P2", "P3"],
+            str,
+            str,
+            tuple[tuple[float, float, VerifiedAnchorProof | None], ...],
+        ]
+        | None
+    ):
         """按 P0 -> P1 -> P2 -> P3 严格白名单顺序分类当前遮挡并返回待执行点击计划。
 
         返回 `(priority, action_name, detail, click_plan)`，
@@ -489,8 +513,12 @@ class HudGate:
                 )
 
         # P1b: 祝贺遮罩 / 离线收益无 ✕ 奖励浮层（点击底部安全空白处关闭）
-        header_text, _ = self._safe_ocr_text(frame, MODAL_HEADER_ROI, roi_name="modal_header")
-        footer_text, _ = self._safe_ocr_text(frame, MODAL_FOOTER_ROI, roi_name="modal_footer")
+        header_text, _ = self._safe_ocr_text(
+            frame, MODAL_HEADER_ROI, roi_name="modal_header"
+        )
+        footer_text, _ = self._safe_ocr_text(
+            frame, MODAL_FOOTER_ROI, roi_name="modal_footer"
+        )
         combined_modal_text = f"{header_text} {footer_text}"
         for kw in CONGRATS_OVERLAY_KEYWORDS:
             if kw in combined_modal_text:
@@ -550,7 +578,10 @@ class HudGate:
         # 置于 P1a/P1b/P2/P2b 之后、P3a 之前，绝不劫持既有安全清场；高危 `购买 💎` 子卡零点击安全熔断
         world_overlay = self._classify_world_overlay(frame)
         if world_overlay is not None:
-            if world_overlay.kind == "paid_hazard_subcard" or world_overlay.dismiss_pt is None:
+            if (
+                world_overlay.kind == "paid_hazard_subcard"
+                or world_overlay.dismiss_pt is None
+            ):
                 raise _PaidHazardDetected(world_overlay.detail or world_overlay.kind)
             wx, wy = world_overlay.dismiss_pt
             proof: VerifiedAnchorProof | None = None
@@ -570,7 +601,9 @@ class HudGate:
 
         # P3a: 左下角红色返回箭头按钮（退出子面板）
         red_match = self._safe_match_anchor(frame, "red_back_btn")
-        if (red_match is not None and red_match.matched) or has_red_back_btn(frame.frame_bgr):
+        if (red_match is not None and red_match.matched) or has_red_back_btn(
+            frame.frame_bgr
+        ):
             if red_match is not None and red_match.matched:
                 rx, ry = float(red_match.center[0]), float(red_match.center[1])
             else:
@@ -765,7 +798,10 @@ class HudGate:
                             "closeClicks": conv.close_clicks,
                         },
                     )
-                    if not conv.converged or residual_ad_attempts > max_residual_ad_attempts:
+                    if (
+                        not conv.converged
+                        or residual_ad_attempts > max_residual_ad_attempts
+                    ):
                         return HudGateResult(
                             passed=False,
                             steps_taken=len(actions),
@@ -796,7 +832,10 @@ class HudGate:
                     action="max_steps_exceeded",
                     outcome="circuit_breaker",
                     detail=reason,
-                    meta={"steps": len(actions), "missingAnchors": list(hud_check.missing_anchors)},
+                    meta={
+                        "steps": len(actions),
+                        "missingAnchors": list(hud_check.missing_anchors),
+                    },
                 )
                 return HudGateResult(
                     passed=False,
@@ -814,8 +853,12 @@ class HudGate:
                 plan = self._classify_p0_to_p3(frame)
             except _PaidHazardDetected as hazard:
                 return self._paid_hazard_breaker(
-                    frame=frame, actions=actions, detail=hazard.detail,
-                    account_id=account_id, epoch=epoch, stage=stage,
+                    frame=frame,
+                    actions=actions,
+                    detail=hazard.detail,
+                    account_id=account_id,
+                    epoch=epoch,
+                    stage=stage,
                 )
             if plan is None:
                 # 未知遮挡：先等待防抖再抓一帧复检，复检仍未知则零盲点试探直接触发安全熔断
@@ -827,8 +870,13 @@ class HudGate:
                     recheck_frame, in_go_get_context=in_go_get_context
                 )
                 if tutorial_recheck is not None:
-                    recheck_ad_sig = ad_player.probe_frame(recheck_frame, include_settlement=False)
-                    if not recheck_ad_sig.has_ad_chrome and not recheck_ad_sig.retention_modal_detected:
+                    recheck_ad_sig = ad_player.probe_frame(
+                        recheck_frame, include_settlement=False
+                    )
+                    if (
+                        not recheck_ad_sig.has_ad_chrome
+                        and not recheck_ad_sig.retention_modal_detected
+                    ):
                         return HudGateResult(
                             passed=False,
                             steps_taken=len(actions),
@@ -863,8 +911,12 @@ class HudGate:
                     plan = self._classify_p0_to_p3(frame)
                 except _PaidHazardDetected as hazard:
                     return self._paid_hazard_breaker(
-                        frame=frame, actions=actions, detail=hazard.detail,
-                        account_id=account_id, epoch=epoch, stage=stage,
+                        frame=frame,
+                        actions=actions,
+                        detail=hazard.detail,
+                        account_id=account_id,
+                        epoch=epoch,
+                        stage=stage,
                     )
                 if plan is None:
                     # 仅在 P0–P3 全部未命中后复核未知非微信广告落地页 / H5 / 小程序外跳（严守防劫持顺序）
@@ -940,7 +992,11 @@ class HudGate:
                 action=f"{priority}:{action_name}",
                 outcome="clicked",
                 detail=detail,
-                meta={"step": record.step, "coords": executed_coords, "frameId": frame.frame_id},
+                meta={
+                    "step": record.step,
+                    "coords": executed_coords,
+                    "frameId": frame.frame_id,
+                },
             )
 
             prev_frame = frame
