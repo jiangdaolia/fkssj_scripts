@@ -695,11 +695,52 @@ def test_treasure_loot_repeat_attack_dispatch_returns_waiting_schedule_for_same_
 
 
 def test_farm_growing_plot_info_clamps_absurd_ocr_duration() -> None:
-    """实机回归：农田 OCR 误读出 500 小时成熟倒计时须被丢弃为 0，绝不再休眠 21 天。"""
-    from backend.engine.modules.island.farm import _parse_growing_plot_info
+    """实机回归：农田 OCR 误读出 500 小时须丢弃为 0，且农田单查唤醒间隔严格上限 30 分钟。"""
+    from backend.engine.modules.island.farm import (
+        FARM_COOLDOWN_NEXT_MATURE_AT_KEY,
+        FARM_MAX_SINGLE_CHECK_WAIT_S,
+        _parse_growing_plot_info,
+        resolve_stored_farm_wake_at_ms,
+    )
 
     crop_ok, rem_ok = _parse_growing_plot_info("胡萝卜 49分26秒 加速")
     assert crop_ok == "胡萝卜" and rem_ok == 49 * 60 + 26
 
     crop_bad, rem_bad = _parse_growing_plot_info("小麦 500小时12分 加速")
     assert crop_bad == "小麦" and rem_bad == 0
+
+    now_ms = 1_798_334_000_000
+    # 50 分钟后成熟的作物，单查唤醒钳制在 30 分钟
+    wake_ms, tag = resolve_stored_farm_wake_at_ms(
+        {
+            "cooldowns": {
+                f"island.farm:{FARM_COOLDOWN_NEXT_MATURE_AT_KEY}": now_ms
+                + 50 * 60 * 1000
+            }
+        },
+        now_ms=now_ms,
+    )
+    assert tag == "farm_shortest"
+    assert wake_ms == now_ms + FARM_MAX_SINGLE_CHECK_WAIT_S * 1000
+
+    # 10 分钟后成熟的作物保持精准成熟唤醒（+2m 延迟 = 12m < 30m）
+    wake_short, _ = resolve_stored_farm_wake_at_ms(
+        {
+            "cooldowns": {
+                f"island.farm:{FARM_COOLDOWN_NEXT_MATURE_AT_KEY}": now_ms
+                + 10 * 60 * 1000
+            }
+        },
+        now_ms=now_ms,
+    )
+    assert wake_short is not None and wake_short < now_ms + 15 * 60 * 1000
+
+    # compute_farm_independent_wake_at_ms 同样受 30 分钟单查上限钳制
+    from backend.engine.three_module_loop import compute_farm_independent_wake_at_ms
+
+    ind_wake_ms, ind_tag = compute_farm_independent_wake_at_ms(
+        now_ms=now_ms,
+        earliest_farm_ms=now_ms + 50 * 60 * 1000,
+    )
+    assert ind_tag == "farm_shortest"
+    assert ind_wake_ms == now_ms + FARM_MAX_SINGLE_CHECK_WAIT_S * 1000
