@@ -20,6 +20,10 @@ from backend.engine.core.contracts import ActionEvidence
 from backend.engine.modules.world import _io
 from backend.engine.modules.world.fleet_service import WorldFleetService
 from backend.engine.modules.world.fleet_solver import FleetState
+from backend.engine.modules.world.treasure_loot_vision import (
+    FLEET_MAX_DURABILITY_MAX,
+    FLEET_MAX_DURABILITY_MIN,
+)
 from backend.vision.ports import CapturedFrame
 
 # 实机标定坐标（894×1674 基准坐标系，全部零命中黑名单）
@@ -100,7 +104,7 @@ def repair_world_fleets_on_map(
             m_dur = _DURABILITY_FRACTION_RE.search(t)
             if m_dur is not None:
                 max_val = int(m_dur.group(2))
-                if 500 <= max_val <= 99999:
+                if FLEET_MAX_DURABILITY_MIN <= max_val <= FLEET_MAX_DURABILITY_MAX:
                     observed_max_durabilities[idx] = max_val
                 break
         has_repair_btn = any(t == "维修" for t in texts)
@@ -155,7 +159,7 @@ def repair_world_fleets_on_map(
     )
 
 
-def read_marching_fleet_countdowns(
+def read_busy_fleet_countdowns(
     fleet_service: WorldFleetService,
     ctx: TaskExecutionContext,
     fleet_indices: Sequence[int],
@@ -176,15 +180,18 @@ def read_marching_fleet_countdowns(
         if include_garrisoned
         else (FleetState.MARCHING,)
     )
-    marching_indices: list[int] = []
+    busy_indices: list[int] = []
     remaining_secs: list[int] = []
     for idx in fleet_indices:
         slot = slot_by_idx.get(idx)
         if slot is not None and slot.state in busy_states:
-            marching_indices.append(idx)
+            busy_indices.append(idx)
             if slot.march_remaining_s is not None and slot.march_remaining_s > 0:
                 remaining_secs.append(int(slot.march_remaining_s))
-    return tuple(marching_indices), tuple(remaining_secs)
+    return tuple(busy_indices), tuple(remaining_secs)
+
+
+read_marching_fleet_countdowns = read_busy_fleet_countdowns
 
 
 async def persist_world_module_cooldowns(
@@ -240,6 +247,7 @@ __all__ = [
     "WorldFleetRepairBatchResult",
     "close_world_fleet_detail_if_open",
     "persist_world_module_cooldowns",
+    "read_busy_fleet_countdowns",
     "read_marching_fleet_countdowns",
     "repair_world_fleets_on_map",
 ]

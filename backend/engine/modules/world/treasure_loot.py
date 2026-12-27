@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
@@ -66,7 +66,7 @@ from backend.engine.modules.world._treasure_loot_card import (
 )
 from backend.engine.modules.world.fleet_repair import (
     persist_world_module_cooldowns,
-    read_marching_fleet_countdowns,
+    read_busy_fleet_countdowns,
 )
 from backend.engine.modules.world.fleet_service import (
     CheckboxState,
@@ -83,6 +83,7 @@ from backend.engine.modules.world.treasure_loot_repair import (
     DEFAULT_FLEET_MAX_DURABILITY,
     WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
     WorldTreasureLootRepairTask,
+    encode_fleet_index_mask,
     is_treasure_loot_repair_enabled,
     read_loot_repair_int_cooldown,
     resolve_fleet_max_durabilities,
@@ -109,12 +110,13 @@ from backend.engine.modules.world.treasure_loot_vision import (
     LOOT_REFRESH_BUFFER_MS,
     LOOT_REPAIR_DONE_HOUR_KEY,
     LOOT_REPAIR_DUE_AT_KEY,
-    LOOT_REPAIR_MID_RUN_KEY,
+    LOOT_REPAIR_MID_RUN_MASK_KEY,
     LOOT_REPAIR_TRIGGER_HOUR_KEY,
     LOOT_REPEAT_RECHECK_S,
     LOOT_TARGET_GO_BTN_PT,
     LOOT_TARGET_RANK_BTN_PT,
     LOOT_TRANSIENT_RETRY_S,
+    MAX_WORLD_FLEETS,
     TreasureLootFleetPlan,
     TreasureLootListObservation,
     TreasureLootOverview,
@@ -122,6 +124,7 @@ from backend.engine.modules.world.treasure_loot_vision import (
     compute_next_allowed_hour_ms,
     filter_eligible_plans_for_target,
     is_hour_allowed_for_plan,
+    next_shanghai_midnight_ms,
     observe_treasure_loot_list,
     observe_treasure_loot_overview,
     observe_treasure_loot_target,
@@ -141,8 +144,11 @@ _MAX_RECENT_OPS = 10
 
 
 def _build_implemented_config_paths() -> tuple[str, ...]:
-    paths: list[str] = ["world.treasureLoot.enabled"]
-    for idx in range(3):
+    paths: list[str] = [
+        "world.treasureLoot.enabled",
+        "world.fleet.repairThresholds",
+    ]
+    for idx in range(MAX_WORLD_FLEETS):
         prefix = f"world.treasureLoot.fleets.{idx}"
         paths.extend(
             (
@@ -159,8 +165,11 @@ def _build_implemented_config_paths() -> tuple[str, ...]:
 
 
 def _build_watched_config_paths() -> tuple[tuple[str, ...], ...]:
-    paths: list[tuple[str, ...]] = [("world", "treasureLoot", "enabled")]
-    for idx in range(3):
+    paths: list[tuple[str, ...]] = [
+        ("world", "treasureLoot", "enabled"),
+        ("world", "fleet", "repairThresholds"),
+    ]
+    for idx in range(MAX_WORLD_FLEETS):
         s = str(idx)
         paths.extend(
             (
@@ -210,14 +219,6 @@ def _read_stored_next_due_ms(
 
 def _format_op_time(now_ms: int) -> str:
     return datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%H:%M:%S")
-
-
-def _next_shanghai_midnight_ms(now_ms: int) -> int:
-    dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
-    next_day = (dt + timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    return int(next_day.timestamp() * 1000) + LOOT_REFRESH_BUFFER_MS
 
 
 def _resolve_player_nickname(ctx: TaskExecutionContext) -> str:
@@ -571,7 +572,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         repeat_wait_from_march = False
         if not eligible_by_daily:
             # 今日领奖已满且无「每次参与」舰队 -> 排程至次日 Asia/Shanghai 00:00，避免空转
-            wake_candidates.append(_next_shanghai_midnight_ms(finish_now_ms))
+            wake_candidates.append(next_shanghai_midnight_ms(finish_now_ms))
         else:
             if overview.refresh_in_s is not None and overview.refresh_in_s > 0:
                 wake_candidates.append(
@@ -621,8 +622,9 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         extra_cooldowns: dict[str, int] = {}
         peer_drafts: dict[str, TaskExecutionDraft] = {}
         if low_durability_indices and is_treasure_loot_repair_enabled(ctx):
+            mid_mask = encode_fleet_index_mask(low_durability_indices)
             extra_cooldowns[LOOT_REPAIR_DUE_AT_KEY] = finish_now_ms
-            extra_cooldowns[LOOT_REPAIR_MID_RUN_KEY] = 1
+            extra_cooldowns[LOOT_REPAIR_MID_RUN_MASK_KEY] = mid_mask
             peer_drafts[WORLD_TREASURE_LOOT_REPAIR_TASK_ID] = (
                 TaskExecutionDraft.waiting_schedule(
                     finish_now_ms,
@@ -650,7 +652,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             )
             if done_hour != cur_hour_key and pending_repair_due is None:
                 extra_cooldowns[LOOT_REPAIR_DUE_AT_KEY] = finish_now_ms
-                extra_cooldowns[LOOT_REPAIR_MID_RUN_KEY] = 0
+                extra_cooldowns[LOOT_REPAIR_MID_RUN_MASK_KEY] = 0
                 extra_cooldowns[LOOT_REPAIR_TRIGGER_HOUR_KEY] = cur_hour_key
                 # 同步通过 peer_drafts 通知调度器立即解除同模块修船任务原有长休眠槽位
                 peer_drafts[WORLD_TREASURE_LOOT_REPAIR_TASK_ID] = (
@@ -1089,11 +1091,17 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         # 低于阈值的残血舰队留港交由同模块 repair 中途维修，健康空闲舰队照常出征。
         repair_enabled = is_treasure_loot_repair_enabled(ctx)
         thresholds = resolve_fleet_repair_thresholds(ctx)
-        max_durs = resolve_fleet_max_durabilities(ctx.runtime_state)
+        max_durs = resolve_fleet_max_durabilities(
+            ctx.runtime_state, module_id=self._module_id
+        )
         healthy_idle_targets: list[int] = []
         low_durability_indices: list[int] = []
         for row in idle_rows:
-            if repair_enabled and row.durability_ratio is not None and 0 <= row.index < 3:
+            if (
+                repair_enabled
+                and row.durability_ratio is not None
+                and 0 <= row.index < MAX_WORLD_FLEETS
+            ):
                 max_dur = max_durs.get(row.index, DEFAULT_FLEET_MAX_DURABILITY)
                 threshold_ratio = min(1.0, thresholds[row.index] / float(max(1, max_dur)))
                 if row.durability_ratio < threshold_ratio:
@@ -1144,6 +1152,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             return _FleetDispatchOutcome(
                 reason="出征前复核「选择舰队」弹窗失真，已取消出征",
                 transient_retry=True,
+                low_durability_indices=tuple(low_durability_indices),
             )
         checked_indices = tuple(
             r.index for r in verify_obs.rows if r.checkbox is CheckboxState.CHECKED
@@ -1159,6 +1168,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             return _FleetDispatchOutcome(
                 reason="选择舰队勾选状态复核不一致，已安全取消出征",
                 transient_retry=True,
+                low_durability_indices=tuple(low_durability_indices),
             )
         if (
             verify_obs.gasoline_balance is None
@@ -1172,7 +1182,10 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:close_fleet_select_low_gas",
                 settle_s=settle,
             )
-            return _FleetDispatchOutcome(reason="汽油余额不可信或不足，已安全取消出征")
+            return _FleetDispatchOutcome(
+                reason="汽油余额不可信或不足，已安全取消出征",
+                low_durability_indices=tuple(low_durability_indices),
+            )
 
         safe_click(
             ctx,
@@ -1195,6 +1208,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             return _FleetDispatchOutcome(
                 reason="点击出征后选队弹窗未关闭，正交验真未通过",
                 transient_retry=True,
+                low_durability_indices=tuple(low_durability_indices),
             )
 
         # 弹窗已关闭回到大地图：若底层货轮详情弹窗仍压着先点左侧空白关掉（撤退本就要关，零额外点击），
@@ -1209,7 +1223,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 settle_s=settle,
             )
             bar_frame = capture_frame(ctx)
-        _marching, march_secs = read_marching_fleet_countdowns(
+        _marching, march_secs = read_busy_fleet_countdowns(
             self._fleet_service,
             ctx,
             checked_indices,
@@ -1219,7 +1233,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             ports = getattr(ctx, "ports", None)
             if ports is not None:
                 ports.clock.sleep_interruptible(0.5)
-            _marching, march_secs = read_marching_fleet_countdowns(
+            _marching, march_secs = read_busy_fleet_countdowns(
                 self._fleet_service,
                 ctx,
                 checked_indices,

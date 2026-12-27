@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
@@ -36,20 +36,24 @@ from backend.engine.modules.world._treasure_loot_card import WORLD_CARD_NAME
 from backend.engine.modules.world.fleet_repair import (
     close_world_fleet_detail_if_open,
     persist_world_module_cooldowns,
-    read_marching_fleet_countdowns,
+    read_busy_fleet_countdowns,
     repair_world_fleets_on_map,
 )
 from backend.engine.modules.world.fleet_service import WorldFleetService
 from backend.engine.modules.world.navigator import WorldNavigator
 from backend.engine.modules.world.treasure_loot_vision import (
     DEFAULT_FLEET_MAX_DURABILITY,
-    LOOT_FLEET_MAX_DURABILITY_KEY,
+    FLEET_MAX_DURABILITY_MAX,
+    FLEET_MAX_DURABILITY_MIN,
+    LOOT_FLEET_MAX_DUR_KEY_PREFIX,
     LOOT_REFRESH_BUFFER_MS,
     LOOT_REPAIR_DONE_HOUR_KEY,
     LOOT_REPAIR_DUE_AT_KEY,
-    LOOT_REPAIR_MID_RUN_KEY,
+    LOOT_REPAIR_MID_RUN_MASK_KEY,
     LOOT_REPAIR_TRIGGER_HOUR_KEY,
     LOOT_REPEAT_RECHECK_S,
+    MAX_WORLD_FLEETS,
+    next_shanghai_midnight_ms,
     parse_fleet_loot_plans,
 )
 
@@ -64,12 +68,13 @@ def shanghai_hour_key(now_ms: int) -> int:
     return int(dt.strftime("%Y%m%d%H"))
 
 
-def _next_shanghai_midnight_ms(now_ms: int) -> int:
-    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
-    next_day = (dt + timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    return int(next_day.timestamp() * 1000) + LOOT_REFRESH_BUFFER_MS
+def encode_fleet_index_mask(indices: tuple[int, ...] | list[int]) -> int:
+    """将 0..2 舰队槽位列表编码为位掩码（如 `[1]` -> `2`，`[0, 2]` -> `5`）。"""
+    mask = 0
+    for idx in indices:
+        if 0 <= int(idx) < MAX_WORLD_FLEETS:
+            mask |= 1 << int(idx)
+    return mask
 
 
 def resolve_fleet_repair_thresholds(source: Any) -> tuple[int, int, int]:
@@ -80,7 +85,7 @@ def resolve_fleet_repair_thresholds(source: Any) -> tuple[int, int, int]:
     raw = fleet.get("repairThresholds") if isinstance(fleet, Mapping) else None
     out: list[int] = [1600, 1600, 1600]
     if isinstance(raw, (list, tuple)):
-        for idx in range(min(3, len(raw))):
+        for idx in range(min(MAX_WORLD_FLEETS, len(raw))):
             val = raw[idx]
             if isinstance(val, bool) or val is None:
                 continue
@@ -94,23 +99,18 @@ def resolve_fleet_repair_thresholds(source: Any) -> tuple[int, int, int]:
 
 def resolve_fleet_max_durabilities(
     runtime_state: Mapping[str, Any] | None,
+    *,
+    module_id: str = _WORLD_TREASURE_LOOT_MODULE_ID,
 ) -> dict[int, int]:
-    """读取会话中已观测到的各舰队最大耐久上限（如 `2500`），缺省由调用方回落 `DEFAULT_FLEET_MAX_DURABILITY`。"""
+    """从持久化 `cooldowns` 整型键（`fleet_max_dur_0/1/2`）读取实测各舰队最大耐久上限。"""
     out: dict[int, int] = {}
-    if not isinstance(runtime_state, Mapping):
-        return out
-    raw = runtime_state.get(LOOT_FLEET_MAX_DURABILITY_KEY)
-    if not isinstance(raw, Mapping):
-        return out
-    for k, v in raw.items():
-        if isinstance(v, bool) or v is None:
-            continue
-        try:
-            idx = int(k)
-            val = int(v)
-        except (TypeError, ValueError):
-            continue
-        if 0 <= idx < 3 and 500 <= val <= 99999:
+    for idx in range(MAX_WORLD_FLEETS):
+        val = read_loot_repair_int_cooldown(
+            runtime_state,
+            module_id=module_id,
+            key=f"{LOOT_FLEET_MAX_DUR_KEY_PREFIX}{idx}",
+        )
+        if val is not None and FLEET_MAX_DURABILITY_MIN <= val <= FLEET_MAX_DURABILITY_MAX:
             out[idx] = val
     return out
 
@@ -223,7 +223,7 @@ class WorldTreasureLootRepairTask(BaseAutonomousTask):
         # 未武装待修标记时零点击长休眠至次日零点，严禁借用 loot_next 防止抢船途中误醒；
         # 由 `world.treasureLoot:loot` 在残血中途维修或目标货轮清空时经 peer_drafts 精准唤醒。
         return TaskEligibility.waiting_schedule(
-            _next_shanghai_midnight_ms(view.now_ms),
+            next_shanghai_midnight_ms(view.now_ms),
             reason="等待货轮残血阈值触发或清空后维修",
             persistent=True,
         )
@@ -253,7 +253,7 @@ class WorldTreasureLootRepairTask(BaseAutonomousTask):
                 module_id=self._module_id,
                 updates={
                     LOOT_REPAIR_DUE_AT_KEY: 0,
-                    LOOT_REPAIR_MID_RUN_KEY: 0,
+                    LOOT_REPAIR_MID_RUN_MASK_KEY: 0,
                     LOOT_REPAIR_TRIGGER_HOUR_KEY: 0,
                 },
             )
@@ -264,27 +264,33 @@ class WorldTreasureLootRepairTask(BaseAutonomousTask):
                 verified_noop_reason="未启用货轮舰队",
             )
 
-        is_mid_run = (
+        mid_run_mask = (
             read_loot_repair_int_cooldown(
                 ctx.runtime_state,
                 module_id=self._module_id,
-                key=LOOT_REPAIR_MID_RUN_KEY,
+                key=LOOT_REPAIR_MID_RUN_MASK_KEY,
             )
-            is not None
+            or 0
+        )
+        is_mid_run = mid_run_mask > 0
+        candidate_fleets = (
+            tuple(idx for idx in enabled_fleets if (mid_run_mask & (1 << idx)) != 0)
+            if is_mid_run
+            else enabled_fleets
         )
 
         # 1. 零弹窗瞄一眼大世界左下角「我的舰队」栏：跳过行军中与驻防/交战中的未回港舰队
-        busy_indices, busy_secs = read_marching_fleet_countdowns(
+        busy_indices, busy_secs = read_busy_fleet_countdowns(
             self._fleet_service,
             ctx,
-            enabled_fleets,
+            candidate_fleets,
             include_garrisoned=True,
         )
         busy_set = set(busy_indices)
         busy_fleets = [idx + 1 for idx in busy_indices]
-        repair_targets = [idx for idx in enabled_fleets if idx not in busy_set]
+        repair_targets = [idx for idx in candidate_fleets if idx not in busy_set]
 
-        # 2. 对当前空闲的启用舰队执行共享普通汽油满血维修
+        # 2. 对当前空闲的目标舰队执行共享普通汽油满血维修
         batch = (
             repair_world_fleets_on_map(
                 ctx,
@@ -305,25 +311,22 @@ class WorldTreasureLootRepairTask(BaseAutonomousTask):
         repaired_fleets = list(batch.repaired_fleets) if batch is not None else []
         full_fleets = list(batch.full_fleets) if batch is not None else []
         evidences = batch.evidences if batch is not None else ()
-        merged_max_dur = resolve_fleet_max_durabilities(ctx.runtime_state)
+        max_dur_updates: dict[str, int] = {}
         if batch is not None and batch.observed_max_durabilities:
             for k, v in batch.observed_max_durabilities.items():
-                merged_max_dur[int(k)] = int(v)
-        runtime_extras = (
-            {LOOT_FLEET_MAX_DURABILITY_KEY: merged_max_dur} if merged_max_dur else None
-        )
+                max_dur_updates[f"{LOOT_FLEET_MAX_DUR_KEY_PREFIX}{int(k)}"] = int(v)
         finish_now_ms = live_now_ms(ctx)
 
-        # 3a. 中途残血维修模式：仅给当前留港空闲的残血舰队点修，绝不等待正在打船的健康队，也不写本小时完成标记
+        # 3a. 中途残血维修模式：仅给指定残血掩码中的留港空闲舰队点修，绝不误修健康空闲队、不写本小时完成标记
         if is_mid_run:
             await persist_world_module_cooldowns(
                 ctx,
                 module_id=self._module_id,
                 updates={
                     LOOT_REPAIR_DUE_AT_KEY: 0,
-                    LOOT_REPAIR_MID_RUN_KEY: 0,
+                    LOOT_REPAIR_MID_RUN_MASK_KEY: 0,
+                    **max_dur_updates,
                 },
-                runtime_extras=runtime_extras,
             )
             if repaired_fleets:
                 summary = f"货轮中途残血维修：已启动舰队 {repaired_fleets} 普通维修" + (
@@ -347,8 +350,11 @@ class WorldTreasureLootRepairTask(BaseAutonomousTask):
                 verified_noop_reason="loot_midrun_no_idle_damaged_fleet",
             )
 
-        # 3b. 货轮清空后全员维修：若仍有启用舰队在行军/交战未回港，按最早返航倒计时 + 5s 排程补修，不写完成标记
-        if busy_fleets:
+        # 3b. 货轮清空后全员维修：仍有舰队在行军/交战未回港，或存在未成功打开详情验真的空闲目标 -> 等待补修绝不误记完成
+        unverified_targets = len(repair_targets) > (
+            len(repaired_fleets) + len(full_fleets)
+        )
+        if busy_fleets or unverified_targets:
             wait_s = (
                 min(busy_secs) + int(LOOT_REFRESH_BUFFER_MS // 1000)
                 if busy_secs
@@ -358,15 +364,20 @@ class WorldTreasureLootRepairTask(BaseAutonomousTask):
             await persist_world_module_cooldowns(
                 ctx,
                 module_id=self._module_id,
-                updates={LOOT_REPAIR_DUE_AT_KEY: retry_at_ms},
-                runtime_extras=runtime_extras,
+                updates={
+                    LOOT_REPAIR_DUE_AT_KEY: retry_at_ms,
+                    **max_dur_updates,
+                },
             )
             summary_parts: list[str] = []
             if repaired_fleets:
                 summary_parts.append(f"已启动舰队 {repaired_fleets} 普通维修")
-            summary_parts.append(
-                f"舰队 {busy_fleets} 仍在出征/返航中，约 {wait_s} 秒后回港补修"
-            )
+            if busy_fleets:
+                summary_parts.append(
+                    f"舰队 {busy_fleets} 仍在出征/返航中，约 {wait_s} 秒后回港补修"
+                )
+            else:
+                summary_parts.append(f"存在未验真舰队状态，约 {wait_s} 秒后重试补修")
             summary = "；".join(summary_parts)
             return TaskExecutionDraft.waiting_schedule(
                 retry_at_ms,
@@ -402,11 +413,11 @@ class WorldTreasureLootRepairTask(BaseAutonomousTask):
             module_id=self._module_id,
             updates={
                 LOOT_REPAIR_DUE_AT_KEY: 0,
-                LOOT_REPAIR_MID_RUN_KEY: 0,
+                LOOT_REPAIR_MID_RUN_MASK_KEY: 0,
                 LOOT_REPAIR_TRIGGER_HOUR_KEY: 0,
                 LOOT_REPAIR_DONE_HOUR_KEY: done_hour,
+                **max_dur_updates,
             },
-            runtime_extras=runtime_extras,
         )
         if repaired_fleets:
             summary = f"货轮清空后满血维修：已启动舰队 {repaired_fleets} 普通维修" + (
@@ -458,6 +469,7 @@ __all__ = [
     "DEFAULT_FLEET_MAX_DURABILITY",
     "WORLD_TREASURE_LOOT_REPAIR_TASK_ID",
     "WorldTreasureLootRepairTask",
+    "encode_fleet_index_mask",
     "is_treasure_loot_repair_enabled",
     "read_loot_repair_int_cooldown",
     "resolve_fleet_max_durabilities",

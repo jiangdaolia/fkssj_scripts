@@ -1623,7 +1623,7 @@ def test_estimate_fleet_select_durability_ratio_on_live_fixture_and_synthetic() 
 
 
 def test_treasure_loot_midrun_threshold_splits_healthy_dispatch_and_damaged_repair() -> None:
-    """实机需求：按 world.fleet.repairThresholds=[2100,2100,2100]（84%）过滤残血舰队；健康队照常出征，残血队中途修船且不写 done_hour。"""
+    """实机需求：按 world.fleet.repairThresholds=[2100,2100,2100]（84%）过滤残血舰队；健康队照常出征，残血队经位掩码精准中途修船、持久化满耐久且不误修健康空闲队、不写 done_hour。"""
     from backend.engine.modules.world.fleet_repair import (
         FLEET_DETAIL_REPAIR_SAFE_PT,
         FLEET_DETAIL_SAFE_DISMISS_PT,
@@ -1632,11 +1632,13 @@ def test_treasure_loot_midrun_threshold_splits_healthy_dispatch_and_damaged_repa
     from backend.engine.modules.world.treasure_loot_repair import (
         WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
         WorldTreasureLootRepairTask,
+        resolve_fleet_max_durabilities,
     )
     from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_FLEET_MAX_DUR_KEY_PREFIX,
         LOOT_REPAIR_DONE_HOUR_KEY,
         LOOT_REPAIR_DUE_AT_KEY,
-        LOOT_REPAIR_MID_RUN_KEY,
+        LOOT_REPAIR_MID_RUN_MASK_KEY,
     )
 
     unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
@@ -1645,20 +1647,22 @@ def test_treasure_loot_midrun_threshold_splits_healthy_dispatch_and_damaged_repa
         "repairThresholds": [2100, 2100, 2100],
     }
     h.ctx.desired_config["world"]["treasureLoot"]["fleets"][0]["repeatAttack"] = True
-    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][1] = {
-        "enabled": True,
-        "levels": 3,
-        "hours": [],
-        "participationMode": "always",
-        "departureProgressMax": 99,
-        "maxPersonalProgress": 100,
-        "repeatAttack": True,
-    }
-    # 舰队 0 满血 96% (>= 84% 阈值)，舰队 1 残血 60% (< 84% 阈值)
+    for idx in (1, 2):
+        h.ctx.desired_config["world"]["treasureLoot"]["fleets"][idx] = {
+            "enabled": True,
+            "levels": 3,
+            "hours": [],
+            "participationMode": "always",
+            "departureProgressMax": 99,
+            "maxPersonalProgress": 100,
+            "repeatAttack": True,
+        }
+    # 舰队 0 满血 96% (>= 84%)、舰队 1 残血 60% (< 84%)、舰队 2 健康 90%（且随后回港空闲用于验证不误修）
     state["fleet0_checked"] = True
     state["fleet1_checked"] = False
+    state["fleet2_checked"] = False
 
-    def _two_fleet_select(ctx: Any, frame: Any) -> FleetSelectSnapshot:
+    def _three_fleet_select(ctx: Any, frame: Any) -> FleetSelectSnapshot:
         _ = (ctx, frame)
         if state["screen"] != "fleet_select":
             return FleetSelectSnapshot(
@@ -1687,27 +1691,39 @@ def test_treasure_loot_midrun_threshold_splits_healthy_dispatch_and_damaged_repa
                     else CheckboxState.UNCHECKED,
                     durability_ratio=0.60,
                 ),
+                FleetSelectRow(
+                    index=2,
+                    name="舰队三",
+                    state=FleetState.MARCHING,
+                    power=2_100_000,
+                    checkbox=CheckboxState.UNCHECKED,
+                    march_remaining_s=15,
+                    durability_ratio=0.90,
+                ),
             ),
             gasoline_balance=50_000,
             gasoline_cost=500,
         )
 
-    unit._fleet_service.read_fleet_select = _two_fleet_select  # type: ignore[method-assign]
+    unit._fleet_service.read_fleet_select = _three_fleet_select  # type: ignore[method-assign]
     rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
     assert state["dispatched"] is True
     assert rep.pipeline_report is not None
     outcome = rep.pipeline_report.outcome
-    # 健康舰队 0 出征，同时通过 peer_outcomes + mid_run=1 立刻唤醒同模块 repair 给残血舰队 1 点修
+    # 健康舰队 0 出征，同时通过 peer_outcomes + mid_run_mask=2（仅 1<<1）立刻唤醒同模块 repair 给残血舰队 1 点修
     assert WORLD_TREASURE_LOOT_REPAIR_TASK_ID in outcome.peer_outcomes
     cds = h.ctx.runtime_state.get("cooldowns", {})
-    assert int(cds[f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_MID_RUN_KEY}"]) == 1
+    assert int(cds[f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_MID_RUN_MASK_KEY}"]) == (
+        1 << 1
+    )
 
-    # 紧接着运行中途修船：舰队 0 正在行军跳过，仅给留港舰队 1 点修，且绝不写 done_hour
+    # 紧接着运行中途修船：舰队 0 行军中、舰队 1 残血空闲、舰队 2 健康已回港空闲（但不在残血掩码内）
     fleet_svc = WorldFleetService()
     repair_task = WorldTreasureLootRepairTask(fleet_service=fleet_svc)
     repair_state: dict[str, Any] = {
         "detail_open": False,
         "repaired": set(),
+        "selected": set(),
         "selected_idx": 0,
     }
     fleet_svc.read_world_status = lambda _ctx, _f=None: WorldFleetStatus(  # type: ignore[method-assign]
@@ -1715,6 +1731,7 @@ def test_treasure_loot_midrun_threshold_splits_healthy_dispatch_and_damaged_repa
         slots=(
             FleetSlot(index=0, state=FleetState.MARCHING, march_remaining_s=45),
             FleetSlot(index=1, state=FleetState.IDLE, march_remaining_s=None),
+            FleetSlot(index=2, state=FleetState.IDLE, march_remaining_s=None),
         ),
         coarse_gasoline=50_000,
     )
@@ -1737,7 +1754,9 @@ def test_treasure_loot_midrun_threshold_splits_healthy_dispatch_and_damaged_repa
     def _repair_click(x: float, y: float, **kwargs: Any) -> None:
         label = str(kwargs.get("label") or "")
         if "select_fleet_" in label:
-            repair_state["selected_idx"] = int(label.rsplit("_", 1)[-1]) - 1
+            idx = int(label.rsplit("_", 1)[-1]) - 1
+            repair_state["selected_idx"] = idx
+            repair_state["selected"].add(idx)
         elif "view_fleet_" in label:
             repair_state["detail_open"] = True
         elif abs(x - FLEET_DETAIL_REPAIR_SAFE_PT[0]) < 5 and abs(
@@ -1750,24 +1769,38 @@ def test_treasure_loot_midrun_threshold_splits_healthy_dispatch_and_damaged_repa
     h.bundle.ports.input_driver.click = _repair_click  # type: ignore[method-assign]
     draft = asyncio.run(repair_task.execute(h.ctx))
     assert draft.status is TaskOutcomeStatus.COMPLETED
+    # 严格只修掩码指定的残血舰队 1，绝不点选/误修健康的空闲舰队 2
+    assert repair_state["selected"] == {1}
     assert repair_state["repaired"] == {1}
     cds_after = h.ctx.runtime_state.get("cooldowns", {})
     assert int(cds_after[f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_DUE_AT_KEY}"]) == 0
-    assert int(cds_after[f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_MID_RUN_KEY}"]) == 0
+    assert (
+        int(cds_after[f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_MID_RUN_MASK_KEY}"])
+        == 0
+    )
     # 中途修船绝不写入 done_hour，保留万吨清空后的全员修满机会
-    assert int(cds_after.get(f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_DONE_HOUR_KEY}", 0)) == 0
-    assert h.ctx.runtime_state.get("fleetMaxDurabilities", {}).get(1) == 2500
+    assert (
+        int(cds_after.get(f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_DONE_HOUR_KEY}", 0))
+        == 0
+    )
+    # 详情页观测到的实测满耐久持久化落入 cooldowns，跨波次/重启不丢失
+    assert (
+        int(cds_after[f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_FLEET_MAX_DUR_KEY_PREFIX}1"])
+        == 2500
+    )
+    assert resolve_fleet_max_durabilities(h.ctx.runtime_state) == {1: 2500}
 
 
 def test_treasure_loot_repair_never_wakes_on_loot_next_and_waits_for_garrisoned_fleet() -> (
     None
 ):
-    """实机回归（14:01/14:14 现场）：未武装时 repair 绝不借用 loot_next 误醒；清空后遇到 GARRISONED 交战舰队须等待回港不误判满血。"""
+    """实机回归（14:01/14:14 现场）：未武装时 repair 绝不借用 loot_next 误醒；清空后遇交战舰队或详情未验真须等待补修不误写 done_hour。"""
     from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
     from backend.engine.modules.world.treasure_loot_repair import (
         WorldTreasureLootRepairTask,
     )
     from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_REPAIR_DONE_HOUR_KEY,
         LOOT_REPAIR_DUE_AT_KEY,
     )
 
@@ -1818,3 +1851,26 @@ def test_treasure_loot_repair_never_wakes_on_loot_next_and_waits_for_garrisoned_
     draft = asyncio.run(repair_task2.execute(h.ctx))
     assert draft.status is TaskOutcomeStatus.WAITING_SCHEDULE
     assert draft.wake_at_ms is not None and draft.wake_at_ms >= now_ms + 55_000
+
+    # 清空后维修底栏瞬态漏识且未能打开详情验真（OCR 返回空）：不得误判全员满血并落盘 done_hour
+    fleet_svc.read_world_status = lambda _ctx, _f=None: WorldFleetStatus(  # type: ignore[method-assign]
+        frame_id="bar_empty",
+        slots=(),
+        coarse_gasoline=50_000,
+    )
+    h.bundle.ports.vision.ocr_roi = lambda _img, _roi, **_kw: []  # type: ignore[method-assign]
+    draft_unverified = asyncio.run(repair_task2.execute(h.ctx))
+    assert draft_unverified.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert (
+        draft_unverified.wake_at_ms is not None
+        and draft_unverified.wake_at_ms >= now_ms + 55_000
+    )
+    cds_unverified = h.ctx.runtime_state.get("cooldowns", {})
+    assert (
+        int(
+            cds_unverified.get(
+                f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_DONE_HOUR_KEY}", 0
+            )
+        )
+        == 0
+    )

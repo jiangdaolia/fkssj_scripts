@@ -90,11 +90,14 @@ LOOT_MODAL_SAFE_DISMISS_PT: tuple[float, float] = (32.0, 800.0)
 
 LOOT_COOLDOWN_KEY = "loot_next_due_at"
 LOOT_REPAIR_DUE_AT_KEY = "loot_repair_due_at"
-LOOT_REPAIR_MID_RUN_KEY = "loot_repair_mid_run"
+LOOT_REPAIR_MID_RUN_MASK_KEY = "loot_repair_mid_run_mask"
 LOOT_REPAIR_TRIGGER_HOUR_KEY = "loot_repair_trigger_hour"
 LOOT_REPAIR_DONE_HOUR_KEY = "loot_repair_done_hour"
-LOOT_FLEET_MAX_DURABILITY_KEY = "fleetMaxDurabilities"
+LOOT_FLEET_MAX_DUR_KEY_PREFIX = "fleet_max_dur_"
 DEFAULT_FLEET_MAX_DURABILITY = 2500
+FLEET_MAX_DURABILITY_MIN = 500
+FLEET_MAX_DURABILITY_MAX = 99999
+MAX_WORLD_FLEETS = 3
 LOOT_DEFAULT_RETRY_COOLDOWN_S = 600
 LOOT_REFRESH_BUFFER_MS = 5_000
 LOOT_REPEAT_RECHECK_S = 60
@@ -102,7 +105,6 @@ LOOT_TRANSIENT_RETRY_S = 30
 LOOT_MIN_RETURN_RECHECK_S = 20
 LOOT_DEPART_ARRIVAL_BUFFER_S = 10
 LOOT_MAX_ARRIVAL_RECHECK_S = 120
-LOOT_MAX_RETURN_RECHECK_S = 300
 
 # 档位标准编码（与 schema.json `lootLevels` 对齐）
 LOOT_LEVEL_SMALL = "small"
@@ -374,6 +376,15 @@ def parse_fleet_loot_plans(
             )
         )
     return tuple(plans)
+
+
+def next_shanghai_midnight_ms(now_ms: int) -> int:
+    """计算下一个北京时间 00:00 + 刷新缓冲的毫秒时间戳。"""
+    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
+    next_day = (dt + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return int(next_day.timestamp() * 1000) + LOOT_REFRESH_BUFFER_MS
 
 
 def is_hour_allowed_for_plan(plan: TreasureLootFleetPlan, now_ms: int) -> bool:
