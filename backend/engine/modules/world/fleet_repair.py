@@ -10,12 +10,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
 from backend.engine.modules.world import _io
+from backend.engine.modules.world.fleet_service import WorldFleetService
+from backend.engine.modules.world.fleet_solver import FleetState
 from backend.vision.ports import CapturedFrame
 
 # 实机标定坐标（894×1674 基准坐标系，全部零命中黑名单）
@@ -137,6 +140,62 @@ def repair_world_fleets_on_map(
     )
 
 
+def read_marching_fleet_countdowns(
+    fleet_service: WorldFleetService,
+    ctx: TaskExecutionContext,
+    fleet_indices: Sequence[int],
+    *,
+    frame: CapturedFrame | None = None,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """零弹窗读取大世界左下角「我的舰队」栏，返回指定槽位中正行军舰队索引及有效剩余倒计时（秒）。"""
+    try:
+        status = fleet_service.read_world_status(ctx, frame)
+    except RuntimeError:
+        return (), ()
+    if status is None or not status.slots:
+        return (), ()
+    slot_by_idx = {slot.index: slot for slot in status.slots}
+    marching_indices: list[int] = []
+    remaining_secs: list[int] = []
+    for idx in fleet_indices:
+        slot = slot_by_idx.get(idx)
+        if slot is not None and slot.state is FleetState.MARCHING:
+            marching_indices.append(idx)
+            if slot.march_remaining_s is not None and slot.march_remaining_s > 0:
+                remaining_secs.append(int(slot.march_remaining_s))
+    return tuple(marching_indices), tuple(remaining_secs)
+
+
+async def persist_world_module_cooldowns(
+    ctx: TaskExecutionContext,
+    *,
+    module_id: str,
+    updates: Mapping[str, int],
+    runtime_extras: Mapping[str, Any] | None = None,
+) -> None:
+    """共享冷却持久化：原子写入 EngineSink 并同步刷新当前与 legacy runtime_state 镜像。"""
+    normalized = {str(k): int(v) for k, v in updates.items()}
+    if hasattr(ctx, "update_module_cooldowns"):
+        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
+            await ctx.update_module_cooldowns(module_id, normalized)
+    updated_rt = dict(ctx.runtime_state)
+    merged_cds = dict(updated_rt.get("cooldowns") or {})
+    for k, v in normalized.items():
+        merged_cds[f"{module_id}:{k}"] = v
+    updated_rt["cooldowns"] = merged_cds
+    if runtime_extras:
+        for ek, ev in runtime_extras.items():
+            updated_rt[str(ek)] = ev
+    ctx.runtime_state = updated_rt
+    legacy = (
+        ctx.as_legacy_cycle_context()
+        if hasattr(ctx, "as_legacy_cycle_context")
+        else None
+    )
+    if legacy is not None:
+        legacy.runtime_state = dict(updated_rt)
+
+
 def close_world_fleet_detail_if_open(
     ctx: TaskExecutionContext,
     *,
@@ -159,5 +218,7 @@ __all__ = [
     "WORLD_FLEET_VIEW_BTN_PT",
     "WorldFleetRepairBatchResult",
     "close_world_fleet_detail_if_open",
+    "persist_world_module_cooldowns",
+    "read_marching_fleet_countdowns",
     "repair_world_fleets_on_map",
 ]

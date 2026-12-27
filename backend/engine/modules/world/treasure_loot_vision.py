@@ -90,6 +90,7 @@ LOOT_MODAL_SAFE_DISMISS_PT: tuple[float, float] = (32.0, 800.0)
 
 LOOT_COOLDOWN_KEY = "loot_next_due_at"
 LOOT_REPAIR_DUE_AT_KEY = "loot_repair_due_at"
+LOOT_REPAIR_TRIGGER_HOUR_KEY = "loot_repair_trigger_hour"
 LOOT_REPAIR_DONE_HOUR_KEY = "loot_repair_done_hour"
 LOOT_DEFAULT_RETRY_COOLDOWN_S = 600
 LOOT_REFRESH_BUFFER_MS = 5_000

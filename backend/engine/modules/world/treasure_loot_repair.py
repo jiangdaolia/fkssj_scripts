@@ -35,16 +35,18 @@ from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.world._treasure_loot_card import WORLD_CARD_NAME
 from backend.engine.modules.world.fleet_repair import (
     close_world_fleet_detail_if_open,
+    persist_world_module_cooldowns,
+    read_marching_fleet_countdowns,
     repair_world_fleets_on_map,
 )
 from backend.engine.modules.world.fleet_service import WorldFleetService
-from backend.engine.modules.world.fleet_solver import FleetState
 from backend.engine.modules.world.navigator import WorldNavigator
 from backend.engine.modules.world.treasure_loot_vision import (
     LOOT_COOLDOWN_KEY,
     LOOT_REFRESH_BUFFER_MS,
     LOOT_REPAIR_DONE_HOUR_KEY,
     LOOT_REPAIR_DUE_AT_KEY,
+    LOOT_REPAIR_TRIGGER_HOUR_KEY,
     LOOT_REPEAT_RECHECK_S,
     compute_next_allowed_hour_ms,
     parse_fleet_loot_plans,
@@ -111,30 +113,6 @@ def read_loot_repair_int_cooldown(
     except (TypeError, ValueError):
         return None
     return val if val > 0 else None
-
-
-async def _persist_repair_cooldowns(
-    ctx: TaskExecutionContext,
-    *,
-    module_id: str,
-    updates: Mapping[str, int],
-) -> None:
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(module_id, dict(updates))
-    updated_rt = dict(ctx.runtime_state)
-    merged_cds = dict(updated_rt.get("cooldowns") or {})
-    for k, v in updates.items():
-        merged_cds[f"{module_id}:{k}"] = int(v)
-    updated_rt["cooldowns"] = merged_cds
-    ctx.runtime_state = updated_rt
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
 
 
 class WorldTreasureLootRepairTask(BaseAutonomousTask):
@@ -228,10 +206,13 @@ class WorldTreasureLootRepairTask(BaseAutonomousTask):
         now_ms = live_now_ms(ctx)
         enabled_fleets = _active_loot_fleet_indices(ctx)
         if not enabled_fleets:
-            await _persist_repair_cooldowns(
+            await persist_world_module_cooldowns(
                 ctx,
                 module_id=self._module_id,
-                updates={LOOT_REPAIR_DUE_AT_KEY: 0},
+                updates={
+                    LOOT_REPAIR_DUE_AT_KEY: 0,
+                    LOOT_REPAIR_TRIGGER_HOUR_KEY: 0,
+                },
             )
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
@@ -241,24 +222,14 @@ class WorldTreasureLootRepairTask(BaseAutonomousTask):
             )
 
         # 1. 零弹窗瞄一眼大世界左下角「我的舰队」栏：跳过仍在返航路上的舰队，等返航后再补修
-        marching_fleets: list[int] = []
-        marching_secs: list[int] = []
-        repair_targets: list[int] = list(enabled_fleets)
-        try:
-            bar = self._fleet_service.read_world_fleet_bar(ctx)
-        except Exception:
-            bar = None
-        if bar is not None and bar.slots:
-            slot_by_idx = {s.index: s for s in bar.slots}
-            repair_targets = []
-            for idx in enabled_fleets:
-                slot = slot_by_idx.get(idx)
-                if slot is not None and slot.state is FleetState.MARCHING:
-                    marching_fleets.append(idx + 1)
-                    if slot.march_remaining_s is not None and slot.march_remaining_s > 0:
-                        marching_secs.append(int(slot.march_remaining_s))
-                else:
-                    repair_targets.append(idx)
+        marching_indices, marching_secs = read_marching_fleet_countdowns(
+            self._fleet_service,
+            ctx,
+            enabled_fleets,
+        )
+        marching_set = set(marching_indices)
+        marching_fleets = [idx + 1 for idx in marching_indices]
+        repair_targets = [idx for idx in enabled_fleets if idx not in marching_set]
 
         # 2. 对当前空闲的启用舰队执行共享普通汽油满血维修
         batch = (
@@ -291,7 +262,7 @@ class WorldTreasureLootRepairTask(BaseAutonomousTask):
                 else LOOT_REPEAT_RECHECK_S
             )
             retry_at_ms = finish_now_ms + wait_s * 1000
-            await _persist_repair_cooldowns(
+            await persist_world_module_cooldowns(
                 ctx,
                 module_id=self._module_id,
                 updates={LOOT_REPAIR_DUE_AT_KEY: retry_at_ms},
@@ -325,13 +296,20 @@ class WorldTreasureLootRepairTask(BaseAutonomousTask):
                 ),
             )
 
-        # 4. 全部启用舰队均已检查/启动维修 -> 记录本小时完成并清除待修标记
-        await _persist_repair_cooldowns(
+        # 4. 全部启用舰队均已检查/启动维修 -> 按原始触发小时落盘完成标记（防跨整点返航补修污染新整点）
+        trigger_hour = read_loot_repair_int_cooldown(
+            ctx.runtime_state,
+            module_id=self._module_id,
+            key=LOOT_REPAIR_TRIGGER_HOUR_KEY,
+        )
+        done_hour = trigger_hour if trigger_hour is not None else shanghai_hour_key(now_ms)
+        await persist_world_module_cooldowns(
             ctx,
             module_id=self._module_id,
             updates={
                 LOOT_REPAIR_DUE_AT_KEY: 0,
-                LOOT_REPAIR_DONE_HOUR_KEY: shanghai_hour_key(now_ms),
+                LOOT_REPAIR_TRIGGER_HOUR_KEY: 0,
+                LOOT_REPAIR_DONE_HOUR_KEY: done_hour,
             },
         )
         if repaired_fleets:

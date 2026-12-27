@@ -1053,6 +1053,25 @@ class TaskPipelineExecutor:
                         panel_group=desc.panel_group,
                     )
 
+                # 同模块非 panel_group 兄弟任务的纯定时重排联动（如货轮清空后立即唤醒同模块修船任务）
+                mod_prefix = f"{desc.task_id.split(':', 1)[0]}:" if ":" in desc.task_id else ""
+                if mod_prefix and draft.peer_drafts:
+                    for pid, peer_draft in draft.peer_drafts.items():
+                        if pid in peer_outcomes or pid == desc.task_id:
+                            continue
+                        if not str(pid).startswith(mod_prefix):
+                            continue
+                        if (
+                            peer_draft.status is TaskOutcomeStatus.WAITING_SCHEDULE
+                            and peer_draft.wake_at_ms is not None
+                        ):
+                            peer_outcomes[pid] = TaskExecutionOutcome.waiting_schedule(
+                                peer_draft.wake_at_ms,
+                                persistent=peer_draft.persistent_schedule,
+                                wait_summary=peer_draft.wait_summary,
+                                made_progress=False,
+                            )
+
                 if peer_outcomes:
                     outcome = TaskExecutionOutcome(
                         status=outcome.status,

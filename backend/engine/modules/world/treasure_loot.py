@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -63,6 +64,10 @@ from backend.engine.modules.world._treasure_loot_card import (
     WORLD_CARD_NAME,
     build_treasure_loot_card,
 )
+from backend.engine.modules.world.fleet_repair import (
+    persist_world_module_cooldowns,
+    read_marching_fleet_countdowns,
+)
 from backend.engine.modules.world.fleet_service import (
     CheckboxState,
     WorldFleetService,
@@ -100,6 +105,7 @@ from backend.engine.modules.world.treasure_loot_vision import (
     LOOT_REFRESH_BUFFER_MS,
     LOOT_REPAIR_DONE_HOUR_KEY,
     LOOT_REPAIR_DUE_AT_KEY,
+    LOOT_REPAIR_TRIGGER_HOUR_KEY,
     LOOT_REPEAT_RECHECK_S,
     LOOT_TARGET_GO_BTN_PT,
     LOOT_TARGET_RANK_BTN_PT,
@@ -246,6 +252,41 @@ def _is_world_map_frame(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool
     return any("基地" in str(ln.text or "") for ln in lines)
 
 
+@dataclass(frozen=True)
+class _FleetDispatchOutcome:
+    sent_indices: tuple[int, ...] = ()
+    reason: str = ""
+    fleet_busy: bool = False
+    busy_remaining_s: int | None = None
+    transient_retry: bool = False
+    dispatched_one_way_s: int | None = None
+
+
+@dataclass(frozen=True)
+class _LootScanOutcome:
+    dispatched_count: int = 0
+    dispatched_entries: tuple[dict[str, Any], ...] = ()
+    skipped_reason: str = ""
+    preempted: bool = False
+    fleet_busy: bool = False
+    busy_remaining_s: int | None = None
+    transient_retry: bool = False
+    dispatched_one_way_s: int | None = None
+
+
+def _build_dispatch_event(result: TreasureLootResult) -> TaskEventContribution:
+    desc = "、".join(
+        f"{e['targetName']}(舰队{','.join(str(i + 1) for i in e['fleetIndices'])})"
+        for e in result.dispatched_entries
+    )
+    return TaskEventContribution(
+        module=WORLD_CARD_NAME,
+        title=f"搁浅的货轮：成功出征 {result.dispatched_count} 支舰队",
+        status="success",
+        desc=desc,
+    )
+
+
 async def _persist_treasure_loot_state(
     ctx: TaskExecutionContext,
     *,
@@ -258,26 +299,12 @@ async def _persist_treasure_loot_state(
     if extra_cooldowns:
         for k, v in extra_cooldowns.items():
             updates[str(k)] = int(v)
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(
-                module_id,
-                updates,
-            )
-    updated_rt = dict(ctx.runtime_state)
-    merged_cds = dict(updated_rt.get("cooldowns") or {})
-    for k, v in updates.items():
-        merged_cds[f"{module_id}:{k}"] = int(v)
-    updated_rt["cooldowns"] = merged_cds
-    updated_rt[LOOT_RUNTIME_SNAPSHOT_KEY] = dict(snapshot_payload)
-    ctx.runtime_state = updated_rt
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
+    await persist_world_module_cooldowns(
+        ctx,
+        module_id=module_id,
+        updates=updates,
+        runtime_extras={LOOT_RUNTIME_SNAPSHOT_KEY: dict(snapshot_payload)},
     )
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
 
 
 class WorldTreasureLootTask(BaseAutonomousTask):
@@ -491,36 +518,26 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             )
         )
 
-        dispatched_count = 0
-        dispatched_entries: list[dict[str, Any]] = []
-        skipped_reason = ""
-        preempted = False
-        fleet_busy = False
-        busy_remaining_s: int | None = None
-        transient_retry = False
-        dispatched_one_way_s: int | None = None
+        scan_outcome = _LootScanOutcome()
 
         if not eligible_by_daily:
-            skipped_reason = "今日货轮领奖次数已满（0/3），等待次日刷新"
+            scan_outcome = _LootScanOutcome(
+                skipped_reason="今日货轮领奖次数已满（0/3），等待次日刷新"
+            )
         elif not has_wanted_stock:
-            skipped_reason = "所选档位当前无剩余货轮，等待下次刷新"
+            scan_outcome = _LootScanOutcome(
+                skipped_reason="所选档位当前无剩余货轮，等待下次刷新"
+            )
         else:
             # 2. 打开「货轮列表」（支持动画延迟复采与首击被吞补点一次）并尝试派遣
             list_obs = self._open_loot_list_with_retry(ctx, settle=settle)
             if not list_obs.is_list_panel:
-                skipped_reason = "点击「货轮列表」后未验真列表弹窗"
-                transient_retry = True
+                scan_outcome = _LootScanOutcome(
+                    skipped_reason="点击「货轮列表」后未验真列表弹窗",
+                    transient_retry=True,
+                )
             else:
-                (
-                    dispatched_count,
-                    dispatched_entries,
-                    skipped_reason,
-                    preempted,
-                    fleet_busy,
-                    busy_remaining_s,
-                    transient_retry,
-                    dispatched_one_way_s,
-                ) = self._scan_list_and_dispatch(
+                scan_outcome = self._scan_list_and_dispatch(
                     ctx,
                     list_obs=list_obs,
                     plans=eligible_by_daily,
@@ -529,6 +546,15 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     settle=settle,
                     recent_ops=recent_ops,
                 )
+
+        dispatched_count = scan_outcome.dispatched_count
+        dispatched_entries = list(scan_outcome.dispatched_entries)
+        skipped_reason = scan_outcome.skipped_reason
+        preempted = scan_outcome.preempted
+        fleet_busy = scan_outcome.fleet_busy
+        busy_remaining_s = scan_outcome.busy_remaining_s
+        transient_retry = scan_outcome.transient_retry
+        dispatched_one_way_s = scan_outcome.dispatched_one_way_s
 
         # 3. 多等待源取 min(...) 排程下次精准唤醒
         finish_now_ms = live_now_ms(ctx)
@@ -580,6 +606,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
 
         # 目标档位货轮已清空时，联动唤醒同模块 `world.treasureLoot:repair` 在本小时执行一次普通汽油满血修船
         extra_cooldowns: dict[str, int] = {}
+        peer_drafts: dict[str, TaskExecutionDraft] = {}
         if (
             eligible_by_daily
             and not has_wanted_stock
@@ -598,6 +625,17 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             )
             if done_hour != cur_hour_key and pending_repair_due is None:
                 extra_cooldowns[LOOT_REPAIR_DUE_AT_KEY] = finish_now_ms
+                extra_cooldowns[LOOT_REPAIR_TRIGGER_HOUR_KEY] = cur_hour_key
+                # 同步通过 peer_drafts 通知调度器立即解除同模块修船任务原有长休眠槽位
+                peer_drafts[WORLD_TREASURE_LOOT_REPAIR_TASK_ID] = (
+                    TaskExecutionDraft.waiting_schedule(
+                        finish_now_ms,
+                        wait_summary="目标货轮已清空，立即进大世界维修舰队",
+                        persistent=True,
+                        verified_noop=True,
+                        verified_noop_reason="armed_by_treasure_loot_empty",
+                    )
+                )
 
         result = TreasureLootResult(
             verified=True,
@@ -649,6 +687,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 persistent=True,
                 verified_noop=True,
                 verified_noop_reason="treasure_loot_waiting_refresh",
+                peer_drafts=peer_drafts or None,
             )
         has_repeat_plan = any(p.repeat_attack for p in eligible_by_daily)
         evidences = (
@@ -659,16 +698,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 verified=True,
             ),
         )
-        dispatch_desc = "、".join(
-            f"{e['targetName']}(舰队{','.join(str(i + 1) for i in e['fleetIndices'])})"
-            for e in result.dispatched_entries
-        )
-        dispatch_event = TaskEventContribution(
-            module=WORLD_CARD_NAME,
-            title=f"搁浅的货轮：成功出征 {dispatched_count} 支舰队",
-            status="success",
-            desc=dispatch_desc,
-        )
+        dispatch_event = _build_dispatch_event(result)
         if has_repeat_plan:
             # 开启 repeatAttack 时返回 WAITING_SCHEDULE(persistent=True) 而非 COMPLETED(CYCLE)，
             # 确保按行军往返倒计时（或 60s 兜底）在同波次内准点按 P0 唤醒补刀
@@ -740,7 +770,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         now_ms: int,
         settle: float,
         recent_ops: list[dict[str, Any]],
-    ) -> tuple[int, list[dict[str, Any]], str, bool, bool, int | None, bool, int | None]:
+    ) -> _LootScanOutcome:
         """在货轮列表中筛选符合档位的目标、进入详情校验进度并调用舰队安全出征（支持多船切换）。"""
         dispatched_count = 0
         dispatched_entries: list[dict[str, Any]] = []
@@ -756,15 +786,15 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         for scroll_idx in range(_MAX_LIST_SCROLLS + 3):
             raise_if_interrupted(ctx)
             if ctx.should_preempt():
-                return (
-                    dispatched_count,
-                    dispatched_entries,
-                    skipped_reason,
-                    True,
-                    fleet_busy,
-                    busy_remaining_s,
-                    transient_retry,
-                    dispatched_one_way_s,
+                return _LootScanOutcome(
+                    dispatched_count=dispatched_count,
+                    dispatched_entries=tuple(dispatched_entries),
+                    skipped_reason=skipped_reason,
+                    preempted=True,
+                    fleet_busy=fleet_busy,
+                    busy_remaining_s=busy_remaining_s,
+                    transient_retry=transient_retry,
+                    dispatched_one_way_s=dispatched_one_way_s,
                 )
             if attempted_targets >= _MAX_DISPATCH_ATTEMPTS_PER_RUN:
                 break
@@ -885,26 +915,22 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     continue
                 break
 
-            (
-                sent_indices,
-                dispatch_reason,
-                fleet_busy,
-                busy_remaining_s,
-                dispatch_transient_retry,
-                dispatched_one_way_s,
-            ) = self._dispatch_eligible_fleets(
+            dispatch = self._dispatch_eligible_fleets(
                 ctx,
                 target_name=target_obs.name,
                 eligible_plans=eligible_now,
                 settle=settle,
             )
-            if sent_indices:
-                dispatched_count += len(sent_indices)
+            fleet_busy = dispatch.fleet_busy
+            busy_remaining_s = dispatch.busy_remaining_s
+            dispatched_one_way_s = dispatch.dispatched_one_way_s
+            if dispatch.sent_indices:
+                dispatched_count += len(dispatch.sent_indices)
                 dispatched_entries.append(
                     {
                         "targetName": target_obs.name,
                         "levelCode": target_obs.level_code,
-                        "fleetIndices": list(sent_indices),
+                        "fleetIndices": list(dispatch.sent_indices),
                     }
                 )
                 recent_ops.insert(
@@ -912,25 +938,29 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     {
                         "time": _format_op_time(live_now_ms(ctx)),
                         "action": "抢船出征",
-                        "detail": f"{target_obs.name} · 舰队 {','.join(str(i + 1) for i in sent_indices)}",
+                        "detail": f"{target_obs.name} · 舰队 {','.join(str(i + 1) for i in dispatch.sent_indices)}",
                     },
                 )
                 skipped_reason = ""
                 transient_retry = False
             else:
-                skipped_reason = dispatch_reason
-                transient_retry = dispatch_transient_retry
+                skipped_reason = dispatch.reason
+                transient_retry = dispatch.transient_retry
             break
 
-        return (
-            dispatched_count,
-            dispatched_entries,
-            skipped_reason,
-            False,
-            fleet_busy,
-            busy_remaining_s,
-            transient_retry,
-            dispatched_one_way_s,
+        # 总览明示目标档位有船，但列表遍历未识别出任何目标行 -> 视作行 OCR 瞬态漏识，走短冷却重试
+        if dispatched_count == 0 and attempted_targets == 0:
+            transient_retry = True
+
+        return _LootScanOutcome(
+            dispatched_count=dispatched_count,
+            dispatched_entries=tuple(dispatched_entries),
+            skipped_reason=skipped_reason,
+            preempted=False,
+            fleet_busy=fleet_busy,
+            busy_remaining_s=busy_remaining_s,
+            transient_retry=transient_retry,
+            dispatched_one_way_s=dispatched_one_way_s,
         )
 
     def _read_personal_progress_via_rank(
@@ -975,7 +1005,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         target_name: str,
         eligible_plans: tuple[TreasureLootFleetPlan, ...],
         settle: float,
-    ) -> tuple[tuple[int, ...], str, bool, int | None, bool, int | None]:
+    ) -> _FleetDispatchOutcome:
         """点击货轮详情「前往」打开 `选择舰队` 弹窗，仅勾选符合条件的空闲舰队、双校验汽油并正交验真出征。"""
         safe_click(
             ctx,
@@ -992,7 +1022,9 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 ports.clock.sleep_interruptible(0.5)
             obs = self._fleet_service.read_fleet_select(ctx, capture_frame(ctx))
         if obs is None or not obs.rows:
-            return (), "未检测到「选择舰队」弹窗", False, None, True, None
+            return _FleetDispatchOutcome(
+                reason="未检测到「选择舰队」弹窗", transient_retry=True
+            )
 
         wanted_indices = {p.fleet_index for p in eligible_plans}
         idle_targets = [
@@ -1016,7 +1048,11 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:close_fleet_select_no_idle",
                 settle_s=settle,
             )
-            return (), "目标舰队当前均非空闲状态，等待返航补刀", True, min_busy_s, False, None
+            return _FleetDispatchOutcome(
+                reason="目标舰队当前均非空闲状态，等待返航补刀",
+                fleet_busy=True,
+                busy_remaining_s=min_busy_s,
+            )
 
         # 精确同步勾选态：先取消非目标已勾选行，再勾选目标空闲行
         target_set = set(idle_targets[:_MAX_DISPATCH_ATTEMPTS_PER_RUN])
@@ -1045,7 +1081,10 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         # 出征前复核勾选数与汽油余额（不可信即拒，防误耗）
         verify_obs = self._fleet_service.read_fleet_select(ctx, capture_frame(ctx))
         if verify_obs is None or not verify_obs.rows:
-            return (), "出征前复核「选择舰队」弹窗失真，已取消出征", False, None, True, None
+            return _FleetDispatchOutcome(
+                reason="出征前复核「选择舰队」弹窗失真，已取消出征",
+                transient_retry=True,
+            )
         checked_indices = tuple(
             r.index for r in verify_obs.rows if r.checkbox is CheckboxState.CHECKED
         )
@@ -1057,7 +1096,10 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:close_fleet_select_mismatch",
                 settle_s=settle,
             )
-            return (), "选择舰队勾选状态复核不一致，已安全取消出征", False, None, True, None
+            return _FleetDispatchOutcome(
+                reason="选择舰队勾选状态复核不一致，已安全取消出征",
+                transient_retry=True,
+            )
         if (
             verify_obs.gasoline_balance is None
             or verify_obs.gasoline_cost is None
@@ -1070,7 +1112,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:close_fleet_select_low_gas",
                 settle_s=settle,
             )
-            return (), "汽油余额不可信或不足，已安全取消出征", False, None, False, None
+            return _FleetDispatchOutcome(reason="汽油余额不可信或不足，已安全取消出征")
 
         safe_click(
             ctx,
@@ -1090,27 +1132,23 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:close_fleet_select_unverified_depart",
                 settle_s=settle,
             )
-            return (), "点击出征后选队弹窗未关闭，正交验真未通过", False, None, True, None
+            return _FleetDispatchOutcome(
+                reason="点击出征后选队弹窗未关闭，正交验真未通过",
+                transient_retry=True,
+            )
 
         # 弹窗已关闭回到大地图：零弹窗读取左下角「我的舰队」栏，获取刚出征舰队单程行军倒计时
-        min_one_way_s: int | None = None
-        try:
-            bar = self._fleet_service.read_world_fleet_bar(ctx, post_frame)
-        except Exception:
-            bar = None
-        if bar is not None and bar.slots:
-            sent_set = set(checked_indices)
-            march_secs = [
-                int(slot.march_remaining_s)
-                for slot in bar.slots
-                if slot.index in sent_set
-                and slot.state is FleetState.MARCHING
-                and slot.march_remaining_s is not None
-                and slot.march_remaining_s > 0
-            ]
-            if march_secs:
-                min_one_way_s = min(march_secs)
-        return checked_indices, "", False, None, False, min_one_way_s
+        _marching, march_secs = read_marching_fleet_countdowns(
+            self._fleet_service,
+            ctx,
+            checked_indices,
+            frame=post_frame,
+        )
+        min_one_way_s = min(march_secs) if march_secs else None
+        return _FleetDispatchOutcome(
+            sent_indices=checked_indices,
+            dispatched_one_way_s=min_one_way_s,
+        )
 
     async def withdraw(
         self,
@@ -1227,16 +1265,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 desc=result.skipped_reason or "货轮入口或弹窗验真失败",
             )
         if result.dispatched_count > 0:
-            desc = "、".join(
-                f"{e['targetName']}(舰队{','.join(str(i + 1) for i in e['fleetIndices'])})"
-                for e in result.dispatched_entries
-            )
-            return TaskEventContribution(
-                module=WORLD_CARD_NAME,
-                title=f"搁浅的货轮：成功出征 {result.dispatched_count} 支舰队",
-                status="success",
-                desc=desc,
-            )
+            return _build_dispatch_event(result)
         return TaskEventContribution(
             module=WORLD_CARD_NAME,
             title="搁浅的货轮巡检完成",
