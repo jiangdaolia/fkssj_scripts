@@ -109,6 +109,8 @@ LOOT_BATTLE_POLL_INTERVAL_S = 5
 LOOT_BATTLE_POLL_MAX_DWELL_S = 90
 LOOT_RETURN_EXACT_MIN_S = 10
 LOOT_IDLE_RECHECK_MIN_S = 2
+# 选队血条像素测算容差（±1.5%）：确保恰达阈值（如 1100/2500=44.0% 测出 44.3%）立即修船不多送一趟
+LOOT_DURABILITY_RATIO_TOLERANCE = 0.015
 
 # 档位标准编码（与 schema.json `lootLevels` 对齐）
 LOOT_LEVEL_SMALL = "small"

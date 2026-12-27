@@ -44,6 +44,9 @@ FLEET_DETAIL_AFTER_OCR_ROI: tuple[int, int, int, int] = (200, 900, 740, 1320)
 FLEET_DETAIL_REPAIR_SAFE_PT: tuple[float, float] = (446.0, 1211.0)
 FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX: float = 2.0
 FLEET_DETAIL_REPAIR_POST_SETTLE_S: float = 0.35
+# 首次点左下舰队肖像会触发大地图镜头平移至舰队驻地（实测 ~0.4~0.6s），须等镜头稳定弹出「查看」圆钮后再点
+FLEET_PORTRAIT_PAN_SETTLE_S: float = 0.65
+FLEET_DETAIL_ARROW_SETTLE_S: float = 0.35
 # 详情弹窗左侧 `<` 上一舰队切换箭头（实机 detail_fleet2/3.png 标定 bbox x=[9..40], y=[253..339]，零命中全部黑名单）
 FLEET_DETAIL_PREV_FLEET_PT: tuple[float, float] = (24.0, 296.0)
 FLEET_DETAIL_SAFE_DISMISS_PT: tuple[float, float] = (25.0, 800.0)
@@ -140,6 +143,13 @@ def repair_world_fleets_on_map(
         observed_idx: int | None = None
 
         # 1. 若已在更大编号舰队详情内，优先点左侧零黑名单 `<` 箭头连续左切至目标舰队（有界最多步数 = 差值）
+        base_settle = _io.settle_s(ctx)
+        pan_settle = (
+            max(FLEET_PORTRAIT_PAN_SETTLE_S, base_settle) if base_settle > 0.0 else 0.0
+        )
+        arrow_settle = (
+            max(FLEET_DETAIL_ARROW_SETTLE_S, base_settle) if base_settle > 0.0 else 0.0
+        )
         if (
             detail_open
             and current_detail_idx is not None
@@ -152,6 +162,7 @@ def repair_world_fleets_on_map(
                     ctx,
                     FLEET_DETAIL_PREV_FLEET_PT,
                     label=f"{label_prefix}:prev_fleet_{step + 1}_to_{idx + 1}",
+                    settle=arrow_settle,
                 )
                 texts, has_detail, observed_idx = _read_fleet_detail_state(
                     ctx,
@@ -183,17 +194,33 @@ def repair_world_fleets_on_map(
                 ctx,
                 WORLD_FLEET_PORTRAIT_PTS[idx],
                 label=f"{label_prefix}:select_fleet_{idx + 1}",
+                settle=pan_settle,
             )
             _io.click(
                 ctx,
                 WORLD_FLEET_VIEW_BTN_PT,
                 label=f"{label_prefix}:view_fleet_{idx + 1}",
+                settle=arrow_settle,
             )
             texts, has_detail, observed_idx = _read_fleet_detail_state(
                 ctx,
                 label_prefix=label_prefix,
                 tag=f"fleet_{idx + 1}",
             )
+            if not has_detail and base_settle > 0.0:
+                # 首次大地图镜头长距离平移偏慢时，多等 0.4s 补点一次「查看」圆钮
+                _io.sleep_hard_interruptible(ctx, 0.4)
+                _io.click(
+                    ctx,
+                    WORLD_FLEET_VIEW_BTN_PT,
+                    label=f"{label_prefix}:view_fleet_{idx + 1}_retry",
+                    settle=arrow_settle,
+                )
+                texts, has_detail, observed_idx = _read_fleet_detail_state(
+                    ctx,
+                    label_prefix=label_prefix,
+                    tag=f"fleet_{idx + 1}_retry",
+                )
             detail_open = has_detail
             current_detail_idx = observed_idx
 
@@ -350,12 +377,14 @@ def close_world_fleet_detail_if_open(
 
 __all__ = [
     "FLEET_DETAIL_AFTER_OCR_ROI",
+    "FLEET_DETAIL_ARROW_SETTLE_S",
     "FLEET_DETAIL_OCR_ROI",
     "FLEET_DETAIL_PREV_FLEET_PT",
     "FLEET_DETAIL_REPAIR_POST_SETTLE_S",
     "FLEET_DETAIL_REPAIR_SAFE_PT",
     "FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX",
     "FLEET_DETAIL_SAFE_DISMISS_PT",
+    "FLEET_PORTRAIT_PAN_SETTLE_S",
     "WORLD_FLEET_PORTRAIT_PTS",
     "WORLD_FLEET_VIEW_BTN_PT",
     "WorldFleetRepairBatchResult",

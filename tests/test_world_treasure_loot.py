@@ -2304,3 +2304,41 @@ def test_fleet_repair_uses_left_arrow_to_switch_fleets_without_reopening_detail(
         "treasure_loot_repair:view_fleet_2",
         "treasure_loot_repair:view_fleet_1",
     ]
+
+    # 5. 实机回归（17:17 现场）：首次点选舰队肖像镜头平移较慢时，须等待 >=0.65s 并在首击未开窗时自动补点一次「查看」
+    sim["detail_open"] = False
+    sim["repaired"] = set()
+    sim["full"] = set()
+    sim["labels"] = []
+    view_attempts = {"n": 0}
+    h.ctx.tuning = type(h.ctx.tuning)(post_click_settle_s=0.2)
+
+    def _slow_pan_click(x: float, y: float, **kwargs: Any) -> None:
+        label = str(kwargs.get("label") or "")
+        sim["labels"].append(label)
+        if "select_fleet_" in label:
+            sim["cur_idx"] = int(label.rsplit("_", 1)[-1]) - 1
+        elif "view_fleet_" in label:
+            view_attempts["n"] += 1
+            if view_attempts["n"] >= 2:
+                sim["detail_open"] = True
+        elif abs(x - FLEET_DETAIL_REPAIR_SAFE_PT[0]) < 5 and abs(
+            y - FLEET_DETAIL_REPAIR_SAFE_PT[1]
+        ) < 5:
+            sim["repaired"].add(sim["cur_idx"])
+        elif abs(x - FLEET_DETAIL_SAFE_DISMISS_PT[0]) < 5:
+            sim["detail_open"] = False
+
+    h.bundle.ports.input_driver.click = _slow_pan_click  # type: ignore[method-assign]
+    t0 = h.bundle.ports.clock.now_ms()
+    res_pan = repair_world_fleets_on_map(
+        h.ctx,
+        (2,),
+        label_prefix="treasure_loot_repair",
+        evidence_kind="test_pan_retry",
+        evidence_summary_prefix="测试",
+    )
+    t1 = h.bundle.ports.clock.now_ms()
+    assert res_pan.repaired_fleets == (3,)
+    assert "treasure_loot_repair:view_fleet_3_retry" in sim["labels"]
+    assert t1 - t0 >= 1_000
