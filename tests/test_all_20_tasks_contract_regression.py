@@ -140,6 +140,7 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "battle.stage.adAfk:claim",
         "world.radar",
         "world.treasureLoot:loot",
+        "world.treasureLoot:repair",
         "cityWar.core:battle",
         "cityWar.core:prewar_repair",
     }
@@ -266,12 +267,12 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     expected_default_modules = EXPECTED_13_MODULE_IDS
     expected_default_tasks = EXPECTED_20_TASK_IDS
     assert len(expected_default_modules) == 29
-    assert len(expected_default_tasks) == 36
+    assert len(expected_default_tasks) == 37
     assert frozenset(reg.module_ids) == expected_default_modules
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 36
-    assert len(all_units) == 36
+    assert len(all_descs) == 37
+    assert len(all_units) == 37
     assert {t.task_id for t in all_descs} == expected_default_tasks
     assert {u.descriptor.task_id for u in all_units} == expected_default_tasks
 
@@ -366,6 +367,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         equip_contract._build_equip_forge_scenario(),
         pet_breed_contract._build_pet_breed_scenario(),
         treasure_loot_contract._build_treasure_loot_scenario(),
+        treasure_loot_contract._build_treasure_loot_repair_scenario(),
         # Homeland Workshop (10h persistent cycle, Spec #214 / Issue #215)
         homeland_contract._build_homeland_workshop_scenario(),
         # Hero & Antique Free Recruit Countdown (Issue #196)
@@ -380,7 +382,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
-    assert len(scenarios) == 36
+    assert len(scenarios) == 37
     assert len(scenarios) == len(EXPECTED_20_TASK_IDS)
     assert covered_ids == EXPECTED_20_TASK_IDS
 

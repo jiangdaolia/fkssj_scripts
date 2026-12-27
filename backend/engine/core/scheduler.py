@@ -2248,6 +2248,12 @@ class TaskScheduler:
         if not tdesc.preemptible:
             return False
 
+        # 城战独占期（19:58–21:00）开启瞬间强制让权：即使当前正在运行同为 P0 的非城战任务（如货轮抢船）也须立即退出
+        if self._is_suppressed_by_city_war(tdesc.task_id, ts):
+            if running.preempt_requested_at_ms is None:
+                running.preempt_requested_at_ms = ts
+            return True
+
         candidates = self._ready_schedulable_slots(ts)
         if not candidates:
             return False
@@ -2323,6 +2329,17 @@ class TaskScheduler:
             if effective_running_rank_override is not None
             else running_tier.rank
         )
+
+        # 手动优先直启放行软抢占（豁免最小驻留防抖窗）：可打断所有非 P0 任务，仅防打断正在运行的 P0 强时效任务
+        if best.manual_trigger_pending:
+            if (
+                running_eff_rank > PriorityTier.P0.rank
+                or best_tier.rank <= running_eff_rank
+            ):
+                if running.preempt_requested_at_ms is None:
+                    running.preempt_requested_at_ms = ts
+                return True
+            return False
 
         # 同大档位绝不互相抢占，仅严格跨大档位触发
         if best_tier.rank >= running_eff_rank:

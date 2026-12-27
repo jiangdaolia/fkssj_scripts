@@ -15,7 +15,6 @@ import logging
 from typing import Any
 
 from backend.engine.core.contracts import (
-    ActionEvidence,
     BaseAutonomousTask,
     DailyExhaustionEvidence,
     EligibilityView,
@@ -35,28 +34,21 @@ from backend.engine.modules.city_war.loop_logic import (
     next_prewar_repair_window_start_ms,
     resolve_enabled_fleet_indices,
 )
-from backend.engine.modules.world import _io
+from backend.engine.modules.world.fleet_repair import (
+    FLEET_DETAIL_REPAIR_SAFE_PT,
+    FLEET_DETAIL_SAFE_DISMISS_PT,
+    WORLD_FLEET_PORTRAIT_PTS,
+    WORLD_FLEET_VIEW_BTN_PT,
+    close_world_fleet_detail_if_open,
+    repair_world_fleets_on_map,
+)
 from backend.engine.modules.world.navigator import WorldNavigator
-from backend.vision.ports import CapturedFrame
 
 CITY_WAR_PREWAR_REPAIR_TASK_ID = "cityWar.core:prewar_repair"
 CITY_WAR_MODULE_ID = "cityWar.core"
 CITY_WAR_TARGET_CARD = "世界"
 
 logger = logging.getLogger(__name__)
-
-# 实机标定坐标（894×1674 基准坐标系，全部零命中黑名单）
-WORLD_FLEET_PORTRAIT_PTS: tuple[tuple[float, float], ...] = (
-    (65.0, 1365.0),
-    (195.0, 1365.0),
-    (314.0, 1365.0),
-)
-WORLD_FLEET_VIEW_BTN_PT: tuple[float, float] = (447.0, 955.0)
-FLEET_DETAIL_OCR_ROI: tuple[int, int, int, int] = (200, 410, 740, 1320)
-FLEET_DETAIL_AFTER_OCR_ROI: tuple[int, int, int, int] = (200, 900, 740, 1320)
-# 蓝色「维修」按钮上沿安全点（bbox y=[1207..1296]，严格避开 shortage_modal_buy_diamond y1=1215）
-FLEET_DETAIL_REPAIR_SAFE_PT: tuple[float, float] = (446.0, 1210.0)
-FLEET_DETAIL_SAFE_DISMISS_PT: tuple[float, float] = (25.0, 800.0)
 
 
 def _fleet_cfg(source: Any) -> Mapping[str, Any]:
@@ -149,81 +141,22 @@ class CityWarPrewarRepairTask(BaseAutonomousTask):
                 verified_noop_reason="未启用城战舰队",
             )
 
-        repaired_fleets: list[int] = []
-        full_fleets: list[int] = []
-        evidences: list[ActionEvidence] = []
-
-        for idx in enabled_fleets:
-            _io.raise_if_interrupted(ctx)
-            if ctx.should_preempt():
-                return TaskExecutionDraft.preempted(
-                    claimed_made_progress=bool(repaired_fleets),
-                    action_evidences=tuple(evidences),
-                )
-            if idx < 0 or idx >= len(WORLD_FLEET_PORTRAIT_PTS):
-                continue
-
-            _io.click(
-                ctx,
-                WORLD_FLEET_PORTRAIT_PTS[idx],
-                label=f"city_war_prewar:select_fleet_{idx + 1}",
+        batch = repair_world_fleets_on_map(
+            ctx,
+            enabled_fleets,
+            label_prefix="city_war_prewar",
+            evidence_kind="city_war_prewar_repair",
+            evidence_summary_prefix="城战前",
+        )
+        if batch.preempted:
+            return TaskExecutionDraft.preempted(
+                claimed_made_progress=bool(batch.repaired_fleets),
+                action_evidences=batch.evidences,
             )
-            _io.click(
-                ctx,
-                WORLD_FLEET_VIEW_BTN_PT,
-                label=f"city_war_prewar:view_fleet_{idx + 1}",
-            )
-            detail_frame = _io.capture(ctx)
-            lines = _io.ocr_lines(
-                ctx,
-                detail_frame,
-                FLEET_DETAIL_OCR_ROI,
-                roi_name=f"prewar_fleet_{idx + 1}_detail",
-            )
-            texts = [ln.compact for ln in lines]
-            has_detail = any("耐久度" in t for t in texts)
-            has_repair_btn = any(t == "维修" for t in texts)
-            already_repairing = any("正在维修" in t or "加速" in t for t in texts)
 
-            if has_detail and has_repair_btn and not already_repairing:
-                _io.click(
-                    ctx,
-                    FLEET_DETAIL_REPAIR_SAFE_PT,
-                    label=f"city_war_prewar:repair_fleet_{idx + 1}",
-                )
-                after_frame = _io.capture(ctx)
-                after_lines = _io.ocr_lines(
-                    ctx,
-                    after_frame,
-                    FLEET_DETAIL_AFTER_OCR_ROI,
-                    roi_name=f"prewar_fleet_{idx + 1}_after",
-                )
-                after_texts = [ln.compact for ln in after_lines]
-                verified_repairing = any(
-                    "正在维修" in t or "停止维修" in t or "亭止维修" in t
-                    for t in after_texts
-                )
-                if verified_repairing:
-                    repaired_fleets.append(idx + 1)
-                    evidences.append(
-                        ActionEvidence(
-                            kind="city_war_prewar_repair",
-                            summary=f"城战前启动舰队 {idx + 1} 普通汽油满血维修",
-                            before="damaged_idle",
-                            after="repairing",
-                            verified=True,
-                            frame_id=after_frame.frame_id,
-                        )
-                    )
-            elif has_detail:
-                full_fleets.append(idx + 1)
-
-            if has_detail:
-                _io.click(
-                    ctx,
-                    FLEET_DETAIL_SAFE_DISMISS_PT,
-                    label=f"city_war_prewar:close_fleet_{idx + 1}",
-                )
+        repaired_fleets = list(batch.repaired_fleets)
+        full_fleets = list(batch.full_fleets)
+        evidences = list(batch.evidences)
 
         if repaired_fleets:
             summary = f"19:45 城战前满血维修：已启动舰队 {repaired_fleets} 普通维修" + (
@@ -275,16 +208,11 @@ class CityWarPrewarRepairTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        cur: CapturedFrame = _io.capture(ctx)
-        lines = _io.ocr_lines(
-            ctx, cur, FLEET_DETAIL_OCR_ROI, roi_name="prewar_withdraw_detail_check"
+        close_world_fleet_detail_if_open(
+            ctx,
+            label="city_war_prewar:withdraw_close_detail",
+            roi_name="prewar_withdraw_detail_check",
         )
-        if any("耐久度" in ln.compact for ln in lines):
-            _io.click(
-                ctx,
-                FLEET_DETAIL_SAFE_DISMISS_PT,
-                label="city_war_prewar:withdraw_close_detail",
-            )
         self._nav.withdraw(ctx)
 
 

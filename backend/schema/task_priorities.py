@@ -40,8 +40,8 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
     {
         "id": "world.treasureLoot:loot",
         "label": "搁浅的货轮抢船",
-        "defaultTier": "P1",
-        "defaultOrder": 40,
+        "defaultTier": "P0",
+        "defaultOrder": 10,
     },
     {
         "id": "island.farm:replant",
