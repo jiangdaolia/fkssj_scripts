@@ -82,6 +82,28 @@ _TRAD_TO_SIMP_MAP: dict[str, str] = {
     "籃": "篮",
     "氣": "气",
     "疊": "叠",
+    "箏": "筝",
+    "風": "风",
+    "鐵": "铁",
+    "銅": "铜",
+    "銀": "银",
+    "鋁": "铝",
+    "鈦": "钛",
+    "鍋": "锅",
+    "燈": "灯",
+    "櫃": "柜",
+    "鹽": "盐",
+    "麵": "面",
+    "藥": "药",
+    "鈣": "钙",
+    "電": "电",
+    "磚": "砖",
+    "彈": "弹",
+    "槍": "枪",
+    "護": "护",
+    "滅": "灭",
+    "麥": "麦",
+    "種": "种",
 }
 
 
@@ -127,7 +149,9 @@ def _validate_item_name_for_filename(name: str) -> str:
 
 def _validate_variant(variant: str) -> HomelandIconVariant:
     if variant not in HOMELAND_ICON_VARIANTS:
-        raise ValueError(f"非法的视觉变体 {variant!r}，允许值为 {HOMELAND_ICON_VARIANTS}")
+        raise ValueError(
+            f"非法的视觉变体 {variant!r}，允许值为 {HOMELAND_ICON_VARIANTS}"
+        )
     return variant  # type: ignore[return-value]
 
 
@@ -159,7 +183,9 @@ def core_crop(image_bgr: np.ndarray, size: int) -> np.ndarray:
     h, w = image_bgr.shape[:2]
     cy, cx = h // 2, w // 2
     half = max(4, int(size) // 2)
-    return image_bgr[max(0, cy - half) : min(h, cy + half), max(0, cx - half) : min(w, cx + half)]
+    return image_bgr[
+        max(0, cy - half) : min(h, cy + half), max(0, cx - half) : min(w, cx + half)
+    ]
 
 
 def slide_match_score(
@@ -207,9 +233,13 @@ class HomelandIconStore:
             Path(seed_dir) if seed_dir is not None else DEFAULT_HOMELAND_SEED_DIR
         )
         self.override_dir = (
-            Path(override_dir) if override_dir is not None else DEFAULT_HOMELAND_OVERRIDE_DIR
+            Path(override_dir)
+            if override_dir is not None
+            else DEFAULT_HOMELAND_OVERRIDE_DIR
         )
-        self._entries: dict[tuple[str, int, HomelandIconVariant], HomelandIconEntry] = {}
+        self._entries: dict[
+            tuple[str, int, HomelandIconVariant], HomelandIconEntry
+        ] = {}
         self._wood_tile_bgr: np.ndarray | None = None
         self.reload()
 
@@ -271,12 +301,16 @@ class HomelandIconStore:
         cname = normalize_homeland_item_name(name)
         return (cname, int(level), variant) in self._entries
 
-    def get(self, name: str, level: int, variant: HomelandIconVariant) -> np.ndarray | None:
+    def get(
+        self, name: str, level: int, variant: HomelandIconVariant
+    ) -> np.ndarray | None:
         cname = normalize_homeland_item_name(name)
         entry = self._entries.get((cname, int(level), variant))
         return None if entry is None else entry.image_bgr.copy()
 
-    def source_of(self, name: str, level: int, variant: HomelandIconVariant) -> TemplateSource | None:
+    def source_of(
+        self, name: str, level: int, variant: HomelandIconVariant
+    ) -> TemplateSource | None:
         cname = normalize_homeland_item_name(name)
         entry = self._entries.get((cname, int(level), variant))
         return None if entry is None else entry.source
@@ -296,7 +330,12 @@ class HomelandIconStore:
         if lv <= 0:
             raise ValueError(f"物品等级必须为正整数，收到 {level!r}")
         var = _validate_variant(variant)
-        if crop_bgr is None or crop_bgr.ndim != 3 or crop_bgr.shape[0] < 8 or crop_bgr.shape[1] < 8:
+        if (
+            crop_bgr is None
+            or crop_bgr.ndim != 3
+            or crop_bgr.shape[0] < 8
+            or crop_bgr.shape[1] < 8
+        ):
             raise ValueError("非法的图标裁剪图像")
 
         key = (cname, lv, var)
@@ -315,7 +354,8 @@ class HomelandIconStore:
             raw_meta = json.loads(index_path.read_text(encoding="utf-8"))
             items_meta = (
                 dict(raw_meta.get("items", {}))
-                if isinstance(raw_meta, dict) and isinstance(raw_meta.get("items"), dict)
+                if isinstance(raw_meta, dict)
+                and isinstance(raw_meta.get("items"), dict)
                 else (dict(raw_meta) if isinstance(raw_meta, dict) else {})
             )
         else:

@@ -44,6 +44,50 @@ _SHORTAGE_INLINE_RE = re.compile(r"^([^\d:：]+?)\s*还需\s*[:：]?\s*(\d+)\s*$
 _SHORTAGE_HEADER_RE = re.compile(r"^([^\d:：]+?)\s*还需\s*[:：]?\s*$")
 _SHORTAGE_INT_RE = re.compile(r"^(\d+)$")
 _SHORTAGE_NOISE_TOKENS: frozenset[str] = frozenset({"所需产品不足", "获取", "购买"})
+# 常见 OCR 繁体字形到官方简体物品名归一化映射（如实机「鱼皮风箏」->「鱼皮风筝」）
+_SHORTAGE_TRAD_TO_SIMP = str.maketrans(
+    {
+        "箏": "筝",
+        "風": "风",
+        "紙": "纸",
+        "魚": "鱼",
+        "網": "网",
+        "濾": "滤",
+        "繩": "绳",
+        "熱": "热",
+        "綿": "棉",
+        "膠": "胶",
+        "湯": "汤",
+        "餅": "饼",
+        "醬": "酱",
+        "鮮": "鲜",
+        "薩": "萨",
+        "褲": "裤",
+        "連": "连",
+        "線": "线",
+        "機": "机",
+        "鐵": "铁",
+        "銅": "铜",
+        "銀": "银",
+        "鋁": "铝",
+        "鈦": "钛",
+        "鍋": "锅",
+        "燈": "灯",
+        "櫃": "柜",
+        "鹽": "盐",
+        "麵": "面",
+        "藥": "药",
+        "鈣": "钙",
+        "電": "电",
+        "磚": "砖",
+        "彈": "弹",
+        "槍": "枪",
+        "護": "护",
+        "滅": "灭",
+        "麥": "麦",
+        "種": "种",
+    }
+)
 
 
 def parse_shortage_modal_deficits(
@@ -77,7 +121,7 @@ def parse_shortage_modal_deficits(
     pending_y: int | None = None
 
     def _commit(raw_name: str, qty: int, raw_text: str) -> None:
-        clean_name = re.sub(r"[\s:：]+", "", raw_name)
+        clean_name = re.sub(r"[\s:：]+", "", raw_name).translate(_SHORTAGE_TRAD_TO_SIMP)
         if clean_name in catalog and qty > 0:
             deficits[clean_name] = deficits.get(clean_name, 0) + qty
         else:
@@ -106,7 +150,11 @@ def parse_shortage_modal_deficits(
         m_int = _SHORTAGE_INT_RE.match(txt)
         if m_int and pending_name is not None:
             if pending_y is None or abs(y_pos - pending_y) <= 160:
-                _commit(pending_name, int(m_int.group(1)), f"{pending_name}还需:{m_int.group(1)}")
+                _commit(
+                    pending_name,
+                    int(m_int.group(1)),
+                    f"{pending_name}还需:{m_int.group(1)}",
+                )
                 pending_name = None
                 pending_y = None
                 continue
