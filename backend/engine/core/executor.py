@@ -372,6 +372,14 @@ class TaskPipelineExecutor:
             stage=stage,
             initial_frame=initial_frame,
         )
+        if not result.passed and ctx.safety is not None:
+            recover_fn = getattr(ctx.safety, "try_recover_hud_gate_failure", None)
+            if callable(recover_fn):
+                result = await recover_fn(
+                    result,
+                    stage=stage,
+                    initial_frame=initial_frame,
+                )
         if result.passed and result.last_frame is not None:
             ctx.last_clean_hud_frame = result.last_frame
             if ctx.safety is not None:

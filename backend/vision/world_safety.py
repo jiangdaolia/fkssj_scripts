@@ -1140,15 +1140,62 @@ class WorldSafetyContextMixin:
             words=WORLD_POPUP_DISMISS_ACTION_WORDS,
             allow_red_button=True,
         )
-        if cta is None:
-            return None
         blank_pt = self._blank_sea_point(card[0], hazards)
         if blank_pt is None:
             return None
-        return WorldOverlayClassification(
-            kind="world_target_popup",
-            frame_id=fid,
-            dismiss_pt=blank_pt,
-            detail=f"大地图目标弹窗（动作钮 {cta.action_word}，点空白海面关闭）",
-            hazards=hazards,
-        )
+        if cta is not None:
+            return WorldOverlayClassification(
+                kind="world_target_popup",
+                frame_id=fid,
+                dismiss_pt=blank_pt,
+                detail=f"大地图目标弹窗（动作钮 {cta.action_word}，点空白海面关闭）",
+                hazards=hazards,
+            )
+
+        # 无害退场兜底：已排除付费子卡与全局付费关键词，且浅紫目标卡片内确有标准尺寸纯色蓝/红按钮
+        # （例如新活动节点动作词不在白名单或按钮文字极端糊字）时，严禁点击按钮，仅点空白海面安全关闭
+        if any(
+            kw in ln.text or kw in ln.norm
+            for ln in lines
+            for kw in _PAID_FEATURE_KEYWORDS
+        ):
+            return None
+        for lo, hi in (
+            (_BLUE_BUTTON_HSV_LO, _BLUE_BUTTON_HSV_HI),
+            (_RED_BUTTON_HSV_LO, _RED_BUTTON_HSV_HI),
+        ):
+            comp = _best_component(frame_ref, card[0], lo, hi)
+            if comp is None:
+                continue
+            (bx1, by1, bx2, by2), area = comp
+            bw, bh = bx2 - bx1, by2 - by1
+            if not (120 <= bw <= 360 and 45 <= bh <= 140):
+                continue
+            if float(area) / float(max(1, bw * bh)) < 0.5:
+                continue
+            tight_roi = (
+                max(0, bx1 - 6),
+                max(0, by1 - 6),
+                min(REF_WIN_W, bx2 + 6),
+                min(REF_WIN_H, by2 + 6),
+            )
+            try:
+                btn_lines = self._ocr_abs_lines(
+                    frame_ref, tight_roi, frame_id=fid, roi_name="world_popup_cta_btn"
+                )
+            except RuntimeError:
+                btn_lines = []
+            if any(
+                kw in bl.text or kw in bl.norm
+                for bl in btn_lines
+                for kw in _PAID_FEATURE_KEYWORDS
+            ):
+                return None
+            return WorldOverlayClassification(
+                kind="world_target_popup",
+                frame_id=fid,
+                dismiss_pt=blank_pt,
+                detail="大地图目标弹窗（按钮文案未命中白名单，安全点空白海面关闭）",
+                hazards=hazards,
+            )
+        return None

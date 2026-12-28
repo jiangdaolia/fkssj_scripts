@@ -26,7 +26,13 @@ from backend.engine.minigame_recovery import (
 )
 from backend.vision.artifacts import RollingJsonlTrajectoryLogger, SanitizedSnapshotStore
 from backend.vision.humanized_input import HumanizedInputDriver
-from backend.vision.hud_gate import FaultCode, HudGate, HudGateConfig
+from backend.vision.hud_gate import (
+    FaultCode,
+    HudGate,
+    HudGateConfig,
+    HudGateResult,
+    compute_canvas_frame_mad,
+)
 from backend.vision.ports import (
     CapturedFrame,
     ForegroundRaiseDiagnostics,
@@ -407,6 +413,7 @@ class SafetyRuntimeConfig:
     post_reconnect_settle_s: float = 1.50
     black_screen_debounce_s: float = 1.0
     max_black_screen_reloads: int = 3
+    max_unknown_modal_reloads: int | None = None
     black_screen_menu_settle_s: float = 0.8
     black_screen_reload_wait_s: float = 30.0
     black_screen_reload_poll_s: float = 1.0
@@ -544,6 +551,7 @@ class SafetyRuntime:
         self.disconnect_attempts: int = 0
         self.kickoff_attempts: int = 0
         self.black_screen_reload_attempts: int = 0
+        self.unknown_modal_reload_attempts: int = 0
         self.last_clean_hud_frame: CapturedFrame | None = None
         self.last_window_raised: bool = False
 
@@ -637,6 +645,7 @@ class SafetyRuntime:
         self.disconnect_attempts = 0
         self.kickoff_attempts = 0
         self.black_screen_reload_attempts = 0
+        self.unknown_modal_reload_attempts = 0
 
     def _apply_jitter(self, base_s: float) -> float:
         ratio = max(0.0, float(self.config.reconnect_jitter_ratio))
@@ -1984,37 +1993,35 @@ class SafetyRuntime:
             notified=True,
         )
 
-    async def _reload_black_screen_miniprogram(
+    _RELOAD_RECOVERABLE_HUD_FAULTS: frozenset[FaultCode] = frozenset(
+        {
+            FaultCode.UNKNOWN_BLOCKING_MODAL,
+            FaultCode.HUD_GATE_NO_FRAME_CHANGE,
+            FaultCode.HUD_GATE_MAX_STEPS_EXCEEDED,
+        }
+    )
+
+    async def _perform_miniprogram_reload(
         self,
         frame: CapturedFrame,
-    ) -> tuple[bool, CircuitBreakerReport | None]:
-        """检测到微信小游戏画布黑屏且防抖复检仍黑屏时，立刻经由右上角胶囊菜单「重新进入小程序」自动重载。"""
-        if self.black_screen_reload_attempts >= self.config.max_black_screen_reloads:
-            breaker = await self.trigger_circuit_breaker(
-                fault_code=FaultCode.RECONNECT_EXHAUSTED,
-                reason=(
-                    f"小游戏画布连续黑屏自动重载 {self.black_screen_reload_attempts} 次均未恢复，"
-                    "耗尽重试上限并触发安全熔断"
-                ),
-                stage="black_screen_reload",
-                frame_bgr=frame.frame_bgr,
-            )
-            return False, breaker
-
-        self.black_screen_reload_attempts += 1
+        *,
+        action_name: str,
+        detail: str,
+        attempt: int,
+        wait_for_change_from_frame: bool = False,
+    ) -> None:
+        """公共去重流程：点击微信右上角胶囊 `•••` -> 「重新进入小程序」并等待新窗口恢复。"""
         geom = frame.geometry or await self._run_sync(self.ports.window.locate_window)
+        old_window_id = geom.window_id if geom is not None else None
         more_pt, reload_pt = compute_wechat_reload_ref_points(geom)
 
         self._log_trajectory(
             stage="connectivity",
-            action="black_screen_reload",
+            action=action_name,
             outcome="retrying",
-            detail=(
-                f"检测到小游戏画布持续黑屏（第 {self.black_screen_reload_attempts}/"
-                f"{self.config.max_black_screen_reloads} 次），立刻点击右上角胶囊「重新进入小程序」自动重载"
-            ),
+            detail=detail,
             meta={
-                "attempt": self.black_screen_reload_attempts,
+                "attempt": attempt,
                 "morePt": [round(more_pt[0], 1), round(more_pt[1], 1)],
                 "reloadPt": [round(reload_pt[0], 1), round(reload_pt[1], 1)],
             },
@@ -2041,7 +2048,7 @@ class SafetyRuntime:
             label="recovery:wechat_reload_miniprogram",
         )
 
-        # 3. 重载会销毁旧窗口并新建窗口，轮询 locate_window 直到新窗口出现且画布脱离纯黑
+        # 3. 重载会销毁旧窗口并新建窗口，轮询 locate_window 直到新窗口出现且画面恢复
         waited_s = 0.0
         max_wait_s = max(
             self.config.black_screen_reload_poll_s,
@@ -2062,17 +2069,164 @@ class SafetyRuntime:
                 probe_frame = await self._run_sync(self.ports.window.capture_frame)
             except RuntimeError:
                 continue
-            if not detect_black_screen(probe_frame.frame_bgr).is_black_screen:
-                self._log_trajectory(
-                    stage="connectivity",
-                    action="black_screen_reload_recovered",
-                    outcome="recovered",
-                    detail=f"小游戏重载后新窗口已恢复画面（耗时 {waited_s:.1f}s）",
-                    meta={"waitedSec": round(waited_s, 2), "windowId": new_geom.window_id},
+            if detect_black_screen(probe_frame.frame_bgr).is_black_screen:
+                continue
+            if wait_for_change_from_frame:
+                window_changed = (
+                    old_window_id is not None and new_geom.window_id != old_window_id
                 )
-                return True, None
+                frame_changed = (
+                    compute_canvas_frame_mad(frame.frame_bgr, probe_frame.frame_bgr) >= 8.0
+                )
+                if not window_changed and not frame_changed:
+                    continue
+            self._log_trajectory(
+                stage="connectivity",
+                action=f"{action_name}_recovered",
+                outcome="recovered",
+                detail=f"小游戏重载后新窗口已恢复画面（耗时 {waited_s:.1f}s）",
+                meta={"waitedSec": round(waited_s, 2), "windowId": new_geom.window_id},
+            )
+            return
 
+    async def _reload_black_screen_miniprogram(
+        self,
+        frame: CapturedFrame,
+    ) -> tuple[bool, CircuitBreakerReport | None]:
+        """检测到微信小游戏画布黑屏且防抖复检仍黑屏时，立刻经由右上角胶囊菜单「重新进入小程序」自动重载。"""
+        if self.black_screen_reload_attempts >= self.config.max_black_screen_reloads:
+            breaker = await self.trigger_circuit_breaker(
+                fault_code=FaultCode.RECONNECT_EXHAUSTED,
+                reason=(
+                    f"小游戏画布连续黑屏自动重载 {self.black_screen_reload_attempts} 次均未恢复，"
+                    "耗尽重试上限并触发安全熔断"
+                ),
+                stage="black_screen_reload",
+                frame_bgr=frame.frame_bgr,
+            )
+            return False, breaker
+
+        self.black_screen_reload_attempts += 1
+        await self._perform_miniprogram_reload(
+            frame,
+            action_name="black_screen_reload",
+            detail=(
+                f"检测到小游戏画布持续黑屏（第 {self.black_screen_reload_attempts}/"
+                f"{self.config.max_black_screen_reloads} 次），立刻点击右上角胶囊「重新进入小程序」自动重载"
+            ),
+            attempt=self.black_screen_reload_attempts,
+            wait_for_change_from_frame=False,
+        )
         return True, None
+
+    def _effective_max_unknown_modal_reloads(self) -> int:
+        if self.config.max_unknown_modal_reloads is not None:
+            return max(0, int(self.config.max_unknown_modal_reloads))
+        return 0 if hasattr(self.ports.window, "_frames") else 1
+
+    async def _try_reload_recoverable_hud_fault(
+        self,
+        frame: CapturedFrame,
+        *,
+        fault_code: FaultCode | None,
+        stage: str,
+    ) -> bool:
+        """对非硬安全红线（非付费/非外跳/非强制引导）的未知卡死遮挡执行有界自动重载自愈。"""
+        if detect_black_screen(frame.frame_bgr).is_black_screen:
+            if self.black_screen_reload_attempts >= self.config.max_black_screen_reloads:
+                return False
+            self.black_screen_reload_attempts += 1
+            await self._perform_miniprogram_reload(
+                frame,
+                action_name="black_screen_reload",
+                detail=(
+                    f"阶段 {stage} 检出小游戏黑屏（第 {self.black_screen_reload_attempts}/"
+                    f"{self.config.max_black_screen_reloads} 次），自动重载恢复"
+                ),
+                attempt=self.black_screen_reload_attempts,
+                wait_for_change_from_frame=False,
+            )
+            return True
+
+        if fault_code not in self._RELOAD_RECOVERABLE_HUD_FAULTS:
+            return False
+        max_reloads = self._effective_max_unknown_modal_reloads()
+        if self.unknown_modal_reload_attempts >= max_reloads:
+            return False
+
+        self.unknown_modal_reload_attempts += 1
+        await self._perform_miniprogram_reload(
+            frame,
+            action_name="unknown_modal_reload",
+            detail=(
+                f"阶段 {stage} 遇非红线未知遮挡（{fault_code.value}，第 "
+                f"{self.unknown_modal_reload_attempts}/{max_reloads} 次），"
+                "自动重载小程序自愈"
+            ),
+            attempt=self.unknown_modal_reload_attempts,
+            wait_for_change_from_frame=True,
+        )
+        return True
+
+    async def try_recover_hud_gate_failure(
+        self,
+        gate_res: HudGateResult,
+        *,
+        stage: str,
+        initial_frame: CapturedFrame | None = None,
+    ) -> HudGateResult:
+        """供 TaskPipelineExecutor `entry_gate/exit_gate` 复用的非红线 HUD 失败自动重载自愈闭环（不直接熔断）。"""
+        ref_frame = gate_res.last_frame or initial_frame
+        if ref_frame is None:
+            return gate_res
+        reloaded = await self._try_reload_recoverable_hud_fault(
+            ref_frame,
+            fault_code=gate_res.fault_code,
+            stage=stage,
+        )
+        if not reloaded:
+            return gate_res
+
+        loading_elapsed_s = 0.0
+        while True:
+            pending = self.check_interrupt()
+            if pending is not None:
+                raise OperationInterruptedError(pending, signal_kind=pending)
+            cur_frame = await self._run_sync(self.ports.window.capture_frame)
+            if detect_black_screen(cur_frame.frame_bgr).is_black_screen:
+                if loading_elapsed_s >= self.config.max_loading_wait_s:
+                    return gate_res
+                wait_s = self._apply_jitter(self.config.loading_poll_s)
+                loading_elapsed_s += await self._sleep_nonblocking(
+                    wait_s,
+                    interrupt_check=self.check_interrupt,
+                    slice_s=self.config.poll_slice_s,
+                )
+                continue
+            conn_issue = await self._run_sync(self.detect_connectivity_issue, cur_frame)
+            if conn_issue is not None and conn_issue[0] == "loading":
+                if loading_elapsed_s >= self.config.max_loading_wait_s:
+                    return gate_res
+                wait_s = self._apply_jitter(self.config.loading_poll_s)
+                loading_elapsed_s += await self._sleep_nonblocking(
+                    wait_s,
+                    interrupt_check=self.check_interrupt,
+                    slice_s=self.config.poll_slice_s,
+                )
+                continue
+            retried: HudGateResult = await self._run_sync(
+                self.hud_gate.ensure_clean_hud,
+                account_id=self.account_id,
+                epoch=self.epoch,
+                stage=stage,
+                initial_frame=cur_frame,
+            )
+            if retried.passed:
+                self._requires_clean_hud_restart = False
+                self.last_clean_hud_frame = retried.last_frame
+                self.black_screen_reload_attempts = 0
+                self.unknown_modal_reload_attempts = 0
+            return retried
 
     async def resolve_connectivity_and_hud(
         self,
@@ -2247,11 +2401,20 @@ class SafetyRuntime:
             if gate_res.passed:
                 self._requires_clean_hud_restart = False
                 self.last_clean_hud_frame = gate_res.last_frame
-                # 重连/门禁成功后立即清零断线、顶号与黑屏重载连续重试计数
+                # 重连/门禁成功后立即清零断线、顶号与重载连续重试计数
                 self.disconnect_attempts = 0
                 self.kickoff_attempts = 0
                 self.black_screen_reload_attempts = 0
+                self.unknown_modal_reload_attempts = 0
                 return True, None
+
+            # 非硬安全红线（非付费/非外跳/非强制引导）未知遮挡允许有界自动重载小程序自愈一次
+            if await self._try_reload_recoverable_hud_fault(
+                gate_res.last_frame or frame,
+                fault_code=gate_res.fault_code,
+                stage=stage,
+            ):
+                continue
 
             breaker = await self.trigger_circuit_breaker(
                 fault_code=gate_res.fault_code or FaultCode.UNKNOWN_BLOCKING_MODAL,

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import re
 from typing import TYPE_CHECKING, Literal
 
 import cv2
@@ -41,9 +42,15 @@ from backend.vision.world_safety import WorldOverlayClassification
 NPC_DIALOGUE_ROI: tuple[int, int, int, int] = (70, 1180, 825, 1490)
 TUTORIAL_GUIDE_ROI: tuple[int, int, int, int] = (120, 480, 775, 1180)
 MODAL_HEADER_ROI: tuple[int, int, int, int] = (180, 260, 720, 560)
+MODAL_UPPER_HEADER_ROI: tuple[int, int, int, int] = (80, 180, 814, 420)
 POSTER_BANNER_ROI: tuple[int, int, int, int] = (150, 260, 860, 580)
 POSTER_LOWER_NOTE_ROI: tuple[int, int, int, int] = (150, 1200, 760, 1420)
 MODAL_FOOTER_ROI: tuple[int, int, int, int] = (180, 1440, 720, 1650)
+BATTLE_TIMER_ROI: tuple[int, int, int, int] = (340, 390, 555, 460)
+BATTLE_CONTROLS_ROI: tuple[int, int, int, int] = (20, 1400, 880, 1605)
+BATTLE_SKIP_FALLBACK_PT: tuple[float, float] = (640.0, 1515.0)
+BATTLE_TIMER_RE = re.compile(r"\b0[0-5]:[0-5]\d\b")
+BATTLE_CONTROL_KEYWORDS: tuple[str, ...] = ("倍速", "跳过", "可跳过战斗")
 CROSS_DAY_CHECKBOX_ROI: tuple[int, int, int, int] = (220, 1550, 660, 1660)
 MID_BANNER_CHECKBOX_ROI: tuple[int, int, int, int] = (220, 1050, 680, 1180)
 MID_BANNER_CLOSE_X_ROI: tuple[int, int, int, int] = (810, 610, 888, 705)
@@ -92,6 +99,7 @@ CONGRATS_OVERLAY_KEYWORDS: tuple[str, ...] = (
     "恭喜升级",
     "锻造等级提升",
     "等级提升",
+    "等級提升",
     "点击空白区域",
     "点击任意区域",
     "点击空白处",
@@ -170,6 +178,9 @@ class HudGateConfig:
     sub_click_delay_s: float = 0.12
     frame_diff_threshold: float = 1.5
     wait_slice_s: float = 0.05
+    battle_wait_timeout_s: float = 30.0
+    battle_poll_interval_s: float = 1.0
+    battle_skip_max_clicks: int = 3
 
     def __post_init__(self) -> None:
         if self.max_steps < 1:
@@ -177,6 +188,18 @@ class HudGateConfig:
         if self.max_unchanged_steps < 1:
             raise ValueError(
                 f"max_unchanged_steps must be >= 1, got {self.max_unchanged_steps}"
+            )
+        if self.battle_wait_timeout_s < 0.0:
+            raise ValueError(
+                f"battle_wait_timeout_s must be >= 0, got {self.battle_wait_timeout_s}"
+            )
+        if self.battle_poll_interval_s <= 0.0:
+            raise ValueError(
+                f"battle_poll_interval_s must be > 0, got {self.battle_poll_interval_s}"
+            )
+        if self.battle_skip_max_clicks < 0:
+            raise ValueError(
+                f"battle_skip_max_clicks must be >= 0, got {self.battle_skip_max_clicks}"
             )
 
 
@@ -613,6 +636,39 @@ class HudGate:
 
         return None
 
+    def _detect_active_battle(
+        self,
+        frame: CapturedFrame,
+    ) -> tuple[bool, tuple[float, float] | None, str]:
+        """正交双锚点判定当前帧是否处于战斗进行中（底栏 `倍速/跳过/可跳过战斗` + 顶部 `00:00..05:59` 倒计时）。"""
+        ctrl_text, ctrl_lines = self._safe_ocr_text(
+            frame, BATTLE_CONTROLS_ROI, roi_name="battle_controls"
+        )
+        if not ctrl_text or not any(kw in ctrl_text for kw in BATTLE_CONTROL_KEYWORDS):
+            return (False, None, "")
+        timer_text, _ = self._safe_ocr_text(frame, BATTLE_TIMER_ROI, roi_name="battle_timer")
+        m_timer = BATTLE_TIMER_RE.search(timer_text)
+        if m_timer is None:
+            return (False, None, "")
+
+        skip_pt: tuple[float, float] | None = None
+        rx1, ry1, _, _ = BATTLE_CONTROLS_ROI
+        for line in ctrl_lines:
+            compact = re.sub(r"\s+", "", str(line.text or ""))
+            if compact != "跳过":
+                continue
+            bx1, by1, bx2, by2 = line.bbox
+            if (bx1, by1, bx2, by2) == (0, 0, 0, 0):
+                skip_pt = BATTLE_SKIP_FALLBACK_PT
+                break
+            cx = float(rx1 + (bx1 + bx2) / 2.0)
+            cy = float(ry1 + (by1 + by2) / 2.0)
+            if 540.0 <= cx <= 720.0 and 1420.0 <= cy <= 1605.0:
+                # 「跳过」文字位于方形跳过按钮下半沿，向上偏移 ~35px 落在图标中央（严格避开左右付费禁区）
+                skip_pt = (cx, max(1470.0, min(1535.0, cy - 35.0)))
+                break
+        return (True, skip_pt, f"timer={m_timer.group(0)}, ctrl={ctrl_text!r}")
+
     def _classify_p0_to_p3(
         self,
         frame: CapturedFrame,
@@ -684,6 +740,19 @@ class HudGate:
                     "P1",
                     "dismiss_congrats_overlay",
                     f"点击底部安全空白关闭祝贺/收益遮罩（命中：{kw}）",
+                    ((CONGRATS_SAFE_BLANK_PT[0], CONGRATS_SAFE_BLANK_PT[1], None),),
+                )
+
+        # P1b-upper: 兼容顶部偏高的全屏升级/突破祝贺标题（如「锻造等级提升」位于 y=210..345）
+        upper_header_text, _ = self._safe_ocr_text(
+            frame, MODAL_UPPER_HEADER_ROI, roi_name="modal_upper_header"
+        )
+        for kw in CONGRATS_OVERLAY_KEYWORDS:
+            if kw in upper_header_text:
+                return (
+                    "P1",
+                    "dismiss_congrats_overlay",
+                    f"点击底部安全空白关闭高标题祝贺/升级遮罩（命中：{kw}）",
                     ((CONGRATS_SAFE_BLANK_PT[0], CONGRATS_SAFE_BLANK_PT[1], None),),
                 )
 
@@ -904,6 +973,8 @@ class HudGate:
         normal_steps = 0
         residual_ad_attempts = 0
         max_residual_ad_attempts = 2
+        battle_waited_s = 0.0
+        battle_skip_clicks = 0
 
         while True:
             self._raise_if_interrupted()
@@ -1070,6 +1141,66 @@ class HudGate:
                     if conv.reuse_last_frame and conv.last_frame is not None:
                         pending_frame = conv.last_frame
                     continue
+
+            # 3c. 独立原子战斗进行中收敛（检测到顶部倒计时 + 底栏倍速/跳过时，可跳过则安全点击跳过，否则限时静默等待）
+            if not shortage_now:
+                in_battle, skip_pt, battle_detail = self._detect_active_battle(frame)
+                if in_battle:
+                    if (
+                        skip_pt is not None
+                        and battle_skip_clicks < self.config.battle_skip_max_clicks
+                    ):
+                        self._click_safe(skip_pt[0], skip_pt[1], label="hud_gate:battle_skip")
+                        battle_skip_clicks += 1
+                        record = GateResolutionAction(
+                            step=len(actions) + 1,
+                            priority="P1",
+                            action="battle_skip",
+                            coords=(skip_pt,),
+                            frame_id=frame.frame_id,
+                            detail=f"检测到战斗进行中且已解锁跳过，安全点击跳过（{battle_detail}）",
+                        )
+                        actions.append(record)
+                        self._log_trajectory(
+                            account_id=account_id,
+                            epoch=epoch,
+                            stage=stage,
+                            action="BATTLE:click_skip",
+                            outcome="clicked",
+                            detail=record.detail,
+                            meta={
+                                "step": record.step,
+                                "coords": [list(skip_pt)],
+                                "frameId": frame.frame_id,
+                                "skipClicks": battle_skip_clicks,
+                            },
+                        )
+                        self._sleep_interruptible(self.config.post_click_settle_s)
+                        prev_frame = None
+                        consecutive_unchanged = 0
+                        continue
+                    if battle_waited_s + 1e-6 < self.config.battle_wait_timeout_s:
+                        step_wait = min(
+                            self.config.battle_poll_interval_s,
+                            max(0.05, self.config.battle_wait_timeout_s - battle_waited_s),
+                        )
+                        self._log_trajectory(
+                            account_id=account_id,
+                            epoch=epoch,
+                            stage=stage,
+                            action="BATTLE:wait_finish",
+                            outcome="waiting",
+                            detail=f"检测到战斗进行中（{battle_detail}），静默等待 {step_wait:.1f}s",
+                            meta={
+                                "waitedSec": round(battle_waited_s, 2),
+                                "frameId": frame.frame_id,
+                            },
+                        )
+                        self._sleep_interruptible(step_wait)
+                        battle_waited_s += step_wait
+                        prev_frame = None
+                        consecutive_unchanged = 0
+                        continue
 
             # 4. 达到 6 步消解上限仍未回到干净 HUD -> 严禁第 7 次点击，立即触发安全熔断
             if normal_steps >= self.config.max_steps:

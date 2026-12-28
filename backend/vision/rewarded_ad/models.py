@@ -18,8 +18,9 @@ from backend.vision.ports import CapturedFrame
 # ---------------------------------------------------------------------------
 
 LEFT_PILL_ROI: tuple[int, int, int, int] = (18, 118, 460, 178)
-# 两阶段微信小店结束卡顶栏胶囊可能上移 8~12px 贴近 y=118，仅在右胶囊已正向命中「关闭」而左胶囊漏识时触发补扫
-LEFT_PILL_RELAXED_ROI: tuple[int, int, int, int] = (18, 100, 460, 182)
+# 两阶段微信小店结束卡或大字号广告顶栏胶囊可能上移贴近 y=100、或拉宽至 x=740 / y=230；
+# 仅在右胶囊已正向命中「关闭」而左胶囊漏识时触发补扫
+LEFT_PILL_RELAXED_ROI: tuple[int, int, int, int] = (18, 100, 740, 230)
 RIGHT_PILL_ROI: tuple[int, int, int, int] = (765, 118, 880, 178)
 AD_MODAL_ROI: tuple[int, int, int, int] = (80, 560, 814, 1180)
 SETTLEMENT_HEADER_ROI: tuple[int, int, int, int] = (180, 200, 720, 420)
