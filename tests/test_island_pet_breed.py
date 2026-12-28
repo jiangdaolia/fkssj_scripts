@@ -377,35 +377,35 @@ def _synthesize_pet_panel_frame(*, slot1_empty: bool) -> np.ndarray:
 def _build_pet_panel_ocr_lines(*, breeding: bool, species: str = "声波海豚") -> list[OcrLine]:
     short = species[-2:]
     lines = [
-        OcrLine(text="海兽培育室 2级", confidence=1.0, bbox=(323, 625, 240, 40)),
-        OcrLine(text="培育等级16", confidence=1.0, bbox=(75, 708, 160, 32)),
-        OcrLine(text="320/2100", confidence=1.0, bbox=(413, 708, 130, 30)),
-        OcrLine(text="165.60万", confidence=1.0, bbox=(185, 185, 95, 24)),
+        OcrLine(text="海兽培育室 2级", confidence=1.0, bbox=(323, 625, 563, 665)),
+        OcrLine(text="培育等级16", confidence=1.0, bbox=(75, 708, 235, 740)),
+        OcrLine(text="320/2100", confidence=1.0, bbox=(413, 708, 543, 738)),
+        OcrLine(text="165.60万", confidence=1.0, bbox=(185, 185, 280, 209)),
     ]
     if breeding:
         lines.extend(
             [
-                OcrLine(text="03:36:24", confidence=1.0, bbox=(114, 934, 88, 24)),
-                OcrLine(text="所需食物", confidence=1.0, bbox=(386, 1031, 122, 33)),
-                OcrLine(text="培育时间 03:36:24", confidence=1.0, bbox=(515, 1324, 258, 31)),
-                OcrLine(text="喂养TA", confidence=1.0, bbox=(369, 1547, 156, 54)),
+                OcrLine(text="03:36:24", confidence=1.0, bbox=(114, 934, 202, 958)),
+                OcrLine(text="所需食物", confidence=1.0, bbox=(386, 1031, 508, 1064)),
+                OcrLine(text="培育时间 03:36:24", confidence=1.0, bbox=(515, 1324, 773, 1355)),
+                OcrLine(text="喂养TA", confidence=1.0, bbox=(369, 1547, 525, 1601)),
             ]
         )
     else:
         lines.extend(
             [
-                OcrLine(text="装甲鳌蟹", confidence=1.0, bbox=(66, 1007, 133, 35)),
-                OcrLine(text="机械章鱼", confidence=1.0, bbox=(265, 1005, 148, 42)),
-                OcrLine(text="铁炮鲨鱼", confidence=1.0, bbox=(481, 1007, 131, 34)),
-                OcrLine(text="声波海豚", confidence=1.0, bbox=(685, 1006, 139, 39)),
-                OcrLine(text="2273/80", confidence=1.0, bbox=(223, 1202, 103, 29)),
-                OcrLine(text=f"稀有{short}基因", confidence=1.0, bbox=(206, 1338, 185, 32)),
-                OcrLine(text="2273", confidence=1.0, bbox=(134, 1392, 55, 22)),
-                OcrLine(text="2273/80", confidence=1.0, bbox=(386, 1389, 115, 28)),
-                OcrLine(text="1225", confidence=1.0, bbox=(743, 1360, 54, 22)),
-                OcrLine(text="04:00:00", confidence=1.0, bbox=(403, 1474, 134, 36)),
-                OcrLine(text="培育", confidence=1.0, bbox=(406, 1533, 77, 41)),
-                OcrLine(text="4000", confidence=1.0, bbox=(432, 1588, 73, 33)),
+                OcrLine(text="装甲鳌蟹", confidence=1.0, bbox=(66, 1007, 199, 1042)),
+                OcrLine(text="机械章鱼", confidence=1.0, bbox=(265, 1005, 413, 1047)),
+                OcrLine(text="铁炮鲨鱼", confidence=1.0, bbox=(481, 1007, 612, 1041)),
+                OcrLine(text="声波海豚", confidence=1.0, bbox=(685, 1006, 824, 1045)),
+                OcrLine(text="2273/80", confidence=1.0, bbox=(223, 1202, 326, 1231)),
+                OcrLine(text=f"稀有{short}基因", confidence=1.0, bbox=(206, 1338, 391, 1370)),
+                OcrLine(text="2273", confidence=1.0, bbox=(134, 1392, 189, 1414)),
+                OcrLine(text="2273/80", confidence=1.0, bbox=(386, 1389, 501, 1417)),
+                OcrLine(text="1225", confidence=1.0, bbox=(743, 1360, 797, 1382)),
+                OcrLine(text="04:00:00", confidence=1.0, bbox=(403, 1474, 537, 1510)),
+                OcrLine(text="培育", confidence=1.0, bbox=(406, 1533, 483, 1574)),
+                OcrLine(text="4000", confidence=1.0, bbox=(432, 1588, 505, 1621)),
             ]
         )
     return lines
@@ -481,8 +481,8 @@ def _build_pet_contract_harness(
         rx1, ry1, rx2, ry2 = roi
         out: list[OcrLine] = []
         for line in lines:
-            cx = line.bbox[0] + line.bbox[2] * 0.5
-            cy = line.bbox[1] + line.bbox[3] * 0.5
+            cx = (line.bbox[0] + line.bbox[2]) * 0.5
+            cy = (line.bbox[1] + line.bbox[3]) * 0.5
             if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
                 out.append(
                     OcrLine(
@@ -491,8 +491,8 @@ def _build_pet_contract_harness(
                         bbox=(
                             int(line.bbox[0] - rx1),
                             int(line.bbox[1] - ry1),
-                            int(line.bbox[2]),
-                            int(line.bbox[3]),
+                            int(line.bbox[2] - rx1),
+                            int(line.bbox[3] - ry1),
                         ),
                     )
                 )
@@ -765,3 +765,144 @@ def test_pet_breed_card_resets_cached_daily_breed_across_shanghai_midnight() -> 
         now_ms=1_798_243_200_000,
     )
     assert card.meta["dailyBreedDone"] is False
+
+
+def test_pet_breed_fills_all_three_slots_by_clicking_real_tab_hitboxes() -> None:
+    """回归：3 槽均空、轮换 4 品种时，点击坐标按真实屏幕热区路由，必须连续育满 3 槽（不再因坐标右偏只养 1 只）。"""
+    now_ms = 1_766_736_000_000
+    tab_hitboxes: tuple[tuple[str, float, float], ...] = (
+        ("装甲鳌蟹", 35.0, 245.0),
+        ("机械章鱼", 245.0, 447.0),
+        ("铁炮鲨鱼", 447.0, 650.0),
+        ("声波海豚", 650.0, 860.0),
+    )
+    stocks: dict[str, int] = {
+        "声波海豚": 1800,
+        "机械章鱼": 1400,
+        "铁炮鲨鱼": 900,
+        "装甲鳌蟹": 0,
+    }
+    state: dict[str, Any] = {
+        "slots": ["empty", "empty", "empty"],
+        "selected_slot": 1,
+        "species": "声波海豚",
+        "quality": "BLUE",
+    }
+
+    def _on_click(x: float, y: float, label: str) -> None:
+        if 780.0 <= y <= 968.0:
+            for spec in PET_SLOT_SPECS:
+                sx1, _sy1, sx2, _sy2 = spec["roi"]
+                if sx1 <= x <= sx2:
+                    state["selected_slot"] = int(spec["index"])
+                    return
+        elif 985.0 <= y <= 1065.0:
+            for sp, tx1, tx2 in tab_hitboxes:
+                if tx1 <= x <= tx2:
+                    state["species"] = sp
+                    return
+        elif (x, y) == PET_START_BREED_SAFE_PT:
+            idx = int(state["selected_slot"]) - 1
+            if state["slots"][idx] == "empty":
+                state["slots"][idx] = "breeding"
+                stocks[state["species"]] = max(0, stocks[state["species"]] - 80)
+
+    def _build_frame() -> CapturedFrame:
+        img = synthesize_non_hud_frame(with_red_back=True)
+        for spec in PET_SLOT_SPECS:
+            idx = int(spec["index"]) - 1
+            if state["slots"][idx] == "empty":
+                sx1, sy1, sx2, sy2 = spec["icon_roi"]
+                img[sy1 + 25 : sy2 - 25, sx1 + 45 : sx2 - 45] = (250, 250, 250)
+        return CapturedFrame(frame_bgr=img, timestamp_s=1.0, frame_id="multi_slot")
+
+    def _ocr_roi(frame_bgr: np.ndarray, roi: tuple[int, int, int, int], **_kw: Any) -> list[OcrLine]:
+        _ = frame_bgr
+        sel_idx = int(state["selected_slot"]) - 1
+        breeding_view = state["slots"][sel_idx] == "breeding"
+        sp = str(state["species"])
+        short = sp[-2:]
+        stock = stocks[sp]
+        lines = [
+            OcrLine("海兽培育室 2级", 1.0, (323, 625, 563, 665)),
+            OcrLine("培育等级17", 1.0, (75, 708, 235, 740)),
+            OcrLine("860/2100", 1.0, (413, 708, 543, 738)),
+            OcrLine("193.05万", 1.0, (185, 185, 280, 209)),
+        ]
+        for spec in PET_SLOT_SPECS:
+            idx = int(spec["index"]) - 1
+            if state["slots"][idx] == "breeding":
+                tx1, ty1, tx2, ty2 = spec["timer_roi"]
+                lines.append(OcrLine("04:00:00", 1.0, (tx1 + 20, ty1 + 8, tx2 - 20, ty2 - 8)))
+        if breeding_view:
+            lines.extend(
+                [
+                    OcrLine("所需食物", 1.0, (386, 1031, 508, 1064)),
+                    OcrLine("培育时间 04:00:00", 1.0, (515, 1324, 773, 1355)),
+                    OcrLine("喂养TA", 1.0, (369, 1547, 525, 1601)),
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    OcrLine("装甲鳌蟹", 1.0, (65, 1007, 201, 1043)),
+                    OcrLine("机械章鱼", 1.0, (273, 1007, 407, 1043)),
+                    OcrLine("铁炮鲨鱼", 1.0, (480, 1007, 616, 1043)),
+                    OcrLine("声波海豚", 1.0, (682, 1007, 830, 1045)),
+                    OcrLine(f"{stock}/80", 1.0, (220, 1200, 325, 1233)),
+                    OcrLine("166/400", 1.0, (406, 1200, 492, 1233)),
+                    OcrLine("110/800", 1.0, (549, 1196, 663, 1234)),
+                    OcrLine(f"稀有{short}基因", 1.0, (206, 1338, 391, 1370)),
+                    OcrLine(str(stock), 1.0, (134, 1392, 189, 1414)),
+                    OcrLine(f"{stock}/80", 1.0, (386, 1389, 501, 1417)),
+                    OcrLine("04:00:00", 1.0, (403, 1474, 537, 1510)),
+                    OcrLine("培育", 1.0, (406, 1533, 483, 1574)),
+                    OcrLine("4000", 1.0, (432, 1588, 505, 1621)),
+                ]
+            )
+        rx1, ry1, rx2, ry2 = roi
+        out: list[OcrLine] = []
+        for line in lines:
+            cx = (line.bbox[0] + line.bbox[2]) * 0.5
+            cy = (line.bbox[1] + line.bbox[3]) * 0.5
+            if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
+                out.append(
+                    OcrLine(
+                        text=line.text,
+                        confidence=line.confidence,
+                        bbox=(
+                            int(line.bbox[0] - rx1),
+                            int(line.bbox[1] - ry1),
+                            int(line.bbox[2] - rx1),
+                            int(line.bbox[3] - ry1),
+                        ),
+                    )
+                )
+        return out
+
+    ctx, _driver, _sink = _make_ctx(
+        pet_cfg={
+            "enabled": True,
+            "claim": True,
+            "breed": True,
+            "dailyBreed": True,
+            "breedSpecies": ["声波海豚", "机械章鱼", "铁炮鲨鱼", "装甲鳌蟹"],
+            "breedMinQuality": "PURPLE",
+            "universal": False,
+        },
+        now_ms=now_ms,
+        on_click=_on_click,
+    )
+    ctx.ports.window.capture_frame = _build_frame  # type: ignore[attr-defined]
+    ctx.ports.vision.ocr_roi = _ocr_roi  # type: ignore[attr-defined]
+
+    task = IslandPetBreedTask()
+    entry = asyncio.run(task.enter(ctx))
+    assert entry.verified is True
+    draft = asyncio.run(task.execute(ctx))
+    assert draft.status.value == "completed"
+    assert state["slots"] == ["breeding", "breeding", "breeding"]
+    res = ctx.get_module_output("island.pet.breed:breed")
+    assert isinstance(res, PetBreedResult)
+    assert res.bred_count == 3
+    assert [e["species"] for e in res.bred_entries] == ["声波海豚", "机械章鱼", "铁炮鲨鱼"]

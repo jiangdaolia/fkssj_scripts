@@ -142,6 +142,10 @@ PET_SLOT_EMPTY_MIN_CENTER_BRIGHT_PX = 120
 PET_SLOT_LOCKED_MAX_BRIGHT_PX = 120
 PET_SLOT_LOCKED_MIN_CENTER_DARK_PX = 180
 
+# 物种标签栏选中态白色底板像素比例阈值（实测激活 tab 0.36..0.59，未选中 tab 0.00）
+PET_ACTIVE_TAB_MIN_WHITE_RATIO = 0.20
+PET_ACTIVE_TAB_MIN_MARGIN = 0.15
+
 PET_BREED_COOLDOWN_KEY = "breed_next_due_at"
 PET_BREED_DEFAULT_RETRY_COOLDOWN_S = 1800
 PET_BREED_FINISH_BUFFER_MS = 3_000
@@ -335,6 +339,7 @@ class PetBreedResult:
 _FRACTION_RE = re.compile(r"(\d+)?\s*[/／]\s*(\d+)")
 _LEVEL_RE = re.compile(r"培育等级\s*[:：]?\s*(\d+)")
 _INT_RE = re.compile(r"\d+")
+_DURATION_TOKEN_RE = re.compile(r"\d{1,2}:\d{2}:\d{2}")
 
 
 def _opt_int(value: Any) -> int | None:
@@ -516,9 +521,53 @@ def is_pet_congrats_modal(lines: Sequence[OcrLine]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _extract_matched_species(text: str | None) -> tuple[str, ...]:
+    clean = str(text or "").strip()
+    if not clean:
+        return ()
+    matched: list[str] = []
+    for alias, canonical in _PET_SPECIES_ALIASES:
+        if alias in clean and canonical not in matched:
+            matched.append(canonical)
+    return tuple(matched)
+
+
+def _detect_highlighted_species_tab(
+    frame_bgr: np.ndarray,
+    tab_centers: Mapping[str, tuple[float, float]],
+) -> str | None:
+    """当详情区基因名 OCR 抖动时，通过物种标签栏白色选中底板兜底识别当前激活品种。"""
+    if frame_bgr is None or frame_bgr.size == 0 or not tab_centers:
+        return None
+    h, w = frame_bgr.shape[:2]
+    scores: list[tuple[float, str]] = []
+    for species, (tx, ty) in tab_centers.items():
+        x1 = max(0, min(w, int(tx - 40)))
+        x2 = max(0, min(w, int(tx + 20)))
+        y1 = max(0, min(h, int(ty - 20)))
+        y2 = max(0, min(h, int(ty + 20)))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        crop = frame_bgr[y1:y2, x1:x2]
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        white_ratio = float(np.mean(gray > 210))
+        scores.append((white_ratio, species))
+    if not scores:
+        return None
+    scores.sort(key=lambda item: item[0], reverse=True)
+    best_ratio, best_species = scores[0]
+    second_ratio = scores[1][0] if len(scores) > 1 else 0.0
+    if (
+        best_ratio >= PET_ACTIVE_TAB_MIN_WHITE_RATIO
+        and (best_ratio - second_ratio) >= PET_ACTIVE_TAB_MIN_MARGIN
+    ):
+        return best_species
+    return None
+
+
 def _roi_center(line: OcrLine, roi: tuple[int, int, int, int]) -> tuple[float, float]:
-    bx, by, bw, bh = line.bbox
-    return (float(roi[0] + bx + bw * 0.5), float(roi[1] + by + bh * 0.5))
+    bx1, by1, bx2, by2 = line.bbox
+    return (float(roi[0] + (bx1 + bx2) * 0.5), float(roi[1] + (by1 + by2) * 0.5))
 
 
 def _clamp_species_click_pt(x: float, y: float) -> tuple[float, float]:
@@ -631,10 +680,10 @@ def observe_pet_breed_panel(
 
     visible_species_tabs: dict[str, tuple[float, float]] = {}
     for line in tabs_lines:
-        sp = normalize_pet_species_name(line.text)
-        if sp is not None:
+        matched_species = _extract_matched_species(line.text)
+        if len(matched_species) == 1:
             cx, cy = _roi_center(line, PET_SPECIES_TABS_ROI)
-            visible_species_tabs[sp] = _clamp_species_click_pt(cx, cy)
+            visible_species_tabs[matched_species[0]] = _clamp_species_click_pt(cx, cy)
 
     if "喂养" in primary_text or "所需食物" in tabs_text:
         breeding_timer_lines = ocr_roi(
@@ -680,8 +729,15 @@ def observe_pet_breed_panel(
         card_fractions[qspec.code] = (cur_val, need_val, _clamp_card_click_pt(cx, cy))
 
     detail_name_lines = ocr_roi(ctx, frame, PET_DETAIL_NAME_ROI, roi_name="pet_breed_detail_name")
-    material_name = " ".join(line.text.strip() for line in detail_name_lines if line.text.strip())
-    active_species, active_quality = parse_pet_gene_label(material_name)
+    raw_material_name = " ".join(line.text.strip() for line in detail_name_lines if line.text.strip())
+    active_species, active_quality = parse_pet_gene_label(raw_material_name)
+    material_name = (
+        raw_material_name if (active_species is not None or active_quality is not None) else ""
+    )
+    if active_species is None:
+        tab_probe_centers: dict[str, tuple[float, float]] = dict(PET_DEFAULT_SPECIES_TABS)
+        tab_probe_centers.update(visible_species_tabs)
+        active_species = _detect_highlighted_species_tab(frame.frame_bgr, tab_probe_centers)
 
     dedicated_lines = ocr_roi(
         ctx, frame, PET_DETAIL_DEDICATED_ROI, roi_name="pet_breed_detail_dedicated"
@@ -707,7 +763,7 @@ def observe_pet_breed_panel(
             break
 
     universal_checked = is_pet_universal_checkbox_checked(frame.frame_bgr)
-    if dedicated_stock is None and not universal_checked and progress_stock is not None:
+    if not universal_checked and progress_stock is not None:
         dedicated_stock = progress_stock
 
     universal_lines = ocr_roi(
@@ -724,7 +780,8 @@ def observe_pet_breed_panel(
     duration_text: str | None = None
     for line in duration_lines:
         if parse_pet_countdown_s(line.text) is not None:
-            duration_text = line.text.strip()
+            m_dur = _DURATION_TOKEN_RE.search(line.text)
+            duration_text = m_dur.group(0) if m_dur is not None else line.text.strip()
             break
 
     gold_cost: int | None = None

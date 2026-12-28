@@ -80,7 +80,7 @@ class _PreRecordedOcrVision:
                     OcrLine(
                         text=str(item["text"]),
                         confidence=float(item.get("conf", 1.0)),
-                        bbox=(int(x1 - rx1), int(y1 - ry1), int(x2 - x1), int(y2 - y1)),
+                        bbox=(int(x1 - rx1), int(y1 - ry1), int(x2 - rx1), int(y2 - ry1)),
                     )
                 )
         return out
@@ -365,10 +365,98 @@ def test_live_fixtures_pet_breed_replay() -> None:
     assert obs10.slots[0].remaining_s == 3 * 3600 + 36 * 60 + 24
     assert obs10.shortest_breeding_remaining_s == 3 * 3600 + 36 * 60 + 24
 
-    # 11_breeding_slot2_empty: 选中空槽2，依然能同时观测到槽1的精确倒计时
+    # 11_breeding_slot2_empty: 选中空槽2，依然能同时观测到槽1的精确倒计时，且品种标签与品质卡中心落点精准
     f11, ctx11 = _load("11_breeding_slot2_empty")
     obs11 = observe_pet_breed_panel(ctx11, f11)
     assert obs11.is_pet_breed_panel
     assert obs11.view_mode == "empty_slot"
     assert [s.state for s in obs11.slots] == ["breeding", "empty", "locked"]
     assert obs11.slots[0].remaining_s == 3 * 3600 + 36 * 60 + 23
+    # 回归：OcrLine.bbox 为相对 ROI 的 (x1, y1, x2, y2)，机械章鱼/铁炮鲨鱼点击中心不得右偏误点邻 tab
+    assert 300.0 <= obs11.visible_species_tabs["机械章鱼"][0] <= 380.0
+    assert 505.0 <= obs11.visible_species_tabs["铁炮鲨鱼"][0] <= 590.0
+    assert 100.0 <= obs11.visible_species_tabs["装甲鳌蟹"][0] <= 170.0
+    assert 680.0 <= obs11.visible_species_tabs["声波海豚"][0] <= 730.0
+    assert 240.0 <= obs11.card_fractions["BLUE"][2][0] <= 310.0
+    assert 410.0 <= obs11.card_fractions["PURPLE"][2][0] <= 490.0
+    assert 570.0 <= obs11.card_fractions["ORANGE"][2][0] <= 650.0
+
+    # 06_species_dolphin: 合并行「装甲鳌蟹机械章鱼」不得把两个品种拼成一个错误中心写入 visible_species_tabs
+    f6, ctx6 = _load("06_species_dolphin")
+    obs6 = observe_pet_breed_panel(ctx6, f6)
+    assert "机械章鱼" not in obs6.visible_species_tabs
+    assert "装甲鳌蟹" not in obs6.visible_species_tabs
+
+    # 05_species_crab: 详情基因名 OCR 乱码时，通过白色高亮 tab 兜底识别当前品种为「装甲鳌蟹」且不污染材料名
+    crab_bgr = cv2.imread(str(fixture_dir / "05_species_crab.png"))
+    assert crab_bgr is not None
+    crab_ocr = json.loads((fixture_dir / "05_species_crab.ocr.json").read_text(encoding="utf-8"))
+    garbled_ocr = [
+        {**item, "text": "図香轟鑫料"} if item["text"] == "稀有鳌蟹基因" else item
+        for item in crab_ocr
+    ]
+    obs_garbled = observe_pet_breed_panel(
+        SimpleNamespace(ports=SimpleNamespace(vision=_PreRecordedOcrVision(garbled_ocr)), safety=None),
+        CapturedFrame(frame_bgr=crab_bgr, timestamp_s=1.0, frame_id="05_garbled"),
+    )
+    assert obs_garbled.active_species == "装甲鳌蟹"
+    assert obs_garbled.active_quality == "BLUE"
+    assert obs_garbled.material_name == ""
+
+
+def test_ocr_line_xyxy_centers_dedicated_stock_and_duration_cleanup() -> None:
+    """回归：验证 (x1, y1, x2, y2) 中心计算、未勾快速兑换时优先进度条库存、以及培育时长去除时钟前缀。"""
+    from backend.engine.modules.island._pet_breed_vision import (
+        PET_DETAIL_DEDICATED_ROI,
+        PET_DETAIL_NAME_ROI,
+        PET_DETAIL_PROGRESS_ROI,
+        PET_HEADER_ROI,
+        PET_IDLE_DURATION_ROI,
+        PET_PRIMARY_BTN_ROI,
+        PET_TITLE_ROI,
+    )
+
+    roi_responses: dict[tuple[int, int, int, int], list[OcrLine]] = {
+        PET_TITLE_ROI: [OcrLine("海兽培育室 2级", 1.0, (43, 15, 281, 54))],
+        PET_HEADER_ROI: [OcrLine("培育等级17", 1.0, (30, 13, 188, 45))],
+        PET_SPECIES_TABS_ROI: [
+            OcrLine("装甲鳌蟹", 1.0, (30, 22, 166, 58)),
+            OcrLine("机械章鱼", 1.0, (238, 22, 372, 58)),
+            OcrLine("铁炮鲨鱼", 1.0, (445, 22, 581, 58)),
+            OcrLine("声波海豚", 1.0, (647, 22, 795, 60)),
+        ],
+        PET_CARD_ROW_ROI: [
+            OcrLine("2273/80", 1.0, (80, 15, 185, 48)),
+            OcrLine("66/400", 1.0, (266, 15, 352, 48)),
+            OcrLine("110/800", 1.0, (409, 11, 523, 49)),
+        ],
+        PET_DETAIL_NAME_ROI: [OcrLine("史诗海豚基因", 1.0, (22, 18, 207, 52))],
+        # 模拟 07_dolphin_purple 实机：角落小数字 66 被 Vision 倒置误读为 99，但进度条 66/400 清晰
+        PET_DETAIL_DEDICATED_ROI: [OcrLine("99", 1.0, (67, 10, 99, 34))],
+        PET_DETAIL_PROGRESS_ROI: [OcrLine("66/400", 1.0, (64, 8, 157, 36))],
+        PET_IDLE_DURATION_ROI: [OcrLine("L 12:00:00", 0.5, (0, 8, 173, 45))],
+        PET_PRIMARY_BTN_ROI: [OcrLine("培育", 1.0, (96, 18, 173, 59)), OcrLine("20000", 1.0, (122, 73, 195, 106))],
+    }
+
+    class _MapVision:
+        def ocr_roi(self, frame_bgr: np.ndarray, roi: tuple[int, int, int, int], **_kw: Any) -> list[OcrLine]:
+            _ = frame_bgr
+            return list(roi_responses.get(roi, ()))
+
+    frame = CapturedFrame(frame_bgr=np.zeros((1674, 894, 3), dtype=np.uint8), timestamp_s=1.0, frame_id="xyxy")
+    obs = observe_pet_breed_panel(SimpleNamespace(ports=SimpleNamespace(vision=_MapVision())), frame)
+
+    # 品种 tab 精确中心（绝不右偏至相邻品种）
+    assert obs.visible_species_tabs["装甲鳌蟹"] == (133.0, 1025.0)
+    assert obs.visible_species_tabs["机械章鱼"] == (340.0, 1025.0)
+    assert obs.visible_species_tabs["铁炮鲨鱼"] == (548.0, 1025.0)
+    assert obs.visible_species_tabs["声波海豚"] == (730.0, 1026.0)
+
+    # 品质卡精确中心（紫卡绝不右偏至橙卡）
+    assert obs.card_fractions["BLUE"][2] == (272.5, 1181.5)
+    assert obs.card_fractions["PURPLE"][2] == (449.0, 1181.5)
+    assert obs.card_fractions["ORANGE"][2] == (606.0, 1180.0)
+
+    # 未勾选快速兑换时优先进度条库存（66 而非 99），且培育时长去除时钟图标前缀
+    assert obs.dedicated_stock == 66
+    assert obs.duration_text == "12:00:00"
