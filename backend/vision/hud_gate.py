@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
+import cv2
 import numpy as np
 
 if TYPE_CHECKING:
@@ -47,12 +48,17 @@ CROSS_DAY_CHECKBOX_ROI: tuple[int, int, int, int] = (220, 1550, 660, 1660)
 MID_BANNER_CHECKBOX_ROI: tuple[int, int, int, int] = (220, 1050, 680, 1180)
 MID_BANNER_CLOSE_X_ROI: tuple[int, int, int, int] = (810, 610, 888, 705)
 MID_BANNER_CLOSE_X_FALLBACK: tuple[float, float] = (864.0, 663.0)
+PROMO_CLOSE_X_ROI: tuple[int, int, int, int] = (745, 155, 865, 380)
+PROMO_MODAL_TITLE_ROI: tuple[int, int, int, int] = (100, 260, 760, 720)
+POSTER_BOTTOM_DIM_STRIP_ROI: tuple[int, int, int, int] = (120, 1600, 780, 1665)
+POSTER_BOTTOM_DIM_MAX_MEAN_GRAY: float = 45.0
 
 # 经实证与 9 类付费硬黑名单核验的默认白名单安全点击点（全部避开 8 类直接付费区）
 SHORTAGE_CLOSE_X_FALLBACK: tuple[float, float] = (782.0, 425.0)
 CONGRATS_SAFE_BLANK_PT: tuple[float, float] = (560.0, 1545.0)
 CROSS_DAY_CHECKBOX_PT: tuple[float, float] = (339.0, 1632.0)
 CROSS_DAY_LEFT_DIM_PT: tuple[float, float] = (180.0, 1490.0)
+POSTER_BOTTOM_DIM_PT: tuple[float, float] = (560.0, 1635.0)
 RED_BACK_FALLBACK_PT: tuple[float, float] = (75.0, 1565.0)
 RETURN_TO_BASE_FALLBACK_PT: tuple[float, float] = (795.0, 1630.0)
 
@@ -109,6 +115,20 @@ PROMO_POSTER_KEYWORDS: tuple[str, ...] = (
     "每日特惠",
     "累充",
     "活动海报",
+)
+
+PROMO_MODAL_CLOSE_X_KEYWORDS: tuple[str, ...] = (
+    "后消失",
+    "后礼包消失",
+    "助力礼包",
+    "成长助力",
+    "可购买次数",
+    *PROMO_POSTER_KEYWORDS,
+)
+
+ACTIVITY_COUNTDOWN_POSTER_KEYWORDS: tuple[str, ...] = (
+    "活动结束倒计时",
+    "活动倒计时",
 )
 
 SAFE_CLOSE_X_ANCHOR_NAMES: tuple[str, ...] = (
@@ -324,6 +344,60 @@ class HudGate:
                     cx = 864.0
                 return (cx, cy)
         return MID_BANNER_CLOSE_X_FALLBACK
+
+    @staticmethod
+    def _locate_promo_modal_close_x(frame_bgr: np.ndarray) -> tuple[float, float] | None:
+        """基于几何 X 形状在弹窗右上角定位白色关闭 ✕ 中心（不依赖具体弹窗底图模板）。"""
+        if frame_bgr.ndim != 3 or frame_bgr.shape[2] < 3:
+            return None
+        x1, y1, x2, y2 = PROMO_CLOSE_X_ROI
+        h, w = frame_bgr.shape[:2]
+        cx1, cy1 = max(0, min(w, x1)), max(0, min(h, y1))
+        cx2, cy2 = max(cx1, min(w, x2)), max(cy1, min(h, y2))
+        if cx2 <= cx1 or cy2 <= cy1:
+            return None
+        roi = frame_bgr[cy1:cy2, cx1:cx2]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mask = ((hsv[:, :, 1] <= 55) & (hsv[:, :, 2] >= 210)).astype(np.uint8)
+        n_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
+        best_score = -1.0
+        best_pt: tuple[float, float] | None = None
+        for i in range(1, n_labels):
+            bx = int(stats[i, cv2.CC_STAT_LEFT])
+            by = int(stats[i, cv2.CC_STAT_TOP])
+            bw = int(stats[i, cv2.CC_STAT_WIDTH])
+            bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            if not (28 <= bw <= 65 and 28 <= bh <= 65 and 500 <= area <= 2600):
+                continue
+            aspect = bw / max(1, bh)
+            if not (0.8 <= aspect <= 1.25):
+                continue
+            comp = (labels[by : by + bh, bx : bx + bw] == i).astype(np.float32)
+            grid = cv2.resize(comp, (5, 5), interpolation=cv2.INTER_AREA)
+            diag_score = float(
+                (grid[0, 0] + grid[0, 4] + grid[4, 0] + grid[4, 4] + grid[2, 2]) / 5.0
+            )
+            card_score = float((grid[0, 2] + grid[4, 2] + grid[2, 0] + grid[2, 4]) / 4.0)
+            score = diag_score - card_score
+            if diag_score >= 0.55 and card_score <= 0.15 and score >= 0.45 and score > best_score:
+                best_score = score
+                best_pt = (float(cx1 + centroids[i][0]), float(cy1 + centroids[i][1]))
+        return best_pt
+
+    @staticmethod
+    def _is_bottom_margin_dimmed(frame_bgr: np.ndarray) -> bool:
+        """核验底部遮罩外缘暗区（y=1600..1665）处于低亮度昏暗状态，排斥普通亮色页面误判。"""
+        if frame_bgr.ndim != 3 or frame_bgr.shape[2] < 3:
+            return False
+        x1, y1, x2, y2 = POSTER_BOTTOM_DIM_STRIP_ROI
+        h, w = frame_bgr.shape[:2]
+        cx1, cy1 = max(0, min(w, x1)), max(0, min(h, y1))
+        cx2, cy2 = max(cx1, min(w, x2)), max(cy1, min(h, y2))
+        if cx2 <= cx1 or cy2 <= cy1:
+            return False
+        gray = cv2.cvtColor(frame_bgr[cy1:cy2, cx1:cx2], cv2.COLOR_BGR2GRAY)
+        return float(gray.mean()) <= POSTER_BOTTOM_DIM_MAX_MEAN_GRAY
 
     def _safe_ocr_text(
         self,
@@ -642,6 +716,53 @@ class HudGate:
                 f"dismiss_world_overlay:{world_overlay.kind}",
                 world_overlay.detail,
                 ((float(wx), float(wy), proof),),
+            )
+
+        # P2d: 右上角带几何白 ✕ 的限时礼包/促销弹窗（如「决战山巅」「成长助力礼包」）；
+        # 置于 P1w 之后以严守 CODING_STANDARDS #6（绝不抢占 paid_hazard_subcard 熔断），
+        # 且须同时满足几何白 ✕ 正向定位 + 礼包/倒计时 OCR 关键词，经 modal_close_x 证明点击白 ✕
+        promo_x_pt = self._locate_promo_modal_close_x(frame.frame_bgr)
+        if promo_x_pt is not None:
+            promo_modal_kw = next(
+                (kw for kw in PROMO_MODAL_CLOSE_X_KEYWORDS if kw in promo_combined),
+                None,
+            )
+            if promo_modal_kw is None:
+                promo_title_text, _ = self._safe_ocr_text(
+                    frame, PROMO_MODAL_TITLE_ROI, roi_name="promo_modal_title"
+                )
+                promo_modal_kw = next(
+                    (kw for kw in PROMO_MODAL_CLOSE_X_KEYWORDS if kw in promo_title_text),
+                    None,
+                )
+            if promo_modal_kw is not None:
+                proof = self._issue_modal_proof(
+                    frame,
+                    anchor_name="modal_close_x",
+                    expected_pt=promo_x_pt,
+                    panel_verified=True,
+                )
+                if proof is not None:
+                    return (
+                        "P2",
+                        "dismiss_promo_modal_close_x",
+                        f"点击限时礼包弹窗右上角几何白 ✕ 关闭（命中：{promo_modal_kw}）",
+                        ((proof.x, proof.y, proof),),
+                    )
+
+        # P2e: 全屏无 ✕、无「今日不再弹出」的活动倒计时开屏海报（如跨天零点「活动结束倒计时」海报）；
+        # 须同时满足顶栏倒计时关键词 + 底部遮罩暗区昏暗正交双特征，点击零黑名单底部暗区收起
+        countdown_combined = f"{header_text} {poster_banner_text}"
+        countdown_kw = next(
+            (kw for kw in ACTIVITY_COUNTDOWN_POSTER_KEYWORDS if kw in countdown_combined),
+            None,
+        )
+        if countdown_kw is not None and self._is_bottom_margin_dimmed(frame.frame_bgr):
+            return (
+                "P2",
+                "dismiss_activity_countdown_poster",
+                f"点击底部安全暗区收起全屏活动倒计时海报（命中：{countdown_kw}）",
+                ((POSTER_BOTTOM_DIM_PT[0], POSTER_BOTTOM_DIM_PT[1], None),),
             )
 
         # P3a: 左下角红色返回箭头按钮（退出子面板）
