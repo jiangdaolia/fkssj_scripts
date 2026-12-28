@@ -1,0 +1,179 @@
+{
+  "version": 1,
+  "templates": [
+    {
+      "value": "红专武升星石",
+      "label": "超凡专武螺丝",
+      "file": "红专武升星石.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "橙装材料自选包",
+      "label": "传说装备材料自选",
+      "file": "橙装材料自选包.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "装备洗炼石",
+      "label": "传说装备洗刷皂",
+      "file": "装备洗炼石.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "宠物洗炼石",
+      "label": "传说海兽洗刷皂",
+      "file": "宠物洗炼石.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "橙技能书",
+      "label": "传说技能书",
+      "file": "橙技能书.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "波雅碎片",
+      "label": "米娅碎片",
+      "file": "波雅碎片.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "杰森碎片",
+      "label": "鬼火杰森碎片",
+      "file": "杰森碎片.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "巨石强森碎片",
+      "label": "巨石绿魔碎片",
+      "file": "巨石强森碎片.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "终结者碎片",
+      "label": "不死州长碎片",
+      "file": "终结者碎片.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "蜜雪碎片",
+      "label": "蜜雪儿碎片",
+      "file": "蜜雪碎片.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "霍金碎片",
+      "label": "雷教授碎片",
+      "file": "霍金碎片.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "戴安娜碎片",
+      "label": "戴安娜碎片",
+      "file": "戴安娜碎片.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "成龙碎片",
+      "label": "微醺之龙碎片",
+      "file": "成龙碎片.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "川普碎片",
+      "label": "大嘴山姆碎片",
+      "file": "川普碎片.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "小丑碎片",
+      "label": "小丑杰克碎片",
+      "file": "小丑碎片.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "中级专武材料",
+      "label": "中级专武合金",
+      "file": "中级专武材料.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "高级专武材料",
+      "label": "高级专武合金",
+      "file": "高级专武材料.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "橙专武升星石",
+      "label": "传说专武螺丝",
+      "file": "橙专武升星石.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "蓝藏品经验",
+      "label": "稀有藏品经验",
+      "file": "蓝藏品经验.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "紫藏品经验",
+      "label": "史诗藏品经验",
+      "file": "紫藏品经验.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "橙藏品经验",
+      "label": "传说藏品经验",
+      "file": "橙藏品经验.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "徽章经验",
+      "label": "徽章经验",
+      "file": "徽章经验.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "精铁",
+      "label": "强化石",
+      "file": "精铁.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "宠物经验",
+      "label": "海兽经验",
+      "file": "宠物经验.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "RUBY",
+      "label": "钻石",
+      "file": "RUBY.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "GOLD",
+      "label": "金币",
+      "file": "GOLD.png",
+      "source": "overview_clean"
+    },
+    {
+      "value": "初级专武材料",
+      "label": "初级专武合金",
+      "file": "初级专武材料.png",
+      "source": "list_slot"
+    },
+    {
+      "value": "紫装材料自选包",
+      "label": "史诗装备材料自选",
+      "file": "紫装材料自选包.png",
+      "source": "list_slot"
+    },
+    {
+      "value": "蓝装材料自选包",
+      "label": "稀有装备材料自选",
+      "file": "蓝装材料自选包.png",
+      "source": "list_slot"
+    }
+  ]
+}

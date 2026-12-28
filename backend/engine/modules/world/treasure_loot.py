@@ -95,6 +95,11 @@ from backend.engine.modules.world.treasure_loot_repair import (
     resolve_fleet_repair_thresholds,
     shanghai_hour_key,
 )
+from backend.engine.modules.world.treasure_loot_rewards import (
+    default_cargo_reward_catalog,
+    get_default_reward_matcher,
+    inspect_unknown_reward_slot,
+)
 from backend.engine.modules.world.treasure_loot_vision import (
     LOOT_BATTLE_POLL_INTERVAL_S,
     LOOT_BATTLE_POLL_MAX_DWELL_S,
@@ -149,18 +154,22 @@ _LOOT_OUTPUT_KEY = "world.treasureLoot:loot"
 _ENTRY_OVERVIEW_KEY = "world.treasureLoot:_entry_overview"
 _MAX_RIGHT_COL_SCROLLS = 4
 _MAX_LIST_SCROLLS = 3
+_MAX_LIST_SCROLLS_WITH_REWARD_FILTER = 12
 _MAX_DISPATCH_ATTEMPTS_PER_RUN = 3
 _MAX_RECENT_OPS = 10
 _RIGHT_COL_DIFF_ROI: tuple[int, int, int, int] = (770, 350, 888, 1070)
+_LIST_DIFF_ROI: tuple[int, int, int, int] = (120, 380, 760, 1400)
 _RIGHT_COL_SCROLL_MAX_BEND_PX: float = 6.0
 _RIGHT_COL_SCROLL_MAD_THRESHOLD: float = 3.0
+_LIST_SCROLL_MAD_THRESHOLD: float = 1.5
 _RIGHT_COL_TOP_ANCHOR_TOKENS: tuple[str, ...] = ("周活动", "首充")
 
 _LOGGER = logging.getLogger(__name__)
 
 
-def _right_col_mad(prev_bgr: Any, cur_bgr: Any) -> float:
-    """计算右侧活动栏可滚动区在相邻两帧间的平均绝对像素差（MAD），用于判别拖拽是否产生真实位移。"""
+def _roi_mad(
+    prev_bgr: Any, cur_bgr: Any, roi: tuple[int, int, int, int]
+) -> float:
     if prev_bgr is None or cur_bgr is None:
         return 0.0
     prev_arr = np.asarray(prev_bgr)
@@ -168,7 +177,7 @@ def _right_col_mad(prev_bgr: Any, cur_bgr: Any) -> float:
     if prev_arr.ndim < 2 or prev_arr.shape != cur_arr.shape:
         return 0.0
     h, w = prev_arr.shape[:2]
-    x1, y1, x2, y2 = _RIGHT_COL_DIFF_ROI
+    x1, y1, x2, y2 = roi
     ix1, iy1 = max(0, min(w, x1)), max(0, min(h, y1))
     ix2, iy2 = max(ix1, min(w, x2)), max(iy1, min(h, y2))
     if ix2 <= ix1 or iy2 <= iy1:
@@ -178,6 +187,49 @@ def _right_col_mad(prev_bgr: Any, cur_bgr: Any) -> float:
         - prev_arr[iy1:iy2, ix1:ix2].astype(np.float32)
     )
     return float(diff.mean())
+
+
+def _right_col_mad(prev_bgr: Any, cur_bgr: Any) -> float:
+    """计算右侧活动栏可滚动区在相邻两帧间的平均绝对像素差（MAD），用于判别拖拽是否产生真实位移。"""
+    return _roi_mad(prev_bgr, cur_bgr, _RIGHT_COL_DIFF_ROI)
+
+
+def _level_bucket(level_code: str) -> str | None:
+    if level_code in (LOOT_LEVEL_MEGA1, LOOT_LEVEL_MEGA2):
+        return "mega"
+    if level_code == LOOT_LEVEL_MEDIUM:
+        return "medium"
+    if level_code == LOOT_LEVEL_SMALL:
+        return "small"
+    return None
+
+
+def _all_wanted_levels_exhausted(
+    overview: TreasureLootOverview | None,
+    plans: Sequence[TreasureLootFleetPlan],
+    seen_by_bucket: Mapping[str, set[str]],
+) -> bool:
+    """结合总览各档位剩余船数判断是否已看遍所有配置档位的在场货轮。"""
+    if overview is None:
+        return False
+    wanted_levels = {lv for p in plans if p.enabled for lv in p.levels}
+    wanted_buckets = {
+        b for lv in wanted_levels if (b := _level_bucket(lv)) is not None
+    }
+    if not wanted_buckets:
+        return True
+    remaining_map = {
+        "mega": overview.mega_remaining,
+        "medium": overview.medium_remaining,
+        "small": overview.small_remaining,
+    }
+    for bucket in wanted_buckets:
+        rem = remaining_map.get(bucket)
+        if rem is None:
+            return False
+        if len(seen_by_bucket.get(bucket, ())) < int(rem):
+            return False
+    return True
 
 
 def _build_implemented_config_paths() -> tuple[str, ...]:
@@ -196,6 +248,12 @@ def _build_implemented_config_paths() -> tuple[str, ...]:
                 f"{prefix}.departureProgressMax",
                 f"{prefix}.maxPersonalProgress",
                 f"{prefix}.repeatAttack",
+                f"{prefix}.filterReward",
+                f"{prefix}.rewardMatchMode",
+                f"{prefix}.rewardMatchCount",
+                f"{prefix}.rewardFilter",
+                f"{prefix}.requiredReward",
+                f"{prefix}.excludedRewards",
             )
         )
     return tuple(paths)
@@ -217,6 +275,12 @@ def _build_watched_config_paths() -> tuple[tuple[str, ...], ...]:
                 ("world", "treasureLoot", "fleets", s, "departureProgressMax"),
                 ("world", "treasureLoot", "fleets", s, "maxPersonalProgress"),
                 ("world", "treasureLoot", "fleets", s, "repeatAttack"),
+                ("world", "treasureLoot", "fleets", s, "filterReward"),
+                ("world", "treasureLoot", "fleets", s, "rewardMatchMode"),
+                ("world", "treasureLoot", "fleets", s, "rewardMatchCount"),
+                ("world", "treasureLoot", "fleets", s, "rewardFilter"),
+                ("world", "treasureLoot", "fleets", s, "requiredReward"),
+                ("world", "treasureLoot", "fleets", s, "excludedRewards"),
             )
         )
     return tuple(paths)
@@ -352,7 +416,13 @@ def _build_dispatch_event(result: TreasureLootResult) -> TaskEventContribution:
             else None
         )
         fleets_str = _format_fleet_list_with_durability(e["fleetIndices"], dur_map)
-        parts.append(f"{e['targetName']}(舰队{fleets_str})")
+        raw_lbls = e.get("rewardLabels")
+        rew_suffix = (
+            f"（{'、'.join(str(x) for x in raw_lbls if str(x or '').strip())}）"
+            if isinstance(raw_lbls, list) and raw_lbls
+            else ""
+        )
+        parts.append(f"{e['targetName']}(舰队{fleets_str}){rew_suffix}")
     desc = "、".join(parts)
     return TaskEventContribution(
         module=WORLD_CARD_NAME,
@@ -678,6 +748,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     now_ms=now_ms,
                     settle=settle,
                     recent_ops=recent_ops,
+                    overview=overview,
                 )
 
         dispatched_count = scan_outcome.dispatched_count
@@ -892,6 +963,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         settle: float,
     ) -> TreasureLootListObservation:
         """点击「货轮列表」并正向验真；若动画略慢则复采一帧，若首击被吞仍停在总览弹窗则补点一次。"""
+        self._last_list_frame: CapturedFrame | None = None
         safe_click(
             ctx,
             LOOT_OPEN_LIST_BTN_PT[0],
@@ -900,6 +972,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             settle_s=settle,
         )
         frame = capture_frame(ctx)
+        self._last_list_frame = frame
         list_obs = observe_treasure_loot_list(ctx, frame)
         if list_obs.is_list_panel:
             return list_obs
@@ -908,6 +981,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         if settle > 0.0 and ports is not None:
             ports.clock.sleep_interruptible(0.5)
             frame = capture_frame(ctx)
+            self._last_list_frame = frame
             list_obs = observe_treasure_loot_list(ctx, frame)
             if list_obs.is_list_panel:
                 return list_obs
@@ -920,8 +994,94 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label="treasure_loot:open_list_retry",
                 settle_s=settle,
             )
-            list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
+            frame = capture_frame(ctx)
+            self._last_list_frame = frame
+            list_obs = observe_treasure_loot_list(ctx, frame)
         return list_obs
+
+    def _inspect_row_unknown_rewards(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        frame: CapturedFrame | None,
+        row: Any,
+        settle: float,
+    ) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+        """对货轮列表单行内的未知奖励槽位点击看详情 OCR 确认并自动学习沉淀模板。"""
+        img_bgr = getattr(frame, "frame_bgr", None)
+        if img_bgr is None or getattr(img_bgr, "ndim", 0) < 3:
+            return tuple(row.rewards), tuple(row.reward_labels), bool(
+                row.has_unknown_reward
+            )
+        matcher = get_default_reward_matcher()
+        catalog = default_cargo_reward_catalog()
+        rew_obs, patches = matcher.observe_list_row(img_bgr, row_roi=row.row_roi)
+        if not rew_obs.has_unknown_slot:
+            return rew_obs.recognized_values, rew_obs.recognized_labels, False
+
+        values = list(rew_obs.recognized_values)
+        labels = list(rew_obs.recognized_labels)
+        still_unknown = False
+        for slot in rew_obs.unknown_slots:
+            learned_val = inspect_unknown_reward_slot(
+                ctx,
+                slot=slot,
+                patch_bgr=patches.get(slot.slot_index),
+                matcher=matcher,
+                catalog=catalog,
+                settle_s=max(0.3, settle) if settle > 0.0 else settle,
+            )
+            if learned_val is not None:
+                if learned_val not in values:
+                    values.append(learned_val)
+                lbl = catalog.display_label(learned_val)
+                if lbl not in labels:
+                    labels.append(lbl)
+            else:
+                still_unknown = True
+        return tuple(values), tuple(labels), still_unknown
+
+    def _inspect_target_unknown_rewards(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        frame: CapturedFrame | None,
+        target_obs: Any,
+        settle: float,
+    ) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+        """在世界大地图货轮目标详情弹窗内对未知奖励图标做点击详情 OCR 确认与自学习。"""
+        img_bgr = getattr(frame, "frame_bgr", None)
+        if img_bgr is None or getattr(img_bgr, "ndim", 0) < 3:
+            return tuple(target_obs.rewards), tuple(target_obs.reward_labels), bool(
+                target_obs.has_unknown_reward
+            )
+        matcher = get_default_reward_matcher()
+        catalog = default_cargo_reward_catalog()
+        rew_obs, patches = matcher.observe_target_popup(img_bgr)
+        if not rew_obs.has_unknown_slot:
+            return rew_obs.recognized_values, rew_obs.recognized_labels, False
+
+        values = list(rew_obs.recognized_values)
+        labels = list(rew_obs.recognized_labels)
+        still_unknown = False
+        for slot in rew_obs.unknown_slots:
+            learned_val = inspect_unknown_reward_slot(
+                ctx,
+                slot=slot,
+                patch_bgr=patches.get(slot.slot_index),
+                matcher=matcher,
+                catalog=catalog,
+                settle_s=max(0.3, settle) if settle > 0.0 else settle,
+            )
+            if learned_val is not None:
+                if learned_val not in values:
+                    values.append(learned_val)
+                lbl = catalog.display_label(learned_val)
+                if lbl not in labels:
+                    labels.append(lbl)
+            else:
+                still_unknown = True
+        return tuple(values), tuple(labels), still_unknown
 
     def _scan_list_and_dispatch(
         self,
@@ -933,12 +1093,15 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         now_ms: int,
         settle: float,
         recent_ops: list[dict[str, Any]],
+        overview: TreasureLootOverview | None = None,
     ) -> _LootScanOutcome:
-        """在货轮列表中筛选符合档位的目标、进入详情校验进度并调用舰队安全出征（支持多船切换）。"""
+        """在货轮列表中筛选符合档位与奖励条件的目标、进入详情校验进度并调用舰队安全出征。"""
         dispatched_count = 0
         dispatched_entries: list[dict[str, Any]] = []
         skipped_reason = "未在货轮列表找到满足条件的货轮"
         seen_names: set[str] = set()
+        seen_by_bucket: dict[str, set[str]] = {"mega": set(), "medium": set(), "small": set()}
+        reward_rejected_count = 0
         row2_nudges = 0
         attempted_targets = 0
         fleet_busy = False
@@ -948,7 +1111,16 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         low_durability_indices: tuple[int, ...] = ()
         became_idle = False
 
-        for scroll_idx in range(_MAX_LIST_SCROLLS + 3):
+        any_reward_filter = any(p.enabled and p.filter_reward for p in plans)
+        max_scrolls = (
+            _MAX_LIST_SCROLLS_WITH_REWARD_FILTER
+            if any_reward_filter
+            else _MAX_LIST_SCROLLS
+        )
+        cur_list_frame: CapturedFrame | None = getattr(self, "_last_list_frame", None)
+        scroll_count = 0
+
+        for _step in range(max_scrolls + 6):
             raise_if_interrupted(ctx)
             if ctx.should_preempt():
                 return _LootScanOutcome(
@@ -965,23 +1137,100 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 break
 
             target_row = None
+            target_row_rewards: tuple[str, ...] = ()
+            target_row_labels: tuple[str, ...] = ()
+            target_row_has_unknown = False
+            needs_detail_reward_inspect = False
+
             for row in list_obs.rows:
+                bucket = _level_bucket(row.level_code)
+                if bucket is not None:
+                    seen_by_bucket[bucket].add(row.name)
                 if row.name in seen_names:
                     continue
+
+                # 1. 先检查非奖励门禁（档位 + 时段 + 每日领奖次数）
+                base_plans = [
+                    p
+                    for p in plans
+                    if p.enabled
+                    and p.levels
+                    and p.max_personal_progress > 0
+                    and row.level_code in p.levels
+                    and is_hour_allowed_for_plan(p, now_ms)
+                    and not (
+                        p.participation_mode == "stop_when_full"
+                        and daily_rem is not None
+                        and daily_rem <= 0
+                    )
+                ]
+                if not base_plans:
+                    continue
+
+                row_rewards = tuple(getattr(row, "rewards", ()))
+                row_labels = tuple(getattr(row, "reward_labels", ()))
+                row_has_unknown = bool(getattr(row, "has_unknown_reward", False))
+
+                # 2. 若启用了奖励筛选，在列表页直接评估；遇到未知图标先尝试点击详情确认并自学习
                 matched_plans = filter_eligible_plans_for_target(
                     plans,
                     level_code=row.level_code,
                     now_ms=now_ms,
                     daily_rewards_remaining=daily_rem,
                     require_personal_progress=False,
+                    observed_rewards=row_rewards,
+                    has_unknown_reward=row_has_unknown,
                 )
-                if matched_plans:
+                if (
+                    not matched_plans
+                    and row_has_unknown
+                    and any(p.filter_reward for p in base_plans)
+                ):
+                    row_rewards, row_labels, row_has_unknown = (
+                        self._inspect_row_unknown_rewards(
+                            ctx,
+                            frame=cur_list_frame,
+                            row=row,
+                            settle=settle,
+                        )
+                    )
+                    matched_plans = filter_eligible_plans_for_target(
+                        plans,
+                        level_code=row.level_code,
+                        now_ms=now_ms,
+                        daily_rewards_remaining=daily_rem,
+                        require_personal_progress=False,
+                        observed_rewards=row_rewards,
+                        has_unknown_reward=row_has_unknown,
+                    )
+                    if not matched_plans and row_has_unknown:
+                        # 列表页图标不可点击或未识出 -> 点进目标详情页再核验一次
+                        needs_detail_reward_inspect = True
+
+                if matched_plans or needs_detail_reward_inspect:
                     target_row = row
+                    target_row_rewards = row_rewards
+                    target_row_labels = row_labels
+                    target_row_has_unknown = row_has_unknown
                     break
 
+                # 档位匹配但被奖励筛选过滤：标记已读并继续找下一艘
+                reward_rejected_count += 1
+                seen_names.add(row.name)
+
             if target_row is None:
-                if scroll_idx >= _MAX_LIST_SCROLLS:
+                # 结合总览各档位剩余数早停：已看遍全部目标档位货轮则不再白翻后续低档位船
+                if _all_wanted_levels_exhausted(overview, plans, seen_by_bucket):
+                    if reward_rejected_count > 0:
+                        skipped_reason = "本轮在场目标档位货轮均不满足奖励筛选条件，等待下次刷新"
                     break
+                if scroll_count >= max_scrolls:
+                    if reward_rejected_count > 0:
+                        skipped_reason = "本轮在场目标档位货轮均不满足奖励筛选条件，等待下次刷新"
+                    break
+                scroll_count += 1
+                prev_bgr = getattr(cur_list_frame, "frame_bgr", None)
+                prev_row_names = tuple(r.name for r in list_obs.rows)
                 ports = getattr(ctx, "ports", None)
                 if ports is not None:
                     ports.input_driver.drag(
@@ -989,12 +1238,29 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                         LOOT_LIST_SWIPE_UP_START[1],
                         LOOT_LIST_SWIPE_UP_END[0],
                         LOOT_LIST_SWIPE_UP_END[1],
-                        label=f"treasure_loot:scroll_list_{scroll_idx + 1}",
+                        label=f"treasure_loot:scroll_list_{scroll_count}",
                     )
                     if settle > 0.0:
                         ports.clock.sleep_interruptible(settle)
-                list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
-                if not list_obs.is_list_panel:
+                next_frame = capture_frame(ctx)
+                next_obs = observe_treasure_loot_list(ctx, next_frame)
+                if not next_obs.is_list_panel:
+                    break
+                next_bgr = getattr(next_frame, "frame_bgr", None)
+                next_row_names = tuple(r.name for r in next_obs.rows)
+                mad = (
+                    _roi_mad(prev_bgr, next_bgr, _LIST_DIFF_ROI)
+                    if (prev_bgr is not None and next_bgr is not None)
+                    else 999.0
+                )
+                cur_list_frame = next_frame
+                list_obs = next_obs
+                if any_reward_filter and (
+                    (prev_bgr is not None and next_bgr is not None and mad < _LIST_SCROLL_MAD_THRESHOLD)
+                    or (bool(prev_row_names) and next_row_names == prev_row_names)
+                ):
+                    if reward_rejected_count > 0:
+                        skipped_reason = "本轮在场目标档位货轮均不满足奖励筛选条件，等待下次刷新"
                     break
                 continue
 
@@ -1015,7 +1281,8 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     )
                     if settle > 0.0:
                         ports.clock.sleep_interruptible(settle)
-                list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
+                cur_list_frame = capture_frame(ctx)
+                list_obs = observe_treasure_loot_list(ctx, cur_list_frame)
                 if not list_obs.is_list_panel:
                     break
                 continue
@@ -1029,12 +1296,64 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 label=f"treasure_loot:goto_{target_row.name}",
                 settle_s=max(1.2, settle) if settle > 0.0 else settle,
             )
-            target_obs = observe_treasure_loot_target(ctx, capture_frame(ctx))
+            target_frame = capture_frame(ctx)
+            target_obs = observe_treasure_loot_target(ctx, target_frame)
             if not target_obs.is_target_popup:
                 skipped_reason = f"前往 {target_row.name} 后未检测到货轮详情弹窗"
                 transient_retry = True
                 # 若仍停留在列表弹窗则继续尝试下一艘货轮
-                list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
+                cur_list_frame = target_frame
+                list_obs = observe_treasure_loot_list(ctx, cur_list_frame)
+                if list_obs.is_list_panel:
+                    continue
+                break
+
+            # 合并列表页与目标详情页识别出的奖励（详情页仅在列表页缺失或存在未知图标时补强）
+            effective_rewards = target_row_rewards or tuple(target_obs.rewards)
+            effective_labels = target_row_labels or tuple(target_obs.reward_labels)
+            effective_has_unknown = (
+                target_row_has_unknown
+                if target_row_rewards or target_row_has_unknown
+                else bool(target_obs.has_unknown_reward)
+            )
+            if needs_detail_reward_inspect or (
+                any_reward_filter and effective_has_unknown
+            ):
+                d_rews, d_lbls, d_unk = self._inspect_target_unknown_rewards(
+                    ctx,
+                    frame=target_frame,
+                    target_obs=target_obs,
+                    settle=settle,
+                )
+                if d_rews or not effective_rewards:
+                    effective_rewards = d_rews
+                    effective_labels = d_lbls
+                    effective_has_unknown = d_unk
+
+            # 若开启奖励筛选且详情页复核后仍不满足，则保守跳过该船（绝不误出征）
+            if any_reward_filter and not filter_eligible_plans_for_target(
+                plans,
+                level_code=target_obs.level_code,
+                now_ms=now_ms,
+                daily_rewards_remaining=daily_rem,
+                require_personal_progress=False,
+                observed_rewards=effective_rewards,
+                has_unknown_reward=effective_has_unknown,
+            ):
+                reward_rejected_count += 1
+                skipped_reason = (
+                    f"{target_obs.name} 奖励不满足筛选条件"
+                    f"（识别：{'、'.join(effective_labels) if effective_labels else '未知'}）"
+                )
+                safe_click(
+                    ctx,
+                    LOOT_MODAL_SAFE_DISMISS_PT[0],
+                    LOOT_MODAL_SAFE_DISMISS_PT[1],
+                    label="treasure_loot:dismiss_reward_ineligible_target",
+                    settle_s=settle,
+                )
+                cur_list_frame = capture_frame(ctx)
+                list_obs = observe_treasure_loot_list(ctx, cur_list_frame)
                 if list_obs.is_list_panel:
                     continue
                 break
@@ -1061,10 +1380,12 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 total_progress_pct=target_obs.total_progress_pct,
                 personal_progress_pct=personal_pct,
                 require_personal_progress=need_personal_check,
+                observed_rewards=effective_rewards,
+                has_unknown_reward=effective_has_unknown,
             )
             if not eligible_now:
                 skipped_reason = (
-                    f"{target_obs.name} 进度不满足门禁（总进度 {target_obs.total_progress_pct}% / "
+                    f"{target_obs.name} 进度或奖励不满足门禁（总进度 {target_obs.total_progress_pct}% / "
                     f"个人 {personal_pct}%）"
                 )
                 # 关闭目标弹窗，尝试下一艘（若需重新打开列表则在下一轮调度执行）
@@ -1075,7 +1396,8 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     label="treasure_loot:dismiss_ineligible_target",
                     settle_s=settle,
                 )
-                list_obs = observe_treasure_loot_list(ctx, capture_frame(ctx))
+                cur_list_frame = capture_frame(ctx)
+                list_obs = observe_treasure_loot_list(ctx, cur_list_frame)
                 if list_obs.is_list_panel:
                     continue
                 break
@@ -1114,16 +1436,23 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 }
                 if dur_dict:
                     entry_payload["durabilityPcts"] = dur_dict
+                if effective_rewards:
+                    entry_payload["rewards"] = list(effective_rewards)
+                if effective_labels:
+                    entry_payload["rewardLabels"] = list(effective_labels)
                 dispatched_entries.append(entry_payload)
                 fleets_detail = _format_fleet_list_with_durability(
                     dispatch.sent_indices, dur_dict or None
+                )
+                reward_suffix = (
+                    f" · {'、'.join(effective_labels)}" if effective_labels else ""
                 )
                 recent_ops.insert(
                     0,
                     {
                         "time": _format_op_time(live_now_ms(ctx)),
                         "action": "抢船出征",
-                        "detail": f"{target_obs.name} · 舰队 {fleets_detail}",
+                        "detail": f"{target_obs.name} · 舰队 {fleets_detail}{reward_suffix}",
                     },
                 )
                 skipped_reason = ""
@@ -1131,10 +1460,15 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             else:
                 skipped_reason = dispatch.reason
                 transient_retry = dispatch.transient_retry
+            # 发现并处理完符合条件的目标后立即停止向下找
             break
 
-        # 总览明示目标档位有船，但列表遍历未识别出任何目标行 -> 视作行 OCR 瞬态漏识，走短冷却重试
-        if dispatched_count == 0 and attempted_targets == 0:
+        # 总览明示目标档位有船，但列表遍历未识别出任何目标行（且非奖励筛选拒绝）-> 视作行 OCR 瞬态漏识，走短冷却重试
+        if (
+            dispatched_count == 0
+            and attempted_targets == 0
+            and reward_rejected_count == 0
+        ):
             transient_retry = True
 
         return _LootScanOutcome(

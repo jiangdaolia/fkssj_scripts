@@ -89,7 +89,21 @@ def build_treasure_loot_card(
     elif result is not None and result.dispatched_count > 0:
         status = "success"
         title = f"搁浅的货轮：本轮出征 {result.dispatched_count} 支舰队"
-        desc = f"下次巡检 {_format_hhmmss(next_due_ms)}"
+        reward_labels: list[str] = []
+        for entry in result.dispatched_entries:
+            raw_lbls = entry.get("rewardLabels")
+            if isinstance(raw_lbls, list):
+                for lbl in raw_lbls:
+                    s_lbl = str(lbl or "").strip()
+                    if s_lbl and s_lbl not in reward_labels:
+                        reward_labels.append(s_lbl)
+        if reward_labels:
+            desc = (
+                f"命中奖励：{'、'.join(reward_labels[:5])} · "
+                f"下次巡检 {_format_hhmmss(next_due_ms)}"
+            )
+        else:
+            desc = f"下次巡检 {_format_hhmmss(next_due_ms)}"
     else:
         status = "info"
         title = "搁浅的货轮待命中"

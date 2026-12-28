@@ -22,6 +22,12 @@ from typing import Any
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.island._vision_helpers import ocr_roi
+from backend.engine.modules.world.treasure_loot_rewards import (
+    TreasureLootRewardMatcher,
+    default_cargo_reward_catalog,
+    evaluate_reward_filter,
+    get_default_reward_matcher,
+)
 from backend.vision.ports import CapturedFrame, OcrLine
 
 # ---------------------------------------------------------------------------
@@ -164,6 +170,10 @@ class TreasureLootListRow:
     occupying_fleets: int | None = None
     go_pt: tuple[float, float] = (720.0, 450.0)
     safe_direct_click: bool = True
+    row_roi: tuple[int, int, int, int] = (220, 390, 680, 520)
+    rewards: tuple[str, ...] = ()
+    reward_labels: tuple[str, ...] = ()
+    has_unknown_reward: bool = False
 
 
 @dataclass(frozen=True)
@@ -184,11 +194,14 @@ class TreasureLootTargetObservation:
     occupying_fleets: int | None = None
     total_progress_pct: int | None = None
     raw_texts: tuple[str, ...] = ()
+    rewards: tuple[str, ...] = ()
+    reward_labels: tuple[str, ...] = ()
+    has_unknown_reward: bool = False
 
 
 @dataclass(frozen=True)
 class TreasureLootFleetPlan:
-    """单支舰队的搁浅货轮一期有效配置视图。"""
+    """单支舰队的搁浅货轮有效配置视图（含奖励筛选规则）。"""
 
     fleet_index: int  # 0, 1, 2
     enabled: bool
@@ -198,6 +211,12 @@ class TreasureLootFleetPlan:
     departure_progress_max: int  # 0..100
     max_personal_progress: int  # 0..100
     repeat_attack: bool
+    filter_reward: bool = False
+    reward_match_mode: str = "all"  # "all" | "any" | "count"
+    reward_match_count: int = 2
+    reward_filter: frozenset[str] = frozenset()
+    required_reward: str | None = None
+    excluded_rewards: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -343,6 +362,26 @@ def parse_fleet_loot_plans(
     if not isinstance(raw_fleets, list):
         return ()
 
+    catalog = default_cargo_reward_catalog()
+
+    def _norm_reward(raw: Any) -> str | None:
+        if raw is None or isinstance(raw, bool):
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        return catalog.normalize(text) or text
+
+    def _norm_reward_set(raw_list: Any) -> frozenset[str]:
+        if not isinstance(raw_list, (list, tuple, set, frozenset)):
+            return frozenset()
+        out: set[str] = set()
+        for item in raw_list:
+            norm = _norm_reward(item)
+            if norm is not None:
+                out.add(norm)
+        return frozenset(out)
+
     plans: list[TreasureLootFleetPlan] = []
     for idx in range(min(3, len(raw_fleets))):
         fcfg = raw_fleets[idx]
@@ -369,6 +408,12 @@ def parse_fleet_loot_plans(
             pers_max = max(0, min(100, int(pers_max_raw)))
         except (TypeError, ValueError):
             pers_max = 20
+        raw_rmode = str(fcfg.get("rewardMatchMode") or "all").strip().lower()
+        reward_match_mode = raw_rmode if raw_rmode in ("all", "any", "count") else "all"
+        try:
+            reward_match_count = max(2, min(20, int(fcfg.get("rewardMatchCount", 2))))
+        except (TypeError, ValueError):
+            reward_match_count = 2
         plans.append(
             TreasureLootFleetPlan(
                 fleet_index=idx,
@@ -379,6 +424,12 @@ def parse_fleet_loot_plans(
                 departure_progress_max=dep_max,
                 max_personal_progress=pers_max,
                 repeat_attack=bool(fcfg.get("repeatAttack", False)),
+                filter_reward=bool(fcfg.get("filterReward", False)),
+                reward_match_mode=reward_match_mode,
+                reward_match_count=reward_match_count,
+                reward_filter=_norm_reward_set(fcfg.get("rewardFilter")),
+                required_reward=_norm_reward(fcfg.get("requiredReward")),
+                excluded_rewards=_norm_reward_set(fcfg.get("excludedRewards")),
             )
         )
     return tuple(plans)
@@ -437,8 +488,10 @@ def filter_eligible_plans_for_target(
     total_progress_pct: int | None = None,
     personal_progress_pct: int | None = None,
     require_personal_progress: bool = True,
+    observed_rewards: Sequence[str] | None = None,
+    has_unknown_reward: bool = False,
 ) -> tuple[TreasureLootFleetPlan, ...]:
-    """筛选对指定货轮目标满足全部一期门禁条件的可派遣舰队列表。
+    """筛选对指定货轮目标满足全部门禁条件（含奖励筛选）的可派遣舰队列表。
 
     `require_personal_progress=False` 用于「货轮列表」预筛（尚未进入详情页读取排行）；
     `require_personal_progress=True`（默认）用于详情页最终出征门禁，当设置了个人进度上限
@@ -477,6 +530,20 @@ def filter_eligible_plans_for_target(
             and personal_progress_pct >= p.max_personal_progress
         ):
             continue
+        if p.filter_reward:
+            rewards_seq = () if observed_rewards is None else observed_rewards
+            unknown_flag = True if observed_rewards is None else has_unknown_reward
+            if not evaluate_reward_filter(
+                filter_reward=True,
+                reward_match_mode=p.reward_match_mode,
+                reward_match_count=p.reward_match_count,
+                reward_filter=p.reward_filter,
+                required_reward=p.required_reward,
+                excluded_rewards=p.excluded_rewards,
+                observed_rewards=rewards_seq,
+                has_unknown_slot=unknown_flag,
+            ):
+                continue
         matched.append(p)
     return tuple(matched)
 
@@ -563,18 +630,23 @@ def observe_treasure_loot_overview(
 def observe_treasure_loot_list(
     ctx: TaskExecutionContext,
     frame: CapturedFrame,
+    *,
+    reward_matcher: TreasureLootRewardMatcher | None = None,
 ) -> TreasureLootListObservation:
-    """解析「货轮列表」弹窗内当前可见的最多 4 条货轮记录。"""
+    """解析「货轮列表」弹窗内当前可见的最多 4 条货轮记录及其奖励图标。"""
     title_lines = ocr_roi(ctx, frame, LOOT_LIST_TITLE_ROI, roi_name="loot_list_title")
     title_text = " ".join(ln.text for ln in title_lines)
     compact_title = re.sub(r"\s+", "", title_text)
     if "货轮列表" not in compact_title:
         return TreasureLootListObservation(is_list_panel=False)
 
+    matcher = reward_matcher or get_default_reward_matcher()
+    img_bgr = getattr(frame, "frame_bgr", None)
     rows: list[TreasureLootListRow] = []
     for spec in LOOT_LIST_ROWS:
         ridx = int(spec["row_index"])
-        rlines = ocr_roi(ctx, frame, spec["roi"], roi_name=f"loot_list_row_{ridx}")
+        row_roi = tuple(spec["roi"])
+        rlines = ocr_roi(ctx, frame, row_roi, roi_name=f"loot_list_row_{ridx}")
         if not rlines:
             continue
         name = ""
@@ -588,6 +660,14 @@ def observe_treasure_loot_list(
         if not name:
             continue
         occ = _extract_int_by_regex(rlines, _OCCUPY_FLEET_RE)
+        rewards: tuple[str, ...] = ()
+        reward_labels: tuple[str, ...] = ()
+        has_unknown = False
+        if img_bgr is not None and getattr(img_bgr, "ndim", 0) >= 3:
+            rew_obs, _ = matcher.observe_list_row(img_bgr, row_roi=row_roi)
+            rewards = rew_obs.recognized_values
+            reward_labels = rew_obs.recognized_labels
+            has_unknown = rew_obs.has_unknown_slot
         rows.append(
             TreasureLootListRow(
                 row_index=ridx,
@@ -596,6 +676,10 @@ def observe_treasure_loot_list(
                 occupying_fleets=occ,
                 go_pt=tuple(spec["go_pt"]),
                 safe_direct_click=bool(spec["safe_direct_click"]),
+                row_roi=row_roi,
+                rewards=rewards,
+                reward_labels=reward_labels,
+                has_unknown_reward=has_unknown,
             )
         )
     return TreasureLootListObservation(is_list_panel=True, rows=tuple(rows))
@@ -604,8 +688,10 @@ def observe_treasure_loot_list(
 def observe_treasure_loot_target(
     ctx: TaskExecutionContext,
     frame: CapturedFrame,
+    *,
+    reward_matcher: TreasureLootRewardMatcher | None = None,
 ) -> TreasureLootTargetObservation:
-    """解析世界大地图货轮目标详情弹窗：名称、档位、占领舰队数与占领总进度。"""
+    """解析世界大地图货轮目标详情弹窗：名称、档位、占领舰队数、占领总进度与奖励图标。"""
     title_lines = ocr_roi(
         ctx, frame, LOOT_TARGET_TITLE_ROI, roi_name="loot_target_title"
     )
@@ -627,6 +713,17 @@ def observe_treasure_loot_target(
     if prog_pct is not None:
         prog_pct = max(0, min(100, prog_pct))
 
+    rewards: tuple[str, ...] = ()
+    reward_labels: tuple[str, ...] = ()
+    has_unknown = False
+    img_bgr = getattr(frame, "frame_bgr", None)
+    if img_bgr is not None and getattr(img_bgr, "ndim", 0) >= 3:
+        matcher = reward_matcher or get_default_reward_matcher()
+        rew_obs, _ = matcher.observe_target_popup(img_bgr)
+        rewards = rew_obs.recognized_values
+        reward_labels = rew_obs.recognized_labels
+        has_unknown = rew_obs.has_unknown_slot
+
     return TreasureLootTargetObservation(
         is_target_popup=True,
         name=title_text,
@@ -634,6 +731,9 @@ def observe_treasure_loot_target(
         occupying_fleets=occ,
         total_progress_pct=prog_pct,
         raw_texts=tuple(ln.text for ln in (*title_lines, *fleet_lines, *prog_lines)),
+        rewards=rewards,
+        reward_labels=reward_labels,
+        has_unknown_reward=has_unknown,
     )
 
 

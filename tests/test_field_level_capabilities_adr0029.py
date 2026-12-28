@@ -155,7 +155,7 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "world.fleet.powerMarginPct",
         "world.fleet.repair",
         "world.fleet.repairThresholds",
-        # world.treasureLoot (22)
+        # world.treasureLoot (40)
         "world.treasureLoot.enabled",
         "world.treasureLoot.fleets.0.enabled",
         "world.treasureLoot.fleets.0.levels",
@@ -164,6 +164,12 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "world.treasureLoot.fleets.0.departureProgressMax",
         "world.treasureLoot.fleets.0.maxPersonalProgress",
         "world.treasureLoot.fleets.0.repeatAttack",
+        "world.treasureLoot.fleets.0.filterReward",
+        "world.treasureLoot.fleets.0.rewardMatchMode",
+        "world.treasureLoot.fleets.0.rewardMatchCount",
+        "world.treasureLoot.fleets.0.rewardFilter",
+        "world.treasureLoot.fleets.0.requiredReward",
+        "world.treasureLoot.fleets.0.excludedRewards",
         "world.treasureLoot.fleets.1.enabled",
         "world.treasureLoot.fleets.1.levels",
         "world.treasureLoot.fleets.1.hours",
@@ -171,6 +177,12 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "world.treasureLoot.fleets.1.departureProgressMax",
         "world.treasureLoot.fleets.1.maxPersonalProgress",
         "world.treasureLoot.fleets.1.repeatAttack",
+        "world.treasureLoot.fleets.1.filterReward",
+        "world.treasureLoot.fleets.1.rewardMatchMode",
+        "world.treasureLoot.fleets.1.rewardMatchCount",
+        "world.treasureLoot.fleets.1.rewardFilter",
+        "world.treasureLoot.fleets.1.requiredReward",
+        "world.treasureLoot.fleets.1.excludedRewards",
         "world.treasureLoot.fleets.2.enabled",
         "world.treasureLoot.fleets.2.levels",
         "world.treasureLoot.fleets.2.hours",
@@ -178,6 +190,12 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "world.treasureLoot.fleets.2.departureProgressMax",
         "world.treasureLoot.fleets.2.maxPersonalProgress",
         "world.treasureLoot.fleets.2.repeatAttack",
+        "world.treasureLoot.fleets.2.filterReward",
+        "world.treasureLoot.fleets.2.rewardMatchMode",
+        "world.treasureLoot.fleets.2.rewardMatchCount",
+        "world.treasureLoot.fleets.2.rewardFilter",
+        "world.treasureLoot.fleets.2.requiredReward",
+        "world.treasureLoot.fleets.2.excludedRewards",
         # guild.order (4)
         "guild.enabled",
         "guild.order",
@@ -246,7 +264,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 83
+    assert len(implemented_switches) == 86
 
     # 契约反例校验：禁止元组前缀、虚拟开关与非法空白/点分路径
     with pytest.raises(TypeError):
