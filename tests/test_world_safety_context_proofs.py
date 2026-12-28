@@ -553,3 +553,54 @@ def test_orange_reward_card_on_radar_bottom_card_does_not_spoof_red_back_button(
     assert ver.verified is True
     assert ver.bottom_card_open is True
     assert ver.red_back_visible is False
+
+
+def test_world_cta_tight_button_ocr_recovers_garbled_full_scan_and_rejects_paid(tmp_path: Path) -> None:
+    """实机事故回归（2026-12-28 08:29）：大图全 ROI 将蓝色「打捞」按钮误识为「丁按」时，
+    按按钮纯色连通域紧裁重读 `world_popup_cta_btn` 应同时恢复 `issue_world_target_cta_proof`
+    与 `classify_world_overlay`；若紧裁命中付费词（如「购买」）则严禁放行。"""
+    from backend.vision.ports import OcrLine
+    from tests.helpers.world_safety_frames import make_world_popup_frame
+
+    frame = make_world_popup_frame(card=(126, 688, 775, 1252), button=(320, 1076, 569, 1165))
+    bundle = _world_bundle(
+        tmp_path,
+        frame,
+        "salvage_garbled",
+        [
+            ("打捞资源", (144, 730, 292, 772)),
+            ("打捞奖励", (146, 814, 250, 842)),
+            ("丁按", (412, 1104, 476, 1138)),
+        ],
+    )
+    bundle.ocr.register(
+        "salvage_garbled",
+        "world_popup_cta_btn",
+        [OcrLine("打捞", 1.0, (90, 24, 165, 68))],
+    )
+
+    proof = bundle.vision.issue_world_target_cta_proof(frame, frame_id="salvage_garbled")
+    assert proof is not None
+    assert proof.action_word == "打捞"
+    assert proof.x == pytest.approx(444.5, abs=2.0)
+    assert proof.y == pytest.approx(1120.5, abs=2.0)
+
+    overlay = bundle.vision.classify_world_overlay(frame, frame_id="salvage_garbled")
+    assert overlay is not None
+    assert overlay.kind == "world_target_popup"
+    assert overlay.dismiss_pt is not None
+
+    # 负向守卫：紧裁按钮命中付费词时必须拒签
+    bundle_paid = _world_bundle(
+        tmp_path,
+        frame,
+        "salvage_paid_btn",
+        [("打捞资源", (144, 730, 292, 772)), ("丁按", (412, 1104, 476, 1138))],
+    )
+    bundle_paid.ocr.register(
+        "salvage_paid_btn",
+        "world_popup_cta_btn",
+        [OcrLine("购买", 0.99, (90, 24, 165, 68))],
+    )
+    assert bundle_paid.vision.issue_world_target_cta_proof(frame, frame_id="salvage_paid_btn") is None
+    assert bundle_paid.vision.classify_world_overlay(frame, frame_id="salvage_paid_btn") is None

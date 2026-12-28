@@ -702,6 +702,59 @@ class WorldSafetyContextMixin:
                             "paid_feature_absent": 1.0,
                         },
                     )
+        # 大图全 ROI OCR 偶发将蓝/红按钮上的描边白字（如「打捞」）误识为噪点词（如「丁按」）；
+        # 当已正向定位浅紫目标卡片且全图未命中动作词时，按纯色按钮连通域紧裁重读一次按钮文字。
+        tight_styles: list[tuple[str, tuple[int, int, int], tuple[int, int, int]]] = [
+            ("blue_button", _BLUE_BUTTON_HSV_LO, _BLUE_BUTTON_HSV_HI)
+        ]
+        if allow_red_button:
+            tight_styles.append(("red_button", _RED_BUTTON_HSV_LO, _RED_BUTTON_HSV_HI))
+        for style, lo, hi in tight_styles:
+            comp = _best_component(frame_ref, card_bbox, lo, hi)
+            if comp is None:
+                continue
+            (bx1, by1, bx2, by2), area = comp
+            bw, bh = bx2 - bx1, by2 - by1
+            if not (120 <= bw <= 360 and 45 <= bh <= 140):
+                continue
+            fill = float(area) / float(max(1, bw * bh))
+            if fill < 0.5:
+                continue
+            tight_roi = (
+                max(0, bx1 - 6),
+                max(0, by1 - 6),
+                min(REF_WIN_W, bx2 + 6),
+                min(REF_WIN_H, by2 + 6),
+            )
+            try:
+                btn_lines = self._ocr_abs_lines(
+                    frame_ref, tight_roi, frame_id=fid, roi_name="world_popup_cta_btn"
+                )
+            except RuntimeError:
+                continue
+            if any(
+                kw in bl.text or kw in bl.norm
+                for bl in btn_lines
+                for kw in _PAID_FEATURE_KEYWORDS
+            ):
+                return None
+            for bl in btn_lines:
+                if bl.norm in words:
+                    tx, ty = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+                    return WorldTargetCtaVerification(
+                        verified=True,
+                        frame_id=fid,
+                        action_word=bl.norm,
+                        target=(tx, ty),
+                        button_style=style,  # type: ignore[arg-type]
+                        card_bbox=card_bbox,
+                        anchor_scores={
+                            "target_popup_card": card_score,
+                            "cta_button": _score(fill),
+                            "cta_ocr": _score(bl.confidence),
+                            "paid_feature_absent": 1.0,
+                        },
+                    )
         return None
 
     def locate_world_target_cta(
