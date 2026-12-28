@@ -2342,3 +2342,202 @@ def test_fleet_repair_uses_left_arrow_to_switch_fleets_without_reopening_detail(
     assert res_pan.repaired_fleets == (3,)
     assert "treasure_loot_repair:view_fleet_3_retry" in sim["labels"]
     assert t1 - t0 >= 1_000
+
+
+def test_enter_right_col_scroll_uses_narrow_bend_retries_stuck_drag_and_skips_scrollback_from_top(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """实机回归（09:16/09:29/10:00 现场）：
+    1. 右侧活动栏上滑必须传入窄列 max_bend_px 限制弯曲；
+    2. 首次上滑未产生右栏位移（MAD<3）时自动换起止点与慢速重试并可成功进场；
+    3. 初始帧右栏 OCR 已见「周活动/首充」（确知在顶）且上滑耗尽仍未命中时，禁止执行把列表滑回顶部的反向拖拽，并输出结构化 WARNING 诊断日志；
+    4. 初始帧不在顶部（未见「周活动/首充」）时保留向下兜底拖拽并可成功进场。
+    """
+    import logging
+
+    from backend.vision.calibration import _issue_strong_context_proof
+
+    # --- 子场景 A：首次上滑无位移 -> 自动换起止点 (920->480) 产生位移后成功进场 ---
+    unit_a, _reg_a, h_a, _state_a = _build_loot_contract_harness(mode="noop_empty")
+    scroll_calls_a: list[dict[str, Any]] = []
+    frame_idx_a = {"n": 0, "scrolled": False, "overview": False}
+
+    def _capture_a() -> CapturedFrame:
+        frame_idx_a["n"] += 1
+        bgr = synthesize_clean_hud_frame()
+        if frame_idx_a["scrolled"]:
+            # 模拟右栏发生真实滚动位移（MAD >> 3.0）
+            bgr[400:1020, 780:880] = 210
+        return CapturedFrame(
+            frame_bgr=bgr,
+            timestamp_s=float(frame_idx_a["n"]),
+            frame_id=f"sc_a_{frame_idx_a['n']}",
+        )
+
+    def _ocr_a(frame_bgr: Any, roi: tuple[int, int, int, int], **kwargs: Any) -> list[OcrLine]:
+        if frame_idx_a["overview"] and roi[1] < 300:
+            return [OcrLine(text="搁浅的货轮", confidence=0.98, bbox=(360, 200, 530, 240))]
+        return []
+
+    def _verify_entry_a(frame_bgr: Any, *, frame_id: str | None = None) -> Any:
+        if not frame_idx_a["scrolled"]:
+            return None
+        return _issue_strong_context_proof(
+            context_kind="world_treasure_loot_entry",
+            frame_id=str(frame_id or "a_ok"),
+            x=832.0,
+            y=782.0,
+            anchor_scores={"main_bottom_nav": 1.0, "treasure_loot_ship_masked": 0.92},
+            exempted_zones=frozenset({"right_shop_and_packs_col"}),
+            action_word="搁浅的货轮",
+        )
+
+    def _verify_scroll_a(
+        frame_bgr: Any,
+        *,
+        start_y: float = 960.0,
+        end_y: float = 560.0,
+        frame_id: str | None = None,
+    ) -> Any:
+        return _issue_strong_context_proof(
+            context_kind="world_treasure_loot_entry",
+            frame_id=str(frame_id or "a_sc"),
+            x=838.0,
+            y=float(start_y),
+            end_x=838.0,
+            end_y=float(end_y),
+            anchor_scores={"main_bottom_nav": 1.0},
+            exempted_zones=frozenset({"right_shop_and_packs_col"}),
+            action_word="滚动活动栏",
+        )
+
+    def _drag_a(proof: Any, **kwargs: Any) -> None:
+        scroll_calls_a.append(
+            {
+                "start_y": proof.y,
+                "end_y": proof.end_y,
+                "duration_s": kwargs.get("duration_s"),
+                "max_bend_px": kwargs.get("max_bend_px"),
+                "label": kwargs.get("label"),
+            }
+        )
+        # 第 1 次拖拽模拟未滑动画（无位移），第 2 次换起止点后成功滑动
+        if len(scroll_calls_a) >= 2:
+            frame_idx_a["scrolled"] = True
+
+    def _click_a(proof: Any, **kwargs: Any) -> None:
+        frame_idx_a["overview"] = True
+
+    h_a.bundle.ports.window.capture_frame = _capture_a  # type: ignore[method-assign]
+    h_a.bundle.ports.vision.ocr_roi = _ocr_a  # type: ignore[method-assign]
+    h_a.bundle.ports.vision.verify_world_treasure_loot_entry = _verify_entry_a  # type: ignore[attr-defined]
+    h_a.bundle.ports.vision.verify_world_right_col_scroll = _verify_scroll_a  # type: ignore[attr-defined]
+    h_a.bundle.ports.vision.get_last_treasure_loot_entry_diagnostics = lambda: {  # type: ignore[attr-defined]
+        "max_b": 0.27,
+        "max_m": 0.26,
+        "edge_at_m": 0.02,
+        "max_e": 0.12,
+        "right_col_ocr": ["周活动", "首充", "1天14小时"],
+        "reason": "no_match",
+    }
+    h_a.bundle.ports.input_driver.drag_with_context_proof = _drag_a  # type: ignore[attr-defined]
+    h_a.bundle.ports.input_driver.click_with_context_proof = _click_a  # type: ignore[method-assign]
+
+    entry_a = asyncio.run(unit_a.enter(h_a.ctx))
+    assert entry_a.verified is True
+    assert len(scroll_calls_a) == 2
+    assert scroll_calls_a[0]["max_bend_px"] is not None
+    assert float(scroll_calls_a[0]["max_bend_px"]) <= 8.0
+    # 首次无位移后，第 2 次自动换起止点（不再机械重复 960->560）且放慢时长
+    assert scroll_calls_a[1]["start_y"] != scroll_calls_a[0]["start_y"]
+    assert float(scroll_calls_a[1]["duration_s"] or 0.0) > float(scroll_calls_a[0]["duration_s"] or 0.0)
+
+    # --- 子场景 B：初始在顶部（OCR 含「周活动」），全部上滑均未命中 -> 严禁末尾反向回滚且打印诊断 WARNING ---
+    unit_b, _reg_b, h_b, _state_b = _build_loot_contract_harness(mode="noop_empty")
+    scroll_calls_b: list[tuple[float, float]] = []
+
+    h_b.bundle.ports.window.capture_frame = lambda: CapturedFrame(  # type: ignore[method-assign]
+        frame_bgr=synthesize_clean_hud_frame(), timestamp_s=1.0, frame_id="sc_b"
+    )
+    h_b.bundle.ports.vision.ocr_roi = lambda frame_bgr, roi, **kw: []  # type: ignore[method-assign]
+    h_b.bundle.ports.vision.verify_world_treasure_loot_entry = lambda frame_bgr, **kw: None  # type: ignore[attr-defined]
+    h_b.bundle.ports.vision.verify_world_right_col_scroll = _verify_scroll_a  # type: ignore[attr-defined]
+    h_b.bundle.ports.vision.get_last_treasure_loot_entry_diagnostics = lambda: {  # type: ignore[attr-defined]
+        "max_b": 0.25,
+        "max_m": 0.26,
+        "edge_at_m": 0.01,
+        "max_e": 0.11,
+        "right_col_ocr": ["周活动", "6天14小时", "首充"],
+        "reason": "no_match",
+    }
+    h_b.bundle.ports.input_driver.drag_with_context_proof = (  # type: ignore[attr-defined]
+        lambda proof, **kw: scroll_calls_b.append((proof.y, proof.end_y))
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        entry_b = asyncio.run(unit_b.enter(h_b.ctx))
+    assert entry_b.verified is False
+    assert entry_b.reason == "treasure_loot_entry_icon_not_found"
+    # 全部为向上滚动（start_y > end_y），严禁出现反向回滚（start_y < end_y）破坏失败快照
+    assert len(scroll_calls_b) == 3
+    assert all(sy > ey for sy, ey in scroll_calls_b)
+    assert any(
+        "treasure_loot_entry_icon_not_found" in rec.message and "周活动" in rec.message
+        for rec in caplog.records
+    )
+
+    # --- 子场景 C：初始已滚离顶部（右栏 OCR 不含「周活动/首充」）-> 允许第 4 次向下兜底滚动并成功命中 ---
+    unit_c, _reg_c, h_c, _state_c = _build_loot_contract_harness(mode="noop_empty")
+    scroll_calls_c: list[tuple[float, float]] = []
+    state_c = {"found": False, "overview": False}
+
+    h_c.bundle.ports.window.capture_frame = lambda: CapturedFrame(  # type: ignore[method-assign]
+        frame_bgr=synthesize_clean_hud_frame(), timestamp_s=1.0, frame_id="sc_c"
+    )
+    h_c.bundle.ports.vision.ocr_roi = (  # type: ignore[method-assign]
+        lambda frame_bgr, roi, **kw: (
+            [OcrLine(text="搁浅的货轮", confidence=0.98, bbox=(360, 200, 530, 240))]
+            if state_c["overview"] and roi[1] < 300
+            else []
+        )
+    )
+    h_c.bundle.ports.vision.verify_world_treasure_loot_entry = (  # type: ignore[attr-defined]
+        lambda frame_bgr, **kw: (
+            _issue_strong_context_proof(
+                context_kind="world_treasure_loot_entry",
+                frame_id="c_ok",
+                x=832.0,
+                y=782.0,
+                anchor_scores={"main_bottom_nav": 1.0, "treasure_loot_ship_masked": 0.91},
+                exempted_zones=frozenset({"right_shop_and_packs_col"}),
+                action_word="搁浅的货轮",
+            )
+            if state_c["found"]
+            else None
+        )
+    )
+    h_c.bundle.ports.vision.verify_world_right_col_scroll = _verify_scroll_a  # type: ignore[attr-defined]
+    h_c.bundle.ports.vision.get_last_treasure_loot_entry_diagnostics = lambda: {  # type: ignore[attr-defined]
+        "max_b": 0.21,
+        "max_m": 0.22,
+        "edge_at_m": 0.01,
+        "max_e": 0.10,
+        "right_col_ocr": ["2天22小时"],
+        "reason": "no_match",
+    }
+
+    def _drag_c(proof: Any, **kw: Any) -> None:
+        scroll_calls_c.append((proof.y, proof.end_y))
+        if proof.y < proof.end_y:
+            state_c["found"] = True
+
+    h_c.bundle.ports.input_driver.drag_with_context_proof = _drag_c  # type: ignore[attr-defined]
+    h_c.bundle.ports.input_driver.click_with_context_proof = (  # type: ignore[method-assign]
+        lambda proof, **kw: state_c.__setitem__("overview", True)
+    )
+
+    entry_c = asyncio.run(unit_c.enter(h_c.ctx))
+    assert entry_c.verified is True
+    assert len(scroll_calls_c) == 4
+    assert scroll_calls_c[-1][0] < scroll_calls_c[-1][1]

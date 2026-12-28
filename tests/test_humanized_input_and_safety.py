@@ -304,3 +304,56 @@ def test_bezier_drag_curves_with_variable_speed_and_guarantees_mouse_up_on_inter
     assert spy_int.events[0][0] == "mouse_down"
     assert spy_int.events[-1][0] == "mouse_up"  # 保证自动补发 mouse_up
     assert spy_int.pressed is False
+
+
+def test_bezier_drag_respects_max_bend_px_for_narrow_column_scroll() -> None:
+    """窄列竖向滚动传入 max_bend_px 时，贝塞尔水平弯曲严格收敛在指定上限内且不影响默认大弧度拖拽。"""
+    from backend.vision.calibration import DEFAULT_CALIBRATION
+    from backend.vision.humanized_input import HumanizedInputConfig, HumanizedInputDriver
+
+    for seed in range(25):
+        spy = _SpyInputDriver()
+        clock = _StubClock()
+        driver = HumanizedInputDriver(
+            inner=spy,
+            calibration=DEFAULT_CALIBRATION,
+            clock=clock,
+            config=HumanizedInputConfig(jitter_scale=1.0, drag_steps=12),
+            rng=random.Random(seed),
+        )
+        driver.drag(
+            300.0,
+            1000.0,
+            300.0,
+            600.0,
+            duration_s=0.45,
+            steps=12,
+            max_bend_px=6.0,
+            label="narrow_vertical_scroll",
+        )
+        moves = [ev[1] for ev in spy.events if ev[0] == "mouse_move"]
+        assert len(moves) == 12
+        max_dx = max(abs(px - 300.0) for px, _py in moves)
+        assert max_dx <= 3.05, f"seed={seed} exceeded narrow bend cap: max_dx={max_dx}"
+        assert spy.pressed is False
+
+    # max_bend_px=0.0 时保持严格直线
+    spy_straight = _SpyInputDriver()
+    driver_straight = HumanizedInputDriver(
+        inner=spy_straight,
+        calibration=DEFAULT_CALIBRATION,
+        clock=_StubClock(),
+        config=HumanizedInputConfig(jitter_scale=1.0, drag_steps=10),
+        rng=random.Random(7),
+    )
+    driver_straight.drag(
+        300.0,
+        1000.0,
+        300.0,
+        600.0,
+        duration_s=0.4,
+        steps=10,
+        max_bend_px=0.0,
+        label="straight_scroll",
+    )
+    assert all(abs(px - 300.0) < 1e-6 for ev, (px, _py) in spy_straight.events if ev == "mouse_move")

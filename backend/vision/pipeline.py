@@ -15,6 +15,8 @@ from __future__ import annotations
 import math
 import re
 import time
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Sequence
 
 import cv2
@@ -53,6 +55,49 @@ from backend.vision.world_safety import (
     WORLD_CONTEXT_OCR_ROIS,
     WorldSafetyContextMixin,
 )
+
+@lru_cache(maxsize=1)
+def _load_treasure_loot_ship_template() -> (
+    tuple[np.ndarray, np.ndarray, np.ndarray] | None
+):
+    """加载「搁浅的货轮」图标模板、Canny 边缘与去海面背景前景掩码（进程级缓存）。"""
+    tpl_path = (
+        Path(__file__).resolve().parents[1]
+        / "assets"
+        / "vision"
+        / "treasure_loot"
+        / "ship_icon.png"
+    )
+    if not tpl_path.is_file():
+        return None
+    tpl = cv2.imread(str(tpl_path))
+    if tpl is None or tpl.size == 0:
+        return None
+    tpl_edges = cv2.Canny(cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY), 60, 150)
+
+    # 模板外圈约 61% 为统一蓝海面背景：从四边连通剔除海面像素并外扩 1px 去掉蓝边光晕，保留纯船体前景
+    hsv = cv2.cvtColor(tpl, cv2.COLOR_BGR2HSV)
+    med_h = int(round(float(np.median(hsv[:6, :, 0]))))
+    water_cand = (
+        (np.abs(hsv[:, :, 0].astype(np.int16) - med_h) <= 12)
+        & (hsv[:, :, 1] >= 75)
+        & (hsv[:, :, 1] <= 190)
+        & (hsv[:, :, 2] >= 90)
+        & (hsv[:, :, 2] <= 185)
+    ).astype(np.uint8)
+    _num_labels, labels = cv2.connectedComponents(water_cand, connectivity=4)
+    border_labels = (
+        set(labels[0, :].tolist())
+        | set(labels[-1, :].tolist())
+        | set(labels[:, 0].tolist())
+        | set(labels[:, -1].tolist())
+    )
+    border_labels.discard(0)
+    bg_mask = np.isin(labels, list(border_labels)).astype(np.uint8)
+    bg_dilated = cv2.dilate(bg_mask, np.ones((3, 3), dtype=np.uint8), iterations=1)
+    fg_mask = np.where(bg_dilated == 0, 255, 0).astype(np.uint8)
+    return tpl, tpl_edges, fg_mask
+
 
 SHORTAGE_MODAL_TITLE_ROI: tuple[int, int, int, int] = (290, 390, 605, 470)
 RED_BACK_BUTTON_ROI: tuple[int, int, int, int] = (20, 1515, 130, 1615)
@@ -907,6 +952,11 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             action_word=target_label,
         )
 
+    def get_last_treasure_loot_entry_diagnostics(self) -> dict[str, Any]:
+        """返回最近一次 `verify_world_treasure_loot_entry` 的诊断快照（供进场失败日志排障）。"""
+        diag = getattr(self, "_last_treasure_loot_entry_diag", None)
+        return dict(diag) if isinstance(diag, dict) else {}
+
     def verify_world_treasure_loot_entry(
         self,
         frame_bgr: np.ndarray,
@@ -915,15 +965,27 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         min_score: float = 0.72,
     ) -> StrongContextProof | None:
         """正向多锚点识别右侧活动栏内动态位移的「搁浅的货轮」小船图标并签发单帧 `StrongContextProof`。"""
+        fid = str(frame_id or f"treasure_loot_entry_{int(time.time() * 1000)}")
+        diag: dict[str, Any] = {
+            "frame_id": fid,
+            "max_b": 0.0,
+            "max_m": -1.0,
+            "edge_at_m": 0.0,
+            "max_e": 0.0,
+            "matched_key": "",
+            "right_col_ocr": [],
+            "reason": "empty_frame",
+        }
+        self._last_treasure_loot_entry_diag = diag
         if frame_bgr is None or frame_bgr.size == 0:
             return None
-        fid = str(frame_id or f"treasure_loot_entry_{int(time.time() * 1000)}")
         frame_ref = frame_bgr
 
         # 前置多锚点门禁：严禁在缺货弹窗或非基地/世界主界面签发右侧栏证明
         try:
             shortage, _ = self.detect_shortage_modal(frame_ref, frame_id=fid)
             if shortage:
+                diag["reason"] = "shortage_modal"
                 return None
             bottom_lines = self._ocr_abs_lines(
                 frame_ref,
@@ -932,25 +994,18 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
                 roi_name="loot_entry_bottom_nav",
             )
         except RuntimeError:
+            diag["reason"] = "ocr_unavailable"
             return None
         bottom_text = " ".join(ln.text for ln in bottom_lines)
         if not any(tok in bottom_text for tok in ("世界", "基地", "联盟")):
+            diag["reason"] = "bottom_nav_missing"
             return None
 
-        from pathlib import Path
-
-        tpl_path = (
-            Path(__file__).resolve().parents[1]
-            / "assets"
-            / "vision"
-            / "treasure_loot"
-            / "ship_icon.png"
-        )
-        if not tpl_path.is_file():
+        loaded = _load_treasure_loot_ship_template()
+        if loaded is None:
+            diag["reason"] = "template_missing"
             return None
-        tpl = cv2.imread(str(tpl_path))
-        if tpl is None or tpl.size == 0:
-            return None
+        tpl, tpl_edges, fg_mask = loaded
 
         # 右侧活动栏有效区（避开顶部商城 y<340 与底部邮件/道具 y>1160）
         rx1, ry1, rx2, ry2 = 760, 340, 894, 1160
@@ -959,15 +1014,28 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         roi = frame_ref[y1:y2, x1:x2]
         th, tw = tpl.shape[:2]
         if roi.shape[0] < th or roi.shape[1] < tw:
+            diag["reason"] = "roi_too_small"
             return None
 
-        # RGB 模板 + 严格边缘模板双通道匹配（屏蔽基地建筑与世界海面背景差异，拒绝低分误触）
+        # RGB 原图 + 前景掩码（剥离 61% 蓝海背景，免疫建筑/帐篷复杂背景）+ 边缘三通道匹配
         roi_edges = cv2.Canny(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), 60, 150)
-        tpl_edges = cv2.Canny(cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY), 60, 150)
         res_bgr = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
+        res_masked_raw = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED, mask=fg_mask)
+        res_masked = np.where(
+            np.isfinite(res_masked_raw) & (res_masked_raw <= 1.001),
+            res_masked_raw,
+            -1.0,
+        )
         res_edge = cv2.matchTemplate(roi_edges, tpl_edges, cv2.TM_CCOEFF_NORMED)
         _min_b, max_b, _ml_b, loc_b = cv2.minMaxLoc(res_bgr)
+        _min_m, max_m, _ml_m, loc_m = cv2.minMaxLoc(res_masked)
         _min_e, max_e, _ml_e, loc_e = cv2.minMaxLoc(res_edge)
+        edge_at_m = float(res_edge[loc_m[1], loc_m[0]])
+        diag["max_b"] = round(float(max_b), 4)
+        diag["max_m"] = round(float(max_m), 4)
+        diag["edge_at_m"] = round(edge_at_m, 4)
+        diag["max_e"] = round(float(max_e), 4)
+
         best_score: float = 0.0
         tx: float | None = None
         ty: float | None = None
@@ -976,6 +1044,12 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             best_score, best_loc = float(max_b), loc_b
             tx = float(x1 + best_loc[0] + tw * 0.5)
             ty = float(y1 + best_loc[1] + th * 0.5)
+        elif float(max_m) >= float(min_score) and edge_at_m >= 0.28:
+            # 复杂建筑背景或红点角标压低原图分时，纯船体前景掩码 + 同位边缘复核精准锁定小船图标
+            best_score, best_loc = float(max_m), loc_m
+            tx = float(x1 + best_loc[0] + tw * 0.5)
+            ty = float(y1 + best_loc[1] + th * 0.5)
+            anchor_key = "treasure_loot_ship_masked"
         elif float(max_e) >= 0.48:
             best_score, best_loc = float(max_e), loc_e
             tx = float(x1 + best_loc[0] + tw * 0.5)
@@ -992,7 +1066,7 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             ty = float(y1 + best_loc[1] + th * 0.5)
             anchor_key = "treasure_loot_ship_dual_consensus"
         else:
-            # 红点 `!` 角标会压低模板边缘匹配分：用右侧活动栏 OCR 精确文字「搁浅的货轮」兜底定位图标中心
+            # 模板通道未命中时，用右侧活动栏 OCR 兜底定位「搁浅的货轮」（容忍单字缺损/误识，排除倒计时文本）
             try:
                 col_lines = self._ocr_abs_lines(
                     frame_ref,
@@ -1002,9 +1076,18 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
                 )
             except RuntimeError:
                 col_lines = []
+            diag["right_col_ocr"] = [
+                str(ln.text or "").strip()
+                for ln in col_lines
+                if str(ln.text or "").strip()
+            ]
             for ln in col_lines:
                 compact = "".join(str(ln.text or "").split())
-                if "搁浅的货轮" in compact or "搁浅货轮" in compact:
+                if (
+                    "搁浅的货轮" in compact
+                    or "搁浅货轮" in compact
+                    or (len(compact) <= 8 and ("货轮" in compact or "搁浅" in compact))
+                ):
                     bx1, by1, bx2, _by2 = ln.bbox
                     cx = (bx1 + bx2) * 0.5 if bx2 > bx1 else (bx1 + 40.0)
                     # x>=832 严格避开 material_selectable_pack_use (x2=825)，稳落货轮图标中心带
@@ -1015,15 +1098,20 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
                     break
 
         if tx is None or ty is None:
+            diag["reason"] = "no_match"
             return None
 
         # 不做越界强钳位；仅当真实匹配中心落在右侧活动栏合理带且仅命中 right_shop_and_packs_col 时签发
         if not (785.0 <= tx <= 885.0 and 350.0 <= ty <= 1140.0):
+            diag["reason"] = "out_of_bounds"
             return None
         exempted = self._exempted_zones_for_target(tx, ty)
         if exempted is None or not exempted.issubset({"right_shop_and_packs_col"}):
+            diag["reason"] = "zone_rejected"
             return None
 
+        diag["matched_key"] = anchor_key
+        diag["reason"] = "ok"
         return _issue_strong_context_proof(
             context_kind="world_treasure_loot_entry",
             frame_id=fid,

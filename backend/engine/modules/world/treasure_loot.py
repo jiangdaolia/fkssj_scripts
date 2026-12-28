@@ -27,7 +27,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+import logging
 from typing import Any
+
+import numpy as np
 
 from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS
 from backend.engine.core.context import CycleContext, TaskExecutionContext
@@ -148,6 +151,33 @@ _MAX_RIGHT_COL_SCROLLS = 4
 _MAX_LIST_SCROLLS = 3
 _MAX_DISPATCH_ATTEMPTS_PER_RUN = 3
 _MAX_RECENT_OPS = 10
+_RIGHT_COL_DIFF_ROI: tuple[int, int, int, int] = (770, 350, 888, 1070)
+_RIGHT_COL_SCROLL_MAX_BEND_PX: float = 6.0
+_RIGHT_COL_SCROLL_MAD_THRESHOLD: float = 3.0
+_RIGHT_COL_TOP_ANCHOR_TOKENS: tuple[str, ...] = ("周活动", "首充")
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _right_col_mad(prev_bgr: Any, cur_bgr: Any) -> float:
+    """计算右侧活动栏可滚动区在相邻两帧间的平均绝对像素差（MAD），用于判别拖拽是否产生真实位移。"""
+    if prev_bgr is None or cur_bgr is None:
+        return 0.0
+    prev_arr = np.asarray(prev_bgr)
+    cur_arr = np.asarray(cur_bgr)
+    if prev_arr.ndim < 2 or prev_arr.shape != cur_arr.shape:
+        return 0.0
+    h, w = prev_arr.shape[:2]
+    x1, y1, x2, y2 = _RIGHT_COL_DIFF_ROI
+    ix1, iy1 = max(0, min(w, x1)), max(0, min(h, y1))
+    ix2, iy2 = max(ix1, min(w, x2)), max(iy1, min(h, y2))
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    diff = np.abs(
+        cur_arr[iy1:iy2, ix1:ix2].astype(np.float32)
+        - prev_arr[iy1:iy2, ix1:ix2].astype(np.float32)
+    )
+    return float(diff.mean())
 
 
 def _build_implemented_config_paths() -> tuple[str, ...]:
@@ -423,10 +453,22 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         wait_s = post_click_settle_s(ctx)
         settle = max(0.8, wait_s) if wait_s > 0.0 else wait_s
 
-        # 1. 在右侧活动栏动态查找货轮小船图标（必要时有界向上滚动最多 3 次）
+        # 1. 在右侧活动栏动态查找货轮小船图标（窄列直线化上滑 + 位移验真重试；确认已在顶时不做破坏快照的反向回滚）
+        prev_frame_bgr: Any = None
+        initial_at_top = False
+        step_diags: list[dict[str, Any]] = []
+        diag_getter = getattr(
+            ports.vision, "get_last_treasure_loot_entry_diagnostics", None
+        )
+
         for scroll_step in range(_MAX_RIGHT_COL_SCROLLS + 1):
             raise_if_interrupted(ctx)
             frame = capture_frame(ctx)
+            step_mad: float | None = (
+                round(_right_col_mad(prev_frame_bgr, frame.frame_bgr), 2)
+                if prev_frame_bgr is not None
+                else None
+            )
 
             # 若已在总览弹窗内，直接验真通过
             ov_direct = observe_treasure_loot_overview(ctx, frame)
@@ -444,6 +486,27 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 if callable(entry_verifier)
                 else None
             )
+            diag_snap = dict(diag_getter()) if callable(diag_getter) else {}
+            if scroll_step == 0:
+                col_texts = diag_snap.get("right_col_ocr") or ()
+                initial_at_top = any(
+                    tok in str(txt)
+                    for txt in col_texts
+                    for tok in _RIGHT_COL_TOP_ANCHOR_TOKENS
+                )
+            step_diags.append(
+                {
+                    "step": scroll_step,
+                    "mad": step_mad,
+                    "max_b": diag_snap.get("max_b"),
+                    "max_m": diag_snap.get("max_m"),
+                    "edge_at_m": diag_snap.get("edge_at_m"),
+                    "max_e": diag_snap.get("max_e"),
+                    "ocr": diag_snap.get("right_col_ocr") or [],
+                    "reason": diag_snap.get("reason"),
+                }
+            )
+
             if entry_proof is not None:
                 clicker = getattr(ports.input_driver, "click_with_context_proof", None)
                 if not callable(clicker):
@@ -466,10 +529,27 @@ class WorldTreasureLootTask(BaseAutonomousTask):
 
             if scroll_step >= _MAX_RIGHT_COL_SCROLLS:
                 break
-            # 双向有界滚动：前 3 次沿右侧活动栏正中心（x=838）稳速上滑（960->560）露出底部货轮，第 4 次下滑（560->960）兜底
-            scroll_start_y, scroll_end_y = (
-                (960.0, 560.0) if scroll_step < 3 else (560.0, 960.0)
+
+            # 上滑未见图标时：前 3 步向上滚动（若上一步未产生右栏位移，自动换起止点并放慢速度重试）；
+            # 第 4 步向下兜底仅在初始帧不在顶部时执行，避免把已滚到底的活动栏滑回顶部破坏失败现场。
+            stuck_prev = (
+                step_mad is not None and step_mad < _RIGHT_COL_SCROLL_MAD_THRESHOLD
             )
+            if scroll_step == 0:
+                scroll_start_y, scroll_end_y, drag_duration_s = 960.0, 560.0, 0.45
+            elif scroll_step == 1:
+                scroll_start_y, scroll_end_y, drag_duration_s = (
+                    (920.0, 480.0, 0.55) if stuck_prev else (960.0, 560.0, 0.45)
+                )
+            elif scroll_step == 2:
+                scroll_start_y, scroll_end_y, drag_duration_s = (
+                    (880.0, 460.0, 0.55) if stuck_prev else (960.0, 560.0, 0.45)
+                )
+            else:
+                if initial_at_top:
+                    break
+                scroll_start_y, scroll_end_y, drag_duration_s = 560.0, 960.0, 0.45
+
             scroll_verifier = getattr(
                 ports.vision, "verify_world_right_col_scroll", None
             )
@@ -485,9 +565,11 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             )
             dragger = getattr(ports.input_driver, "drag_with_context_proof", None)
             if scroll_proof is not None and callable(dragger):
+                prev_frame_bgr = frame.frame_bgr
                 dragger(
                     scroll_proof,
-                    duration_s=0.45,
+                    duration_s=drag_duration_s,
+                    max_bend_px=_RIGHT_COL_SCROLL_MAX_BEND_PX,
                     label=f"treasure_loot:scroll_right_col_{scroll_step + 1}",
                 )
                 if settle > 0.0:
@@ -495,6 +577,12 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             else:
                 break
 
+        _LOGGER.warning(
+            "world.treasureLoot:loot 进场失败 (treasure_loot_entry_icon_not_found) "
+            "initial_at_top=%s steps=%s",
+            initial_at_top,
+            step_diags,
+        )
         return EntryVerificationResult.failed("treasure_loot_entry_icon_not_found")
 
     async def execute(

@@ -571,6 +571,7 @@ class HumanizedInputDriver:
         *,
         duration_s: float | None = None,
         steps: int | None = None,
+        max_bend_px: float | None = None,
         context_proof: StrongContextProof | None = None,
         encoded_label: str = "",
     ) -> None:
@@ -590,7 +591,10 @@ class HumanizedInputDriver:
             if length > 1e-6:
                 nx, ny = -dy / length, dx / length
                 sign = -1.0 if self.rng.random() < 0.5 else 1.0
-                bend = self.rng.uniform(0.10, 0.22) * length * sign * self.config.jitter_scale
+                raw_bend = self.rng.uniform(0.10, 0.22) * length * self.config.jitter_scale
+                if max_bend_px is not None:
+                    raw_bend = min(raw_bend, max(0.0, float(max_bend_px)))
+                bend = raw_bend * sign
                 cx = max(0.0, min(float(REF_WIN_W), (sx + ex) / 2.0 + nx * bend))
                 cy = max(0.0, min(float(REF_WIN_H), (sy + ey) / 2.0 + ny * bend))
             else:
@@ -651,6 +655,7 @@ class HumanizedInputDriver:
         *,
         duration_s: float | None = None,
         steps: int | None = None,
+        max_bend_px: float | None = None,
         label: str = "",
     ) -> None:
         self._raise_if_interrupted()
@@ -664,7 +669,15 @@ class HumanizedInputDriver:
         self._guard_forbidden_point(
             ex, ey, original_x=ex, original_y=ey, stage="pre_jitter", label=f"{label}:end"
         )
-        self._execute_bezier_drag(sx, sy, ex, ey, duration_s=duration_s, steps=steps)
+        self._execute_bezier_drag(
+            sx,
+            sy,
+            ex,
+            ey,
+            duration_s=duration_s,
+            steps=steps,
+            max_bend_px=max_bend_px,
+        )
 
     def drag_with_context_proof(
         self,
@@ -676,6 +689,7 @@ class HumanizedInputDriver:
         end_y: float | None = None,
         duration_s: float | None = None,
         steps: int | None = None,
+        max_bend_px: float | None = None,
         label: str = "",
     ) -> None:
         """凭 OpenCVVisionPipeline 签发的强上下文证明执行单帧单次贝塞尔拖拽（可越过 Layer B/C，永不越过 Layer A）。
@@ -765,6 +779,7 @@ class HumanizedInputDriver:
             ey,
             duration_s=duration_s,
             steps=steps,
+            max_bend_px=max_bend_px,
             context_proof=proof,
             encoded_label=encoded_label,
         )

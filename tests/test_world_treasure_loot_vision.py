@@ -448,3 +448,115 @@ def test_verify_world_treasure_loot_entry_ocr_fallback_when_red_dot_lowers_templ
     assert 920.0 <= proof.y <= 950.0
     assert proof.exempted_zones == frozenset({"right_shop_and_packs_col"})
     assert "treasure_loot_ocr_label" in proof.anchor_scores
+
+
+def test_verify_world_treasure_loot_entry_masked_match_over_busy_building_background() -> (
+    None
+):
+    """实机回归：小船图标滚动至复杂建筑背景且带红点 `!` 时，前景掩码匹配仍须命中且负样本零误报。"""
+    import cv2
+
+    tpl_path = Path("backend/assets/vision/treasure_loot/ship_icon.png")
+    tpl = cv2.imread(str(tpl_path))
+    assert tpl is not None
+    th, tw = tpl.shape[:2]
+
+    # 构造高对比度杂乱建筑纹理背景（红屋顶 + 黄绿条纹 + 网格），确保未掩码原始模板匹配远低于 0.58
+    rng = np.random.default_rng(20261228)
+    busy = rng.integers(40, 220, size=(1674, 894, 3), dtype=np.uint8)
+    busy[700:860, 750:894] = (35, 90, 210)  # 红棕色屋顶底色
+    for x in range(750, 894, 14):
+        cv2.line(busy, (x, 700), (x, 860), (60, 220, 240), 3)
+    for y in range(700, 860, 16):
+        cv2.line(busy, (750, y), (894, y), (20, 20, 20), 2)
+
+    # 扣出模板中的蓝海背景，仅将小船主体贴到 y=741..807（中心 y=774），并叠加右上红点 `!`
+    hsv = cv2.cvtColor(tpl, cv2.COLOR_BGR2HSV)
+    water = (
+        (hsv[:, :, 0] >= 97)
+        & (hsv[:, :, 0] <= 121)
+        & (hsv[:, :, 1] >= 75)
+        & (hsv[:, :, 1] <= 190)
+        & (hsv[:, :, 2] >= 90)
+        & (hsv[:, :, 2] <= 185)
+    )
+    frame_pos = busy.copy()
+    patch = frame_pos[741 : 741 + th, 780 : 780 + tw]
+    patch[~water] = tpl[~water]
+    cv2.circle(frame_pos, (872, 756), 14, (30, 30, 230), -1)
+
+    pipeline = OpenCVVisionPipeline()
+
+    def _bottom_only_ocr(crop, **kw):
+        if "bottom" in str(kw.get("roi_name") or ""):
+            return [OcrLine(text="世界", confidence=1.0, bbox=(200, 30, 60, 30))]
+        return []
+
+    pipeline.ocr_backend = SimpleNamespace(recognize=_bottom_only_ocr)
+
+    # 1. 正样本：杂乱建筑背景 + 红点下仍必须通过前景掩码通道命中
+    proof = pipeline.verify_world_treasure_loot_entry(frame_pos, frame_id="busy_bg_ship")
+    assert proof is not None
+    assert abs(proof.x - 830.0) <= 4.0
+    assert abs(proof.y - 774.0) <= 4.0
+    assert proof.exempted_zones == frozenset({"right_shop_and_packs_col"})
+    diag_pos = pipeline.get_last_treasure_loot_entry_diagnostics()
+    assert diag_pos["matched_key"] in {
+        "treasure_loot_ship_masked",
+        "treasure_loot_ship_icon",
+    }
+    assert float(diag_pos["max_m"]) >= 0.72
+
+    # 2. 负样本：去掉小船的同一杂乱背景、纯黑与纯白严禁误报
+    for neg_name, neg_frame in (
+        ("busy_no_ship", busy),
+        ("solid_black", np.zeros((1674, 894, 3), dtype=np.uint8)),
+        ("solid_white", np.full((1674, 894, 3), 255, dtype=np.uint8)),
+    ):
+        assert (
+            pipeline.verify_world_treasure_loot_entry(neg_frame, frame_id=neg_name)
+            is None
+        )
+        diag_neg = pipeline.get_last_treasure_loot_entry_diagnostics()
+        assert diag_neg["reason"] == "no_match"
+
+
+def test_verify_world_treasure_loot_entry_ocr_fallback_tolerates_single_char_glitch() -> (
+    None
+):
+    """实机回归：右侧活动栏背景干扰导致 OCR 出现单字缺损/误识（含「货轮」或「搁浅」）时仍能兜底命中，倒计时文本绝不误触发。"""
+    pipeline = OpenCVVisionPipeline()
+    frame = np.zeros((1674, 894, 3), dtype=np.uint8)
+
+    for good_text in ("浅的货轮", "搁浅的货车", "搁浅货轮"):
+        pipeline.ocr_backend = SimpleNamespace(
+            recognize=lambda crop, _t=good_text, **kw: (
+                [OcrLine(text="世界", confidence=1.0, bbox=(200, 30, 60, 30))]
+                if "bottom" in str(kw.get("roi_name") or "")
+                else [OcrLine(text=_t, confidence=0.82, bbox=(32, 474, 140, 502))]
+                if kw.get("roi_name") == "loot_entry_right_col"
+                else []
+            )
+        )
+        proof = pipeline.verify_world_treasure_loot_entry(frame, frame_id="ocr_glitch")
+        assert proof is not None, f"should match OCR fallback for {good_text!r}"
+        assert "treasure_loot_ocr_label" in proof.anchor_scores
+        assert 832.0 <= proof.x <= 868.0
+
+    # 其他活动倒计时或无关词严禁误命中
+    pipeline.ocr_backend = SimpleNamespace(
+        recognize=lambda crop, **kw: (
+            [OcrLine(text="世界", confidence=1.0, bbox=(200, 30, 60, 30))]
+            if "bottom" in str(kw.get("roi_name") or "")
+            else [
+                OcrLine(text="周活动", confidence=1.0, bbox=(50, 77, 120, 104)),
+                OcrLine(text="4天14小时", confidence=1.0, bbox=(38, 519, 138, 545)),
+                OcrLine(text="1天14小时", confidence=1.0, bbox=(40, 628, 138, 658)),
+            ]
+            if kw.get("roi_name") == "loot_entry_right_col"
+            else []
+        )
+    )
+    assert pipeline.verify_world_treasure_loot_entry(frame, frame_id="ocr_neg") is None
+    diag = pipeline.get_last_treasure_loot_entry_diagnostics()
+    assert "周活动" in diag["right_col_ocr"]
