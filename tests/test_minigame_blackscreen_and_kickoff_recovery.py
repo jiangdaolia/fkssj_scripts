@@ -16,7 +16,11 @@ from backend.engine.minigame_recovery import (
     compute_wechat_reload_ref_points,
     detect_black_screen,
 )
-from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+from backend.engine.safety_runtime import (
+    NETWORK_STATUS_ROI,
+    SafetyRuntime,
+    SafetyRuntimeConfig,
+)
 from backend.vision.calibration import REF_TITLE_H, REF_WIN_H, REF_WIN_W
 from backend.vision.hud_gate import FaultCode, HudGate
 from backend.vision.ports import OcrLine, WindowGeometry
@@ -637,4 +641,157 @@ async def test_kickoff_cooldown_surfaces_events_overlay_and_login_card_state(
             assert (await client.post(f"/api/game-accounts/{acc_id}/resume")).status_code == 200
             await app.state.lifecycle.drain()
             assert sess.safety._skip_next_kickoff_cooldown is True
+
+
+def test_network_status_roi_and_splash_loading_detection() -> None:
+    """实机回归（19:23 & 12:26 现场）：NETWORK_STATUS_ROI 覆盖开屏读条下方文案且避开底栏，识别各类开屏加载变体。"""
+    x1, y1, x2, y2 = NETWORK_STATUS_ROI
+    # 含 88px 标题栏的 894×1674 坐标下，开屏状态行 y≈1228..1255、固定提示行 y≈1260..1292，底栏任务条 y>1320
+    assert x1 <= 219 and x2 >= 675
+    assert y1 <= 560 and 1295 <= y2 <= 1320
+
+    store = VisionTemplateStore()
+    f_splash = np.full((REF_WIN_H, REF_WIN_W, 3), (65, 85, 110), dtype=np.uint8)
+    samples = [
+        ("s_sdk_lower", [OcrLine("初始化sdk", 0.30)]),
+        ("s_sdk_upper_space", [OcrLine("初始化 SDK", 0.90)]),
+        ("s_cfg_clean", [OcrLine("加载游戏配置", 0.50)]),
+        ("s_cfg_garbled", [OcrLine("加载游戏配疍", 0.30)]),
+        ("s_hint_clean", [OcrLine("着加载失败,请尝试删除小程序重新搜索进入", 1.00)]),
+        ("s_hint_garbled", [OcrLine("這加數失败,请尝试删除小程序重新投索进", 0.30)]),
+        ("s_trad", [OcrLine("資源加載中", 0.90)]),
+    ]
+    bundle = build_offline_platform_ports(
+        frames=[(fid, f_splash) for fid, _ in samples]
+        + [("kick_and_load", f_splash), ("disc_and_load", f_splash)],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    for fid, lines in samples:
+        bundle.ocr.register(fid, "network_status", lines)
+    bundle.ocr.register(
+        "kick_and_load",
+        "network_status",
+        [OcrLine("您的账号在其他设备登录", 0.99), OcrLine("初始化sdk", 0.50)],
+    )
+    bundle.ocr.register(
+        "disc_and_load",
+        "network_status",
+        [OcrLine("网络异常，连接已断开", 0.99), OcrLine("删除小程序", 0.50)],
+    )
+
+    runtime = SafetyRuntime(ports=bundle.ports, account_id=2, epoch="ep-splash-ocr")
+    for _fid, _ in samples:
+        frame = bundle.ports.window.capture_frame()
+        res = runtime.detect_connectivity_issue(frame)
+        assert res is not None and res[0] == "loading", f"expected loading for {_fid}, got {res}"
+
+    # 优先级约束：顶号 > 断线 > 加载等待
+    kick_res = runtime.detect_connectivity_issue(bundle.ports.window.capture_frame())
+    assert kick_res is not None and kick_res[0] == "kickoff"
+    disc_res = runtime.detect_connectivity_issue(bundle.ports.window.capture_frame())
+    assert disc_res is not None and disc_res[0] == "disconnect"
+
+
+@pytest.mark.asyncio
+async def test_unknown_modal_reload_waits_through_sdk_and_config_splash_screens_without_breaker() -> None:
+    """复现 19:23 现场：未知遮挡自动重载（1/1）后经由「初始化sdk」→「加载游戏配置」开屏读条平稳进入主界面，不误熔断。"""
+    store = VisionTemplateStore()
+    f_unknown = np.full((REF_WIN_H, REF_WIN_W, 3), (88, 72, 102), dtype=np.uint8)
+    f_splash = np.full((REF_WIN_H, REF_WIN_W, 3), (65, 85, 110), dtype=np.uint8)
+    f_banner = _make_mid_activity_banner_frame()
+    f_clean = _make_clean_hud_frame(store)
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("u1", f_unknown),  # resolve 首帧 -> UNKNOWN_BLOCKING_MODAL
+            ("u2", f_unknown),  # HudGate 防抖复检 -> 触发 1/1 重载
+            ("reload_probe", f_splash),  # 重载后新窗口非黑屏且画面变化
+            ("splash_sdk", f_splash),  # 回到 resolve 主循环：初始化sdk
+            ("splash_cfg", f_splash),  # 下一轮轮询：加载游戏配置 + 固定提示
+            ("opening_banner", f_banner),  # 加载完成弹出开屏横幅
+            ("clean_hud", f_clean),  # 关闭横幅后干净 HUD
+        ],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    bundle.ocr.register(
+        "splash_sdk",
+        "network_status",
+        [OcrLine("初始化sdk", 0.30), OcrLine("着加载失败,请尝试删除小程序重新搜索进入", 1.00)],
+    )
+    bundle.ocr.register(
+        "splash_cfg",
+        "network_status",
+        [OcrLine("加载游戏配置", 0.50), OcrLine("這加數失败,请尝试删除小程序重新投索进", 0.30)],
+    )
+    bundle.ocr.register("opening_banner", "mid_banner_checkbox", [OcrLine("• 今日内不再弹出", 0.95)])
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=2,
+        epoch="ep-reload-splash-ok",
+        config=SafetyRuntimeConfig(
+            max_unknown_modal_reloads=1,
+            black_screen_menu_settle_s=0.01,
+            black_screen_reload_poll_s=0.01,
+            black_screen_reload_wait_s=0.05,
+            loading_poll_s=0.01,
+            reconnect_jitter_ratio=0.0,
+        ),
+    )
+
+    ok, breaker = await runtime.resolve_connectivity_and_hud()
+    assert ok is True
+    assert breaker is None
+    assert runtime.unknown_modal_reload_attempts == 0
+    labels = [c.label for c in bundle.raw_input.clicks]
+    assert labels.count("recovery:wechat_capsule_more") == 1
+    assert labels.count("recovery:wechat_reload_miniprogram") == 1
+    bundle.raw_input.assert_no_forbidden_clicks(store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_try_recover_hud_gate_failure_waits_through_splash_loading() -> None:
+    """entry_gate/exit_gate 复用 try_recover_hud_gate_failure 重载后遇到「初始化sdk」开屏同样静默等待并自愈。"""
+    store = VisionTemplateStore()
+    f_unknown = np.full((REF_WIN_H, REF_WIN_W, 3), (88, 72, 102), dtype=np.uint8)
+    f_splash = np.full((REF_WIN_H, REF_WIN_W, 3), (65, 85, 110), dtype=np.uint8)
+    f_clean = _make_clean_hud_frame(store)
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("u1", f_unknown),
+            ("u2", f_unknown),
+            ("reload_probe", f_splash),
+            ("splash_sdk", f_splash),
+            ("clean_hud", f_clean),
+        ],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    bundle.ocr.register("splash_sdk", "network_status", [OcrLine("初始化sdk", 0.30)])
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=2,
+        epoch="ep-try-recover-splash",
+        config=SafetyRuntimeConfig(
+            max_unknown_modal_reloads=1,
+            black_screen_menu_settle_s=0.01,
+            black_screen_reload_poll_s=0.01,
+            black_screen_reload_wait_s=0.05,
+            loading_poll_s=0.01,
+            reconnect_jitter_ratio=0.0,
+        ),
+    )
+
+    failed_gate = runtime.hud_gate.ensure_clean_hud(account_id=2, epoch="ep-try-recover-splash", stage="entry_gate")
+    assert failed_gate.passed is False
+    assert failed_gate.fault_code is FaultCode.UNKNOWN_BLOCKING_MODAL
+
+    recovered = await runtime.try_recover_hud_gate_failure(failed_gate, stage="entry_gate")
+    assert recovered.passed is True
+    assert runtime.unknown_modal_reload_attempts == 0
+
 

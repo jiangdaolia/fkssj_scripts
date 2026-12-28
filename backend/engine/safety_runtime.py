@@ -48,8 +48,12 @@ from backend.vision.ports import (
 )
 
 # 网络加载 / 断线 / 手机顶号弹窗 OCR 识别 ROI 与安全重连按钮坐标（全部远离 9 类付费硬黑名单）
-# 实机 894×1674 基准标定（含 88px 顶部标题栏）：蓝色「重启游戏」按钮位于 x∈[322, 571], y∈[1090, 1182]，中心 (447, 1136)
-NETWORK_STATUS_ROI: tuple[int, int, int, int] = (160, 560, 735, 1180)
+# 实机 894×1674 基准标定（含 88px 顶部标题栏）：
+# - 居中弹窗及蓝色「重启游戏」按钮位于 y∈[560, 1180]，按钮位于 x∈[322, 571], y∈[1090, 1182]，中心 (447, 1136)
+# - 小程序开屏读条下方状态文案（初始化sdk / 加载游戏配置）位于 y∈[1228, 1255]，
+#   固定提示（若加载失败，请尝试删除小程序重新搜索进入）位于 y∈[1260, 1292]；
+#   底边止于 y=1320，严格避开基地主界面底部任务栏与聊天预览条。
+NETWORK_STATUS_ROI: tuple[int, int, int, int] = (160, 560, 735, 1320)
 RECONNECT_CONFIRM_SAFE_PT: tuple[float, float] = (447.0, 1136.0)
 STARTUP_GRACE_OVERLAY_LABEL = "启动缓冲 · 等待撤手（请松开键鼠）"
 _SHANGHAI_TZ = timezone(timedelta(hours=8))
@@ -65,6 +69,18 @@ LOADING_KEYWORDS: tuple[str, ...] = (
     "登录中",
     "初始化中",
     "连接服务器中",
+    "初始化sdk",
+    "初始化游戏",
+    "加载游戏",
+    "加载资源",
+    "正在加载",
+    "检查更新",
+    "更新资源",
+    "正在进入",
+    "登录游戏",
+    "加载失败",
+    "删除小程序",
+    "重新搜索进入",
 )
 
 KICKOFF_KEYWORDS: tuple[str, ...] = (
@@ -1671,7 +1687,14 @@ class SafetyRuntime:
             return "kickoff", joined
         if any(kw in joined for kw in DISCONNECT_KEYWORDS):
             return "disconnect", joined
-        if any(kw in joined for kw in LOADING_KEYWORDS):
+        loading_norm = (
+            "".join(joined.split())
+            .lower()
+            .replace("加載", "加载")
+            .replace("失敗", "失败")
+            .replace("刪除", "删除")
+        )
+        if any(kw in loading_norm for kw in LOADING_KEYWORDS):
             return "loading", joined
         return None
 
@@ -2280,6 +2303,12 @@ class SafetyRuntime:
                 if loading_elapsed_s >= self.config.max_loading_wait_s:
                     return gate_res
                 wait_s = self._apply_jitter(self.config.loading_poll_s)
+                self._log_trajectory(
+                    stage="connectivity",
+                    action="loading_wait",
+                    outcome="waiting",
+                    detail=f"检测到加载画面（{conn_issue[1]}），静默等待 {wait_s:.2f}s",
+                )
                 loading_elapsed_s += await self._sleep_nonblocking(
                     wait_s,
                     interrupt_check=self.check_interrupt,
