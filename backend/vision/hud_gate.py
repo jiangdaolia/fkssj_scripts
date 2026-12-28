@@ -48,10 +48,13 @@ CROSS_DAY_CHECKBOX_ROI: tuple[int, int, int, int] = (220, 1550, 660, 1660)
 MID_BANNER_CHECKBOX_ROI: tuple[int, int, int, int] = (220, 1050, 680, 1180)
 MID_BANNER_CLOSE_X_ROI: tuple[int, int, int, int] = (810, 610, 888, 705)
 MID_BANNER_CLOSE_X_FALLBACK: tuple[float, float] = (864.0, 663.0)
-PROMO_CLOSE_X_ROI: tuple[int, int, int, int] = (745, 155, 865, 380)
+PROMO_CLOSE_X_ROI: tuple[int, int, int, int] = (745, 155, 865, 580)
 PROMO_MODAL_TITLE_ROI: tuple[int, int, int, int] = (100, 260, 760, 720)
 POSTER_BOTTOM_DIM_STRIP_ROI: tuple[int, int, int, int] = (120, 1600, 780, 1665)
 POSTER_BOTTOM_DIM_MAX_MEAN_GRAY: float = 45.0
+DIMMED_OVERLAY_MID_ROI: tuple[int, int, int, int] = (120, 400, 774, 1350)
+DIMMED_OVERLAY_LEFT_EDGE_ROI: tuple[int, int, int, int] = (0, 400, 20, 1350)
+DIMMED_OVERLAY_RIGHT_EDGE_ROI: tuple[int, int, int, int] = (874, 400, 894, 1350)
 
 # 经实证与 9 类付费硬黑名单核验的默认白名单安全点击点（全部避开 8 类直接付费区）
 SHORTAGE_CLOSE_X_FALLBACK: tuple[float, float] = (782.0, 425.0)
@@ -398,6 +401,62 @@ class HudGate:
             return False
         gray = cv2.cvtColor(frame_bgr[cy1:cy2, cx1:cx2], cv2.COLOR_BGR2GRAY)
         return float(gray.mean()) <= POSTER_BOTTOM_DIM_MAX_MEAN_GRAY
+
+    @staticmethod
+    def _measure_dimmed_overlay_structure(
+        frame_bgr: np.ndarray,
+    ) -> tuple[float, float, float, float, float] | None:
+        """量化评估暗化遮罩弹窗/全屏海报的边缘暗区与中央卡片亮度/纹理对比结构。"""
+        if frame_bgr.ndim != 3 or frame_bgr.shape[2] < 3:
+            return None
+        h, w = frame_bgr.shape[:2]
+        if h < POSTER_BOTTOM_DIM_STRIP_ROI[3] or w < DIMMED_OVERLAY_RIGHT_EDGE_ROI[2]:
+            return None
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        bx1, by1, bx2, by2 = POSTER_BOTTOM_DIM_STRIP_ROI
+        mx1, my1, mx2, my2 = DIMMED_OVERLAY_MID_ROI
+        lx1, ly1, lx2, ly2 = DIMMED_OVERLAY_LEFT_EDGE_ROI
+        rx1, ry1, rx2, ry2 = DIMMED_OVERLAY_RIGHT_EDGE_ROI
+        bot = gray[by1:by2, bx1:bx2]
+        mid = gray[my1:my2, mx1:mx2]
+        left_edge = gray[ly1:ly2, lx1:lx2]
+        right_edge = gray[ry1:ry2, rx1:rx2]
+        bot_mean = float(bot.mean())
+        bot_p90 = float(np.percentile(bot, 90))
+        edges_mean = float((left_edge.mean() + right_edge.mean()) / 2.0)
+        mid_mean = float(mid.mean())
+        mid_std = float(mid.std())
+        return (bot_mean, bot_p90, edges_mean, mid_mean, mid_std)
+
+    @classmethod
+    def _has_dimmed_modal_frame(cls, frame_bgr: np.ndarray) -> bool:
+        """判定是否具备「暗化遮罩边缘 + 有内容中央弹窗卡片」结构（排斥黑屏、纯色帧与亮色常驻页）。"""
+        metrics = cls._measure_dimmed_overlay_structure(frame_bgr)
+        if metrics is None:
+            return False
+        bot_mean, bot_p90, edges_mean, mid_mean, mid_std = metrics
+        return (
+            bot_mean <= 42.0
+            and bot_p90 <= 55.0
+            and edges_mean <= 45.0
+            and mid_mean >= 60.0
+            and mid_std >= 22.0
+        )
+
+    @classmethod
+    def _has_dimmed_poster_backdrop(cls, frame_bgr: np.ndarray) -> bool:
+        """更严格的「无 ✕ 全屏暗边遮罩海报」结构判据：底部与左右边强暗化 + 中央丰富海报纹理。"""
+        metrics = cls._measure_dimmed_overlay_structure(frame_bgr)
+        if metrics is None:
+            return False
+        bot_mean, bot_p90, edges_mean, mid_mean, mid_std = metrics
+        return (
+            bot_mean <= 28.0
+            and bot_p90 <= 38.0
+            and edges_mean <= 38.0
+            and mid_mean >= 75.0
+            and mid_std >= 30.0
+        )
 
     def _safe_ocr_text(
         self,
@@ -791,6 +850,33 @@ class HudGate:
                 "click_return_to_base",
                 f"点击世界大地图回基地按钮 (score={base_match.score:.2f})",
                 ((bx, by, None),),
+            )
+
+        # P3c: 通用「暗化遮罩 + 右上角几何白 ✕」弹窗兜底（不依赖活动文案关键词，
+        # 位于 P0–P2e / P1w(paid_hazard_subcard) / P3a / P3b 之后，绝不劫持付费熔断与常规返回）
+        if promo_x_pt is not None and self._has_dimmed_modal_frame(frame.frame_bgr):
+            proof = self._issue_modal_proof(
+                frame,
+                anchor_name="modal_close_x",
+                expected_pt=promo_x_pt,
+                panel_verified=True,
+            )
+            if proof is not None:
+                return (
+                    "P3",
+                    "dismiss_generic_dimmed_modal_close_x",
+                    "检测到暗化遮罩弹窗右上角几何白 ✕，通用安全关闭",
+                    ((proof.x, proof.y, proof),),
+                )
+
+        # P3d: 通用「全屏暗边遮罩海报（无 ✕）」底部安全暗区兜底（仅点零黑名单 (560, 1635)，
+        # 若点击无效则由既有 max_unchanged_steps=2 自动安全熔断，绝不碰海报正文任何按钮）
+        if promo_x_pt is None and self._has_dimmed_poster_backdrop(frame.frame_bgr):
+            return (
+                "P3",
+                "dismiss_generic_dimmed_poster_margin",
+                "检测到全屏暗边遮罩海报（无 ✕），点击底部安全暗区尝试收起",
+                ((POSTER_BOTTOM_DIM_PT[0], POSTER_BOTTOM_DIM_PT[1], None),),
             )
 
         return None

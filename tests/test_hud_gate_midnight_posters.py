@@ -179,17 +179,36 @@ def test_hud_gate_dismisses_promo_pack_modal_via_verified_white_close_x() -> Non
     assert bundle_growth.raw_input.clicks[0].verified_proof.anchor_name == "modal_close_x"
 
 
+def _make_textured_poster(
+    *,
+    dimmed_edges: bool = True,
+    close_x_center: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """构造带丰富中央海报纹理的合成帧（可选四周暗化遮罩边缘及右上角白 ✕）。"""
+    bg = (14, 13, 15) if dimmed_edges else (175, 175, 180)
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), bg, dtype=np.uint8)
+    # 在中央 (40..854, 150..1540) 绘制高对比海报条纹与色块，确保 mid_mean >= 90 且 mid_std >= 35
+    frame[150:1540, 40:854] = (85, 110, 145)
+    frame[260:720, 120:770] = (205, 195, 170)
+    frame[820:1360, 150:740] = (50, 70, 95)
+    cv2.rectangle(frame, (310, 1280), (585, 1410), (235, 225, 240), -1)
+    if close_x_center is not None:
+        _draw_white_close_x(frame, close_x_center)
+    return frame
+
+
 def test_hud_gate_promo_close_x_requires_both_x_and_keyword_and_never_hijacks_paid_subcard() -> None:
     """正交双特征与防劫持守卫：
-    1. 仅有白 ✕ 无礼包关键词 -> 拒绝误点，触发 UNKNOWN_BLOCKING_MODAL；
-    2. 仅有「后消失」无白 ✕ -> 拒绝盲点，触发 UNKNOWN_BLOCKING_MODAL；
-    3. 世界付费子卡（paid_hazard_subcard）即使同时带白 ✕ 与「后消失」-> 仍由 P1w 优先触发 PAID_HAZARD_SUBCARD。
+    1. 非暗化亮底页面即使出现白 ✕ 且无礼包关键词 -> 拒绝误点，触发 UNKNOWN_BLOCKING_MODAL；
+    2. 纯色无纹理页面仅有「后消失」无白 ✕ -> 拒绝盲点，触发 UNKNOWN_BLOCKING_MODAL；
+    3. 世界付费子卡（paid_hazard_subcard）即使同时带暗边、白 ✕ 与「后消失」-> 仍由 P1w 优先触发 PAID_HAZARD_SUBCARD。
     """
     store = VisionTemplateStore()
 
-    # 1. 仅有白 ✕ 无礼包关键词
+    # 1. 亮底页面仅有白 ✕ 无礼包关键词（无暗化遮罩边缘 -> 绝不触发 P2d 或 P3c）
+    bright_with_x = _make_textured_poster(dimmed_edges=False, close_x_center=(797, 189))
     bundle_x_only = build_offline_platform_ports(
-        frames=[("x_only", _make_promo_pack_modal((797, 189)))],
+        frames=[("x_only", bright_with_x)],
         template_store=store,
         jitter_scale=0.0,
     )
@@ -198,7 +217,7 @@ def test_hud_gate_promo_close_x_requires_both_x_and_keyword_and_never_hijacks_pa
     assert res_x_only.fault_code is FaultCode.UNKNOWN_BLOCKING_MODAL
     assert bundle_x_only.raw_input.clicks == ()
 
-    # 2. 仅有「后消失」无白 ✕
+    # 2. 纯色无纹理卡片仅有「后消失」无白 ✕ -> 不触发 P2d 也不触发 P3d
     bundle_kw_only = build_offline_platform_ports(
         frames=[("kw_only", _make_promo_pack_modal(None))],
         template_store=store,
@@ -214,7 +233,7 @@ def test_hud_gate_promo_close_x_requires_both_x_and_keyword_and_never_hijacks_pa
     assert res_kw_only.fault_code is FaultCode.UNKNOWN_BLOCKING_MODAL
     assert bundle_kw_only.raw_input.clicks == ()
 
-    # 3. 世界付费子卡绝不被 P2d 劫持
+    # 3. 世界付费子卡绝不被 P2d / P3c / P3d 劫持
     paid_frame = make_world_popup_frame(
         card=(125, 240, 770, 1080),
         button=None,
@@ -244,3 +263,63 @@ def test_hud_gate_promo_close_x_requires_both_x_and_keyword_and_never_hijacks_pa
     assert res_paid.requires_circuit_breaker is True
     assert res_paid.fault_code is FaultCode.PAID_HAZARD_SUBCARD
     assert bundle_paid.raw_input.clicks == ()
+
+
+def test_hud_gate_generic_dimmed_modal_close_x_and_poster_margin_dismiss_unseen_events() -> None:
+    """全新活动弹窗/海报（无任何已知关键词）依靠结构兜底自动关闭：
+    - P3c：暗化遮罩 + 右上角几何白 ✕（含中高度 y=421 弹窗）-> 点击验证白 ✕ 关闭；
+    - P3d：暗边全屏遮罩海报（无 ✕、无关键词）-> 点击底部安全暗区 (560, 1635) 关闭。
+    """
+    store = VisionTemplateStore()
+
+    # P3c: 无任何 OCR 关键词，但具备暗化遮罩边缘 + 中部卡片纹理 + y=421 白 ✕
+    bundle_modal = build_offline_platform_ports(
+        frames=[
+            ("unseen_modal_x", _make_textured_poster(dimmed_edges=True, close_x_center=(800, 421))),
+            ("clean_hud", make_clean_hud_frame(store)),
+        ],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    res_modal = HudGate(bundle_modal.ports).ensure_clean_hud()
+    assert res_modal.passed is True
+    assert res_modal.actions[0].priority == "P3"
+    assert res_modal.actions[0].action == "dismiss_generic_dimmed_modal_close_x"
+    assert abs(bundle_modal.raw_input.clicks[0].x - 800.0) <= 3.0
+    assert abs(bundle_modal.raw_input.clicks[0].y - 421.0) <= 3.0
+    assert bundle_modal.raw_input.clicks[0].verified_proof is not None
+
+    # P3d: 全新无 ✕ 纯美术活动海报（无任何 OCR 关键词，但底部与左右暗边 + 中央海报纹理）
+    bundle_poster = build_offline_platform_ports(
+        frames=[
+            ("unseen_poster", _make_textured_poster(dimmed_edges=True, close_x_center=None)),
+            ("clean_hud", make_clean_hud_frame(store)),
+        ],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    res_poster = HudGate(bundle_poster.ports).ensure_clean_hud()
+    assert res_poster.passed is True
+    assert res_poster.actions[0].priority == "P3"
+    assert res_poster.actions[0].action == "dismiss_generic_dimmed_poster_margin"
+    assert res_poster.actions[0].coords == (POSTER_BOTTOM_DIM_PT,)
+    bundle_poster.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)
+
+
+def test_hud_gate_generic_fallbacks_never_fire_on_black_screen_or_bright_gameplay() -> None:
+    """黑屏、纯色暗屏与亮底常规/战斗画面绝不触发 P3c/P3d 盲点，保持零点击熔断。"""
+    store = VisionTemplateStore()
+    for case_name, frame in [
+        ("pure_black", np.zeros((REF_WIN_H, REF_WIN_W, 3), dtype=np.uint8)),
+        ("flat_dark", np.full((REF_WIN_H, REF_WIN_W, 3), (12, 12, 14), dtype=np.uint8)),
+        ("bright_textured", _make_textured_poster(dimmed_edges=False, close_x_center=None)),
+    ]:
+        bundle = build_offline_platform_ports(
+            frames=[(case_name, frame)],
+            template_store=store,
+            jitter_scale=0.0,
+        )
+        res = HudGate(bundle.ports).ensure_clean_hud()
+        assert res.passed is False, case_name
+        assert res.fault_code is FaultCode.UNKNOWN_BLOCKING_MODAL, case_name
+        assert bundle.raw_input.clicks == (), case_name
