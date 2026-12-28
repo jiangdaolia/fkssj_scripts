@@ -798,7 +798,23 @@ class IslandBasicModule(BaseGameplayModule):
         now_ms = ctx.now_ms()
         run_status = ctx.run_status
         status_label = REAL_STATUS_LABELS.get(run_status, "运行中")
+        status_color = _status_chip_color(run_status)
         hosting_time = str(ctx.get_config_slice("basic", "hostingTime", default="") or "")
+
+        kickoff_cooldown = (
+            getattr(ctx.safety, "kickoff_cooldown_info", None)
+            if ctx.safety is not None
+            else None
+        )
+        kickoff_resume_at_ms = (
+            int(kickoff_cooldown["resumeAtMs"])
+            if (
+                run_status == "running"
+                and isinstance(kickoff_cooldown, dict)
+                and kickoff_cooldown.get("resumeAtMs") is not None
+            )
+            else None
+        )
 
         wake_min = ctx.next_wake_min_at
         wake_max = ctx.next_wake_max_at
@@ -811,7 +827,13 @@ class IslandBasicModule(BaseGameplayModule):
             if not tier:
                 tier = str(ctx.runtime_state.get("lastCooldownTier") or "")
 
-        if run_status in ("cooling", "resting") and wake_min and wake_max:
+        if kickoff_resume_at_ms is not None:
+            status_label = "顶号冷却中"
+            status_color = "amber"
+            wake_desc = (
+                f"其他设备登录冷却中 · 预计 {format_shanghai_hhmmss(kickoff_resume_at_ms)} 自动重启游戏"
+            )
+        elif run_status in ("cooling", "resting") and wake_min and wake_max:
             tier_text = COOLDOWN_TIER_LABELS.get(tier, tier or "轮间冷却")
             wake_desc = (
                 f"{format_shanghai_hhmmss(int(wake_min))} ~ "
@@ -889,7 +911,7 @@ class IslandBasicModule(BaseGameplayModule):
             {
                 "label": "运行状态",
                 "value": status_label,
-                "color": _status_chip_color(run_status),
+                "color": status_color,
             },
             {"label": "配置修订", "value": f"#v{ctx.config_revision}"},
             {"label": "已完成轮次", "value": f"{ctx.completed_cycles} 轮"},
@@ -907,9 +929,18 @@ class IslandBasicModule(BaseGameplayModule):
                 header_stats.append({"label": "钻石", "value": tb.diamond_text})
 
         latest_status = (
-            "running"
-            if run_status == "running"
-            else ("error" if run_status == "error" else "waiting")
+            "waiting"
+            if kickoff_resume_at_ms is not None
+            else (
+                "running"
+                if run_status == "running"
+                else ("error" if run_status == "error" else "waiting")
+            )
+        )
+        latest_title = (
+            "检测到其他设备登录，等待冷却重连"
+            if kickoff_resume_at_ms is not None
+            else _SUBSTATE_TITLES.get(run_status, "真实视觉执行引擎已就绪")
         )
         return CardContribution(
             card_name="登录与连接",
@@ -921,7 +952,7 @@ class IslandBasicModule(BaseGameplayModule):
             latest={
                 "ts": now_ms,
                 "status": latest_status,
-                "title": _SUBSTATE_TITLES.get(run_status, "真实视觉执行引擎已就绪"),
+                "title": latest_title,
                 "desc": (
                     f"绑定窗口：{ctx.window_title or '未指定窗口'} · "
                     f"配置修订 #v{ctx.config_revision} · {wake_desc}"

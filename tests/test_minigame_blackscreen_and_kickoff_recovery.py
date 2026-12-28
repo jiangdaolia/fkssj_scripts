@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -268,3 +271,370 @@ async def test_kickoff_retries_indefinitely_every_10_minutes_by_default() -> Non
     assert len(kick_clicks) == 5
     # 5 次 10 分钟等待合计约 3000 秒
     assert (bundle.clock.now_ms() - start_ms) >= 5 * 600_000
+
+
+@pytest.mark.asyncio
+async def test_manual_pause_then_kickoff_then_resume_reconnects_immediately_without_waiting_10_minutes() -> None:
+    """主动暂停 -> 期间顶号 -> 手动继续：首轮顶号跳过 10 分钟冷却立即点「重启游戏」；若再次被顶号则恢复正常冷却。"""
+    store = VisionTemplateStore()
+    f_kick = np.full((REF_WIN_H, REF_WIN_W, 3), (40, 45, 55), dtype=np.uint8)
+    f_clean = _make_clean_hud_frame(store)
+
+    # 场景 1：主动暂停 -> 顶号 -> 手动继续 -> 立即重连进入游戏
+    bundle = build_offline_platform_ports(
+        frames=[("kick_after_pause", f_kick), ("clean", f_clean)],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    bundle.ocr.register(
+        "kick_after_pause",
+        "network_status",
+        [OcrLine("重要消息", 0.99), OcrLine("您的账号在其他设备登录", 0.99), OcrLine("重启游戏", 0.99)],
+    )
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=2,
+        epoch="ep-manual-resume-kickoff",
+        config=SafetyRuntimeConfig(reconnect_jitter_ratio=0.0, post_reconnect_settle_s=0.05),
+    )
+
+    runtime.request_pause(source="web")
+    assert runtime.is_paused is True
+    runtime.request_resume(source="web")
+    assert runtime.is_paused is False
+
+    t0 = bundle.clock.monotonic()
+    outcome = await runtime.run_guarded_cycle(
+        lambda _round: "ok",
+        desired_config={"basic": {"reconnectInterval": 600_000}},
+    )
+    elapsed = bundle.clock.monotonic() - t0
+    assert outcome.status == "completed"
+    assert outcome.breaker is None
+    assert runtime.kickoff_attempts == 0
+    assert elapsed < 5.0
+    kick_clicks = [ev for ev in bundle.raw_input.clicks if ev.label == "connectivity:kickoff_reconnect"]
+    assert len(kick_clicks) == 1
+
+    # 场景 2：主动恢复首轮立即点击后，若手机端仍未退出再次弹出顶号，第 2 次必须恢复 10 分钟冷却，避免死循环互顶
+    bundle2 = build_offline_platform_ports(
+        frames=[("kick_1", f_kick), ("kick_2", f_kick), ("clean", f_clean)],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    for fid in ("kick_1", "kick_2"):
+        bundle2.ocr.register(
+            fid,
+            "network_status",
+            [OcrLine("您的账号在其他设备登录", 0.99), OcrLine("重启游戏", 0.99)],
+        )
+    runtime2 = SafetyRuntime(
+        ports=bundle2.ports,
+        account_id=2,
+        epoch="ep-manual-resume-double-kickoff",
+        config=SafetyRuntimeConfig(reconnect_jitter_ratio=0.0, post_reconnect_settle_s=0.05),
+    )
+    runtime2.request_pause(source="overlay")
+    runtime2.request_resume(source="overlay")
+
+    t1 = bundle2.clock.monotonic()
+    outcome2 = await runtime2.run_guarded_cycle(
+        lambda _round: "ok",
+        desired_config={"basic": {"reconnectInterval": 600_000}},
+    )
+    elapsed2 = bundle2.clock.monotonic() - t1
+    assert outcome2.status == "completed"
+    assert outcome2.breaker is None
+    # 第 1 次立即重连（0s）+ 第 2 次正常冷却（600s）≈ 600s，而非 1200s 也不是 0s
+    assert 595.0 <= elapsed2 <= 610.0
+    kick_clicks2 = [ev for ev in bundle2.raw_input.clicks if ev.label == "connectivity:kickoff_reconnect"]
+    assert len(kick_clicks2) == 2
+
+
+@pytest.mark.asyncio
+async def test_manual_resume_without_kickoff_clears_bypass_so_later_kickoff_still_waits() -> None:
+    """手动恢复时若未遇到顶号并顺利过门禁，后续正常挂机被顶号仍必须等待 reconnectInterval。"""
+    store = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store)
+    f_kick = np.full((REF_WIN_H, REF_WIN_W, 3), (40, 45, 55), dtype=np.uint8)
+
+    bundle = build_offline_platform_ports(
+        frames=[("clean_1", f_clean), ("later_kick", f_kick), ("clean_2", f_clean)],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    bundle.ocr.register(
+        "later_kick",
+        "network_status",
+        [OcrLine("您的账号在其他设备登录", 0.99), OcrLine("重启游戏", 0.99)],
+    )
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=2,
+        epoch="ep-clear-bypass",
+        config=SafetyRuntimeConfig(reconnect_jitter_ratio=0.0, post_reconnect_settle_s=0.05),
+    )
+
+    runtime.request_pause(source="web")
+    runtime.request_resume(source="web")
+
+    outcome1 = await runtime.run_guarded_cycle(
+        lambda _round: "ok",
+        desired_config={"basic": {"reconnectInterval": 600_000}},
+    )
+    assert outcome1.status == "completed" and outcome1.breaker is None
+
+    # 后续巡检再遇顶号，必须走正常 600s 冷却
+    t0 = bundle.clock.monotonic()
+    outcome2 = await runtime.run_guarded_cycle(
+        lambda _round: "ok",
+        desired_config={"basic": {"reconnectInterval": 600_000}},
+    )
+    elapsed = bundle.clock.monotonic() - t0
+    assert outcome2.status == "completed" and outcome2.breaker is None
+    assert 595.0 <= elapsed <= 610.0
+
+
+@pytest.mark.asyncio
+async def test_kickoff_cooldown_resumes_remaining_time_after_human_yield_and_respects_shortened_interval() -> None:
+    """顶号冷却期间被人工退让打断后，恢复时仅续等剩余时长且不重复递增重试计数；若配置调短冷却则按新值钳位。"""
+    store = VisionTemplateStore()
+    f_kick = np.full((REF_WIN_H, REF_WIN_W, 3), (40, 45, 55), dtype=np.uint8)
+    f_clean = _make_clean_hud_frame(store)
+
+    bundle = build_offline_platform_ports(
+        frames=[("kick_1", f_kick), ("kick_2", f_kick), ("clean", f_clean)],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    for fid in ("kick_1", "kick_2"):
+        bundle.ocr.register(
+            fid,
+            "network_status",
+            [OcrLine("您的账号在其他设备登录", 0.99), OcrLine("重启游戏", 0.99)],
+        )
+
+    # 关键：max_kickoff_retries=1；若中断恢复重复递增 kickoff_attempts 会错误触发熔断！
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=2,
+        epoch="ep-yield-resume-cooldown",
+        config=SafetyRuntimeConfig(
+            max_kickoff_retries=1,
+            reconnect_jitter_ratio=0.0,
+            post_reconnect_settle_s=0.05,
+            foreground_idle_resume_s=15.0,
+            poll_slice_s=10.0,
+        ),
+    )
+
+    # 在第 1 次冷却睡满 ~200s 时触发一次人工键鼠活动中断
+    orig_sleep = bundle.clock.sleep_interruptible
+    triggered = {"done": False}
+    t0 = bundle.clock.monotonic()
+
+    def _sleep_with_mid_yield(
+        duration_s: float,
+        *,
+        interrupt_check: Any = None,
+        slice_s: float = 0.05,
+    ) -> float:
+        def _wrapped_check() -> str | None:
+            if not triggered["done"] and (bundle.clock.monotonic() - t0) >= 200.0:
+                triggered["done"] = True
+                bundle.activity_monitor.trigger_human_input("user_moved_mouse")
+            return interrupt_check() if interrupt_check is not None else None
+
+        return orig_sleep(duration_s, interrupt_check=_wrapped_check, slice_s=slice_s)
+
+    bundle.clock.sleep_interruptible = _sleep_with_mid_yield  # type: ignore[method-assign]
+
+    # 走完整 run_guarded_cycle：冷却 200s -> 人工退让 15s -> 自动恢复 -> 仅续等剩余 ~385s -> 点击重启进游戏
+    outcome = await runtime.run_guarded_cycle(
+        lambda _round: "ok",
+        desired_config={"basic": {"reconnectInterval": 600_000}},
+    )
+    total_elapsed = bundle.clock.monotonic() - t0
+    assert triggered["done"] is True
+    assert outcome.status == "completed"
+    assert outcome.yield_count == 1
+    assert outcome.breaker is None
+    assert runtime.kickoff_attempts == 0
+    # 总时长应约等于 600s（而不是 200s + 15s + 600s = 815s）
+    assert 595.0 <= total_elapsed <= 630.0
+    kick_clicks = [ev for ev in bundle.raw_input.clicks if ev.label == "connectivity:kickoff_reconnect"]
+    assert len(kick_clicks) == 1
+
+    # 额外验证：若中断期间把 reconnectInterval 调短（600s -> 60s），恢复后按新值钳位缩减
+    bundle_short = build_offline_platform_ports(
+        frames=[("k1", f_kick), ("clean", f_clean)],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    bundle_short.ocr.register(
+        "k1", "network_status", [OcrLine("您的账号在其他设备登录", 0.99)]
+    )
+    runtime_short = SafetyRuntime(
+        ports=bundle_short.ports,
+        account_id=2,
+        epoch="ep-shorten-interval",
+        config=SafetyRuntimeConfig(reconnect_jitter_ratio=0.0, post_reconnect_settle_s=0.05),
+    )
+    # 模拟此前已建立一个 600s 的冷却截止时间
+    now_mono = bundle_short.clock.monotonic()
+    runtime_short._kickoff_cooldown_deadline_s = now_mono + 550.0
+    runtime_short._kickoff_cooldown_attempt = 1
+    runtime_short.kickoff_attempts = 1
+
+    t_short = bundle_short.clock.monotonic()
+    ok_s, brk_s = await runtime_short.resolve_connectivity_and_hud(
+        desired_config={"basic": {"reconnectInterval": 60_000}}
+    )
+    elapsed_s = bundle_short.clock.monotonic() - t_short
+    assert ok_s is True and brk_s is None
+    assert 55.0 <= elapsed_s <= 65.0
+
+
+@pytest.mark.asyncio
+async def test_kickoff_cooldown_surfaces_events_overlay_and_login_card_state(
+    tmp_path: Path,
+) -> None:
+    """顶号冷却期间同步向事件流、桌面悬浮条与「登录与连接」卡片透出倒计时状态；结束后自动还原。"""
+    import httpx
+
+    from backend.app import create_app
+    from backend.engine.core.context import CycleContext
+    from backend.engine.modules.island.basic import IslandBasicModule
+    from backend.engine.real_engine import RealExecutionEngine
+    from backend.engine.scheduling_projector import project_scheduling_config
+
+    store = VisionTemplateStore()
+    f_kick = np.full((REF_WIN_H, REF_WIN_W, 3), (40, 45, 55), dtype=np.uint8)
+    f_clean = _make_clean_hud_frame(store)
+
+    wall_ms = 1_798_430_400_000  # 2026-12-28 12:00:00+08:00
+    bundle = build_offline_platform_ports(
+        frames=[("kick_ui", f_kick), ("clean_ui", f_clean)],
+        template_store=store,
+        jitter_scale=0.0,
+        start_wall_ms=wall_ms,
+    )
+    bundle.ocr.register(
+        "kick_ui",
+        "network_status",
+        [OcrLine("您的账号在其他设备登录", 0.99), OcrLine("重启游戏", 0.99)],
+    )
+
+    db_path = tmp_path / "data" / "console.db"
+    artifacts_dir = tmp_path / "data" / "runtime-artifacts"
+    app = create_app(db_path=db_path, runtime_artifacts_dir=artifacts_dir, clock=lambda: wall_ms)
+    app.state.engines["wechat_vision"] = RealExecutionEngine(
+        app.state.sink,
+        clock=lambda: wall_ms,
+        runtime_artifacts_dir=artifacts_dir,
+        platform_ports=bundle.ports,
+        enable_background_loop=False,
+    )
+
+    observed_cards: list[dict[str, Any]] = []
+    basic_module = IslandBasicModule()
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            created = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={
+                        "nickname": "冷却展示号",
+                        "channel": "微信小游戏",
+                        "serverName": "110服",
+                        "engineBinding": {"engineType": "wechat_vision"},
+                    },
+                )
+            ).json()["data"]
+            acc_id = created["id"]
+            assert (await client.post(f"/api/game-accounts/{acc_id}/start")).status_code == 200
+            await app.state.lifecycle.drain()
+            epoch = app.state.store.get_runtime_snapshot(acc_id)["epoch"]
+
+            runtime: SafetyRuntime
+
+            def _on_cooldown(info: dict[str, Any] | None) -> None:
+                ctx = CycleContext.for_snapshot(
+                    account_id=acc_id,
+                    epoch=epoch,
+                    desired_config={"basic": {"reconnectInterval": 600_000}},
+                    projection=project_scheduling_config({"basic": {"reconnectInterval": 600_000}}),
+                    sink=app.state.sink,
+                    now_ms=bundle.clock.now_ms(),
+                    run_status="running",
+                    window_title="WeChat.app · 疯狂水世界",
+                    ports=bundle.ports,
+                    safety=runtime,
+                )
+                card = basic_module.build_card(ctx)
+                observed_cards.append(
+                    {
+                        "info": info,
+                        "statusChip": card.header_stats[0],
+                        "latest": card.latest,
+                        "wakeKv": next(
+                            kv["value"] for kv in card.kv_list if kv["label"] == "预计下轮唤醒窗口"
+                        ),
+                    }
+                )
+
+            runtime = SafetyRuntime(
+                ports=bundle.ports,
+                account_id=acc_id,
+                epoch=epoch,
+                account_name="冷却展示号",
+                sink=app.state.sink,
+                config=SafetyRuntimeConfig(reconnect_jitter_ratio=0.0, post_reconnect_settle_s=0.05),
+                on_kickoff_cooldown_change=_on_cooldown,
+            )
+
+            ok, brk = await runtime.resolve_connectivity_and_hud(
+                desired_config={"basic": {"reconnectInterval": 600_000}}
+            )
+            assert ok is True and brk is None
+
+            # 进入冷却与退出冷却各触发一次回调
+            assert len(observed_cards) == 2
+            entering, exiting = observed_cards[0], observed_cards[1]
+            assert entering["info"] is not None
+            assert entering["statusChip"]["value"] == "顶号冷却中"
+            assert entering["statusChip"]["color"] == "amber"
+            assert entering["latest"]["status"] == "waiting"
+            assert "其他设备登录" in entering["latest"]["title"]
+            assert "预计" in entering["wakeKv"] and "自动重启游戏" in entering["wakeKv"]
+
+            assert exiting["info"] is None
+            assert exiting["statusChip"]["value"] == "巡检运行中"
+            assert exiting["wakeKv"] == "活跃执勤中"
+
+            # 事件流记录了明确的顶号等待事件
+            hist = app.state.store.query_evt_history(acc_id, limit=20)
+            assert hist is not None
+            evts = hist["events"]
+            kickoff_evts = [
+                e for e in evts if e["module"] == "登录与连接" and "其他设备登录" in e["title"]
+            ]
+            assert len(kickoff_evts) == 1
+            assert kickoff_evts[0]["status"] == "waiting"
+            assert "自动点击「重启游戏」重连" in kickoff_evts[0]["desc"]
+
+            # 进一步验证真实引擎 HTTP /pause -> /resume 完整透传免冷却标志
+            assert (await client.post(f"/api/game-accounts/{acc_id}/pause")).status_code == 200
+            await app.state.lifecycle.drain()
+            real_engine = app.state.engines["wechat_vision"]
+            sess = real_engine._sessions[acc_id]
+            assert sess.safety is not None
+            assert sess.safety._skip_next_kickoff_cooldown is False
+
+            assert (await client.post(f"/api/game-accounts/{acc_id}/resume")).status_code == 200
+            await app.state.lifecycle.drain()
+            assert sess.safety._skip_next_kickoff_cooldown is True
+

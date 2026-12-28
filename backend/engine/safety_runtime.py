@@ -10,6 +10,7 @@ import inspect
 import math
 import random
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Literal, Mapping
 
 import numpy as np
@@ -51,6 +52,11 @@ from backend.vision.ports import (
 NETWORK_STATUS_ROI: tuple[int, int, int, int] = (160, 560, 735, 1180)
 RECONNECT_CONFIRM_SAFE_PT: tuple[float, float] = (447.0, 1136.0)
 STARTUP_GRACE_OVERLAY_LABEL = "启动缓冲 · 等待撤手（请松开键鼠）"
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def format_shanghai_hhmmss(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000.0, tz=_SHANGHAI_TZ).strftime("%H:%M:%S")
 
 LOADING_KEYWORDS: tuple[str, ...] = (
     "加载中",
@@ -515,6 +521,9 @@ class SafetyRuntime:
         rng: random.Random | None = None,
         on_substate_change: Callable[[str], Awaitable[None] | None] | None = None,
         on_startup_grace_change: Callable[[bool], Awaitable[None] | None] | None = None,
+        on_kickoff_cooldown_change: (
+            Callable[[dict[str, Any] | None], Awaitable[None] | None] | None
+        ) = None,
         stop_cycle_check: Callable[[], bool] | None = None,
         startup_buffer_pending: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
@@ -529,6 +538,7 @@ class SafetyRuntime:
         self.rng = random.Random(42) if rng is None else rng
         self._on_substate_change = on_substate_change
         self._on_startup_grace_change = on_startup_grace_change
+        self._on_kickoff_cooldown_change = on_kickoff_cooldown_change
         self._stop_cycle_check = stop_cycle_check
         self._startup_buffer_pending = startup_buffer_pending
 
@@ -550,6 +560,11 @@ class SafetyRuntime:
 
         self.disconnect_attempts: int = 0
         self.kickoff_attempts: int = 0
+        self._skip_next_kickoff_cooldown: bool = False
+        self._kickoff_cooldown_deadline_s: float | None = None
+        self._kickoff_cooldown_resume_at_ms: int | None = None
+        self._kickoff_cooldown_attempt: int | None = None
+        self.kickoff_cooldown_info: dict[str, Any] | None = None
         self.black_screen_reload_attempts: int = 0
         self.unknown_modal_reload_attempts: int = 0
         self.last_clean_hud_frame: CapturedFrame | None = None
@@ -577,10 +592,18 @@ class SafetyRuntime:
     def is_stopped(self) -> bool:
         return self._stopped
 
+    def _clear_kickoff_cooldown_state(self) -> None:
+        self._kickoff_cooldown_deadline_s = None
+        self._kickoff_cooldown_resume_at_ms = None
+        self._kickoff_cooldown_attempt = None
+
     def request_stop(self) -> None:
         """请求立即停止当前会话的阻塞等待与值守巡检。"""
         self._stopped = True
         self.yield_metadata = {}
+        self._skip_next_kickoff_cooldown = False
+        self._clear_kickoff_cooldown_state()
+        self.kickoff_cooldown_info = None
 
     def set_wave_observer(self, observer: Any | None) -> None:
         """绑定/解绑当前波次日志追踪观察者（用于汇总降级、熔断、门禁与退让耗时）。"""
@@ -644,6 +667,9 @@ class SafetyRuntime:
         self._requires_clean_hud_restart = True
         self.disconnect_attempts = 0
         self.kickoff_attempts = 0
+        self._skip_next_kickoff_cooldown = False
+        self._clear_kickoff_cooldown_state()
+        self.kickoff_cooldown_info = None
         self.black_screen_reload_attempts = 0
         self.unknown_modal_reload_attempts = 0
 
@@ -691,6 +717,9 @@ class SafetyRuntime:
             return
         self._paused = True
         self._user_takeover_pending = False
+        self._skip_next_kickoff_cooldown = False
+        self._clear_kickoff_cooldown_state()
+        self.kickoff_cooldown_info = None
         self.yield_metadata = {}
         self.run_status = "paused"
         self._requires_clean_hud_restart = True
@@ -712,13 +741,21 @@ class SafetyRuntime:
             meta={"source": source},
         )
 
-    def request_resume(self, *, source: str = "web") -> None:
-        """解除手动暂停，标记恢复后必须重走干净 HUD 门禁重开新轮。"""
+    def request_resume(
+        self,
+        *,
+        source: str = "web",
+        skip_next_kickoff_cooldown: bool = True,
+    ) -> None:
+        """解除手动暂停，标记恢复后必须重走干净 HUD 门禁重开新轮；活跃窗内手动恢复跳过首轮顶号冷却。"""
         if not self._paused:
             return
         self.request_user_takeover()
         self._paused = False
         self._requires_clean_hud_restart = True
+        self._clear_kickoff_cooldown_state()
+        self.kickoff_cooldown_info = None
+        self._skip_next_kickoff_cooldown = bool(skip_next_kickoff_cooldown)
         self.ports.overlay_bar.update(
             OverlayState(
                 status="running",
@@ -732,7 +769,10 @@ class SafetyRuntime:
             action="manual_resume_requested",
             outcome="resumed",
             detail=f"手动暂停已解除（来源：{source}），下轮强制重过干净 HUD 门禁",
-            meta={"source": source},
+            meta={
+                "source": source,
+                "skipNextKickoffCooldown": self._skip_next_kickoff_cooldown,
+            },
         )
 
     def request_user_takeover(self) -> None:
@@ -891,6 +931,38 @@ class SafetyRuntime:
                 title=title,
                 desc=desc,
                 meta=meta,
+            )
+
+    async def _notify_kickoff_cooldown_change(
+        self, info: dict[str, Any] | None
+    ) -> None:
+        next_info = dict(info) if info is not None else None
+        if self.kickoff_cooldown_info == next_info:
+            return
+        self.kickoff_cooldown_info = next_info
+        if self._on_kickoff_cooldown_change is not None:
+            maybe = self._on_kickoff_cooldown_change(next_info)
+            if inspect.isawaitable(maybe):
+                await maybe
+            return
+        if next_info is not None and next_info.get("resumeAtMs"):
+            resume_hhmmss = format_shanghai_hhmmss(int(next_info["resumeAtMs"]))
+            self.ports.overlay_bar.update(
+                OverlayState(
+                    status="running",
+                    label=f"顶号冷却中（{resume_hhmmss} 重连）",
+                    account_name=self.account_name,
+                    paused=False,
+                )
+            )
+        elif not self._paused and not self._stopped and self.run_status == "running":
+            self.ports.overlay_bar.update(
+                OverlayState(
+                    status="running",
+                    label="运行中",
+                    account_name=self.account_name,
+                    paused=False,
+                )
             )
 
     async def _notify_startup_grace_change(self, waiting: bool) -> None:
@@ -2266,6 +2338,7 @@ class SafetyRuntime:
                 issue_kind, ocr_text = conn_issue
 
                 if issue_kind == "loading":
+                    self._clear_kickoff_cooldown_state()
                     if loading_elapsed_s >= self.config.max_loading_wait_s:
                         breaker = await self.trigger_circuit_breaker(
                             fault_code=FaultCode.RECONNECT_EXHAUSTED,
@@ -2290,50 +2363,179 @@ class SafetyRuntime:
                     continue
 
                 if issue_kind == "kickoff":
-                    if (
-                        self.config.max_kickoff_retries is not None
-                        and self.kickoff_attempts >= self.config.max_kickoff_retries
-                    ):
-                        breaker = await self.trigger_circuit_breaker(
-                            fault_code=FaultCode.RECONNECT_EXHAUSTED,
-                            reason=(
-                                f"异地/手机顶号连续重连 {self.kickoff_attempts} 次均未恢复，"
-                                "耗尽重试上限并触发安全熔断"
-                            ),
-                            stage="kickoff_reconnect",
-                            frame_bgr=frame.frame_bgr,
-                        )
-                        return False, breaker
+                    if self._skip_next_kickoff_cooldown:
+                        if (
+                            self.config.max_kickoff_retries is not None
+                            and self.kickoff_attempts >= self.config.max_kickoff_retries
+                        ):
+                            breaker = await self.trigger_circuit_breaker(
+                                fault_code=FaultCode.RECONNECT_EXHAUSTED,
+                                reason=(
+                                    f"异地/手机顶号连续重连 {self.kickoff_attempts} 次均未恢复，"
+                                    "耗尽重试上限并触发安全熔断"
+                                ),
+                                stage="kickoff_reconnect",
+                                frame_bgr=frame.frame_bgr,
+                            )
+                            return False, breaker
 
-                    self.kickoff_attempts += 1
+                        attempt_no = self.kickoff_attempts + 1
+                        self._log_trajectory(
+                            stage="connectivity",
+                            action="kickoff_immediate_reconnect",
+                            outcome="retrying",
+                            detail="手动暂停恢复后检测到异地/手机顶号，跳过冷却立即点击「重启游戏」重连",
+                            meta={"attempt": attempt_no, "manualResumeBypass": True},
+                        )
+                        if self.sink is not None:
+                            await self.sink.append_event(
+                                self.account_id,
+                                epoch=self.epoch,
+                                ts=self.ports.clock.now_ms(),
+                                module="登录与连接",
+                                status="info",
+                                title="手动恢复检测到顶号，立即重连",
+                                desc="已从手动暂停恢复并检测到其他设备登录弹窗，跳过重连冷却并立即点击「重启游戏」。",
+                                meta={"attempt": attempt_no, "manualResumeBypass": True},
+                            )
+                        await self._run_sync(
+                            self.ports.input_driver.click,
+                            RECONNECT_CONFIRM_SAFE_PT[0],
+                            RECONNECT_CONFIRM_SAFE_PT[1],
+                            label="connectivity:kickoff_reconnect",
+                        )
+                        self.kickoff_attempts = attempt_no
+                        self._skip_next_kickoff_cooldown = False
+                        self._clear_kickoff_cooldown_state()
+                        await self._sleep_nonblocking(
+                            self.config.post_reconnect_settle_s,
+                            interrupt_check=self.check_interrupt,
+                            slice_s=self.config.poll_slice_s,
+                        )
+                        continue
+
+                    resuming_cooldown = self._kickoff_cooldown_deadline_s is not None
                     base_interval_s = self._resolve_reconnect_interval_s(desired_config)
-                    cooldown_s = self._apply_jitter(base_interval_s)
+                    now_mono = self.ports.clock.monotonic()
+                    now_ms = self.ports.clock.now_ms()
+
+                    if not resuming_cooldown:
+                        if (
+                            self.config.max_kickoff_retries is not None
+                            and self.kickoff_attempts >= self.config.max_kickoff_retries
+                        ):
+                            breaker = await self.trigger_circuit_breaker(
+                                fault_code=FaultCode.RECONNECT_EXHAUSTED,
+                                reason=(
+                                    f"异地/手机顶号连续重连 {self.kickoff_attempts} 次均未恢复，"
+                                    "耗尽重试上限并触发安全熔断"
+                                ),
+                                stage="kickoff_reconnect",
+                                frame_bgr=frame.frame_bgr,
+                            )
+                            return False, breaker
+
+                        self.kickoff_attempts += 1
+                        cooldown_s = self._apply_jitter(base_interval_s)
+                        self._kickoff_cooldown_deadline_s = now_mono + cooldown_s
+                        self._kickoff_cooldown_resume_at_ms = now_ms + round(cooldown_s * 1000)
+                        self._kickoff_cooldown_attempt = self.kickoff_attempts
+                        remaining_s = cooldown_s
+                    else:
+                        remaining_s = max(
+                            0.0, float(self._kickoff_cooldown_deadline_s) - now_mono
+                        )
+                        max_allowed_s = base_interval_s * (
+                            1.0 + max(0.0, float(self.config.reconnect_jitter_ratio))
+                        )
+                        if remaining_s > max_allowed_s:
+                            remaining_s = self._apply_jitter(base_interval_s)
+                            self._kickoff_cooldown_deadline_s = now_mono + remaining_s
+                        self._kickoff_cooldown_resume_at_ms = now_ms + round(remaining_s * 1000)
+                        if self._kickoff_cooldown_attempt is None:
+                            self._kickoff_cooldown_attempt = max(1, self.kickoff_attempts)
+
+                    attempt_no = int(self._kickoff_cooldown_attempt or self.kickoff_attempts or 1)
+                    resume_at_ms = int(self._kickoff_cooldown_resume_at_ms or now_ms)
+                    resume_hhmmss = format_shanghai_hhmmss(resume_at_ms)
                     attempt_label = (
-                        f"第 {self.kickoff_attempts}/{self.config.max_kickoff_retries} 次"
+                        f"第 {attempt_no}/{self.config.max_kickoff_retries} 次"
                         if self.config.max_kickoff_retries is not None
-                        else f"第 {self.kickoff_attempts} 次（持续等待）"
+                        else f"第 {attempt_no} 次（持续等待）"
                     )
                     self._log_trajectory(
                         stage="connectivity",
                         action="kickoff_cooldown_reconnect",
                         outcome="retrying",
                         detail=(
-                            f"检测到异地/手机顶号（{attempt_label}），"
-                            f"消费 basic.reconnectInterval 冷却 {cooldown_s:.1f}s 后重连"
+                            f"人工退让后恢复顶号冷却（{attempt_label}），"
+                            f"继续等待剩余 {remaining_s:.1f}s（预计 {resume_hhmmss}）后重连"
+                            if resuming_cooldown
+                            else (
+                                f"检测到异地/手机顶号（{attempt_label}），"
+                                f"消费 basic.reconnectInterval 冷却 {remaining_s:.1f}s（预计 {resume_hhmmss}）后重连"
+                            )
                         ),
-                        meta={"attempt": self.kickoff_attempts, "cooldownSec": round(cooldown_s, 2)},
+                        meta={
+                            "attempt": attempt_no,
+                            "cooldownSec": round(remaining_s, 2),
+                            "resumeAtMs": resume_at_ms,
+                            "resumedCooldown": resuming_cooldown,
+                        },
                     )
-                    await self._sleep_nonblocking(
-                        cooldown_s,
-                        interrupt_check=self.check_interrupt,
-                        slice_s=self.config.poll_slice_s,
-                    )
+                    if remaining_s > 0.0:
+                        if self.sink is not None:
+                            await self.sink.append_event(
+                                self.account_id,
+                                epoch=self.epoch,
+                                ts=now_ms,
+                                module="登录与连接",
+                                status="waiting",
+                                title=(
+                                    "继续顶号重连冷却"
+                                    if resuming_cooldown
+                                    else "检测到其他设备登录，等待冷却重连"
+                                ),
+                                desc=(
+                                    f"已从中断恢复，继续等待剩余约 {remaining_s:.0f}s，预计 {resume_hhmmss} 自动点击「重启游戏」重连。"
+                                    if resuming_cooldown
+                                    else (
+                                        f"检测到账号在其他设备登录（{attempt_label}），"
+                                        f"预计 {resume_hhmmss}（约 {remaining_s:.0f}s 后）自动点击「重启游戏」重连。"
+                                    )
+                                ),
+                                wait_reason="其他设备登录冷却重连",
+                                meta={
+                                    "attempt": attempt_no,
+                                    "cooldownSec": round(remaining_s, 2),
+                                    "resumeAtMs": resume_at_ms,
+                                    "resumedCooldown": resuming_cooldown,
+                                },
+                            )
+                        await self._notify_kickoff_cooldown_change(
+                            {
+                                "attempt": attempt_no,
+                                "maxRetries": self.config.max_kickoff_retries,
+                                "resumeAtMs": resume_at_ms,
+                                "remainingSec": round(remaining_s, 1),
+                                "resumed": resuming_cooldown,
+                            }
+                        )
+                        try:
+                            await self._sleep_nonblocking(
+                                remaining_s,
+                                interrupt_check=self.check_interrupt,
+                                slice_s=self.config.poll_slice_s,
+                            )
+                        finally:
+                            await self._notify_kickoff_cooldown_change(None)
                     await self._run_sync(
                         self.ports.input_driver.click,
                         RECONNECT_CONFIRM_SAFE_PT[0],
                         RECONNECT_CONFIRM_SAFE_PT[1],
                         label="connectivity:kickoff_reconnect",
                     )
+                    self._clear_kickoff_cooldown_state()
                     await self._sleep_nonblocking(
                         self.config.post_reconnect_settle_s,
                         interrupt_check=self.check_interrupt,
@@ -2404,6 +2606,8 @@ class SafetyRuntime:
                 # 重连/门禁成功后立即清零断线、顶号与重载连续重试计数
                 self.disconnect_attempts = 0
                 self.kickoff_attempts = 0
+                self._skip_next_kickoff_cooldown = False
+                self._clear_kickoff_cooldown_state()
                 self.black_screen_reload_attempts = 0
                 self.unknown_modal_reload_attempts = 0
                 return True, None

@@ -83,6 +83,7 @@ from backend.engine.safety_runtime import (
     GuardedCycleOutcome,
     SafetyRuntime,
     SafetyRuntimeConfig,
+    format_shanghai_hhmmss,
 )
 from backend.engine.scheduling_projector import (
     DEFAULT_GUILD_ORDER_DAILY_LIMIT,
@@ -1872,6 +1873,13 @@ class RealExecutionEngine:
             runtime_metadata={
                 "startupReadyAtMs": session.startup_ready_at_ms,
                 "startupGraceWaiting": bool(session.startup_grace_waiting) and session.run_status == "running",
+                **(
+                    {"kickoffCooldown": dict(session.safety.kickoff_cooldown_info)}
+                    if session.safety
+                    and session.safety.kickoff_cooldown_info
+                    and session.run_status == "running"
+                    else {}
+                ),
                 **(session.safety.yield_metadata if session.safety and session.run_status == "yielding" else {}),
             },
             role_card=role_card,
@@ -1965,6 +1973,13 @@ class RealExecutionEngine:
             runtime_metadata={
                 "startupReadyAtMs": session.startup_ready_at_ms,
                 "startupGraceWaiting": bool(session.startup_grace_waiting) and session.run_status == "running",
+                **(
+                    {"kickoffCooldown": dict(session.safety.kickoff_cooldown_info)}
+                    if session.safety
+                    and session.safety.kickoff_cooldown_info
+                    and session.run_status == "running"
+                    else {}
+                ),
                 **(session.safety.yield_metadata if session.safety and session.run_status == "yielding" else {}),
             },
             role_card=role_card,
@@ -2142,6 +2157,38 @@ class RealExecutionEngine:
                 )
                 await self._push_session_snapshot(sess, now_ms=now_ms)
 
+        async def _on_kickoff_cooldown_change(info: dict[str, Any] | None) -> None:
+            sess = self._sessions.get(account_id)
+            if sess is None or sess.epoch != epoch or sess.stopped:
+                return
+            now_ms = self._now_ms()
+            if info is not None:
+                if sess.paused or safety.is_paused or sess.run_status != "running":
+                    return
+                resume_at_ms = info.get("resumeAtMs")
+                hhmmss = (
+                    format_shanghai_hhmmss(int(resume_at_ms))
+                    if resume_at_ms is not None
+                    else ""
+                )
+                self._sync_overlay_state(
+                    status="running",
+                    account_name=sess.account_name,
+                    show=True,
+                    label_override=(
+                        f"顶号冷却中（{hhmmss} 重连）" if hhmmss else "顶号冷却中"
+                    ),
+                )
+                await self._push_session_snapshot(sess, now_ms=now_ms)
+                return
+            if not sess.paused and not safety.is_paused and sess.run_status == "running":
+                self._sync_overlay_state(
+                    status="running",
+                    account_name=sess.account_name,
+                    show=True,
+                )
+                await self._push_session_snapshot(sess, now_ms=now_ms)
+
         safety = SafetyRuntime(
             ports=ports,
             account_id=account_id,
@@ -2155,6 +2202,7 @@ class RealExecutionEngine:
             rng=self._rng,
             on_substate_change=_on_substate_change,
             on_startup_grace_change=_on_startup_grace_change,
+            on_kickoff_cooldown_change=_on_kickoff_cooldown_change,
             stop_cycle_check=_stop_cycle_check,
             startup_buffer_pending=_pending_buffer,
         )
@@ -2233,7 +2281,10 @@ class RealExecutionEngine:
         ) else 0.0
         self._set_startup_buffer(session, now_ms=now_ms, delay_s=delay_s)
         if session.safety is not None:
-            session.safety.request_resume(source="overlay_bar" if source == "overlay" else source)
+            session.safety.request_resume(
+                source="overlay_bar" if source == "overlay" else source,
+                skip_next_kickoff_cooldown=in_window,
+            )
             session.safety.run_status = next_status
             if not in_window:
                 session.safety.cancel_user_takeover()
