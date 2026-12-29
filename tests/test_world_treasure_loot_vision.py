@@ -626,3 +626,70 @@ def test_truncated_refresh_countdown_and_allowed_hour_alignment() -> None:
         == ts_120500 + 85_000
     )
 
+
+def test_verify_world_treasure_loot_entry_high_masked_consensus_low_edge() -> None:
+    """实机回归：小船停在高频屋顶/海浪纹理上导致 edge_at_m 跌至 0.18~0.27 时，高前景掩码+原图同位共识仍须命中且负样本零误报。"""
+    tpl = cv2.imread("backend/assets/vision/treasure_loot/ship_icon.png")
+    assert tpl is not None
+    th, tw = tpl.shape[:2]
+
+    # 模拟深色屋顶+海浪背景并叠加轻度双线性重采样模糊，压低 Canny edge_at_m 至 <0.28，同时保持船体前景与原图同位高相关
+    bg = np.full((1674, 894, 3), (95, 70, 50), dtype=np.uint8)
+    for k in range(-200, 400, 9):
+        cv2.line(bg, (750 + k, 700), (750 + k + 180, 880), (45, 55, 85), 2)
+        cv2.line(bg, (750 + k, 880), (750 + k + 180, 700), (145, 115, 75), 2)
+
+    hsv = cv2.cvtColor(tpl, cv2.COLOR_BGR2HSV)
+    water = (
+        (hsv[:, :, 0] >= 97)
+        & (hsv[:, :, 0] <= 121)
+        & (hsv[:, :, 1] >= 75)
+        & (hsv[:, :, 1] <= 190)
+        & (hsv[:, :, 2] >= 90)
+        & (hsv[:, :, 2] <= 185)
+    )
+    frame_pos = bg.copy()
+    patch = frame_pos[741 : 741 + th, 780 : 780 + tw]
+    soft_tpl = cv2.GaussianBlur(tpl, (5, 5), 1.2)
+    patch[~water] = soft_tpl[~water]
+    cv2.circle(frame_pos, (872, 756), 14, (30, 30, 230), -1)
+
+    pipeline = OpenCVVisionPipeline()
+    pipeline.ocr_backend = SimpleNamespace(
+        recognize=lambda crop, **kw: (
+            [OcrLine(text="世界", confidence=1.0, bbox=(200, 30, 60, 30))]
+            if "bottom" in str(kw.get("roi_name") or "")
+            else []
+        )
+    )
+
+    proof = pipeline.verify_world_treasure_loot_entry(frame_pos, frame_id="low_edge_ship")
+    diag = pipeline.get_last_treasure_loot_entry_diagnostics()
+    assert float(diag["edge_at_m"]) < 0.28, f"test fixture should exercise low edge_at_m, got {diag}"
+    assert proof is not None, f"expected match under high masked consensus, diag={diag}"
+    assert abs(proof.x - 830.0) <= 4.0
+    assert abs(proof.y - 774.0) <= 4.0
+    assert diag["matched_key"] == "treasure_loot_ship_masked"
+
+    # 去掉小船的同一高频杂纹负样本严禁误报
+    assert pipeline.verify_world_treasure_loot_entry(bg, frame_id="low_edge_neg") is None
+
+    # 实机夹具 02_after_back.png（edge_at_m≈0.1856, max_m≈0.8289）无 OCR 兜底也须直通命中
+    for root in (REPO_ROOT / FIXTURE_RELATIVE_DIR, _git_common_dir_fixture_root()):
+        if root is None:
+            continue
+        live_png = root / "treasure_loot_rewards_20261228" / "02_after_back.png"
+        if live_png.is_file():
+            live_bgr = cv2.imread(str(live_png))
+            assert live_bgr is not None
+            live_proof = pipeline.verify_world_treasure_loot_entry(
+                live_bgr, frame_id="live_02_after_back"
+            )
+            live_diag = pipeline.get_last_treasure_loot_entry_diagnostics()
+            assert live_proof is not None, f"live 02_after_back failed: {live_diag}"
+            assert abs(live_proof.x - 830.0) <= 4.0
+            assert abs(live_proof.y - 774.0) <= 4.0
+            assert live_diag["matched_key"] == "treasure_loot_ship_masked"
+            break
+
+

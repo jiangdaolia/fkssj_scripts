@@ -1044,8 +1044,19 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             best_score, best_loc = float(max_b), loc_b
             tx = float(x1 + best_loc[0] + tw * 0.5)
             ty = float(y1 + best_loc[1] + th * 0.5)
-        elif float(max_m) >= float(min_score) and edge_at_m >= 0.28:
-            # 复杂建筑背景或红点角标压低原图分时，纯船体前景掩码 + 同位边缘复核精准锁定小船图标
+        elif float(max_m) >= float(min_score) and (
+            edge_at_m >= 0.28
+            or (
+                float(max_m) >= 0.78
+                and edge_at_m >= 0.14
+                and float(max_b) >= 0.36
+                and abs(loc_b[0] - loc_m[0]) <= 4
+                and abs(loc_b[1] - loc_m[1]) <= 4
+            )
+        ):
+            # 复杂建筑背景或红点角标压低原图分与边缘分时：
+            # 1) 前景掩码 >= min_score 且同位边缘 >= 0.28；或
+            # 2) 高置信前景掩码 (>=0.78) + 原图/掩码峰值 <=4px 同位共识 + 弱边缘复核 (>=0.14)
             best_score, best_loc = float(max_m), loc_m
             tx = float(x1 + best_loc[0] + tw * 0.5)
             ty = float(y1 + best_loc[1] + th * 0.5)
