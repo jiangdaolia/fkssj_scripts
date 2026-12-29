@@ -121,7 +121,6 @@ from backend.engine.modules.world.treasure_loot_vision import (
     LOOT_OVERVIEW_CLOSE_PT,
     LOOT_RANK_BODY_ROI,
     LOOT_RANK_TITLE_ROI,
-    LOOT_REFRESH_BUFFER_MS,
     LOOT_REPAIR_DONE_HOUR_KEY,
     LOOT_REPAIR_DUE_AT_KEY,
     LOOT_REPAIR_MID_RUN_MASK_KEY,
@@ -136,7 +135,9 @@ from backend.engine.modules.world.treasure_loot_vision import (
     TreasureLootListObservation,
     TreasureLootOverview,
     TreasureLootResult,
+    align_loot_wake_to_allowed_hours,
     compute_next_allowed_hour_ms,
+    compute_refresh_wake_at_ms,
     filter_eligible_plans_for_target,
     is_hour_allowed_for_plan,
     next_shanghai_midnight_ms,
@@ -152,6 +153,7 @@ WORLD_TREASURE_LOOT_MODULE_ID = "world.treasureLoot"
 WORLD_TREASURE_LOOT_TASK_ID = "world.treasureLoot:loot"
 _LOOT_OUTPUT_KEY = "world.treasureLoot:loot"
 _ENTRY_OVERVIEW_KEY = "world.treasureLoot:_entry_overview"
+_ENTRY_OUTSIDE_HOURS_KEY = "world.treasureLoot:_entry_outside_hours"
 _MAX_RIGHT_COL_SCROLLS = 4
 _MAX_LIST_SCROLLS = 3
 _MAX_LIST_SCROLLS_WITH_REWARD_FILTER = 12
@@ -488,12 +490,14 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             return TaskEligibility.disabled("switch_disabled")
 
         next_due = _read_stored_next_due_ms(view.runtime_state, self._module_id)
-        if next_due is not None and view.now_ms < next_due:
-            return TaskEligibility.waiting_schedule(
-                next_due,
-                reason="treasure_loot_cooldown",
-                persistent=True,
-            )
+        if next_due is not None:
+            aligned_due = align_loot_wake_to_allowed_hours(next_due, active)
+            if view.now_ms < aligned_due:
+                return TaskEligibility.waiting_schedule(
+                    aligned_due,
+                    reason="treasure_loot_cooldown",
+                    persistent=True,
+                )
 
         # 若当前整点无任何已启用舰队允许出征，0 点击直接休眠到下一个允许整点
         if not any(is_hour_allowed_for_plan(p, view.now_ms) for p in active):
@@ -515,6 +519,22 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         _ = session
         raise_if_interrupted(ctx)
         ctx.set_module_output(_ENTRY_OVERVIEW_KEY, None)
+        ctx.set_module_output(_ENTRY_OUTSIDE_HOURS_KEY, False)
+
+        # 非手动直启且当前整点无任何已启用舰队允许出征时，0 点击短路免开弹窗
+        if not ctx.is_manual_trigger:
+            plans = parse_fleet_loot_plans(ctx.desired_config)
+            enabled_plans = [
+                p
+                for p in plans
+                if p.enabled and p.levels and p.max_personal_progress > 0
+            ]
+            now_ms = live_now_ms(ctx)
+            if enabled_plans and not any(
+                is_hour_allowed_for_plan(p, now_ms) for p in enabled_plans
+            ):
+                ctx.set_module_output(_ENTRY_OUTSIDE_HOURS_KEY, True)
+                return EntryVerificationResult.ok(target_name="outside_hours_noop")
 
         ports = getattr(ctx, "ports", None)
         if ports is None:
@@ -666,13 +686,13 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         raise_if_interrupted(ctx)
         now_ms = live_now_ms(ctx)
         plans = parse_fleet_loot_plans(ctx.desired_config)
-        active_plans = [
+        enabled_plans = [
             p
             for p in plans
-            if p.enabled
-            and p.levels
-            and p.max_personal_progress > 0
-            and is_hour_allowed_for_plan(p, now_ms)
+            if p.enabled and p.levels and p.max_personal_progress > 0
+        ]
+        active_plans = [
+            p for p in enabled_plans if is_hour_allowed_for_plan(p, now_ms)
         ]
 
         raw_snap = ctx.runtime_state.get(LOOT_RUNTIME_SNAPSHOT_KEY)
@@ -682,6 +702,47 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             if isinstance(snap.get("recentOps"), list)
             else []
         )
+
+        # 时段外 0 点击短路：不截帧不开窗，直接对齐休眠至下个允许整点并保留原快照字段
+        if bool(ctx.get_module_output(_ENTRY_OUTSIDE_HOURS_KEY)) and not active_plans:
+            next_hr_ms = compute_next_allowed_hour_ms(enabled_plans, now_ms)
+            next_due_ms = (
+                next_hr_ms
+                if (next_hr_ms is not None and next_hr_ms > now_ms)
+                else (now_ms + LOOT_DEFAULT_RETRY_COOLDOWN_S * 1000)
+            )
+            outside_reason = "当前不在允许出征时段，等待下个允许整点刷新"
+            result = TreasureLootResult(
+                verified=True,
+                dispatched_count=0,
+                daily_rewards_remaining=snap.get("dailyRewardsRemaining"),
+                mega_remaining=snap.get("megaRemaining"),
+                medium_remaining=snap.get("mediumRemaining"),
+                small_remaining=snap.get("smallRemaining"),
+                next_due_at_ms=next_due_ms,
+                skipped_reason=outside_reason,
+                recent_ops=tuple(recent_ops[:_MAX_RECENT_OPS]),
+            )
+            ctx.set_module_output(_LOOT_OUTPUT_KEY, result)
+            await _persist_treasure_loot_state(
+                ctx,
+                module_id=self._module_id,
+                next_due_at_ms=next_due_ms,
+                snapshot_payload={
+                    "dailyRewardsRemaining": result.daily_rewards_remaining,
+                    "megaRemaining": result.mega_remaining,
+                    "mediumRemaining": result.medium_remaining,
+                    "smallRemaining": result.small_remaining,
+                    "recentOps": list(result.recent_ops),
+                },
+            )
+            return TaskExecutionDraft.waiting_schedule(
+                next_due_ms,
+                wait_summary=outside_reason,
+                persistent=True,
+                verified_noop=True,
+                verified_noop_reason="treasure_loot_outside_hours",
+            )
 
         wait_s = post_click_settle_s(ctx)
         settle = max(0.8, wait_s) if wait_s > 0.0 else wait_s
@@ -701,12 +762,16 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             ctx.set_module_output(_LOOT_OUTPUT_KEY, res)
             return TaskExecutionDraft.degraded(reason="treasure_loot_overview_lost")
 
-        # 1. 前置总览过滤：今日领奖已满且无「每次参与」舰队，或所有关注档位剩余为 0 -> 直接排程至下次刷新
+        # 1. 前置总览过滤：严格区分「不在允许整点时段」「今日领奖已满」与「所选档位余船为 0」
         daily_rem = overview.daily_rewards_remaining
+        outside_hours = bool(enabled_plans) and not active_plans
         eligible_by_daily = [
             p
             for p in active_plans
             if p.participation_mode == "always" or daily_rem is None or daily_rem > 0
+        ]
+        later_always_plans = [
+            p for p in enabled_plans if p.participation_mode == "always"
         ]
         wanted_levels = {lv for p in eligible_by_daily for lv in p.levels}
         has_wanted_stock = (
@@ -723,10 +788,23 @@ class WorldTreasureLootTask(BaseAutonomousTask):
 
         scan_outcome = _LootScanOutcome()
 
-        if not eligible_by_daily:
+        if not enabled_plans:
             scan_outcome = _LootScanOutcome(
-                skipped_reason="今日货轮领奖次数已满（0/3），等待次日刷新"
+                skipped_reason="未配置有效出征舰队，等待配置变更"
             )
+        elif outside_hours:
+            scan_outcome = _LootScanOutcome(
+                skipped_reason="当前不在允许出征时段，等待下个允许整点刷新"
+            )
+        elif not eligible_by_daily:
+            if later_always_plans:
+                scan_outcome = _LootScanOutcome(
+                    skipped_reason="当前时段舰队领奖次数已满（0/3），等待「每次参与」舰队下个允许整点"
+                )
+            else:
+                scan_outcome = _LootScanOutcome(
+                    skipped_reason="今日货轮领奖次数已满（0/3），等待次日刷新"
+                )
         elif not has_wanted_stock:
             scan_outcome = _LootScanOutcome(
                 skipped_reason="所选档位当前无剩余货轮，等待下次刷新"
@@ -767,18 +845,37 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         wake_candidates: list[int] = []
         repeat_wait_s = LOOT_REPEAT_RECHECK_S
         repeat_wait_from_march = False
-        if not eligible_by_daily:
-            # 今日领奖已满且无「每次参与」舰队 -> 排程至次日 Asia/Shanghai 00:00，避免空转
-            wake_candidates.append(next_shanghai_midnight_ms(finish_now_ms))
+        if outside_hours:
+            next_hr_ms = compute_next_allowed_hour_ms(enabled_plans, finish_now_ms)
+            if next_hr_ms is not None and next_hr_ms > finish_now_ms:
+                wake_candidates.append(next_hr_ms)
+        elif not eligible_by_daily:
+            if later_always_plans:
+                next_always_ms = compute_next_allowed_hour_ms(
+                    later_always_plans, finish_now_ms
+                )
+                if next_always_ms is not None and next_always_ms > finish_now_ms:
+                    wake_candidates.append(next_always_ms)
+            else:
+                # 全部启用舰队均已满且无「每次参与」舰队 -> 排程至次日首个允许整点（全天则 00:00:05）
+                wake_candidates.append(
+                    align_loot_wake_to_allowed_hours(
+                        next_shanghai_midnight_ms(finish_now_ms),
+                        enabled_plans,
+                    )
+                )
         else:
             if overview.refresh_in_s is not None and overview.refresh_in_s > 0:
                 wake_candidates.append(
-                    finish_now_ms
-                    + overview.refresh_in_s * 1000
-                    + LOOT_REFRESH_BUFFER_MS
+                    compute_refresh_wake_at_ms(
+                        finish_now_ms,
+                        overview.refresh_in_s,
+                        has_seconds=overview.refresh_has_seconds,
+                        plans=enabled_plans,
+                    )
                 )
             else:
-                next_hr_ms = compute_next_allowed_hour_ms(plans, finish_now_ms)
+                next_hr_ms = compute_next_allowed_hour_ms(enabled_plans, finish_now_ms)
                 if next_hr_ms is not None and next_hr_ms > finish_now_ms:
                     wake_candidates.append(next_hr_ms)
             has_repeat_plan = any(p.repeat_attack for p in eligible_by_daily)

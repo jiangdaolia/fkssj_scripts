@@ -592,6 +592,7 @@ def resolve_earliest_treasure_loot_due_ms(
 ) -> int | None:
     """读取搁浅的货轮（`world.treasureLoot:loot`）下一次计划唤醒时间戳（含冷启动时段外整点唤醒）。"""
     from backend.engine.modules.world.treasure_loot_vision import (
+        align_loot_wake_to_allowed_hours,
         compute_next_allowed_hour_ms,
         is_hour_allowed_for_plan,
         parse_fleet_loot_plans,
@@ -617,6 +618,8 @@ def resolve_earliest_treasure_loot_due_ms(
         runtime_state=runtime_state,
         now_ms=now_ms,
     )
+    if stored_due is not None and active_plans:
+        stored_due = align_loot_wake_to_allowed_hours(stored_due, active_plans)
     repair_due = _resolve_module_cooldown_due_ms(
         ctx,
         module_id="world.treasureLoot",

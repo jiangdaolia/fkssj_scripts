@@ -2541,3 +2541,199 @@ def test_enter_right_col_scroll_uses_narrow_bend_retries_stuck_drag_and_skips_sc
     assert entry_c.verified is True
     assert len(scroll_calls_c) == 4
     assert scroll_calls_c[-1][0] < scroll_calls_c[-1][1]
+
+
+def test_treasure_loot_outside_hours_never_misreports_daily_full_and_aligns_legacy_due() -> (
+    None
+):
+    """实机回归：07:59:09 不在允许时段 [8..19, 21..23] 时，绝不可误报「今日货轮领奖次数已满（0/3）」并睡到次日 00:00。"""
+    from datetime import datetime
+
+    from backend.engine.mock_engine import SHANGHAI_TZ
+    from backend.engine.three_module_loop import resolve_earliest_treasure_loot_due_ms
+
+    hours_cfg = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23]
+    ts_075346 = int(datetime(2026, 12, 29, 7, 53, 46, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    ts_075909 = int(datetime(2026, 12, 29, 7, 59, 9, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    ts_080005 = int(datetime(2026, 12, 29, 8, 0, 5, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    ts_120500 = int(datetime(2026, 12, 29, 12, 5, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    ts_140005 = int(datetime(2026, 12, 29, 14, 0, 5, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    ts_next_day_080005 = int(
+        datetime(2026, 12, 30, 8, 0, 5, tzinfo=SHANGHAI_TZ).timestamp() * 1000
+    )
+
+    cfg_always = {
+        "world": {
+            "treasureLoot": {
+                "enabled": True,
+                "fleets": [
+                    {
+                        "enabled": True,
+                        "levels": 5,
+                        "hours": hours_cfg,
+                        "participationMode": "always",
+                        "departureProgressMax": 99,
+                        "maxPersonalProgress": 100,
+                        "repeatAttack": True,
+                    },
+                    {"enabled": False, "levels": [], "hours": []},
+                    {"enabled": False, "levels": [], "hours": []},
+                ],
+            }
+        }
+    }
+
+    # --- 1. evaluate_eligibility & resolve_earliest_treasure_loot_due_ms 对齐旧库遗留的 07:59:09 ---
+    legacy_runtime_state = {
+        "cooldowns": {f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_COOLDOWN_KEY}": ts_075909}
+    }
+    task = WorldTreasureLootTask()
+    elig = task.evaluate_eligibility(
+        EligibilityView(
+            account_id=2,
+            day_key="2026-12-29",
+            now_ms=ts_075346,
+            desired_config=cfg_always,
+            runtime_state=legacy_runtime_state,
+        )
+    )
+    assert elig.status.value == "waiting_schedule"
+    assert elig.wake_at_ms == ts_080005
+    assert (
+        resolve_earliest_treasure_loot_due_ms(
+            None,
+            runtime_state=legacy_runtime_state,
+            desired_config=cfg_always,
+            now_ms=ts_075346,
+        )
+        == ts_080005
+    )
+
+    # --- 2. 非手动触发在 07:59:09 进场+执行 -> 0 点击短路并排程至 08:00:05，绝不误报已满 ---
+    unit_a, _reg_a, h_a, state_a = _build_loot_contract_harness(
+        mode="noop_empty", now_ms=ts_075909
+    )
+    h_a.ctx.desired_config["world"]["treasureLoot"] = cfg_always["world"]["treasureLoot"]
+    entry_clicks_a: list[str] = []
+    orig_click_ctx_a = h_a.bundle.ports.input_driver.click_with_context_proof
+    h_a.bundle.ports.input_driver.click_with_context_proof = (  # type: ignore[method-assign]
+        lambda proof, **kw: (
+            entry_clicks_a.append(str(kw.get("label") or "")),
+            orig_click_ctx_a(proof, **kw),
+        )[1]
+    )
+    entry_a = asyncio.run(unit_a.enter(h_a.ctx))
+    assert entry_a.verified is True
+    assert entry_clicks_a == []
+    assert state_a["screen"] == "hud"
+
+    draft_a = asyncio.run(unit_a.execute(h_a.ctx, entry=entry_a))
+    assert draft_a.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert draft_a.wake_at_ms == ts_080005
+    assert "已满" not in (draft_a.wait_summary or "")
+    assert "时段" in (draft_a.wait_summary or "")
+
+    # --- 3. 手动直启在 07:59:09 打开总览弹窗（今日可领奖 3 次、余船 0）-> 绝不误报已满，排程至 08:00:05 ---
+    from backend.engine.core.context import SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY
+
+    unit_b, _reg_b, h_b, state_b = _build_loot_contract_harness(
+        mode="noop_empty", now_ms=ts_075909
+    )
+    h_b.ctx.desired_config["world"]["treasureLoot"] = cfg_always["world"]["treasureLoot"]
+    h_b.ctx.set_module_output(SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY, True)
+    assert h_b.ctx.is_manual_trigger is True
+    entry_b = asyncio.run(unit_b.enter(h_b.ctx))
+    assert entry_b.verified is True
+    assert state_b["screen"] == "overview"
+    draft_b = asyncio.run(unit_b.execute(h_b.ctx, entry=entry_b))
+    assert draft_b.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert draft_b.wake_at_ms == ts_080005
+    assert "已满" not in (draft_b.wait_summary or "")
+
+    # --- 4. 允许时段 12:05 真正领奖次数=0 且 stop_when_full -> 报已满并排程至次日首个允许整点 08:00:05 ---
+    cfg_stop_full = {
+        "world": {
+            "treasureLoot": {
+                "enabled": True,
+                "fleets": [
+                    {
+                        "enabled": True,
+                        "levels": 3,
+                        "hours": hours_cfg,
+                        "participationMode": "stop_when_full",
+                        "maxPersonalProgress": 100,
+                    },
+                    {"enabled": False, "levels": [], "hours": []},
+                    {"enabled": False, "levels": [], "hours": []},
+                ],
+            }
+        }
+    }
+    unit_c, _reg_c, h_c, _state_c = _build_loot_contract_harness(
+        mode="dispatch_normal", now_ms=ts_120500
+    )
+    h_c.ctx.desired_config["world"]["treasureLoot"] = cfg_stop_full["world"]["treasureLoot"]
+    orig_ocr_c = h_c.bundle.ports.vision.ocr_roi
+    h_c.bundle.ports.vision.ocr_roi = (  # type: ignore[method-assign]
+        lambda frame_bgr, roi, **kw: [
+            OcrLine(
+                text=ln.text.replace("今日可领奖次数:3", "今日可领奖次数:0"),
+                confidence=ln.confidence,
+                bbox=ln.bbox,
+            )
+            for ln in orig_ocr_c(frame_bgr, roi, **kw)
+        ]
+    )
+    entry_c = asyncio.run(unit_c.enter(h_c.ctx))
+    assert entry_c.verified is True
+    draft_c = asyncio.run(unit_c.execute(h_c.ctx, entry=entry_c))
+    assert draft_c.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert "领奖次数已满" in (draft_c.wait_summary or "")
+    assert draft_c.wake_at_ms == ts_next_day_080005
+
+    # --- 5. 当前时段舰队 stop_when_full 已满，但另一支舰队在 14 点配置了 always -> 排程至当日 14:00:05 ---
+    cfg_mixed = {
+        "world": {
+            "treasureLoot": {
+                "enabled": True,
+                "fleets": [
+                    {
+                        "enabled": True,
+                        "levels": 3,
+                        "hours": [12],
+                        "participationMode": "stop_when_full",
+                        "maxPersonalProgress": 100,
+                    },
+                    {
+                        "enabled": True,
+                        "levels": 5,
+                        "hours": [14],
+                        "participationMode": "always",
+                        "maxPersonalProgress": 100,
+                    },
+                    {"enabled": False, "levels": [], "hours": []},
+                ],
+            }
+        }
+    }
+    unit_d, _reg_d, h_d, _state_d = _build_loot_contract_harness(
+        mode="dispatch_normal", now_ms=ts_120500
+    )
+    h_d.ctx.desired_config["world"]["treasureLoot"] = cfg_mixed["world"]["treasureLoot"]
+    orig_ocr_d = h_d.bundle.ports.vision.ocr_roi
+    h_d.bundle.ports.vision.ocr_roi = (  # type: ignore[method-assign]
+        lambda frame_bgr, roi, **kw: [
+            OcrLine(
+                text=ln.text.replace("今日可领奖次数:3", "今日可领奖次数:0"),
+                confidence=ln.confidence,
+                bbox=ln.bbox,
+            )
+            for ln in orig_ocr_d(frame_bgr, roi, **kw)
+        ]
+    )
+    entry_d = asyncio.run(unit_d.enter(h_d.ctx))
+    assert entry_d.verified is True
+    draft_d = asyncio.run(unit_d.execute(h_d.ctx, entry=entry_d))
+    assert draft_d.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert draft_d.wake_at_ms == ts_140005
+

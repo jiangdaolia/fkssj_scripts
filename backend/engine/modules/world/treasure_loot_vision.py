@@ -106,6 +106,7 @@ FLEET_MAX_DURABILITY_MAX = 99999
 MAX_WORLD_FLEETS = 3
 LOOT_DEFAULT_RETRY_COOLDOWN_S = 600
 LOOT_REFRESH_BUFFER_MS = 5_000
+LOOT_TRUNCATED_COUNTDOWN_PAD_MS = 60_000
 LOOT_REPEAT_RECHECK_S = 60
 LOOT_TRANSIENT_RETRY_S = 30
 LOOT_MIN_RETURN_RECHECK_S = 15
@@ -145,6 +146,7 @@ class TreasureLootOverview:
 
     is_overview_panel: bool
     refresh_in_s: int | None = None
+    refresh_has_seconds: bool = True
     mega_remaining: int | None = None
     medium_remaining: int | None = None
     small_remaining: int | None = None
@@ -251,15 +253,20 @@ _HMS_RE = re.compile(r"(\d{1,2})\s*[:：]\s*(\d{2})\s*[:：]\s*(\d{2})")
 _MS_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)")
 
 
-def parse_loot_refresh_countdown_s(text: str | None) -> int | None:
-    """解析「下次刷新时间 1分20秒」「1小时12分」「00:05:30」等刷新倒计时。"""
+def parse_loot_refresh_countdown_detail(text: str | None) -> tuple[int | None, bool]:
+    """解析刷新倒计时并返回 `(秒数, 是否包含秒级精度)`。
+
+    游戏内超过 1 小时的倒计时（如 `9小时15分`）会截断 `0..59` 秒，返回 `has_seconds=False`
+    以供排程计算补足截断上界，防止提前约 1 分钟唤醒。
+    """
     clean = str(text or "").strip()
     if not clean:
-        return None
+        return None, True
     m_hms = _HMS_RE.search(clean)
     if m_hms is not None:
         return (
-            int(m_hms.group(1)) * 3600 + int(m_hms.group(2)) * 60 + int(m_hms.group(3))
+            int(m_hms.group(1)) * 3600 + int(m_hms.group(2)) * 60 + int(m_hms.group(3)),
+            True,
         )
     m_h = _CN_HOURS_RE.search(clean)
     m_m = _CN_MINS_RE.search(clean)
@@ -268,11 +275,16 @@ def parse_loot_refresh_countdown_s(text: str | None) -> int | None:
         h = int(m_h.group(1)) if m_h is not None else 0
         mi = int(m_m.group(1)) if m_m is not None else 0
         s = int(m_s.group(1)) if m_s is not None else 0
-        return h * 3600 + mi * 60 + s
+        return h * 3600 + mi * 60 + s, (m_s is not None)
     m_ms = _MS_RE.search(clean)
     if m_ms is not None:
-        return int(m_ms.group(1)) * 60 + int(m_ms.group(2))
-    return None
+        return int(m_ms.group(1)) * 60 + int(m_ms.group(2)), True
+    return None, True
+
+
+def parse_loot_refresh_countdown_s(text: str | None) -> int | None:
+    """解析「下次刷新时间 1分20秒」「1小时12分」「00:05:30」等刷新倒计时。"""
+    return parse_loot_refresh_countdown_detail(text)[0]
 
 
 def normalize_loot_level_code(raw: Any) -> str | None:
@@ -479,6 +491,36 @@ def compute_next_allowed_hour_ms(
     return None
 
 
+def align_loot_wake_to_allowed_hours(
+    target_ms: int,
+    plans: Sequence[TreasureLootFleetPlan],
+) -> int:
+    """若目标唤醒时刻落在所有启用舰队的禁用整点，则向后对齐至下一个允许整点 + 缓冲。"""
+    ts = int(target_ms)
+    active = [
+        p for p in plans if p.enabled and p.levels and p.max_personal_progress > 0
+    ]
+    if not active or any(is_hour_allowed_for_plan(p, ts) for p in active):
+        return ts
+    next_hr = compute_next_allowed_hour_ms(active, ts)
+    return next_hr if next_hr is not None else ts
+
+
+def compute_refresh_wake_at_ms(
+    now_ms: int,
+    refresh_in_s: int,
+    *,
+    has_seconds: bool = True,
+    plans: Sequence[TreasureLootFleetPlan] = (),
+) -> int:
+    """结合倒计时秒级精度与舰队允许整点计算下次刷新唤醒时间戳。"""
+    pad_ms = 0 if has_seconds else LOOT_TRUNCATED_COUNTDOWN_PAD_MS
+    raw_wake_ms = int(now_ms) + max(0, int(refresh_in_s)) * 1000 + pad_ms + LOOT_REFRESH_BUFFER_MS
+    if plans:
+        return align_loot_wake_to_allowed_hours(raw_wake_ms, plans)
+    return raw_wake_ms
+
+
 def filter_eligible_plans_for_target(
     plans: Sequence[TreasureLootFleetPlan],
     *,
@@ -591,7 +633,7 @@ def observe_treasure_loot_overview(
     timer_lines = ocr_roi(
         ctx, frame, LOOT_REFRESH_TIMER_ROI, roi_name="loot_refresh_timer"
     )
-    refresh_in_s = parse_loot_refresh_countdown_s(
+    refresh_in_s, refresh_has_seconds = parse_loot_refresh_countdown_detail(
         " ".join(ln.text for ln in timer_lines)
     )
 
@@ -609,6 +651,7 @@ def observe_treasure_loot_overview(
     return TreasureLootOverview(
         is_overview_panel=True,
         refresh_in_s=refresh_in_s,
+        refresh_has_seconds=refresh_has_seconds,
         mega_remaining=_extract_int_by_regex(mega_lines, _REMAIN_NUM_RE),
         medium_remaining=_extract_int_by_regex(med_lines, _REMAIN_NUM_RE),
         small_remaining=_extract_int_by_regex(small_lines, _REMAIN_NUM_RE),

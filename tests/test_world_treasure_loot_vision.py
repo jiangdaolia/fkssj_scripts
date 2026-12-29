@@ -560,3 +560,69 @@ def test_verify_world_treasure_loot_entry_ocr_fallback_tolerates_single_char_gli
     assert pipeline.verify_world_treasure_loot_entry(frame, frame_id="ocr_neg") is None
     diag = pipeline.get_last_treasure_loot_entry_diagnostics()
     assert "周活动" in diag["right_col_ocr"]
+
+
+def test_truncated_refresh_countdown_and_allowed_hour_alignment() -> None:
+    """实机回归：超过 1 小时截断秒数的倒计时（如 9小时15分）与落入禁用整点的唤醒点均须对齐至允许整点。"""
+    from datetime import datetime
+
+    from backend.engine.mock_engine import SHANGHAI_TZ
+    from backend.engine.modules.world.treasure_loot_vision import (
+        align_loot_wake_to_allowed_hours,
+        compute_refresh_wake_at_ms,
+        parse_loot_refresh_countdown_detail,
+    )
+
+    # 1. 截断秒数识别：X小时Y分 无秒 -> has_seconds=False；含秒/HH:MM:SS -> has_seconds=True
+    assert parse_loot_refresh_countdown_detail("下次刷新时间 9小时15分") == (33300, False)
+    assert parse_loot_refresh_countdown_detail("下次刷新时间 1小时05分") == (3900, False)
+    assert parse_loot_refresh_countdown_detail("下次刷新时间 1分20秒") == (80, True)
+    assert parse_loot_refresh_countdown_detail("00:08:30") == (510, True)
+    assert parse_loot_refresh_countdown_detail("无") == (None, True)
+
+    cfg = {
+        "world": {
+            "treasureLoot": {
+                "enabled": True,
+                "fleets": [
+                    {
+                        "enabled": True,
+                        "levels": 5,
+                        "hours": [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23],
+                        "participationMode": "always",
+                        "maxPersonalProgress": 100,
+                    }
+                ],
+            }
+        }
+    }
+    plans = parse_fleet_loot_plans(cfg)
+
+    # 2. 复现 2026-12-28 22:44:04 读到「9小时15分」：加 60s 截断补偿与 5s 缓冲 -> 08:00:09（绝不落在 07:59:09）
+    ts_224404 = int(datetime(2026, 12, 28, 22, 44, 4, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    ts_080005 = int(datetime(2026, 12, 29, 8, 0, 5, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    wake_overnight = compute_refresh_wake_at_ms(
+        ts_224404, 33300, has_seconds=False, plans=plans
+    )
+    assert wake_overnight >= ts_080005
+    assert datetime.fromtimestamp(wake_overnight / 1000.0, tz=SHANGHAI_TZ).hour == 8
+
+    # 3. 即便读到偏小的倒计时或旧库遗留的 07:59:09，也会对齐推进至 08:00:05
+    ts_075909 = int(datetime(2026, 12, 29, 7, 59, 9, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    assert align_loot_wake_to_allowed_hours(ts_075909, plans) == ts_080005
+
+    # 4. 19:45:00 读到精确倒计时 15分00秒（指向 20:00:05），但 20 点未勾选 -> 对齐推进至 21:00:05
+    ts_194500 = int(datetime(2026, 12, 29, 19, 45, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    ts_210005 = int(datetime(2026, 12, 29, 21, 0, 5, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    assert (
+        compute_refresh_wake_at_ms(ts_194500, 900, has_seconds=True, plans=plans)
+        == ts_210005
+    )
+
+    # 5. 允许整点内的精确含秒倒计时保持原精度，不附加多余 60s 补偿
+    ts_120500 = int(datetime(2026, 12, 29, 12, 5, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    assert (
+        compute_refresh_wake_at_ms(ts_120500, 80, has_seconds=True, plans=plans)
+        == ts_120500 + 85_000
+    )
+
