@@ -22,8 +22,11 @@ from backend.engine.protocol import (
 )
 from backend.engine.rewarded_ad_ledger import extract_external_jump_fault
 from backend.engine.minigame_recovery import (
+    DEFAULT_PERIODIC_RELOAD_AVOID_FIRST_MINUTES,
+    DEFAULT_PERIODIC_RELOAD_INTERVAL_S,
     compute_wechat_reload_ref_points,
     detect_black_screen,
+    evaluate_periodic_reload,
 )
 from backend.vision.artifacts import RollingJsonlTrajectoryLogger, SanitizedSnapshotStore
 from backend.vision.humanized_input import HumanizedInputDriver
@@ -439,6 +442,8 @@ class SafetyRuntimeConfig:
     black_screen_menu_settle_s: float = 0.8
     black_screen_reload_wait_s: float = 30.0
     black_screen_reload_poll_s: float = 1.0
+    periodic_reload_interval_s: float | None = None
+    periodic_reload_avoid_first_minutes: int = DEFAULT_PERIODIC_RELOAD_AVOID_FIRST_MINUTES
     poll_slice_s: float = 0.05
     wait_poll_step_s: float = 0.25
     foreground_retry_backoff_s: float = 0.8
@@ -583,6 +588,9 @@ class SafetyRuntime:
         self.kickoff_cooldown_info: dict[str, Any] | None = None
         self.black_screen_reload_attempts: int = 0
         self.unknown_modal_reload_attempts: int = 0
+        self.periodic_reload_count: int = 0
+        self.last_miniprogram_reload_at_ms: int = int(self.ports.clock.now_ms())
+        self._last_observed_window_id: int | None = None
         self.last_clean_hud_frame: CapturedFrame | None = None
         self.last_window_raised: bool = False
 
@@ -688,6 +696,9 @@ class SafetyRuntime:
         self.kickoff_cooldown_info = None
         self.black_screen_reload_attempts = 0
         self.unknown_modal_reload_attempts = 0
+        self.periodic_reload_count = 0
+        self.last_miniprogram_reload_at_ms = int(self.ports.clock.now_ms())
+        self._last_observed_window_id = None
 
     def _apply_jitter(self, base_s: float) -> float:
         ratio = max(0.0, float(self.config.reconnect_jitter_ratio))
@@ -2104,7 +2115,7 @@ class SafetyRuntime:
         detail: str,
         attempt: int,
         wait_for_change_from_frame: bool = False,
-    ) -> None:
+    ) -> bool:
         """公共去重流程：点击微信右上角胶囊 `•••` -> 「重新进入小程序」并等待新窗口恢复。"""
         geom = frame.geometry or await self._run_sync(self.ports.window.locate_window)
         old_window_id = geom.window_id if geom is not None else None
@@ -2175,6 +2186,9 @@ class SafetyRuntime:
                 )
                 if not window_changed and not frame_changed:
                     continue
+            self.last_miniprogram_reload_at_ms = int(self.ports.clock.now_ms())
+            if new_geom.window_id > 0:
+                self._last_observed_window_id = int(new_geom.window_id)
             self._log_trajectory(
                 stage="connectivity",
                 action=f"{action_name}_recovered",
@@ -2182,7 +2196,8 @@ class SafetyRuntime:
                 detail=f"小游戏重载后新窗口已恢复画面（耗时 {waited_s:.1f}s）",
                 meta={"waitedSec": round(waited_s, 2), "windowId": new_geom.window_id},
             )
-            return
+            return True
+        return False
 
     async def _reload_black_screen_miniprogram(
         self,
@@ -2218,6 +2233,92 @@ class SafetyRuntime:
         if self.config.max_unknown_modal_reloads is not None:
             return max(0, int(self.config.max_unknown_modal_reloads))
         return 0 if hasattr(self.ports.window, "_frames") else 1
+
+    def _effective_periodic_reload_interval_s(self) -> float:
+        if self.config.periodic_reload_interval_s is not None:
+            return max(0.0, float(self.config.periodic_reload_interval_s))
+        return 0.0 if hasattr(self.ports.window, "_frames") else DEFAULT_PERIODIC_RELOAD_INTERVAL_S
+
+    def _sync_observed_window_id(self, frame: CapturedFrame) -> None:
+        """追踪小游戏窗口 ID；若外部手工重开导致窗口切换则同步重置定期重载计时。"""
+        geom = frame.geometry
+        if geom is None or int(geom.window_id) <= 0:
+            return
+        win_id = int(geom.window_id)
+        if self._last_observed_window_id is None:
+            self._last_observed_window_id = win_id
+            return
+        if win_id != self._last_observed_window_id:
+            self._last_observed_window_id = win_id
+            self.last_miniprogram_reload_at_ms = int(self.ports.clock.now_ms())
+
+    async def _try_periodic_miniprogram_reload(
+        self,
+        frame: CapturedFrame,
+        *,
+        allow_periodic_reload: bool | Callable[[], bool],
+    ) -> bool:
+        """检查并在允许窗口内执行预防性定期重载；超时不熔断，留待后续波次重试。"""
+        now_ms = int(self.ports.clock.now_ms())
+        allowed_now = (
+            bool(allow_periodic_reload())
+            if callable(allow_periodic_reload)
+            else bool(allow_periodic_reload)
+        )
+        decision = evaluate_periodic_reload(
+            now_ms=now_ms,
+            last_reload_at_ms=self.last_miniprogram_reload_at_ms,
+            interval_s=self._effective_periodic_reload_interval_s(),
+            avoid_first_minutes=self.config.periodic_reload_avoid_first_minutes,
+            allow_periodic_reload=allowed_now,
+        )
+        if not decision.should_reload:
+            return False
+
+        elapsed_hours = decision.elapsed_s / 3600.0
+        self.ports.overlay_bar.update(
+            OverlayState(
+                status="running",
+                label="定期重载小游戏 · 恢复画质",
+                account_name=self.account_name,
+                paused=False,
+            )
+        )
+        reloaded = await self._perform_miniprogram_reload(
+            frame,
+            action_name="periodic_reload",
+            detail=(
+                f"小游戏已连续运行 {elapsed_hours:.1f} 小时且处于后半小时安全窗，"
+                "触发定期「重新进入小程序」以维持画质与识别稳定"
+            ),
+            attempt=self.periodic_reload_count + 1,
+            wait_for_change_from_frame=True,
+        )
+        if not reloaded:
+            self._log_trajectory(
+                stage="connectivity",
+                action="periodic_reload_skipped",
+                outcome="warning",
+                detail="定期重载等待新窗口超时，已回退继续本波门禁并在后续波次重试",
+                meta={"elapsedHours": round(elapsed_hours, 2)},
+            )
+            return False
+
+        self.periodic_reload_count += 1
+        if self.sink is not None:
+            await self.sink.append_event(
+                self.account_id,
+                epoch=self.epoch,
+                ts=int(self.ports.clock.now_ms()),
+                module="登录与连接",
+                status="info",
+                title="定期重载小程序以恢复画质",
+                desc=(
+                    f"小游戏已连续运行 {elapsed_hours:.1f} 小时，已在非整点高峰时段"
+                    "自动执行「重新进入小程序」并等待画面恢复。"
+                ),
+            )
+        return True
 
     async def _try_reload_recoverable_hud_fault(
         self,
@@ -2335,9 +2436,11 @@ class SafetyRuntime:
         desired_config: Mapping[str, Any] | None = None,
         in_go_get_context: bool = False,
         stage: str = "hud_gate",
+        allow_periodic_reload: bool | Callable[[], bool] = True,
     ) -> tuple[bool, CircuitBreakerReport | None]:
-        """校验窗口、处理加载等待/断线指数退避/顶号冷却重连，并收敛至干净基地 HUD 门禁。"""
+        """校验窗口、处理加载等待/断线指数退避/顶号冷却重连/定期重载，并收敛至干净基地 HUD 门禁。"""
         loading_elapsed_s = 0.0
+        periodic_reload_attempted = False
 
         while True:
             pending = self.check_interrupt()
@@ -2345,6 +2448,7 @@ class SafetyRuntime:
                 raise OperationInterruptedError(pending, signal_kind=pending)
 
             frame = await self._run_sync(self.ports.window.capture_frame)
+            self._sync_observed_window_id(frame)
             black_check = detect_black_screen(frame.frame_bgr)
             if black_check.is_black_screen:
                 if self.config.black_screen_debounce_s > 0.0:
@@ -2620,6 +2724,15 @@ class SafetyRuntime:
                     )
                     continue
 
+            # 非黑屏且非网络异常帧：检查是否到点触发预防性定期重载（单轮门禁至多尝试一次）
+            if not periodic_reload_attempted:
+                periodic_reload_attempted = True
+                if await self._try_periodic_miniprogram_reload(
+                    frame,
+                    allow_periodic_reload=allow_periodic_reload,
+                ):
+                    continue
+
             # 非网络异常帧：将已捕获帧直接传入 HudGate 执行四锚点 + P0–P3 消解
             gate_res = await self._run_sync(
                 self.hud_gate.ensure_clean_hud,
@@ -2842,6 +2955,7 @@ class SafetyRuntime:
         desired_config: Mapping[str, Any] | None = None,
         max_restarts: int = 8,
         on_clean_hud_ready: Callable[[int, bool, bool], Awaitable[None] | None] | None = None,
+        allow_periodic_reload: bool | Callable[[], bool] = True,
     ) -> GuardedCycleOutcome:
         """在严格安全护栏内执行单轮业务回调：任何退让/暂停/锁屏/重连恢复后一律丢弃半途上下文并强制重过干净 HUD 门禁重开新轮。"""
         rounds_started = 0
@@ -2926,7 +3040,9 @@ class SafetyRuntime:
             try:
                 hud_gate_runs += 1
                 passed, breaker = await self.resolve_connectivity_and_hud(
-                    desired_config=desired_config, stage="hud_gate"
+                    desired_config=desired_config,
+                    stage="hud_gate",
+                    allow_periodic_reload=allow_periodic_reload,
                 )
             except WindowGeometryInvalidError as exc:
                 if obs is not None:

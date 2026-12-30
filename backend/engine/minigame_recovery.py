@@ -1,18 +1,26 @@
-"""微信小游戏画布黑屏检测与「重新进入小程序」自动重载纯领域辅助模块。
+"""微信小游戏画布黑屏检测、定期预防性重载策略与「重新进入小程序」自动重载纯领域辅助模块。
 
 职责：
 1. 基于 894×1674 基准帧画布区（排除顶部 88px 微信原生标题栏）的多特征检测，判定小游戏渲染黑屏；
-2. 基于微信小游戏右上角胶囊与弹出菜单的右对齐布局，将窗口原生偏移精确换算为 `InputDriver.click` 所需的基准参考坐标。
+2. 基于微信小游戏右上角胶囊与弹出菜单的右对齐布局，将窗口原生偏移精确换算为 `InputDriver.click` 所需的基准参考坐标；
+3. 判定长时在线后的预防性定期重载窗口（默认每 6 小时一次、避开 `Asia/Shanghai` 每小时前半小时整点高峰）。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
 from backend.vision.calibration import REF_CANVAS_H, REF_CANVAS_W, REF_TITLE_H
 from backend.vision.ports import WindowGeometry
+
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+# 长时在线预防性重载默认策略：每 6 小时一次，避开每小时前半小时（:00–:29，防撞整点刷新高峰）
+DEFAULT_PERIODIC_RELOAD_INTERVAL_S: float = 6.0 * 3600.0
+DEFAULT_PERIODIC_RELOAD_AVOID_FIRST_MINUTES: int = 30
 
 # 微信 macOS 小游戏标题栏右上角胶囊 `•••` 与下拉菜单「重新进入小程序」相对窗口右/顶边的逻辑偏移（pt）
 # 实机 514×956 pt 窗口标定：
@@ -131,3 +139,80 @@ def compute_wechat_reload_ref_points(
     reload_dy_pt = WECHAT_RELOAD_ITEM_TOP_OFFSET_PT
     reload_ref = window_offset_pt_to_ref_px(geometry, reload_dx_pt, reload_dy_pt)
     return (more_ref, reload_ref)
+
+
+@dataclass(frozen=True)
+class PeriodicReloadDecision:
+    """长时在线预防性定期重载判定结果。"""
+
+    should_reload: bool
+    reason: str
+    elapsed_s: float
+    shanghai_minute: int
+
+
+def evaluate_periodic_reload(
+    *,
+    now_ms: int,
+    last_reload_at_ms: int | None,
+    interval_s: float = DEFAULT_PERIODIC_RELOAD_INTERVAL_S,
+    avoid_first_minutes: int = DEFAULT_PERIODIC_RELOAD_AVOID_FIRST_MINUTES,
+    allow_periodic_reload: bool = True,
+) -> PeriodicReloadDecision:
+    """判定当前时刻是否应搭车触发预防性定期重载。
+
+    规则：
+    1. `interval_s <= 0` 时禁用；
+    2. 非常规波次或强时效窗口（由调用方传 `allow_periodic_reload=False`）抑制；
+    3. 距上次重载（或基准起始时刻）已满 `interval_s`；
+    4. 避开 `Asia/Shanghai` 每小时前 `avoid_first_minutes` 分钟（默认 00–29 分），仅在后半小时触发。
+    """
+    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=_SHANGHAI_TZ)
+    minute = int(dt.minute)
+    elapsed_s = (
+        max(0.0, (int(now_ms) - int(last_reload_at_ms)) / 1000.0)
+        if last_reload_at_ms is not None
+        else 0.0
+    )
+    if float(interval_s) <= 0.0:
+        return PeriodicReloadDecision(
+            should_reload=False,
+            reason="disabled",
+            elapsed_s=elapsed_s,
+            shanghai_minute=minute,
+        )
+    if not allow_periodic_reload:
+        return PeriodicReloadDecision(
+            should_reload=False,
+            reason="suppressed_by_wave",
+            elapsed_s=elapsed_s,
+            shanghai_minute=minute,
+        )
+    if last_reload_at_ms is None:
+        return PeriodicReloadDecision(
+            should_reload=False,
+            reason="not_initialized",
+            elapsed_s=0.0,
+            shanghai_minute=minute,
+        )
+    if elapsed_s < float(interval_s):
+        return PeriodicReloadDecision(
+            should_reload=False,
+            reason="interval_not_elapsed",
+            elapsed_s=elapsed_s,
+            shanghai_minute=minute,
+        )
+    avoid_mins = max(0, min(60, int(avoid_first_minutes)))
+    if minute < avoid_mins:
+        return PeriodicReloadDecision(
+            should_reload=False,
+            reason="avoid_first_half_hour",
+            elapsed_s=elapsed_s,
+            shanghai_minute=minute,
+        )
+    return PeriodicReloadDecision(
+        should_reload=True,
+        reason="due",
+        elapsed_s=elapsed_s,
+        shanghai_minute=minute,
+    )

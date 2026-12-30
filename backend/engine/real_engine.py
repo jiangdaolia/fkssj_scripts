@@ -69,6 +69,9 @@ from backend.engine.factory_progress_bridge import (
 )
 from backend.engine.factory_progress_ledger import FactoryProgressStore
 from backend.engine.mock_engine import format_shanghai_day, is_within_hosting_window
+from backend.engine.modules.city_war.loop_logic import (
+    is_city_war_exclusive_active,
+)
 from backend.engine.modules.island.basic import (
     REAL_STATUS_LABELS,
     next_hosting_window_open_ms,
@@ -3941,6 +3944,23 @@ class RealExecutionEngine:
         if session.active_wave_tracker is tracker:
             session.active_wave_tracker = None
 
+    @staticmethod
+    def _should_allow_periodic_reload_for_wave(
+        *,
+        initial_drain_mode: Literal["full", "p0_lightweight", "manual_single"],
+        wake_kind: str,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+    ) -> bool:
+        """仅在常规全量巡检波次且非联盟城战独占期时放行预防性定期重载。"""
+        if initial_drain_mode != "full":
+            return False
+        if wake_kind == "p0_schedule":
+            return False
+        if is_city_war_exclusive_active(desired_config, now_ms):
+            return False
+        return True
+
     async def _run_flat_scheduler_duty_step(
         self,
         *,
@@ -4163,6 +4183,12 @@ class RealExecutionEngine:
                 desired_config=session.desired_config,
                 max_restarts=self._scheduler_config.max_restarts_per_cycle,
                 on_clean_hud_ready=_on_clean_hud_ready,
+                allow_periodic_reload=lambda: self._should_allow_periodic_reload_for_wave(
+                    initial_drain_mode=initial_drain_mode,
+                    wake_kind=wake_kind,
+                    desired_config=session.desired_config,
+                    now_ms=self._now_ms(),
+                ),
             )
 
         if is_manual_single_wave:
