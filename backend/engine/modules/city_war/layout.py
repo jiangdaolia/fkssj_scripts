@@ -27,8 +27,13 @@ CITY_WAR_BUTTON_ROI: tuple[int, int, int, int] = (255, 200, 345, 315)
 # 左上小地图下方「城战进行中」状态文字区域
 CITY_WAR_STATUS_ROI: tuple[int, int, int, int] = (65, 390, 245, 442)
 
-# 左上攻防快捷入口扫描区（可能同时存在多个「进攻XXX / 防守XXX」，始终取第一个）
-CITY_WAR_SHORTCUT_ROI: tuple[int, int, int, int] = (10, 440, 225, 780)
+# 左上攻防快捷入口扫描区：仅锁定最上方第 1 个槽位（放宽左侧至 x=0 避免紧贴文字首字被切，
+# 严格截断在 y=565 以上，绝不把第 2 个槽位（y>=566）混入候选）
+CITY_WAR_SHORTCUT_ROI: tuple[int, int, int, int] = (0, 440, 225, 565)
+# 第 1 个攻防快捷入口图标区域（红黑斜纹号角 / 蓝黑斜纹城墙）与中心点，供 OCR 受背景干扰时视觉兜底
+CITY_WAR_FIRST_SHORTCUT_ICON_ROI: tuple[int, int, int, int] = (20, 442, 125, 515)
+CITY_WAR_FIRST_SHORTCUT_PT: tuple[float, float] = (72.0, 478.0)
+CITY_WAR_FIRST_SHORTCUT_MAX_Y: int = 565
 # 快捷入口文字中心向上偏移至号角/盾牌图标中心
 CITY_WAR_SHORTCUT_ICON_DY: float = -34.0
 
@@ -108,6 +113,9 @@ __all__ = [
     "CITY_WAR_CHEST_SWIPE_RIGHT_END",
     "CITY_WAR_CHEST_SWIPE_RIGHT_START",
     "CITY_WAR_CHEST_TRACK_ROI",
+    "CITY_WAR_FIRST_SHORTCUT_ICON_ROI",
+    "CITY_WAR_FIRST_SHORTCUT_MAX_Y",
+    "CITY_WAR_FIRST_SHORTCUT_PT",
     "CITY_WAR_MODAL_CLOSE_X_PT",
     "CITY_WAR_MODAL_ONLINE_HEADER_ROI",
     "CITY_WAR_MODAL_SAFE_CLOSE_PT",

@@ -417,10 +417,18 @@ class CityWarTask(BaseAutonomousTask):
         shortcut_lines = _io.ocr_lines(
             ctx, world_frame, CITY_WAR_SHORTCUT_ROI, roi_name="city_war_shortcut"
         )
-        shortcut = find_first_city_war_shortcut(shortcut_lines)
+        shortcut = find_first_city_war_shortcut(
+            shortcut_lines, frame_bgr=world_frame.frame_bgr
+        )
         if shortcut is None:
             return 0, 0, False
 
+        logger.warning(
+            "[cityWar] 点击首个快捷入口 %s(%s) click_pt=%s",
+            shortcut.label,
+            shortcut.action,
+            shortcut.click_pt,
+        )
         _io.click(
             ctx,
             shortcut.click_pt,

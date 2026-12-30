@@ -213,6 +213,30 @@ def test_find_first_shortcut_picks_only_first_of_many() -> None:
     assert first.click_pt[1] < 513  # 点击上方号角图标
 
 
+def test_find_first_shortcut_never_falls_back_to_second_slot_and_uses_icon_fallback() -> None:
+    # 第 1 条被背景干扰漏识别，仅识别到第 2 条（y=635）：绝不能静默降级点第 2 条
+    only_second = [_line("进攻堡垒E2", 16, 635, 128, 663)]
+    assert find_first_city_war_shortcut(only_second) is None
+
+    # 首字误识别（如「洪攻要塞F3」）仍在第 1 槽位内时正常识别
+    fuzzy_first = [
+        _line("洪攻要塞F3", 16, 511, 126, 539),
+        _line("进攻堡垒E2", 16, 635, 128, 663),
+    ]
+    first = find_first_city_war_shortcut(fuzzy_first)
+    assert first is not None
+    assert first.action == "attack"
+    assert first.click_pt[1] < 511
+
+    # OCR 完全漏识别第 1 槽，但画面第 1 槽存在红黑攻城图标 -> 视觉兜底直点第 1 槽
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), 30, dtype=np.uint8)
+    cv2.rectangle(frame, (30, 450), (115, 505), (20, 20, 230), -1)  # BGR 鲜红
+    fallback = find_first_city_war_shortcut(only_second, frame_bgr=frame)
+    assert fallback is not None
+    assert fallback.action == "attack"
+    assert fallback.click_pt == (72.0, 478.0)
+
+
 def test_find_city_popup_action_supports_attack_and_defend() -> None:
     title = [_line("城市:要塞G3", 338, 338, 554, 383)]
     ring = [

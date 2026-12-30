@@ -15,6 +15,9 @@ from backend.engine.modules.city_war.layout import (
     CITY_WAR_CHEST_CIRCLE_Y,
     CITY_WAR_CHEST_COUNTDOWN_Y,
     CITY_WAR_CHEST_TRACK_ROI,
+    CITY_WAR_FIRST_SHORTCUT_ICON_ROI,
+    CITY_WAR_FIRST_SHORTCUT_MAX_Y,
+    CITY_WAR_FIRST_SHORTCUT_PT,
     CITY_WAR_SHORTCUT_ICON_DY,
 )
 from backend.engine.modules.world import _io
@@ -234,12 +237,46 @@ def parse_city_war_status_active(lines: Sequence[_io.WorldOcrLine]) -> bool:
     return "城战进行" in joined or "城战进" in joined
 
 
+# 第 1 槽快捷入口图标红/蓝斜纹视觉判定阈值（实测进攻红条纹 >2100px、防守蓝条纹 >2500px、空背景 0px）
+_SHORTCUT_ICON_MIN_PX = 400
+
+
+def _detect_first_shortcut_icon_action(
+    frame_bgr: np.ndarray,
+) -> Literal["attack", "defend"] | None:
+    """检测左上第 1 个快捷入口槽位是否存在红黑（进攻）或蓝黑（防守）图标。"""
+    x1, y1, x2, y2 = CITY_WAR_FIRST_SHORTCUT_ICON_ROI
+    if frame_bgr.shape[0] < y2 or frame_bgr.shape[1] < x2:
+        return None
+    patch = frame_bgr[y1:y2, x1:x2]
+    if patch.size == 0:
+        return None
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    red1 = cv2.inRange(hsv, np.array([0, 150, 120]), np.array([10, 255, 255]))
+    red2 = cv2.inRange(hsv, np.array([170, 150, 120]), np.array([180, 255, 255]))
+    red_px = int(cv2.countNonZero(cv2.bitwise_or(red1, red2)))
+    blue_px = int(
+        cv2.countNonZero(
+            cv2.inRange(hsv, np.array([105, 150, 140]), np.array([130, 255, 255]))
+        )
+    )
+    if red_px >= _SHORTCUT_ICON_MIN_PX and red_px > blue_px:
+        return "attack"
+    if blue_px >= _SHORTCUT_ICON_MIN_PX and blue_px > red_px:
+        return "defend"
+    return None
+
+
 def find_first_city_war_shortcut(
     lines: Sequence[_io.WorldOcrLine],
+    *,
+    frame_bgr: np.ndarray | None = None,
 ) -> CityWarShortcut | None:
-    """从左上扫描区找出全部「进攻* / 防守*」快捷入口，按 (y, x) 排序仅返回第一个。"""
+    """仅锁定左上最上方第 1 个「进攻* / 防守*」快捷入口，严禁因第 1 条 OCR 失识别而静默降级点第 2 条。"""
     candidates: list[CityWarShortcut] = []
     for ln in lines:
+        if ln.bbox[1] >= CITY_WAR_FIRST_SHORTCUT_MAX_Y:
+            continue
         text = ln.compact
         if not text:
             continue
@@ -249,6 +286,8 @@ def find_first_city_war_shortcut(
             or "进攻要塞" in text
             or "进攻堡垒" in text
             or "进攻城市" in text
+            or "进攻营地" in text
+            or any(kw in text for kw in ("攻要塞", "攻堡垒", "攻城市", "攻营地"))
         ):
             action = "attack"
         elif (
@@ -256,6 +295,8 @@ def find_first_city_war_shortcut(
             or "防守要塞" in text
             or "防守堡垒" in text
             or "防守城市" in text
+            or "防守营地" in text
+            or any(kw in text for kw in ("守要塞", "守堡垒", "守城市", "守营地"))
         ):
             action = "defend"
         if action is None:
@@ -270,10 +311,21 @@ def find_first_city_war_shortcut(
                 bbox=ln.bbox,
             )
         )
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (item.bbox[1], item.bbox[0]))
-    return candidates[0]
+    if candidates:
+        candidates.sort(key=lambda item: (item.bbox[1], item.bbox[0]))
+        return candidates[0]
+    if frame_bgr is not None:
+        icon_action = _detect_first_shortcut_icon_action(frame_bgr)
+        if icon_action is not None:
+            return CityWarShortcut(
+                label="首个攻城入口(视觉兜底)"
+                if icon_action == "attack"
+                else "首个守城入口(视觉兜底)",
+                action=icon_action,
+                click_pt=CITY_WAR_FIRST_SHORTCUT_PT,
+                bbox=CITY_WAR_FIRST_SHORTCUT_ICON_ROI,
+            )
+    return None
 
 
 # ---------------------------------------------------------------------------
