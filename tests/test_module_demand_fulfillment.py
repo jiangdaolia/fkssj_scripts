@@ -580,7 +580,7 @@ def _make_guild_recruit_frame(
 async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_composite_card(
     tmp_path: Path,
 ) -> None:
-    """Slice 2: guild.order 声明 demand_source='guild'，覆盖无推荐城跳过、每日次数/单槽>10双阈值封顶、aid 阻断拆解、guild>trade 动态抢先整单提交，并向「联盟」复合卡片仅贡献「联盟募兵」独立 section（保持 partial 聚合）。"""
+    """Slice 2: guild.order 声明 demand_source='guild'，覆盖无推荐城跳过、每日次数封顶、单槽>10正常写表、aid 阻断拆解、guild>trade 动态抢先整单提交，并向「联盟」复合卡片仅贡献「联盟募兵」独立 section（保持 partial 聚合）。"""
     from backend.engine.core import CardContribution
     from backend.engine.modules.guild.order import GuildOrderModule
     from backend.engine.modules.island.cargo import IslandCargoModule
@@ -642,7 +642,7 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     assert not hasattr(ledger_a, "gap_plan")
     bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
-    # B. 单槽需求量 > 10（12 > 10）自动熔断停手且不拆解
+    # B. 单槽需求量 > 10（12）不再熔断，缺货时正常写入模块需求表等待补产
     bundle_b = build_offline_platform_ports(
         frames=[("hud", f_hud)],
         template_store=tpl_store,
@@ -678,8 +678,12 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     )
     ctx_b, _ = out_b.result
     g_res_b = ctx_b.get_module_output("guild.order")
-    assert g_res_b.skipped_reason == "guild_slot_quantity_circuit_breaker"
-    assert ctx_b.demand_table is not None and not ctx_b.demand_table.has_source("guild.order:recruit")
+    assert g_res_b.skipped_reason == ""
+    assert ctx_b.demand_table is not None and ctx_b.demand_table.get_demands("guild.order:recruit") == {
+        "海藻酒": 12,
+        "衣服": 2,
+        "酒精": 2,
+    }
     assert not hasattr(ledger_b, "gap_plan")
     bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 

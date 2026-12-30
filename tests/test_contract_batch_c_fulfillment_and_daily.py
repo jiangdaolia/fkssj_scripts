@@ -1412,7 +1412,7 @@ async def test_island_cargo_panel_batch_vs_standalone_single_berth_isolation(
 
 
 # ---------------------------------------------------------------------------
-# 切片 4：guild.order:recruit（6 项契约矩阵 + 软抢占 + 单槽熔断防 DAILY 假阳性）
+# 切片 4：guild.order:recruit（6 项契约矩阵 + 软抢占 + 单槽 >10 正常写表不误标 DAILY）
 # ---------------------------------------------------------------------------
 
 
@@ -1482,7 +1482,7 @@ def _build_guild_harness(
     f_recruit_2 = _make_guild_recruit_frame(
         store, [("酒精", False), ("海藻酒", False), ("衣服", False)], bg_color=(72, 66, 82)
     )
-    f_recruit_slot_breaker = _make_guild_recruit_frame(
+    f_recruit_large_slot = _make_guild_recruit_frame(
         store, [("海藻酒", True), ("衣服", False), ("酒精", False)], bg_color=(64, 58, 74)
     )
     f_stuck = synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(35, 35, 40))
@@ -1518,7 +1518,7 @@ def _build_guild_harness(
         if roi_name == "guild_recommended_badge" and frame_id == "cities":
             return [OcrLine("推荐", 0.99)] if mode != "noop" else []
         if roi_name in ("guild_slot_0", "guild_slot_1", "guild_slot_2"):
-            if frame_id == "recruit_slot_breaker":
+            if frame_id == "recruit_large_slot":
                 return [OcrLine("0/12" if roi_name == "guild_slot_0" else "5/2", 0.99)]
             if mode == "no_change":
                 return [OcrLine("5/1", 0.99)]
@@ -1539,8 +1539,8 @@ def _build_guild_harness(
         if "guild:open_cities" in label:
             g_state["screen"] = "hud" if mode == "entry_not_opened" else "cities"
         elif "guild:open_recommended_city" in label:
-            if mode == "slot_breaker":
-                g_state["screen"] = "recruit_slot_breaker"
+            if mode == "large_slot_shortage":
+                g_state["screen"] = "recruit_large_slot"
             else:
                 g_state["screen"] = "recruit_1"
         elif "guild:submit_recruit" in label:
@@ -1570,7 +1570,7 @@ def _build_guild_harness(
             ),
             "recruit_1": lambda: ("recruit_1", f_recruit_1),
             "recruit_2": lambda: ("recruit_2", f_recruit_2),
-            "recruit_slot_breaker": lambda: ("recruit_slot_breaker", f_recruit_slot_breaker),
+            "recruit_large_slot": lambda: ("recruit_large_slot", f_recruit_large_slot),
             "dirty_red": lambda: ("dirty_red", f_cities_rec),
             "stuck": lambda: ("stuck", f_stuck),
         },
@@ -1681,20 +1681,25 @@ def test_guild_order_recruit_contract_matrix(case_id: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_guild_order_slot_breaker_never_marks_daily_without_positive_daily_cap() -> None:
-    """联盟募兵单槽熔断（need > 10）绝不无正向当日上限计数证据直接标 FinishScope.DAILY。"""
-    unit, harness, _ = _build_guild_harness(mode="slot_breaker", daily_limit=5)
+async def test_guild_order_large_slot_writes_demand_without_slot_breaker_or_daily() -> None:
+    """联盟募兵单槽需求 > 10（如 0/12）不再熔断，缺货时正常写入需求表并进入 WAITING_SCHEDULE（绝不误标 DAILY）。"""
+    unit, harness, _ = _build_guild_harness(mode="large_slot_shortage", daily_limit=5)
     report = await harness.runner.run_task_unit(
         unit,
         harness.ctx,
-        inject_facts={"island.factory:snapshot": {"stock": {"海藻酒": 10, "衣服": 10, "酒精": 10}}},
-        inject_stock={"海藻酒": 10, "衣服": 10, "酒精": 10},
+        inject_facts={"island.factory:snapshot": {"stock": {"海藻酒": 0, "衣服": 10, "酒精": 10}}},
+        inject_stock={"海藻酒": 0, "衣服": 10, "酒精": 10},
     )
     assert report.ok is True
     assert report.pipeline_report is not None
-    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert report.pipeline_report.outcome.finish_scope is FinishScope.CYCLE
+    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
     assert report.pipeline_report.outcome.made_progress is False
+    assert harness.ctx.demand_table is not None
+    assert harness.ctx.demand_table.get_demands("guild.order:recruit") == {
+        "海藻酒": 12,
+        "衣服": 2,
+        "酒精": 2,
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -664,7 +664,7 @@ async def test_stage2_reordered_guild_before_trade_submits_guild_first_and_persi
 async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_aid_no_decompose(
     tmp_path: Path,
 ) -> None:
-    """联盟募兵四大护栏：无推荐城跳过、达每日 5 次熔断、单槽 > 10 熔断、aid 缺货不向下拆解排产。"""
+    """联盟募兵护栏：无推荐城跳过、达每日 5 次熔断、单槽 > 10 正常写表补产、aid 缺货不向下拆解排产。"""
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     override_items = tmp_path / "vision_overrides" / "items"
@@ -713,7 +713,7 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     assert ctx_a.demand_table is not None and not ctx_a.demand_table.has_source("guild.order:recruit")
     bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
-    # B. 单槽需求 > 10（12 > 10）自动熔断停手且不拆解
+    # B. 单槽需求 > 10（12）不再熔断，缺货时正常写入模块需求表等待补产重检
     f_gt10 = _make_guild_recruit_frame(
         tpl_store, [("海藻酒", True), ("衣服", False), ("酒精", False)]
     )
@@ -742,9 +742,13 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
         stage1=stage1,
     )
     guild_b = ctx_b.get_module_output("guild.order")
-    assert guild_b.skipped_reason == "guild_slot_quantity_circuit_breaker"
+    assert guild_b.skipped_reason == ""
     assert guild_b.submitted_now is False
-    assert ctx_b.demand_table is not None and not ctx_b.demand_table.has_source("guild.order:recruit")
+    assert ctx_b.demand_table is not None and ctx_b.demand_table.get_demands("guild.order:recruit") == {
+        "海藻酒": 12,
+        "衣服": 2,
+        "酒精": 2,
+    }
     bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # C. guild.orderShortage == "aid" 缺货不向下拆解排产

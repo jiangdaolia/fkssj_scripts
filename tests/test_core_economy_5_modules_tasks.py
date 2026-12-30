@@ -674,7 +674,7 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             return TaskExecutionOutcome.completed(made_progress=True)
 
     # ------------------------------------------------------------------
-    # Part A: 联盟募兵 —— 无推荐城转 cycle；有推荐城经 2 轮秒产连续提交 2 单后第 3 单遇单槽 >10(12) 熔断转 daily
+    # Part A: 联盟募兵 —— 无推荐城转 cycle；有推荐城经 2 轮秒产连续提交 2 单后第 3 单单槽 >10(12) 正常写表等待补产
     # ------------------------------------------------------------------
     f_cities_no_rec = _make_alliance_cities_frame(tpl_store, has_recommended_city=False)
     f_cities_rec = _make_alliance_cities_frame(tpl_store, has_recommended_city=True)
@@ -726,7 +726,7 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             # Factory stub round 2 entry_gate + exit_gate
             ("w2_f2_hud_in", f_hud_s3),
             ("w2_f2_hud_exit", f_hud_s3),
-            # Wave 2 Visit 3 (第 2 轮秒产后): 交第 2 单 -> post_frame 刷新出第 3 单单槽 0/12 (>10) -> 单槽保护转 finished(cycle)！
+            # Wave 2 Visit 3 (第 2 轮秒产后): 交第 2 单 -> post_frame 刷新出第 3 单单槽 0/12 (>10) -> 不再熔断，正常写表进入 waiting_schedule！
             ("w2_v3_hud_in", f_hud_s3),
             ("w2_v3_cities", f_cities_rec),
             ("w2_v3_rec", f_g_ord2_ok),
@@ -734,6 +734,9 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             ("w2_v3_wd0", f_g_ord3_gt10),
             ("w2_v3_hud_wd", f_hud_s3),
             ("w2_v3_hud_exit", f_hud_s3),
+            # Factory stub round 3 entry_gate + exit_gate（响应第 3 单 0/12 需求表补货）
+            ("w2_f3_hud_in", f_hud_s3),
+            ("w2_f3_hud_exit", f_hud_s3),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -803,7 +806,7 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
     v_g_w1 = sched_g.get_task_view("guild.order:recruit", now_ms=bundle_g.clock.now_ms())
     assert v_g_w1.state is TaskState.FINISHED and v_g_w1.reason == "cycle"
 
-    # Wave 2: 常规唤醒复位 cycle -> 连续 2 轮「补货 -> 交单」提交 2 次，直至第 3 单命中单槽 >10 保护转 finished(cycle)（绝不无正向当日上限计数证据误标 daily）！
+    # Wave 2: 常规唤醒复位 cycle -> 连续 2 轮「补货 -> 交单」提交 2 次，第 3 单单槽 0/12 (>10) 不再熔断，正常写表进入 waiting_schedule！
     bundle_g.clock.advance(300.0)
     sched_g.on_wake_tick(now_ms=bundle_g.clock.now_ms(), is_regular_wake=True, ctx=ctx_g)
     ledger_g.set_inventory_snapshot(stock=dict(raw_abundant))
@@ -815,7 +818,7 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
         observed_at_ms=bundle_g.clock.now_ms(),
     )
 
-    # Wave 2: 连续 2 轮「写表冷却 -> 工厂读表补货 -> 冷却到期交单」，直至第 3 单命中单槽 >10 保护转 finished(cycle)并清空表行
+    # Wave 2: 连续 2 轮「写表冷却 -> 工厂读表补货 -> 冷却到期交单」，第 3 单单槽 0/12 正常写表并触发工厂第 3 轮补货
     await sched_g.drain_until_quiescent(ctx_g)
     for _ in range(2):
         bundle_g.clock.advance(300.0)
@@ -828,13 +831,17 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             observed_at_ms=bundle_g.clock.now_ms(),
         )
         await sched_g.drain_until_quiescent(ctx_g)
-    assert stub_fac_g.rounds_executed == 2
+    assert stub_fac_g.rounds_executed == 3
     v_g_w2 = sched_g.get_task_view("guild.order:recruit", now_ms=bundle_g.clock.now_ms())
-    assert v_g_w2.state is TaskState.FINISHED and v_g_w2.reason == "cycle"
+    assert v_g_w2.state is TaskState.WAITING and v_g_w2.reason == "waiting_schedule"
     guild_out = ctx_g.get_module_output("guild.order")
-    assert guild_out is not None and guild_out.skipped_reason == "guild_slot_quantity_circuit_breaker"
+    assert guild_out is not None and guild_out.skipped_reason == ""
     assert store.get_real_engine_daily_ledger(account_id, now_ms=bundle_g.clock.now_ms())["guildOrdersCompleted"] == 2
-    assert ctx_g.demand_table is not None and not ctx_g.demand_table.has_source("guild.order:recruit")
+    assert ctx_g.demand_table is not None and ctx_g.demand_table.get_demands("guild.order:recruit") == {
+        "海藻酒": 12,
+        "衣服": 1,
+        "酒精": 1,
+    }
     for act in bundle_g.raw_input.clicks:
         if "guild" in act.label:
             assert act.y is not None and not (960 <= act.y <= 1080)

@@ -371,7 +371,7 @@ def test_farm_three_plant_modes_and_crop_settings_mapping() -> None:
 
 def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomposition() -> None:
     """联盟募兵 orderDailyLimit (>0 vs ==0 熔断兜底) 与 orderShortage='aid' 缺货不拆解工厂排产缺口。"""
-    # 1. orderDailyLimit == 0 -> 触发真实引擎默认安全熔断（每日默认 5 次 + 单槽需求量默认 10 上限）
+    # 1. orderDailyLimit == 0 -> 触发真实引擎默认安全熔断（每日默认 5 次，不再设单槽需求量上限）
     cfg_zero = _base_config()
     cfg_zero["guild"]["enabled"] = True
     cfg_zero["guild"]["order"] = True
@@ -390,7 +390,6 @@ def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomp
     assert gr_zero.configured_daily_limit == 0
     assert gr_zero.effective_daily_limit == 5
     assert gr_zero.using_default_circuit_breaker is True
-    assert gr_zero.slot_quantity_limit == 10
     assert gr_zero.decompose_shortage_to_factory is True
 
     # 当日已完成 5 次触及熔断 -> 跳过募兵预留与拆解，库存留给低优 resident 自由消耗（不混入预留账本）
@@ -407,18 +406,17 @@ def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomp
     assert plan_hit_daily.resident_consumed_inventory == {"吊床": 2}
     assert plan_hit_daily.factory_net_gaps == {}
 
-    # 单槽需求量 15 > 默认单槽熔断上限 10 -> 熔断跳过募兵，不锁定库存也不拆解排产
-    plan_hit_slot = compute_topological_net_gaps(
+    # 单槽需求量 15（> 10）不再触发单槽熔断，正常建立预留并向下拆解排产
+    plan_large_slot = compute_topological_net_gaps(
         proj_zero,
         demands_by_source={"guild": {"吊床": 15}, "resident": {"吊床": 2}},
         inventory={"吊床": 2},
         guild_orders_completed_today=2,
     )
-    assert "guild" not in plan_hit_slot.reservations_by_source
-    assert "resident" not in plan_hit_slot.reservations_by_source
-    assert plan_hit_slot.skipped_sources["guild"] == "guild_slot_quantity_circuit_breaker"
-    assert plan_hit_slot.resident_consumed_inventory == {"吊床": 2}
-    assert plan_hit_slot.factory_net_gaps == {}
+    assert "guild" not in plan_large_slot.skipped_sources
+    assert plan_large_slot.reservations_by_source["guild"] == {"吊床": 2}
+    assert plan_large_slot.factory_net_gaps["吊床"] == 13
+    assert plan_large_slot.resident_consumed_inventory == {}
 
     # 无联盟推荐募兵城市且未开启非推荐城回退 -> 默认跳过募兵且不建立任何库存预留
     plan_no_rec_city = compute_topological_net_gaps(
@@ -445,16 +443,15 @@ def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomp
     assert plan_produce.factory_net_gaps["布匹"] == 2
     assert plan_produce.factory_net_gaps["长绳"] == 2
 
-    # 2. orderDailyLimit > 0 -> 按网页设定值封顶（如 8 次），同时单槽需求量安全上限（默认 10）依然独立生效！
+    # 2. orderDailyLimit > 0 -> 按网页设定值封顶（如 8 次），不再受单槽数量限制
     cfg_explicit = copy.deepcopy(cfg_zero)
     cfg_explicit["guild"]["orderDailyLimit"] = 8
     proj_explicit = project_scheduling_config(cfg_explicit)
     assert proj_explicit.guild_recruitment.effective_daily_limit == 8
     assert proj_explicit.guild_recruitment.using_default_circuit_breaker is False
     assert proj_explicit.guild_recruitment.daily_limit_source == "user_config"
-    assert proj_explicit.guild_recruitment.slot_quantity_limit == 10
 
-    # 已完成 7 次且单槽需求量 <= 10 时可正常执行
+    # 已完成 7 次时，单槽需求量 8 与 12 均可正常执行
     plan_7 = compute_topological_net_gaps(
         proj_explicit,
         demands_by_source={"guild": {"布匹": 8}},
@@ -464,16 +461,15 @@ def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomp
     assert plan_7.reservations_by_source["guild"] == {"布匹": 2}
     assert plan_7.factory_net_gaps["布匹"] == 6
 
-    # 即便设置了 orderDailyLimit=8，单槽索要 12 > 10 仍被单槽安全上限独立熔断拦截
-    plan_7_over_slot = compute_topological_net_gaps(
+    plan_7_large_slot = compute_topological_net_gaps(
         proj_explicit,
         demands_by_source={"guild": {"布匹": 12}},
         inventory={"布匹": 2},
         guild_orders_completed_today=7,
     )
-    assert "guild" not in plan_7_over_slot.reservations_by_source
-    assert plan_7_over_slot.skipped_sources["guild"] == "guild_slot_quantity_circuit_breaker"
-    assert plan_7_over_slot.factory_net_gaps == {}
+    assert "guild" not in plan_7_large_slot.skipped_sources
+    assert plan_7_large_slot.reservations_by_source["guild"] == {"布匹": 2}
+    assert plan_7_large_slot.factory_net_gaps["布匹"] == 10
 
     plan_8 = compute_topological_net_gaps(
         proj_explicit,

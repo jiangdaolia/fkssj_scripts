@@ -4,7 +4,7 @@
 - 暴露一等自治任务单元 `guild.order:recruit`（`demand_source="guild"`, `establishes_reservation=True`,
   `preemptible=True`, `finish_scope=FinishScope.DAILY`, `requires_facts=("island.factory:snapshot",)`）；
 - 联盟大厅 / 城市列表 / 推荐城市募兵弹窗正交进场验真、提交前后库存扣减/订单变化正交证据、缺料弹窗拦截、
-  单次提交后软抢占检查点、仅命中正向当日上限计数证据时方判 `FinishScope.DAILY`（单槽熔断绝不误标 `DAILY`）；
+  单次提交后软抢占检查点、仅命中正向当日上限计数证据时方判 `FinishScope.DAILY`；
 - 基于 `ModuleDemandTable` 执行按表品名级礼让与单向总需量写表，缺货或礼让后复用 `basic.reconnectInterval`
   进入非持久化 `waiting_schedule` 独立定时冷却重检；
 - 多层弹窗自内向外幂等规范撤退（缺货弹窗 → 城市/募兵弹窗 → 联盟大厅回主界面）；
@@ -89,7 +89,6 @@ GUILD_SUBMIT_BTN_PT: tuple[float, float] = (447.0, 1380.0)
 
 FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
 DEFAULT_GUILD_DAILY_LIMIT = 5
-DEFAULT_GUILD_SLOT_LIMIT = 10
 
 
 def _dismiss_shortage_modal(
@@ -108,7 +107,6 @@ def _resolve_guild_settings(view_or_ctx: Any) -> dict[str, Any]:
         return {
             "enabled": bool(gr.enabled),
             "effective_daily_limit": max(1, int(gr.effective_daily_limit)),
-            "slot_quantity_limit": max(1, int(gr.slot_quantity_limit)),
             "require_recommended_city": bool(gr.require_recommended_city),
             "decompose_shortage_to_factory": bool(gr.decompose_shortage_to_factory),
             "shortage_action": str(gr.shortage_action),
@@ -118,7 +116,6 @@ def _resolve_guild_settings(view_or_ctx: Any) -> dict[str, Any]:
         return {
             "enabled": False,
             "effective_daily_limit": DEFAULT_GUILD_DAILY_LIMIT,
-            "slot_quantity_limit": DEFAULT_GUILD_SLOT_LIMIT,
             "require_recommended_city": True,
             "decompose_shortage_to_factory": True,
             "shortage_action": "produce",
@@ -129,15 +126,10 @@ def _resolve_guild_settings(view_or_ctx: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         raw_lim = 0
     eff_lim = raw_lim if raw_lim > 0 else DEFAULT_GUILD_DAILY_LIMIT
-    try:
-        slot_lim = int(gcfg.get("orderSlotLimit", DEFAULT_GUILD_SLOT_LIMIT) or DEFAULT_GUILD_SLOT_LIMIT)
-    except (TypeError, ValueError):
-        slot_lim = DEFAULT_GUILD_SLOT_LIMIT
     shortage_action = str(gcfg.get("orderShortage") or "produce").strip()
     return {
         "enabled": enabled,
         "effective_daily_limit": max(1, eff_lim),
-        "slot_quantity_limit": max(1, slot_lim),
         "require_recommended_city": bool(gcfg.get("orderRecommendedOnly", True)),
         "decompose_shortage_to_factory": shortage_action != "aid",
         "shortage_action": shortage_action,
@@ -209,7 +201,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             ("guild", "orderDailyLimit"),
             ("guild", "orderShortage"),
             ("guild", "orderRecommendedOnly"),
-            ("guild", "orderSlotLimit"),
             ("basic", "reconnectInterval"),
         ),
         implemented_config_paths=(
@@ -446,7 +437,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         latest_slots: list[GuildSlotSnapshot] = []
         pending_needed_totals: dict[str, int] = {}
         action_evidences: list[ActionEvidence] = []
-        hit_slot_breaker = False
         hit_daily_limit = False
         unidentified_stop = False
         yielded_stop = False
@@ -468,11 +458,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 if s.item_name and s.owned is not None:
                     ctx.observe_live_stock(s.item_name, s.owned)
             latest_slots = slots
-
-            if any(s.need is not None and s.need > gr["slot_quantity_limit"] for s in slots):
-                hit_slot_breaker = True
-                pending_needed_totals = {}
-                break
 
             needed_totals: dict[str, int] = {}
             all_identified = True
@@ -577,7 +562,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         if (
             preempted_now
             or hit_daily_limit
-            or hit_slot_breaker
             or unidentified_stop
             or not pending_needed_totals
         ):
@@ -597,9 +581,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 )
 
         skipped_reason = ""
-        if hit_slot_breaker:
-            skipped_reason = "guild_slot_quantity_circuit_breaker"
-        elif hit_daily_limit:
+        if hit_daily_limit:
             skipped_reason = "guild_daily_limit_reached"
 
         prev_res: GuildFulfillmentResult | None = ctx.get_module_output(self._module_id)
@@ -673,16 +655,13 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 event=task_event,
             )
 
-        # 单槽熔断绝不无正向当日上限计数证据直接标 DAILY，归口 FinishScope.CYCLE
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
             claimed_made_progress=made_progress,
             action_evidences=tuple(action_evidences),
             verified_noop=(not made_progress and no_change_attempts == 0 and not unidentified_stop),
             verified_noop_reason=(
-                "触发单槽需求上限保护，本轮结束"
-                if hit_slot_breaker
-                else ("当前无可提交募兵订单" if not made_progress and no_change_attempts == 0 else "")
+                "当前无可提交募兵订单" if not made_progress and no_change_attempts == 0 else ""
             ),
             unmet_goal_without_progress=(not made_progress and no_change_attempts > 0),
             no_change_attempts=no_change_attempts,
@@ -809,9 +788,9 @@ class GuildOrderModule(BaseGameplayModule):
             {
                 "label": "上限来源",
                 "value": (
-                    f"安全熔断兜底（日≤{gr.effective_daily_limit}，单槽≤{gr.slot_quantity_limit}）"
+                    f"安全熔断兜底（日≤{gr.effective_daily_limit}）"
                     if gr.using_default_circuit_breaker
-                    else f"网页设定（日≤{gr.effective_daily_limit}，单槽≤{gr.slot_quantity_limit}）"
+                    else f"网页设定（日≤{gr.effective_daily_limit}）"
                 ),
             },
             {"label": "缺货策略", "value": gr.shortage_action},

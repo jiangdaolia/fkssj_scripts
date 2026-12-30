@@ -723,11 +723,6 @@ def compute_topological_net_gaps(
             if guild_orders_completed_today >= gr.effective_daily_limit:
                 skipped_sources[src] = "guild_daily_limit_reached"
                 continue
-            if gr.slot_quantity_limit is not None and any(
-                int(qty) > gr.slot_quantity_limit for qty in raw_demands.values()
-            ):
-                skipped_sources[src] = "guild_slot_quantity_circuit_breaker"
-                continue
 
         evaluated_sources.append(src)
         src_reservations: dict[str, int] = {}

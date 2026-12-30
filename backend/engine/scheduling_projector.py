@@ -61,7 +61,6 @@ from backend.engine.seed_factory_planner import (
 )
 
 DEFAULT_GUILD_ORDER_DAILY_LIMIT = 5
-DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT = 10
 
 DemandSwitchResolver = Callable[[Mapping[str, Any]], bool]
 
@@ -222,14 +221,13 @@ class ResidentOrderProjection:
 
 @dataclass(frozen=True)
 class GuildRecruitmentProjection:
-    """联盟募兵投影（含独立执行的每日次数上限 + 单槽需求量安全上限双门槛、推荐城市前置约束及 aid 缺货不拆解规则）。"""
+    """联盟募兵投影（含每日次数上限、推荐城市前置约束及 aid 缺货不拆解规则）。"""
 
     enabled: bool
     configured_daily_limit: int
     effective_daily_limit: int
     daily_limit_source: Literal["user_config", "engine_default_circuit_breaker"]
     using_default_circuit_breaker: bool
-    slot_quantity_limit: int
     order_shortage_mode: str
     guild_aid_connected: bool
     decompose_shortage_to_factory: bool
@@ -315,7 +313,6 @@ class SchedulingProjection:
                 "effectiveDailyLimit": self.guild_recruitment.effective_daily_limit,
                 "dailyLimitSource": self.guild_recruitment.daily_limit_source,
                 "usingDefaultCircuitBreaker": self.guild_recruitment.using_default_circuit_breaker,
-                "slotQuantityLimit": self.guild_recruitment.slot_quantity_limit,
                 "orderShortageMode": self.guild_recruitment.order_shortage_mode,
                 "decomposeShortageToFactory": self.guild_recruitment.decompose_shortage_to_factory,
                 "shortageAction": self.guild_recruitment.shortage_action,
@@ -479,7 +476,6 @@ def project_scheduling_config(
     native_stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
     seed_stock_cap: int | None = None,
     default_guild_daily_limit: int = DEFAULT_GUILD_ORDER_DAILY_LIMIT,
-    default_guild_slot_quantity_limit: int = DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
 ) -> SchedulingProjection:
     """将 673 项网页期望配置只读投影为真实执行引擎内部排产与履约计划。"""
     explicit_demand_map = _normalize_demand_source_map(registered_demand_sources)
@@ -870,7 +866,6 @@ def project_scheduling_config(
         and bool(guild_cfg.get("order", True))
     )
     configured_daily_limit = max(0, _safe_int(guild_cfg.get("orderDailyLimit", 0), 0))
-    slot_qty_limit = max(1, int(default_guild_slot_quantity_limit))
     if configured_daily_limit > 0:
         effective_daily_limit = configured_daily_limit
         daily_limit_source: Literal["user_config", "engine_default_circuit_breaker"] = "user_config"
@@ -903,7 +898,6 @@ def project_scheduling_config(
         effective_daily_limit=effective_daily_limit,
         daily_limit_source=daily_limit_source,
         using_default_circuit_breaker=using_default_breaker,
-        slot_quantity_limit=slot_qty_limit,
         order_shortage_mode=order_shortage_mode,
         guild_aid_connected=guild_aid_connected,
         decompose_shortage_to_factory=decompose_shortage,
@@ -942,7 +936,6 @@ __all__ = [
     "CropWatermarkTarget",
     "DEFAULT_CROP_YIELD_PER_PLOT",
     "DEFAULT_GUILD_ORDER_DAILY_LIMIT",
-    "DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT",
     "DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS",
     "DEFAULT_NATIVE_STOCK_CAP",
     "DEFAULT_RECIPES_YAML_PATH",

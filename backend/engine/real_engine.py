@@ -87,7 +87,6 @@ from backend.engine.safety_runtime import (
 )
 from backend.engine.scheduling_projector import (
     DEFAULT_GUILD_ORDER_DAILY_LIMIT,
-    DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
     DEFAULT_NATIVE_STOCK_CAP,
     SchedulingProjection,
     project_scheduling_config,
@@ -433,7 +432,6 @@ class RealExecutionEngine:
         rng: random.Random | None = None,
         native_stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
         default_guild_daily_limit: int = DEFAULT_GUILD_ORDER_DAILY_LIMIT,
-        default_guild_slot_quantity_limit: int = DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
         window_lock_probe: WindowLockProbe | None = None,
         display_sleep_guard: DisplaySleepGuard | None = None,
     ) -> None:
@@ -469,7 +467,6 @@ class RealExecutionEngine:
         self._rng = random.Random(20261214) if rng is None else rng
         self._native_stock_cap = max(1, int(native_stock_cap))
         self._default_guild_daily_limit = max(1, int(default_guild_daily_limit))
-        self._default_guild_slot_quantity_limit = max(1, int(default_guild_slot_quantity_limit))
 
         self._module_registry: ModuleRegistry = (
             build_default_module_registry() if module_registry is None else module_registry
@@ -889,7 +886,6 @@ class RealExecutionEngine:
             module_registry=self._module_registry,
             native_stock_cap=self._native_stock_cap,
             default_guild_daily_limit=self._default_guild_daily_limit,
-            default_guild_slot_quantity_limit=self._default_guild_slot_quantity_limit,
         )
 
     @staticmethod
