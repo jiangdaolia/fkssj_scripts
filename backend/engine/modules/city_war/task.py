@@ -6,10 +6,12 @@
    共 7 个宝箱，严格跳过最后一个（右侧无 `>` 箭头），其余可领则领并记录前 6 个宝箱的下次倒计时；
 3. 三舰队循环盯防（`world.cityWar.fleets.{0,1,2}.enabled`）：
    - 读取左下「我的舰队」状态；
-   - 任一启用舰队为空闲：点击左上第一条攻防快捷入口（`进攻*` / `防守*`）→ 城市弹窗点 `进攻` / `防守` →
+   - 任一启用舰队为空闲或驻防：点击左上第一条攻防快捷入口（`进攻*` / `防守*`）→ 城市弹窗点 `进攻` / `防守` →
      在 `选择舰队` 中对显示 `耐久不足` 的空闲舰队通过 `world_fleet_free_repair` 强上下文证明点击免费 `维修`
-     （绝不碰 `>>` 钻石加速），对健康空闲舰队勾选出征；随后关闭未自动收起的弹窗，继续盯左下倒计时；
-   - 无空闲且存在非倒计时非空闲状态（如 `备战中` / `交战中`）：每 5 秒截帧巡检一次；
+     （严禁放宽至驻防舰队，绝不碰 `>>` 钻石加速），对健康且复选框可见的空闲与驻防舰队一次性合并勾选出征；
+     若仅驻防舰队且确认当前目标无可操作舰队，按「入口+驻防舰队集合」抑制重复弹窗（视觉兜底按 15 秒退避冷却），
+     并维持 5 秒轻轮询以便优先目标切换时立即转场；
+   - 无空闲无驻防且存在非倒计时忙碌状态（如 `备战中` / `交战中`）：每 5 秒截帧巡检一次；
    - 全部启用舰队均在倒计时：等待最早倒计时清零后再截帧确认状态；
    - 舰队等待与宝箱倒计时取 `min(...)` 决定下次唤醒（CODING_STANDARDS #5）。
 4. 离场委托 `WorldNavigator.withdraw` 幂等规范撤退回干净基地主界面。
@@ -57,16 +59,21 @@ from backend.engine.modules.city_war.layout import (
 from backend.engine.modules.city_war.loop_logic import (
     CITY_WAR_CHEST_BUFFER_S,
     CITY_WAR_POLL_INTERVAL_S,
+    GarrisonDispatchSuppression,
+    build_garrison_suppression,
     compute_fleet_wait_s,
     compute_next_step_wait_s,
     is_city_war_pre_open_grace,
     is_within_city_war_window,
     next_city_war_window_start_ms,
+    reconcile_garrison_suppression,
     resolve_enabled_fleet_indices,
 )
 from backend.engine.modules.city_war.vision import (
     ChestModalScan,
     ChestState,
+    CityWarFleetState,
+    CityWarShortcut,
     find_city_popup_action,
     find_first_city_war_shortcut,
     inspect_fleet_select_durability,
@@ -107,6 +114,15 @@ MAX_LOOP_ITERATIONS: int = 720
 MAX_CHEST_CLAIMS_PER_OPEN: int = 6
 MAX_INACTIVE_CONSECUTIVE: int = 3
 MAX_REWARD_DISMISS_CLICKS: int = 3
+
+
+@dataclass(frozen=True)
+class _DispatchAttemptResult:
+    repaired: int = 0
+    dispatched: int = 0
+    had_shortcut: bool = False
+    shortcut: CityWarShortcut | None = None
+    no_actionable_fleet: bool = False
 
 
 @dataclass
@@ -405,6 +421,16 @@ class CityWarTask(BaseAutonomousTask):
             except RuntimeError:
                 pass
 
+    def _scan_first_shortcut(
+        self, ctx: TaskExecutionContext, world_frame: CapturedFrame
+    ) -> CityWarShortcut | None:
+        shortcut_lines = _io.ocr_lines(
+            ctx, world_frame, CITY_WAR_SHORTCUT_ROI, roi_name="city_war_shortcut"
+        )
+        return find_first_city_war_shortcut(
+            shortcut_lines, frame_bgr=world_frame.frame_bgr
+        )
+
     def _handle_idle_fleets(
         self,
         ctx: TaskExecutionContext,
@@ -412,16 +438,17 @@ class CityWarTask(BaseAutonomousTask):
         enabled_fleets: Sequence[int],
         *,
         evidences: list[ActionEvidence],
-    ) -> tuple[int, int, bool]:
-        """处理空闲舰队，返回 `(维修数, 出征数, 是否命中攻防快捷入口)`。"""
-        shortcut_lines = _io.ocr_lines(
-            ctx, world_frame, CITY_WAR_SHORTCUT_ROI, roi_name="city_war_shortcut"
-        )
-        shortcut = find_first_city_war_shortcut(
-            shortcut_lines, frame_bgr=world_frame.frame_bgr
+        pre_scanned_shortcut: CityWarShortcut | None = None,
+        shortcut_already_scanned: bool = False,
+    ) -> _DispatchAttemptResult:
+        """处理空闲与驻防舰队：点击左上第 1 条快捷入口，空闲残血免费维修，健康空闲与可勾选驻防舰队同屏合并出征。"""
+        shortcut = (
+            pre_scanned_shortcut
+            if shortcut_already_scanned
+            else self._scan_first_shortcut(ctx, world_frame)
         )
         if shortcut is None:
-            return 0, 0, False
+            return _DispatchAttemptResult(had_shortcut=False)
 
         logger.warning(
             "[cityWar] 点击首个快捷入口 %s(%s) click_pt=%s",
@@ -459,7 +486,11 @@ class CityWarTask(BaseAutonomousTask):
                 [ln.compact for ln in title_lines],
                 [(ln.compact, ln.bbox) for ln in ring_lines],
             )
-            return 0, 0, True
+            return _DispatchAttemptResult(
+                had_shortcut=True,
+                shortcut=shortcut,
+                no_actionable_fleet=True,
+            )
 
         logger.warning(
             "[cityWar] 识别城市动作 %s(%s) click_pt=%s",
@@ -474,13 +505,17 @@ class CityWarTask(BaseAutonomousTask):
             logger.warning(
                 "[cityWar] 点击 %s 后未识别到选择舰队弹窗", action.action_word
             )
-            return 0, 0, True
+            return _DispatchAttemptResult(
+                had_shortcut=True,
+                shortcut=shortcut,
+                no_actionable_fleet=False,
+            )
 
         repaired = 0
         dispatched = 0
         enabled_set = set(int(i) for i in enabled_fleets)
 
-        # 1. 先检查所有启用且空闲的舰队：显示耐久不足 -> 点击免费维修
+        # 1. 先检查所有启用且空闲的舰队：显示耐久不足 -> 点击免费维修（强上下文证明严格仅限空闲中）
         popup_lines = _io.ocr_lines(
             ctx, fs_frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan"
         )
@@ -507,19 +542,24 @@ class CityWarTask(BaseAutonomousTask):
                 )
                 snapshot = self._fleet_service.read_fleet_select(ctx, fs_frame)
                 if snapshot is None:
-                    return repaired, dispatched, True
+                    return _DispatchAttemptResult(
+                        repaired=repaired,
+                        dispatched=dispatched,
+                        had_shortcut=True,
+                        shortcut=shortcut,
+                    )
                 popup_lines = _io.ocr_lines(
                     ctx, fs_frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan"
                 )
                 dur_map = inspect_fleet_select_durability(popup_lines)
 
-        # 2. 对健康（非耐久不足）且空闲的启用舰队勾选并出征
+        # 2. 对健康（非耐久不足）且复选框可见的启用空闲 / 驻防舰队一次性合并勾选并出征
         rows_by_idx = {r.index: r for r in snapshot.rows}
         healthy_targets = [
             idx
             for idx in sorted(enabled_set)
             if idx in dur_map
-            and dur_map[idx].is_idle
+            and (dur_map[idx].is_idle or dur_map[idx].is_garrisoned)
             and not dur_map[idx].low_durability
             and idx in rows_by_idx
             and rows_by_idx[idx].checkbox is not CheckboxState.HIDDEN
@@ -541,7 +581,12 @@ class CityWarTask(BaseAutonomousTask):
                 fs_frame = _io.capture(ctx)
                 snapshot = self._fleet_service.read_fleet_select(ctx, fs_frame)
                 if snapshot is None:
-                    return repaired, dispatched, True
+                    return _DispatchAttemptResult(
+                        repaired=repaired,
+                        dispatched=dispatched,
+                        had_shortcut=True,
+                        shortcut=shortcut,
+                    )
             self._republish_layer_a_hazards(ctx, fs_frame)
 
             can_depart = (
@@ -579,7 +624,12 @@ class CityWarTask(BaseAutonomousTask):
                             frame_id=after.frame_id,
                         )
                     )
-                    return repaired, dispatched, True
+                    return _DispatchAttemptResult(
+                        repaired=repaired,
+                        dispatched=dispatched,
+                        had_shortcut=True,
+                        shortcut=shortcut,
+                    )
                 fs_frame = after
             else:
                 logger.warning(
@@ -591,9 +641,15 @@ class CityWarTask(BaseAutonomousTask):
                     snapshot.gasoline_cost,
                 )
 
-        # 3. 仅维修或未能出征时安全关闭 `选择舰队` 弹窗，继续盯左下倒计时
+        # 3. 仅维修、无可选舰队或因缺油/校验未过未能出征时安全关闭 `选择舰队` 弹窗，继续盯左下倒计时
         _io.click(ctx, FLEET_SELECT_SAFE_CLOSE_PT, label="city_war:close_fleet_select")
-        return repaired, dispatched, True
+        return _DispatchAttemptResult(
+            repaired=repaired,
+            dispatched=dispatched,
+            had_shortcut=True,
+            shortcut=shortcut,
+            no_actionable_fleet=(repaired == 0 and not healthy_targets),
+        )
 
     @staticmethod
     def _publish_live_stats(
@@ -652,6 +708,7 @@ class CityWarTask(BaseAutonomousTask):
         chests_done_today = False
         inactive_streak = 0
         current_frame = self._entry_frame
+        garrison_suppression: GarrisonDispatchSuppression | None = None
 
         for step in range(self._max_iterations):
             _io.raise_if_interrupted(ctx)
@@ -711,29 +768,88 @@ class CityWarTask(BaseAutonomousTask):
                     ctx, frame, WORLD_FLEET_BAR_ROI, roi_name="world_fleet_bar"
                 )
                 slots = parse_city_war_fleet_bar(bar_lines) or ()
-                fleet_wait_s = compute_fleet_wait_s(slots, enabled_fleets)
+                enabled_set = set(int(i) for i in enabled_fleets)
+                relevant_slots = [s for s in slots if s.index in enabled_set]
+                has_idle = any(
+                    s.state is CityWarFleetState.IDLE for s in relevant_slots
+                )
+                garrisoned_indices = tuple(
+                    sorted(
+                        s.index
+                        for s in relevant_slots
+                        if s.state is CityWarFleetState.GARRISONED
+                    )
+                )
+
+                pre_scanned_shortcut: CityWarShortcut | None = None
+                shortcut_scanned = False
+                suppress_garrison = False
+                fallback_remaining_s: float | None = None
+                if not garrisoned_indices:
+                    garrison_suppression = None
+                elif not has_idle and garrison_suppression is not None:
+                    pre_scanned_shortcut = self._scan_first_shortcut(ctx, frame)
+                    shortcut_scanned = True
+                    (
+                        garrison_suppression,
+                        suppress_garrison,
+                        fallback_remaining_s,
+                    ) = reconcile_garrison_suppression(
+                        garrison_suppression,
+                        garrisoned_indices=garrisoned_indices,
+                        shortcut=pre_scanned_shortcut,
+                        now_ms=ctx.now_ms(),
+                    )
+
+                fleet_wait_s = compute_fleet_wait_s(
+                    slots,
+                    enabled_fleets,
+                    suppress_garrison_dispatch=suppress_garrison,
+                )
+                if suppress_garrison and fallback_remaining_s is not None:
+                    fleet_wait_s = min(fleet_wait_s, max(0.5, fallback_remaining_s))
 
                 if fleet_wait_s == 0.0:
-                    repaired, dispatched, had_shortcut = self._handle_idle_fleets(
-                        ctx, frame, enabled_fleets, evidences=evidences
+                    attempt = self._handle_idle_fleets(
+                        ctx,
+                        frame,
+                        enabled_fleets,
+                        evidences=evidences,
+                        pre_scanned_shortcut=pre_scanned_shortcut,
+                        shortcut_already_scanned=shortcut_scanned,
                     )
                     prev_dispatched = stats.dispatched_count
-                    stats.repaired_count += repaired
-                    stats.dispatched_count += dispatched
-                    if repaired > 0 or dispatched > 0:
+                    stats.repaired_count += attempt.repaired
+                    stats.dispatched_count += attempt.dispatched
+                    if attempt.repaired > 0 or attempt.dispatched > 0:
+                        garrison_suppression = None
                         crossed_milestone = (stats.dispatched_count // 5) > (
                             prev_dispatched // 5
                         )
                         self._publish_live_stats(
-                            ctx, stats, emit_event=crossed_milestone or repaired > 0
+                            ctx,
+                            stats,
+                            emit_event=crossed_milestone or attempt.repaired > 0,
                         )
-                    if had_shortcut:
+                    if attempt.had_shortcut:
                         inactive_streak = 0
-                        if repaired > 0 or dispatched > 0:
+                        if attempt.repaired > 0 or attempt.dispatched > 0:
                             continue
-                        # 识别到快捷入口但因油量不足/校验未过未能出征时强制退避，严禁零休眠热循环
+                        if (
+                            not has_idle
+                            and garrisoned_indices
+                            and attempt.shortcut is not None
+                            and attempt.no_actionable_fleet
+                        ):
+                            garrison_suppression = build_garrison_suppression(
+                                attempt.shortcut,
+                                garrisoned_indices,
+                                now_ms=ctx.now_ms(),
+                            )
+                        # 识别到快捷入口但无可派舰队或因油量不足/校验未过未能出征时强制退避，严禁零休眠热循环
                         fleet_wait_s = CITY_WAR_POLL_INTERVAL_S
                     else:
+                        garrison_suppression = None
                         if not war_active and not is_city_war_pre_open_grace(
                             ctx.now_ms()
                         ):

@@ -35,6 +35,7 @@ _HHMMSS_RE = re.compile(
     r"(?<!\d)(\d{1,2})(?:\s*[:：]\s*(\d{2})\s*[:：.\s]\s*|\s+(\d{2})\s*[:：]\s*)(\d{2})(?!\d)"
 )
 _IDLE_TEXT_RE = re.compile(r"空.{0,2}中|空闲")
+_GARRISON_KEYWORDS: tuple[str, ...] = ("驻防", "驻守")
 
 # 宝箱视觉判别阈值（实测自 2026-12-22 城市争夺战弹窗实机帧）
 _CHEST_GREEN_CHECK_HSV = ((35, 110, 120), (85, 255, 255))
@@ -54,8 +55,9 @@ class CityWarFleetState(str, Enum):
     """世界大地图左下「我的舰队」单槽城战细分状态。"""
 
     IDLE = "idle"
+    GARRISONED = "garrisoned"  # 驻防中（城战期间可响应左上第 1 顺位快捷入口直接转场出征）
     COUNTDOWN = "countdown"
-    ACTIVE_BUSY = "active_busy"  # 备战中 / 交战中 / 战斗中 / 驻防中（非空闲且非倒计时 -> 5秒轮询）
+    ACTIVE_BUSY = "active_busy"  # 备战中 / 交战中 / 战斗中 / 行军 / 维修（非空闲非驻防且非倒计时 -> 5 秒轮询）
     UNKNOWN = "unknown"
 
 
@@ -75,6 +77,7 @@ class CityWarShortcut:
     action: Literal["attack", "defend"]
     click_pt: tuple[float, float]
     bbox: tuple[int, int, int, int]
+    is_visual_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -97,6 +100,7 @@ class FleetDurabilityRow:
     low_durability: bool
     has_repair_button: bool
     repair_pt: tuple[float, float] | None = None
+    is_garrisoned: bool = False
 
 
 class ChestState(str, Enum):
@@ -154,7 +158,7 @@ class ChestModalScan:
 
 
 def parse_fleet_bar_state(text: str) -> tuple[CityWarFleetState, int | None] | None:
-    """解析单槽状态文本：空闲 / 倒计时 MM:SS / 非空闲非倒计时（备战/交战/驻防）。"""
+    """解析单槽状态文本：空闲 / 驻防 / 倒计时 MM:SS / 非空闲非驻防非倒计时（备战/交战/行军/维修）。"""
     compact = re.sub(r"\s+", "", str(text or ""))
     if not compact:
         return None
@@ -165,7 +169,9 @@ def parse_fleet_bar_state(text: str) -> tuple[CityWarFleetState, int | None] | N
         return CityWarFleetState.COUNTDOWN, int(match.group(1)) * 60 + int(
             match.group(2)
         )
-    if any(kw in compact for kw in ("备战", "交战", "战斗", "驻防", "行军", "维修")):
+    if any(kw in compact for kw in _GARRISON_KEYWORDS):
+        return CityWarFleetState.GARRISONED, None
+    if any(kw in compact for kw in ("备战", "交战", "战斗", "行军", "维修")):
         return CityWarFleetState.ACTIVE_BUSY, None
     return None
 
@@ -324,6 +330,7 @@ def find_first_city_war_shortcut(
                 action=icon_action,
                 click_pt=CITY_WAR_FIRST_SHORTCUT_PT,
                 bbox=CITY_WAR_FIRST_SHORTCUT_ICON_ROI,
+                is_visual_fallback=True,
             )
     return None
 
@@ -420,6 +427,9 @@ def inspect_fleet_select_durability(
         if not row_lines:
             continue
         is_idle = any(_IDLE_TEXT_RE.search(ln.compact) for ln in row_lines)
+        is_garrisoned = any(
+            kw in ln.compact for ln in row_lines for kw in _GARRISON_KEYWORDS
+        )
         has_countdown = any(_MMSS_RE.search(ln.compact) for ln in row_lines)
         low_dur = any(
             "耐久不足" in ln.compact or "耐久" in ln.compact for ln in row_lines
@@ -439,6 +449,7 @@ def inspect_fleet_select_durability(
             low_durability=low_dur,
             has_repair_button=repair_line is not None,
             repair_pt=repair_line.center if repair_line is not None else None,
+            is_garrisoned=is_garrisoned and not has_countdown and not is_idle,
         )
     return result
 

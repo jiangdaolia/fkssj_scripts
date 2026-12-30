@@ -35,11 +35,14 @@ from backend.engine.modules.city_war.layout import (
     CITY_WAR_MODAL_CLOSE_X_PT,
 )
 from backend.engine.modules.city_war.loop_logic import (
+    CITY_WAR_GARRISON_FALLBACK_COOLDOWN_S,
     CITY_WAR_POLL_INTERVAL_S,
+    build_garrison_suppression,
     compute_fleet_wait_s,
     compute_next_step_wait_s,
     is_within_city_war_window,
     next_city_war_window_start_ms,
+    reconcile_garrison_suppression,
     resolve_enabled_fleet_indices,
 )
 from backend.engine.modules.city_war.task import (
@@ -55,8 +58,10 @@ from backend.engine.modules.city_war.vision import (
     ChestState,
     CityWarFleetSlot,
     CityWarFleetState,
+    CityWarShortcut,
     find_city_popup_action,
     find_first_city_war_shortcut,
+    inspect_fleet_select_durability,
     parse_city_war_chest_modal,
     parse_city_war_fleet_bar,
 )
@@ -1058,3 +1063,648 @@ def test_city_war_prewar_repair_coords_blacklist_free_and_live_stats() -> None:
     assert outputs[CITY_WAR_MODULE_ID] is stats
     assert len(events) == 1
     assert "已出征 5 次" in events[0]["desc"]
+
+
+# ---------------------------------------------------------------------------
+# 5. 城战驻防舰队转场出征、防死循环抑制与视觉兜底 15s 冷却回归测试
+# ---------------------------------------------------------------------------
+
+
+def test_garrison_fleet_parsing_wait_and_suppression_rules() -> None:
+    # 1. 左下舰队条区分空闲 / 驻防（兼容驻守）/ 备战 / 倒计时
+    bar_lines = [
+        _line("我的", 370, 1345, 415, 1372),
+        _line("舰队", 365, 1377, 415, 1406),
+        _line("驻防中", 73, 1392, 126, 1414),
+        _line("驻守中", 185, 1392, 238, 1414),
+        _line("交战中", 299, 1392, 347, 1414),
+    ]
+    slots = parse_city_war_fleet_bar(bar_lines)
+    assert slots is not None
+    assert [s.state for s in slots] == [
+        CityWarFleetState.GARRISONED,
+        CityWarFleetState.GARRISONED,
+        CityWarFleetState.ACTIVE_BUSY,
+    ]
+
+    # 2. 等待时长：存在驻防未抑制 -> 0.0；已抑制即使另有倒计时也维持 5s 轻轮询；存在空闲永不受抑制
+    mixed_garrison_cd = (
+        CityWarFleetSlot(0, CityWarFleetState.GARRISONED, None),
+        CityWarFleetSlot(1, CityWarFleetState.COUNTDOWN, 45),
+    )
+    assert compute_fleet_wait_s(mixed_garrison_cd, (0, 1)) == 0.0
+    assert (
+        compute_fleet_wait_s(
+            mixed_garrison_cd, (0, 1), suppress_garrison_dispatch=True
+        )
+        == CITY_WAR_POLL_INTERVAL_S
+    )
+    mixed_idle_garrison = (
+        CityWarFleetSlot(0, CityWarFleetState.GARRISONED, None),
+        CityWarFleetSlot(1, CityWarFleetState.IDLE, None),
+    )
+    assert (
+        compute_fleet_wait_s(
+            mixed_idle_garrison, (0, 1), suppress_garrison_dispatch=True
+        )
+        == 0.0
+    )
+
+    # 3. 选队弹窗耐久行识别 is_garrisoned 且与 is_idle 互斥
+    dur = inspect_fleet_select_durability(
+        [
+            _line("舰队一", 265, 455, 369, 491),
+            _line("空闲中", 635, 458, 715, 492),
+            _line("舰队二", 262, 715, 364, 754),
+            _line("驻防中", 635, 718, 715, 753),
+            _line("舰队三", 262, 976, 364, 1015),
+            _line("驻守中", 635, 978, 715, 1012),
+            _line("耐久不足", 114, 1152, 204, 1183),
+            _line("维修", 741, 980, 799, 1017),
+        ]
+    )
+    assert dur[0].is_idle and not dur[0].is_garrisoned
+    assert dur[1].is_garrisoned and not dur[1].is_idle and not dur[1].low_durability
+    assert dur[2].is_garrisoned and dur[2].low_durability and dur[2].has_repair_button
+
+    # 4. 抑制键演进：同入口同集合保持抑制；集合收缩后再回归立刻解锁；换入口立刻解锁
+    sc_g3 = CityWarShortcut("进攻要塞G3", "attack", (72.0, 478.0), (20, 442, 125, 515))
+    sc_h5 = CityWarShortcut("防守堡垒H5", "defend", (72.0, 478.0), (20, 442, 125, 515))
+    sup = build_garrison_suppression(sc_g3, (0, 1), now_ms=10_000)
+
+    sup2, suppressed, rem = reconcile_garrison_suppression(
+        sup, garrisoned_indices=(0, 1), shortcut=sc_g3, now_ms=15_000
+    )
+    assert suppressed is True and rem is None and sup2 == sup
+
+    # 舰队二离队 -> 收缩记录至 (0,)，仍对舰队一保持抑制
+    sup_narrow, suppressed_n, _ = reconcile_garrison_suppression(
+        sup2, garrisoned_indices=(0,), shortcut=sc_g3, now_ms=20_000
+    )
+    assert suppressed_n is True and sup_narrow is not None
+    assert sup_narrow.garrisoned_indices == (0,)
+
+    # 舰队二重新回到驻防 -> 不再是 (0,) 的子集 -> 立刻解锁
+    sup_unlock_fleet, suppressed_uf, _ = reconcile_garrison_suppression(
+        sup_narrow, garrisoned_indices=(0, 1), shortcut=sc_g3, now_ms=25_000
+    )
+    assert suppressed_uf is False and sup_unlock_fleet is None
+
+    # 左上第 1 条入口换城 -> 立刻解锁
+    sup_unlock_city, suppressed_uc, _ = reconcile_garrison_suppression(
+        sup, garrisoned_indices=(0, 1), shortcut=sc_h5, now_ms=20_000
+    )
+    assert suppressed_uc is False and sup_unlock_city is None
+
+    # 5. 视觉兜底入口按 15 秒退避冷却，到期或攻防色切换即解锁
+    sc_fb_atk = CityWarShortcut(
+        "首个攻城入口(视觉兜底)",
+        "attack",
+        (72.0, 478.0),
+        (20, 442, 125, 515),
+        is_visual_fallback=True,
+    )
+    sc_fb_def = CityWarShortcut(
+        "首个守城入口(视觉兜底)",
+        "defend",
+        (72.0, 478.0),
+        (20, 442, 125, 515),
+        is_visual_fallback=True,
+    )
+    fb_sup = build_garrison_suppression(sc_fb_atk, (0,), now_ms=10_000)
+    assert fb_sup.shortcut_key is None
+    assert fb_sup.retry_after_ms == 10_000 + int(
+        CITY_WAR_GARRISON_FALLBACK_COOLDOWN_S * 1000
+    )
+    _, fb_blocked, fb_rem = reconcile_garrison_suppression(
+        fb_sup, garrisoned_indices=(0,), shortcut=sc_fb_atk, now_ms=16_000
+    )
+    assert fb_blocked is True and fb_rem == 9.0
+    _, fb_expired, _ = reconcile_garrison_suppression(
+        fb_sup, garrisoned_indices=(0,), shortcut=sc_fb_atk, now_ms=25_000
+    )
+    assert fb_expired is False
+    _, fb_switched, _ = reconcile_garrison_suppression(
+        fb_sup, garrisoned_indices=(0,), shortcut=sc_fb_def, now_ms=16_000
+    )
+    assert fb_switched is False
+
+
+def test_city_war_mixed_idle_and_garrison_dispatch_skips_garrison_repair() -> None:
+    """同屏混编出征：健康空闲 + 可勾选健康驻防合并勾选一次出征；驻防耐久不足绝不触碰免费维修。"""
+    clock = _FakeClock(now_ms=_shanghai_ms(2026, 12, 30, 20, 10, 0))
+
+    @dataclass
+    class _MixedHarness:
+        clock: _FakeClock
+        screen: str = "world"
+        checked: set[int] = field(default_factory=lambda: {0})
+        dispatched_indices: tuple[int, ...] = ()
+        clicks: list[tuple[str, tuple[float, float]]] = field(default_factory=list)
+        proof_calls: list[int] = field(default_factory=list)
+        sleeps: list[float] = field(default_factory=list)
+        seq: int = 0
+
+        def capture_frame(self) -> CapturedFrame:
+            self.seq += 1
+            if self.screen == "fleet_select":
+                img = _make_fleet_select_frame_with_blue_repair(2)
+                # 舰队 1(空闲) 默认已勾选；舰队 2(驻防其他城) 未勾选；舰队 3(驻防+耐久不足) 隐藏复选框
+                for row_idx in (0, 1):
+                    color = (50, 230, 60) if row_idx in self.checked else (20, 20, 20)
+                    cv2.rectangle(
+                        img,
+                        (36, 425 + 260 * row_idx + 10),
+                        (92, 425 + 260 * row_idx + 64),
+                        color,
+                        -1,
+                    )
+            else:
+                img = np.full((REF_WIN_H, REF_WIN_W, 3), 25, dtype=np.uint8)
+            return CapturedFrame(
+                frame_id=f"m-{self.seq}",
+                frame_bgr=img,
+                timestamp_s=self.clock.now_ms / 1000.0,
+            )
+
+        def check_clean_hud(self, frame_bgr: np.ndarray) -> Any:
+            _ = frame_bgr
+            return type("H", (), {"is_clean_hud": False})()
+
+        def match_ui_anchor(self, frame_bgr: np.ndarray, name: str, **kw: Any) -> Any:
+            _ = (frame_bgr, kw)
+            matched = name == "hud_return_to_base" and self.screen == "world"
+            return type("M", (), {"matched": matched, "score": 0.99 if matched else 0.0})()
+
+        def ocr_roi(
+            self,
+            frame_bgr: np.ndarray,
+            roi: tuple[int, int, int, int],
+            *,
+            roi_name: str = "",
+            **kw: Any,
+        ) -> list[OcrLine]:
+            _ = (frame_bgr, kw)
+            rx1, ry1 = roi[0], roi[1]
+
+            def _rel(text: str, x1: int, y1: int, x2: int, y2: int) -> OcrLine:
+                return OcrLine(text, 0.99, (x1 - rx1, y1 - ry1, x2 - rx1, y2 - ry1))
+
+            if self.screen == "world":
+                if roi_name == "city_war_status":
+                    return [_rel("城战进行中", 90, 400, 220, 432)]
+                if roi_name == "city_war_shortcut":
+                    return [_rel("进攻要塞G3", 44, 513, 151, 540)]
+                if roi_name == "world_fleet_bar":
+                    if not self.dispatched_indices:
+                        return [
+                            _rel("我的", 370, 1345, 415, 1372),
+                            _rel("舰队", 365, 1377, 415, 1406),
+                            _rel("空闲中", 73, 1392, 126, 1414),
+                            _rel("驻防中", 185, 1392, 238, 1414),
+                            _rel("驻防中", 299, 1392, 347, 1414),
+                        ]
+                    return [
+                        _rel("我的", 370, 1345, 415, 1372),
+                        _rel("舰队", 365, 1377, 415, 1406),
+                        _rel("00:35", 73, 1394, 126, 1414),
+                        _rel("00:40", 185, 1394, 238, 1414),
+                        _rel("00:50", 299, 1394, 347, 1414),
+                    ]
+                return []
+            if self.screen == "city_popup":
+                if roi_name == "city_popup_title":
+                    return [_rel("城市:要塞G3", 338, 338, 554, 383)]
+                if roi_name == "city_popup_ring":
+                    return [_rel("进攻", 598, 1068, 661, 1107)]
+                return []
+            if self.screen == "fleet_select":
+                if roi_name == "world_popup_scan":
+                    return [
+                        _rel("选择舰队", 359, 335, 535, 388),
+                        _rel("舰队一", 265, 455, 369, 491),
+                        _rel("空闲中", 635, 458, 715, 492),
+                        _rel("舰队二", 262, 715, 364, 754),
+                        _rel("驻防中", 635, 718, 715, 753),
+                        _rel("舰队三", 262, 976, 364, 1015),
+                        _rel("驻防中", 635, 978, 715, 1012),
+                        _rel("耐久不足", 114, 1152, 204, 1183),
+                        _rel("维修", 741, 980, 799, 1017),
+                        _rel("943917/1000", 560, 1235, 700, 1270),
+                        _rel("舰队详情", 206, 1291, 382, 1344),
+                        _rel("出征", 564, 1292, 656, 1343),
+                    ]
+                if roi_name == "fleet_select_gasoline":
+                    return [_rel("943917/1000", 560, 1235, 700, 1270)]
+            return []
+
+        def issue_fleet_free_repair_proof(
+            self, frame_bgr: np.ndarray, *, frame_id: str, row_index: int
+        ) -> Any:
+            _ = (frame_bgr, frame_id)
+            self.proof_calls.append(row_index)
+            return None
+
+        def click(self, x: float, y: float, *, label: str = "", **kw: Any) -> None:
+            _ = kw
+            self.clicks.append((label, (float(x), float(y))))
+            if label.startswith("city_war:click_first_shortcut:"):
+                self.screen = "city_popup"
+            elif label.startswith("city_war:click_city_"):
+                self.screen = "fleet_select"
+            elif label.startswith("city_war:toggle_fleet_"):
+                idx = int(label.rsplit("_", 1)[-1]) - 1
+                if idx in self.checked:
+                    self.checked.remove(idx)
+                else:
+                    self.checked.add(idx)
+            elif label == "city_war:depart":
+                self.dispatched_indices = tuple(sorted(self.checked))
+                self.screen = "world"
+            elif label == "city_war:close_fleet_select":
+                self.screen = "world"
+
+        def sleep_interruptible(self, seconds: float, **kw: Any) -> None:
+            _ = kw
+            self.sleeps.append(float(seconds))
+            self.clock.advance_s(float(seconds))
+
+        def click_with_context_proof(self, proof: Any, *, label: str = "") -> None:
+            raise AssertionError(f"驻防舰队严禁触发免费维修证明点击: {proof} {label}")
+
+    harness = _MixedHarness(clock=clock)
+    ports = PlatformPorts(
+        window=harness,  # type: ignore[arg-type]
+        input_driver=harness,  # type: ignore[arg-type]
+        activity_monitor=harness,  # type: ignore[arg-type]
+        overlay_bar=harness,  # type: ignore[arg-type]
+        vision=harness,  # type: ignore[arg-type]
+        clock=harness,  # type: ignore[arg-type]
+        notifier=harness,  # type: ignore[arg-type]
+    )
+    desired = {
+        "world": {
+            "cityWar": {
+                "enabled": True,
+                "online": False,
+                "fleets": [{"enabled": True}, {"enabled": True}, {"enabled": True}],
+            }
+        }
+    }
+    ctx = TaskExecutionContext(
+        account_id=1,
+        epoch="ep-mixed",
+        day_key="2026-12-30",
+        desired_config=desired,
+        projection=project_scheduling_config(desired),
+        ports=ports,
+        clock_fn=lambda: clock.now_ms,
+        tuning=ExecutionTuningConfig(post_click_settle_s=0.0),
+        current_task_id=CITY_WAR_TASK_ID,
+    )
+    task = CityWarTask(max_iterations=2)
+    entry = task.enter(ctx)
+    assert entry.verified
+    task.execute(ctx, entry=entry)
+
+    assert harness.dispatched_indices == (0, 1)
+    assert harness.proof_calls == []
+    stats = ctx.get_module_output(CITY_WAR_MODULE_ID)
+    assert isinstance(stats, CityWarRunStats)
+    assert stats.dispatched_count == 2
+    assert stats.repaired_count == 0
+
+
+def test_city_war_garrison_suppression_prevents_loop_and_dispatches_on_target_switch() -> (
+    None
+):
+    """驻防已在第 1 顺位城池时抑制重复弹窗（保 5s 轻轮询），左上目标一换立刻转场出征。"""
+    clock = _FakeClock(now_ms=_shanghai_ms(2026, 12, 30, 20, 15, 0))
+
+    @dataclass
+    class _SwitchHarness:
+        clock: _FakeClock
+        screen: str = "world"
+        shortcut_clicks: int = 0
+        fleet0_checked: bool = False
+        fleet0_dispatched: bool = False
+        clicks: list[str] = field(default_factory=list)
+        sleeps: list[float] = field(default_factory=list)
+        seq: int = 0
+
+        @property
+        def target_switched(self) -> bool:
+            # 经过 2 次 5s 轻轮询后（+10s），左上第 1 条入口切换为「防守堡垒H5」
+            return self.clock.now_ms >= _shanghai_ms(2026, 12, 30, 20, 15, 10)
+
+        def capture_frame(self) -> CapturedFrame:
+            self.seq += 1
+            if self.screen == "fleet_select":
+                img = np.full((REF_WIN_H, REF_WIN_W, 3), 240, dtype=np.uint8)
+                # 目标切换前：舰队 1 已驻防在要塞G3，复选框隐藏；切换后：可勾选转场至堡垒H5
+                if self.target_switched:
+                    color = (50, 230, 60) if self.fleet0_checked else (20, 20, 20)
+                    cv2.rectangle(
+                        img,
+                        (36, 425 + 10),
+                        (92, 425 + 64),
+                        color,
+                        -1,
+                    )
+            else:
+                img = np.full((REF_WIN_H, REF_WIN_W, 3), 25, dtype=np.uint8)
+            return CapturedFrame(
+                frame_id=f"sw-{self.seq}",
+                frame_bgr=img,
+                timestamp_s=self.clock.now_ms / 1000.0,
+            )
+
+        def check_clean_hud(self, frame_bgr: np.ndarray) -> Any:
+            _ = frame_bgr
+            return type("H", (), {"is_clean_hud": False})()
+
+        def match_ui_anchor(self, frame_bgr: np.ndarray, name: str, **kw: Any) -> Any:
+            _ = (frame_bgr, kw)
+            matched = name == "hud_return_to_base" and self.screen == "world"
+            return type("M", (), {"matched": matched, "score": 0.99 if matched else 0.0})()
+
+        def ocr_roi(
+            self,
+            frame_bgr: np.ndarray,
+            roi: tuple[int, int, int, int],
+            *,
+            roi_name: str = "",
+            **kw: Any,
+        ) -> list[OcrLine]:
+            _ = (frame_bgr, kw)
+            rx1, ry1 = roi[0], roi[1]
+
+            def _rel(text: str, x1: int, y1: int, x2: int, y2: int) -> OcrLine:
+                return OcrLine(text, 0.99, (x1 - rx1, y1 - ry1, x2 - rx1, y2 - ry1))
+
+            if self.screen == "world":
+                if roi_name == "city_war_status":
+                    return [_rel("城战进行中", 90, 400, 220, 432)]
+                if roi_name == "city_war_shortcut":
+                    if self.target_switched:
+                        return [_rel("防守堡垒H5", 44, 513, 151, 540)]
+                    return [_rel("进攻要塞G3", 44, 513, 151, 540)]
+                if roi_name == "world_fleet_bar":
+                    if self.fleet0_dispatched:
+                        return [
+                            _rel("我的", 370, 1345, 415, 1372),
+                            _rel("舰队", 365, 1377, 415, 1406),
+                            _rel("00:30", 73, 1394, 126, 1414),
+                            _rel("00:40", 185, 1394, 238, 1414),
+                        ]
+                    return [
+                        _rel("我的", 370, 1345, 415, 1372),
+                        _rel("舰队", 365, 1377, 415, 1406),
+                        _rel("驻防中", 73, 1392, 126, 1414),
+                        _rel("00:45", 185, 1394, 238, 1414),
+                    ]
+                return []
+            if self.screen == "city_popup":
+                if roi_name == "city_popup_title":
+                    title = "城市:堡垒H5" if self.target_switched else "城市:要塞G3"
+                    return [_rel(title, 338, 338, 554, 383)]
+                if roi_name == "city_popup_ring":
+                    word = "防守" if self.target_switched else "进攻"
+                    return [_rel(word, 598, 1068, 661, 1107)]
+                return []
+            if self.screen == "fleet_select":
+                if roi_name == "world_popup_scan":
+                    return [
+                        _rel("选择舰队", 359, 335, 535, 388),
+                        _rel("舰队一", 265, 455, 369, 491),
+                        _rel("驻防中", 635, 458, 715, 492),
+                        _rel("舰队二", 262, 715, 364, 754),
+                        _rel("00:45", 641, 720, 705, 750),
+                        _rel("943917/500", 560, 1235, 700, 1270),
+                        _rel("舰队详情", 206, 1291, 382, 1344),
+                        _rel("出征", 564, 1292, 656, 1343),
+                    ]
+                if roi_name == "fleet_select_gasoline":
+                    return [_rel("943917/500", 560, 1235, 700, 1270)]
+            return []
+
+        def click(self, x: float, y: float, *, label: str = "", **kw: Any) -> None:
+            _ = (x, y, kw)
+            self.clicks.append(label)
+            if label.startswith("city_war:click_first_shortcut:"):
+                self.shortcut_clicks += 1
+                self.screen = "city_popup"
+            elif label.startswith("city_war:click_city_"):
+                self.screen = "fleet_select"
+            elif label == "city_war:toggle_fleet_1":
+                self.fleet0_checked = not self.fleet0_checked
+            elif label == "city_war:depart":
+                self.fleet0_dispatched = True
+                self.screen = "world"
+            elif label == "city_war:close_fleet_select":
+                self.screen = "world"
+
+        def sleep_interruptible(self, seconds: float, **kw: Any) -> None:
+            _ = kw
+            self.sleeps.append(float(seconds))
+            self.clock.advance_s(float(seconds))
+
+    harness = _SwitchHarness(clock=clock)
+    ports = PlatformPorts(
+        window=harness,  # type: ignore[arg-type]
+        input_driver=harness,  # type: ignore[arg-type]
+        activity_monitor=harness,  # type: ignore[arg-type]
+        overlay_bar=harness,  # type: ignore[arg-type]
+        vision=harness,  # type: ignore[arg-type]
+        clock=harness,  # type: ignore[arg-type]
+        notifier=harness,  # type: ignore[arg-type]
+    )
+    desired = {
+        "world": {
+            "cityWar": {
+                "enabled": True,
+                "online": False,
+                "fleets": [{"enabled": True}, {"enabled": True}, {"enabled": False}],
+            }
+        }
+    }
+    ctx = TaskExecutionContext(
+        account_id=1,
+        epoch="ep-switch",
+        day_key="2026-12-30",
+        desired_config=desired,
+        projection=project_scheduling_config(desired),
+        ports=ports,
+        clock_fn=lambda: clock.now_ms,
+        tuning=ExecutionTuningConfig(post_click_settle_s=0.0),
+        current_task_id=CITY_WAR_TASK_ID,
+    )
+    # Step 0: 试探「进攻要塞G3」无可选船关窗并写入抑制，等 5s
+    # Step 1 (+5s): 仍为「进攻要塞G3」且驻防未变 -> 命中抑制，零点击左上角，维持 5s 轻轮询（绝不按舰队二 45s 倒计时长睡）
+    # Step 2 (+10s): 切换为「防守堡垒H5」 -> 立刻解除抑制、点左上角并成功转场出征
+    # Step 3: 全倒计时 00:30/00:40 -> 按 min+1=31s 休眠
+    task = CityWarTask(max_iterations=4)
+    entry = task.enter(ctx)
+    assert entry.verified
+    task.execute(ctx, entry=entry)
+
+    assert harness.shortcut_clicks == 2  # 仅第 1 拍试探 + 目标切换后转场，抑制拍零点击
+    assert harness.fleet0_dispatched is True
+    assert harness.sleeps[:2] == [5.0, 5.0]
+    assert harness.sleeps[-1] == 31.0
+
+
+def test_city_war_garrison_visual_fallback_uses_15s_cooldown() -> None:
+    """左上第 1 槽走视觉兜底（无法辨别城名）时，驻防试探无果后按 15 秒退避冷却重探，绝不永久卡死。"""
+    clock = _FakeClock(now_ms=_shanghai_ms(2026, 12, 30, 20, 20, 0))
+
+    @dataclass
+    class _FallbackHarness:
+        clock: _FakeClock
+        screen: str = "world"
+        shortcut_clicks: int = 0
+        fleet0_checked: bool = False
+        fleet0_dispatched: bool = False
+        sleeps: list[float] = field(default_factory=list)
+        seq: int = 0
+
+        @property
+        def became_dispatchable(self) -> bool:
+            return self.clock.now_ms >= _shanghai_ms(2026, 12, 30, 20, 20, 15)
+
+        def capture_frame(self) -> CapturedFrame:
+            self.seq += 1
+            if self.screen == "fleet_select":
+                img = np.full((REF_WIN_H, REF_WIN_W, 3), 240, dtype=np.uint8)
+                if self.became_dispatchable:
+                    color = (50, 230, 60) if self.fleet0_checked else (20, 20, 20)
+                    cv2.rectangle(img, (36, 425 + 10), (92, 425 + 64), color, -1)
+            else:
+                img = np.full((REF_WIN_H, REF_WIN_W, 3), 25, dtype=np.uint8)
+                # 第 1 槽红黑攻城图标（OCR 漏识时触发视觉兜底）
+                cv2.rectangle(img, (30, 450), (115, 505), (20, 20, 230), -1)
+            return CapturedFrame(
+                frame_id=f"fb-{self.seq}",
+                frame_bgr=img,
+                timestamp_s=self.clock.now_ms / 1000.0,
+            )
+
+        def check_clean_hud(self, frame_bgr: np.ndarray) -> Any:
+            _ = frame_bgr
+            return type("H", (), {"is_clean_hud": False})()
+
+        def match_ui_anchor(self, frame_bgr: np.ndarray, name: str, **kw: Any) -> Any:
+            _ = (frame_bgr, kw)
+            matched = name == "hud_return_to_base" and self.screen == "world"
+            return type("M", (), {"matched": matched, "score": 0.99 if matched else 0.0})()
+
+        def ocr_roi(
+            self,
+            frame_bgr: np.ndarray,
+            roi: tuple[int, int, int, int],
+            *,
+            roi_name: str = "",
+            **kw: Any,
+        ) -> list[OcrLine]:
+            _ = (frame_bgr, kw)
+            rx1, ry1 = roi[0], roi[1]
+
+            def _rel(text: str, x1: int, y1: int, x2: int, y2: int) -> OcrLine:
+                return OcrLine(text, 0.99, (x1 - rx1, y1 - ry1, x2 - rx1, y2 - ry1))
+
+            if self.screen == "world":
+                if roi_name == "city_war_status":
+                    return [_rel("城战进行中", 90, 400, 220, 432)]
+                if roi_name == "city_war_shortcut":
+                    return []  # OCR 漏识，强制走红图标视觉兜底
+                if roi_name == "world_fleet_bar":
+                    state_txt = "00:35" if self.fleet0_dispatched else "驻防中"
+                    return [
+                        _rel("我的", 370, 1345, 415, 1372),
+                        _rel("舰队", 365, 1377, 415, 1406),
+                        _rel(state_txt, 73, 1392, 126, 1414),
+                    ]
+                return []
+            if self.screen == "city_popup":
+                if roi_name == "city_popup_title":
+                    return [_rel("城市:要塞F3", 338, 338, 554, 383)]
+                if roi_name == "city_popup_ring":
+                    return [_rel("进攻", 598, 1068, 661, 1107)]
+                return []
+            if self.screen == "fleet_select":
+                if roi_name == "world_popup_scan":
+                    return [
+                        _rel("选择舰队", 359, 335, 535, 388),
+                        _rel("舰队一", 265, 455, 369, 491),
+                        _rel("驻防中", 635, 458, 715, 492),
+                        _rel("943917/500", 560, 1235, 700, 1270),
+                        _rel("舰队详情", 206, 1291, 382, 1344),
+                        _rel("出征", 564, 1292, 656, 1343),
+                    ]
+                if roi_name == "fleet_select_gasoline":
+                    return [_rel("943917/500", 560, 1235, 700, 1270)]
+            return []
+
+        def click(self, x: float, y: float, *, label: str = "", **kw: Any) -> None:
+            _ = (x, y, kw)
+            if label.startswith("city_war:click_first_shortcut:"):
+                self.shortcut_clicks += 1
+                self.screen = "city_popup"
+            elif label.startswith("city_war:click_city_"):
+                self.screen = "fleet_select"
+            elif label == "city_war:toggle_fleet_1":
+                self.fleet0_checked = not self.fleet0_checked
+            elif label == "city_war:depart":
+                self.fleet0_dispatched = True
+                self.screen = "world"
+            elif label == "city_war:close_fleet_select":
+                self.screen = "world"
+
+        def sleep_interruptible(self, seconds: float, **kw: Any) -> None:
+            _ = kw
+            self.sleeps.append(float(seconds))
+            self.clock.advance_s(float(seconds))
+
+    harness = _FallbackHarness(clock=clock)
+    ports = PlatformPorts(
+        window=harness,  # type: ignore[arg-type]
+        input_driver=harness,  # type: ignore[arg-type]
+        activity_monitor=harness,  # type: ignore[arg-type]
+        overlay_bar=harness,  # type: ignore[arg-type]
+        vision=harness,  # type: ignore[arg-type]
+        clock=harness,  # type: ignore[arg-type]
+        notifier=harness,  # type: ignore[arg-type]
+    )
+    desired = {
+        "world": {
+            "cityWar": {
+                "enabled": True,
+                "online": False,
+                "fleets": [{"enabled": True}, {"enabled": False}, {"enabled": False}],
+            }
+        }
+    }
+    ctx = TaskExecutionContext(
+        account_id=1,
+        epoch="ep-fb",
+        day_key="2026-12-30",
+        desired_config=desired,
+        projection=project_scheduling_config(desired),
+        ports=ports,
+        clock_fn=lambda: clock.now_ms,
+        tuning=ExecutionTuningConfig(post_click_settle_s=0.0),
+        current_task_id=CITY_WAR_TASK_ID,
+    )
+    # t=0: 视觉兜底试探无果，记录 15s 退避并等 5s
+    # t=5, t=10: 冷却期内零点击左上角，各等 5s
+    # t=15: 满 15s 冷却到期，重新点击左上角并成功转场出征
+    # t=15(下拍): 倒计时 00:35 -> 休眠 36s
+    task = CityWarTask(max_iterations=5)
+    entry = task.enter(ctx)
+    assert entry.verified
+    task.execute(ctx, entry=entry)
+
+    assert harness.shortcut_clicks == 2
+    assert harness.fleet0_dispatched is True
+    assert harness.sleeps[:3] == [5.0, 5.0, 5.0]
+    assert harness.sleeps[-1] == 36.0
