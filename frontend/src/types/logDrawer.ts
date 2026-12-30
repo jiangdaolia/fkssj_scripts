@@ -86,6 +86,9 @@ export interface TriggerTaskResponse {
   clearedDegraded: boolean
   queued: boolean
   message?: string
+  runStatus?: string
+  startupReadyAtMs?: number | null
+  serverNowMs?: number
   scheduler: SchedulerSnapshotPayload | null
   revision: number
 }

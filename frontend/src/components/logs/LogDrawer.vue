@@ -271,6 +271,11 @@ async function handleTriggerTaskNow(payload: {
   busyTaskTargetId.value = payload.taskId
   try {
     const result = await gameAccountsApi.triggerTaskNow(role.id, payload.taskId)
+    if (typeof result.serverNowMs === 'number' && Number.isFinite(result.serverNowMs)) {
+      const receivedAtMs = Date.now()
+      nowTickMs.value = receivedAtMs
+      snapshotClockOffsetMs.value = getServerClockOffsetMs(result.serverNowMs, receivedAtMs)
+    }
     projectionState.value = applySchedulerControlResult(projectionState.value, result)
     syncRoleSchedulerSummary(role.id, projectionState.value.scheduler)
     message.success(result.message || `已触发「${payload.displayName}」立即执行`)

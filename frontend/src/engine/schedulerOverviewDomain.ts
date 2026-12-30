@@ -866,7 +866,13 @@ export function formatAdaptivePollCaption(intervalMs: number): string {
 
 export function applySchedulerControlResult(
   prev: RuntimeProjectionState,
-  result: { scheduler?: SchedulerSnapshotPayload | null; revision?: number }
+  result: {
+    scheduler?: SchedulerSnapshotPayload | null
+    revision?: number
+    runStatus?: string
+    startupReadyAtMs?: number | null
+    serverNowMs?: number
+  }
 ): RuntimeProjectionState {
   const nextRevision =
     typeof result.revision === 'number' && Number.isFinite(result.revision) && result.revision > 0
@@ -874,9 +880,22 @@ export function applySchedulerControlResult(
       : prev.revision
   const nextScheduler =
     result.scheduler !== undefined ? result.scheduler : prev.scheduler
+  const nextRunStatus =
+    typeof result.runStatus === 'string' && result.runStatus.trim()
+      ? result.runStatus.trim()
+      : prev.runStatus
+  const nextStartupReadyAtMs =
+    result.startupReadyAtMs !== undefined ? result.startupReadyAtMs : prev.startupReadyAtMs
+  const nextServerNowMs =
+    typeof result.serverNowMs === 'number' && Number.isFinite(result.serverNowMs)
+      ? result.serverNowMs
+      : prev.serverNowMs
   return {
     ...prev,
     revision: nextRevision,
+    runStatus: nextRunStatus,
+    startupReadyAtMs: nextStartupReadyAtMs,
+    serverNowMs: nextServerNowMs,
     scheduler: nextScheduler,
   }
 }

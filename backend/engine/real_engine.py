@@ -162,6 +162,7 @@ _FACTORY_PRODUCE_TASK_ID = "island.factory:produce"
 _FARM_REPLANT_TASK_ID = "island.farm:replant"
 DEFAULT_STARTUP_DELAY_S: float = 3.0
 DEFAULT_RESUME_DELAY_S: float = 3.0
+DEFAULT_MANUAL_TRIGGER_DELAY_S: float = 5.0
 
 
 def _default_clock_ms() -> int:
@@ -178,9 +179,10 @@ class RealSchedulerConfig:
     window_open_jitter_min_s: float = 60.0  # 1 分钟
     window_open_jitter_max_s: float = 300.0  # 5 分钟
     idle_poll_s: float = 0.25
-    # 启动缓冲（秒）：真实时钟默认启动 3 秒、Web 继续 3 秒。虚拟时钟默认 0 秒。
+    # 启动缓冲（秒）：真实时钟默认启动 3 秒、Web 继续 3 秒、单任务立即启动 5 秒。虚拟时钟默认 0 秒。
     startup_delay_s: float | None = None
     resume_delay_s: float | None = None
+    manual_trigger_delay_s: float | None = None
     ship_depart_settle_s: float = 2.0
     floater_scan_frames: int = 12
     post_click_settle_s: float = 0.20
@@ -383,6 +385,7 @@ class _RealAccountSession:
     farm_stage_completed_at_ms: int | None = None
     last_overlay_signature: tuple[Any, ...] | None = None
     manual_single_bypass_hosting_window: bool = False
+    pending_manual_single_wave: bool = False
 
     def set_wake_window(
         self,
@@ -2070,6 +2073,7 @@ class RealExecutionEngine:
             yield_metadata = safety.yield_metadata if new_status == "yielding" else {}
             if new_status == "paused":
                 sess.paused = True
+                sess.pending_manual_single_wave = False
                 self._set_startup_buffer(sess, now_ms=now_ms)
                 sess.requires_clean_hud_restart = True
                 sess.pending_guard_recovery = "human"
@@ -2092,10 +2096,20 @@ class RealExecutionEngine:
                     invalidate_farm_progress_on_human_yield(
                         sess.modular_ctx, reason="human_yield"
                     )
+            overlay_label = (
+                f"启动缓冲 {math.ceil((sess.startup_ready_at_ms - now_ms) / 1000)}s 后托管"
+                if (
+                    new_status == "running"
+                    and sess.startup_ready_at_ms is not None
+                    and now_ms < sess.startup_ready_at_ms
+                )
+                else None
+            )
             self._sync_overlay_state(
                 status=new_status,
                 account_name=sess.account_name,
                 show=True,
+                label_override=overlay_label,
             )
             await self._push_session_snapshot(sess, now_ms=now_ms)
             if new_status == "yielding":
@@ -2869,6 +2883,7 @@ class RealExecutionEngine:
             now_ms = self._now_ms()
             session.paused = True
             session.run_status = "paused"
+            session.pending_manual_single_wave = False
             self._set_startup_buffer(session, now_ms=now_ms)
             session.requires_clean_hud_restart = True
             session.pending_guard_recovery = "human"
@@ -2970,6 +2985,7 @@ class RealExecutionEngine:
         # 严格守则：配置热更新绝不自动解除手动暂停 paused；休眠期（cooling）热更新绝不提前打破 5~10 分钟休眠（切出托管窗除外）
         if not session.paused and session.run_status != "paused":
             if not in_window:
+                session.pending_manual_single_wave = False
                 self._set_startup_buffer(session, now_ms=now_ms)
                 if self._platform_ports is not None and self._platform_ports.window.is_streaming():
                     self._platform_ports.window.stop_stream()
@@ -3283,8 +3299,50 @@ class RealExecutionEngine:
                 session.modular_ctx.degradation.clear_task_degraded(tdesc.task_id)
             self._reset_gather_failure_counters(session, (tdesc.task_id,))
 
-        is_in_active_wave = session.run_status == "running"
-        if cleared_degraded and not is_in_active_wave:
+        was_quiescent = session.run_status in ("cooling", "resting")
+        was_yielding = session.run_status == "yielding"
+        in_startup_buffer = (
+            session.startup_ready_at_ms is not None
+            and now_ms < session.startup_ready_at_ms
+        )
+        is_in_active_wave = (
+            session.run_status == "running"
+            and not session.pending_manual_single_wave
+            and not in_startup_buffer
+        )
+
+        buffer_delay_s = 0.0
+        if (
+            was_quiescent
+            or was_yielding
+            or session.pending_manual_single_wave
+            or in_startup_buffer
+        ):
+            buffer_delay_s = self._buffer_delay(
+                self._scheduler_config.manual_trigger_delay_s,
+                DEFAULT_MANUAL_TRIGGER_DELAY_S,
+            )
+            if session.safety is not None:
+                session.safety.request_user_takeover()
+            if buffer_delay_s > 0:
+                if was_quiescent:
+                    session.pending_manual_single_wave = True
+                    session.run_status = "running"
+                    if session.safety is not None:
+                        session.safety.run_status = "running"
+                self._set_startup_buffer(session, now_ms=now_ms, delay_s=buffer_delay_s)
+                self._sync_overlay_state(
+                    status=(
+                        "running"
+                        if (was_quiescent or session.pending_manual_single_wave)
+                        else session.run_status
+                    ),
+                    account_name=session.account_name,
+                    show=True,
+                    label_override=f"启动缓冲 {session.last_startup_countdown_s}s 后托管",
+                )
+
+        if (cleared_degraded and not is_in_active_wave) or buffer_delay_s > 0:
             await self._push_session_snapshot(session, now_ms=now_ms)
             snap_after = self._sink.store.get_runtime_snapshot(account_id)
             scheduler_snap = (
@@ -3312,6 +3370,12 @@ class RealExecutionEngine:
             msg = f"「{tdesc.display_name}」已在直启队列中，等待立即执行"
         elif is_in_active_wave:
             msg = f"已将「{tdesc.display_name}」加入优先直启，当前步骤完成后立即执行"
+        elif buffer_delay_s > 0:
+            delay_sec = math.ceil(buffer_delay_s)
+            if cleared_degraded:
+                msg = f"已解除降级并触发「{tdesc.display_name}」，{delay_sec}s 后将拉起游戏前台执行，请松开键鼠"
+            else:
+                msg = f"已触发「{tdesc.display_name}」，{delay_sec}s 后将拉起游戏前台执行，请松开键鼠"
         elif cleared_degraded:
             msg = f"已解除降级并触发「{tdesc.display_name}」立即执行"
         else:
@@ -3325,6 +3389,9 @@ class RealExecutionEngine:
             "clearedDegraded": bool(cleared_degraded),
             "queued": bool(is_in_active_wave or already_queued),
             "message": msg,
+            "runStatus": session.run_status,
+            "startupReadyAtMs": session.startup_ready_at_ms,
+            "serverNowMs": now_ms,
             "scheduler": scheduler_snap,
             "revision": new_rev,
         }
@@ -3354,6 +3421,7 @@ class RealExecutionEngine:
         if not need_transition:
             return
 
+        session.pending_manual_single_wave = False
         self._set_startup_buffer(session, now_ms=now_ms)
         was_resting = session.run_status == "resting"
         if session.pending_guard_recovery != "human":
@@ -3483,7 +3551,7 @@ class RealExecutionEngine:
             self.sync_overlay_for_scheduler(account_id, now_ms=now_ms)
             return "resting_wait"
 
-        if pending_manual_tid is None and await self._startup_buffer_pending(session):
+        if await self._startup_buffer_pending(session):
             return "startup_wait"
 
         # 确保扁平 TaskScheduler、共享资源账本与上下文已完整绑定
@@ -3538,7 +3606,12 @@ class RealExecutionEngine:
 
         # 3.5 活跃调度队列一键直接启动（冷却/休息态单任务唤醒：仅执行该单任务及必要前置建账，绝不顺带唤醒其余未到期任务）
         pending_manual_tid = session.scheduler.peek_manual_trigger()
-        if pending_manual_tid is not None and session.run_status in ("cooling", "resting"):
+        if pending_manual_tid is not None and (
+            session.run_status in ("cooling", "resting")
+            or session.pending_manual_single_wave
+        ):
+            was_pending_single = session.pending_manual_single_wave
+            session.pending_manual_single_wave = False
             if session.scheduler.prepare_for_manual_trigger_wave(
                 task_id=pending_manual_tid,
                 now_ms=now_ms,
@@ -3568,6 +3641,37 @@ class RealExecutionEngine:
                     wake_kind="manual_trigger",
                     manual_target_task_id=pending_manual_tid,
                 )
+            if was_pending_single:
+                if session.safety is not None:
+                    session.safety.cancel_user_takeover()
+                if not in_window:
+                    await self._enter_resting_if_needed(
+                        session, hosting_time=hosting_time, now_ms=now_ms
+                    )
+                    self.sync_overlay_for_scheduler(account_id, now_ms=now_ms)
+                    return "resting_wait"
+                await self._enter_quiescent_cooling(
+                    session,
+                    now_ms=now_ms,
+                    increment_cycle=False,
+                )
+                return "cooling_wait"
+        elif session.pending_manual_single_wave:
+            session.pending_manual_single_wave = False
+            if session.safety is not None:
+                session.safety.cancel_user_takeover()
+            if not in_window:
+                await self._enter_resting_if_needed(
+                    session, hosting_time=hosting_time, now_ms=now_ms
+                )
+                self.sync_overlay_for_scheduler(account_id, now_ms=now_ms)
+                return "resting_wait"
+            await self._enter_quiescent_cooling(
+                session,
+                now_ms=now_ms,
+                increment_cycle=False,
+            )
+            return "cooling_wait"
 
         # 4. 托管休息窗首恢复门控：默认保留 1~5 分钟随机复工抖动，仅当此刻已有到期 P0 任务时豁免抖动（仍不早于窗首）
         if session.run_status == "resting":
@@ -3746,6 +3850,7 @@ class RealExecutionEngine:
             next_wake_max_at=wake_max,
             next_wake_at=wake_at,
         )
+        session.pending_manual_single_wave = False
         session.run_status = "cooling"
         if session.safety is not None:
             session.safety.run_status = "cooling"

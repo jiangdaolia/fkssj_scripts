@@ -649,6 +649,19 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
     expect(s4.revision).toBe(9)
     expect(s4.scheduler?.tasks?.[0]?.reason).toBe('manual_paused')
 
+    // 立即启动响应带 runStatus / startupReadyAtMs / serverNowMs 时，即时写入投影以 0ms 弹出 5s 缓冲横幅
+    const s4b = applySchedulerControlResult(s4, {
+      revision: 10,
+      runStatus: 'running',
+      startupReadyAtMs: 105_000,
+      serverNowMs: 100_000,
+      scheduler: baseEvt.scheduler,
+    })
+    expect(s4b.revision).toBe(10)
+    expect(s4b.runStatus).toBe('running')
+    expect(s4b.startupReadyAtMs).toBe(105_000)
+    expect(s4b.serverNowMs).toBe(100_000)
+
     // 跨 epoch 且新载荷无 scheduler -> 清空旧 epoch scheduler
     const s5 = applyEvtStateUpdate(s4, {
       ...unchangedPayload,

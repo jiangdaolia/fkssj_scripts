@@ -117,10 +117,15 @@ class _DemoModule(BaseGameplayModule):
         return self._units
 
 
-def _create_account(store: StateStore, *, engine_type: str = "wechat_vision") -> tuple[int, dict[str, Any]]:
+def _create_account(
+    store: StateStore,
+    *,
+    engine_type: str = "wechat_vision",
+    hosting_time: str = "08:00-23:00",
+) -> tuple[int, dict[str, Any]]:
     assets = load_static_asset_bundle()
     cfg = assets.clone_default_desired_config()
-    cfg["basic"]["hostingTime"] = "08:00-23:00"
+    cfg["basic"]["hostingTime"] = hosting_time
     acc = store.create_account(
         nickname="直启测试号",
         channel="微信小游戏",
@@ -666,3 +671,321 @@ def test_rest_api_trigger_task_endpoint_lifecycle_and_error_contracts(tmp_path: 
 
         cfg_after = client.get(f"/api/game-accounts/{aid}/config").json()["data"]
         assert int(cfg_after["configRevision"]) == rev_before
+
+
+@pytest.mark.asyncio
+async def test_manual_trigger_5s_buffer_then_raises_background_window_without_60s_yield(
+    tmp_path: Path,
+) -> None:
+    """冷却态且游戏在后台点击立即启动：先静默缓冲 5 秒，松手满 5 秒后自动拉起小游戏到前台执行，绝不误触发 60s 后台退让。"""
+    from backend.engine.real_engine import DEFAULT_MANUAL_TRIGGER_DELAY_S
+
+    assert DEFAULT_MANUAL_TRIGGER_DELAY_S == 5.0
+
+    db_path = tmp_path / "direct_start_5s_bg.db"
+    base_ms = _ts_ms(2026, 12, 15, 14, 0, 0)
+    f_hud = _make_clean_hud_frame()
+    bundle = build_offline_platform_ports(
+        frames=[f_hud.copy() for _ in range(30)],
+        start_wall_ms=base_ms,
+    )
+    store = StateStore(db_path, clock=bundle.clock.now_ms)
+    sink = EngineSink(store)
+    aid, cfg = _create_account(store)
+
+    executed: list[str] = []
+
+    def _run_alpha(ctx: CycleContext) -> TaskExecutionDraft:
+        executed.append("demo.alpha:run")
+        return TaskExecutionDraft.waiting_schedule(
+            ctx.now_ms() + 5 * 60 * 1000,
+            persistent=True,
+            wait_summary="alpha_5m",
+            claimed_made_progress=True,
+            action_evidences=(ActionEvidence(kind="alpha_ok", before="0", after="1"),),
+        )
+
+    def _run_beta(ctx: CycleContext) -> TaskExecutionDraft:
+        executed.append("demo.beta:run")
+        return TaskExecutionDraft.completed(summary="beta_should_not_run")
+
+    reg = ModuleRegistry()
+    reg.register(
+        _DemoModule(
+            "demo.alpha",
+            (
+                _ScriptedTaskUnit(
+                    TaskDescriptor(
+                        task_id="demo.alpha:run",
+                        display_name="演示任务A",
+                        role=TaskRole.STANDALONE,
+                        default_tier=PriorityTier.P2,
+                        leaves_clean_hud=False,
+                    ),
+                    on_execute=_run_alpha,
+                ),
+            ),
+        )
+    )
+    reg.register(
+        _DemoModule(
+            "demo.beta",
+            (
+                _ScriptedTaskUnit(
+                    TaskDescriptor(
+                        task_id="demo.beta:run",
+                        display_name="演示任务B",
+                        role=TaskRole.STANDALONE,
+                        default_tier=PriorityTier.P2,
+                        leaves_clean_hud=False,
+                    ),
+                    on_execute=_run_beta,
+                ),
+            ),
+        )
+    )
+
+    policy = CycleLoopPolicy(
+        allowed_module_ids=frozenset({"demo.alpha", "demo.beta"}),
+        independent_module_loops=True,
+        fallback_cooldown_s=300.0,
+    )
+    eng = RealExecutionEngine(
+        sink,
+        module_registry=reg,
+        clock=bundle.clock.now_ms,
+        platform_ports=bundle.ports,
+        enable_background_loop=False,
+        scheduler_config=RealSchedulerConfig(
+            startup_delay_s=0.0,
+            resume_delay_s=0.0,
+            manual_trigger_delay_s=5.0,
+            cycle_loop_policy=policy,
+        ),
+    )
+
+    await eng.start(aid, cfg, 1)
+    session = eng._sessions[aid]
+    assert session.scheduler is not None
+    session.scheduler._slots["demo.alpha:run"].wake_at_ms = base_ms + 30 * 60 * 1000
+    session.scheduler._slots["demo.beta:run"].wake_at_ms = base_ms + 15 * 60 * 1000
+    session.run_status = "cooling"
+    if session.safety is not None:
+        session.safety.run_status = "cooling"
+    session.set_wake_window(
+        cooldown_tier="quiescent",
+        next_wake_min_at=base_ms + 15 * 60 * 1000,
+        next_wake_max_at=base_ms + 15 * 60 * 1000,
+        next_wake_at=base_ms + 15 * 60 * 1000,
+        next_wake_kind="regular",
+    )
+
+    # 模拟用户在浏览器点击「立即启动」：游戏在后台且刚刚有鼠标点击活动
+    bundle.activity_monitor.set_foreground_active(False)
+    bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+    bundle.activity_monitor.trigger_human_input()
+
+    res = await eng.trigger_task_now(aid, "demo.alpha:run")
+    assert res["triggered"] is True
+    assert res["runStatus"] == "running"
+    assert res["startupReadyAtMs"] == base_ms + 5_000
+    assert res["serverNowMs"] == base_ms
+    assert "5" in str(res["message"])
+
+    snap = store.get_runtime_snapshot(aid)
+    assert snap is not None
+    assert snap["runStatus"] == "running"
+    assert snap["startupReadyAtMs"] == base_ms + 5_000
+
+    # 缓冲未满 5 秒前：零拉起、零截屏、不执行任务
+    bundle.clock.advance(4.999)
+    assert await eng.step_duty_cycle(aid) == "startup_wait"
+    assert bundle.window.raise_count == 0
+    assert bundle.window.capture_count == 0
+    assert executed == []
+
+    # 满 5 秒且用户已放开鼠标：自动把小游戏拉起至前台执行单任务，且 0 次人工退让
+    bundle.clock.advance(0.001)
+    step_res = await eng.step_duty_cycle(aid)
+    assert step_res == "cycled"
+    assert bundle.window.raise_count >= 1
+    assert executed == ["demo.alpha:run"]
+    assert eng.get_run_status(aid) == "cooling"
+    snap_after = store.get_runtime_snapshot(aid)
+    assert snap_after is not None and snap_after["startupReadyAtMs"] is None
+
+    waves = store.query_wave_logs(aid, direction="older", limit=5)["waves"]
+    assert waves and waves[0]["wakeKind"] == "manual_trigger"
+    assert waves[0]["yieldCount"] == 0
+
+    await eng.stop(aid)
+
+
+@pytest.mark.asyncio
+async def test_manual_trigger_5s_buffer_in_resting_handles_pause_and_single_task_run(
+    tmp_path: Path,
+) -> None:
+    """休息窗外点击立即启动：缓冲期不退回 resting，若缓冲内暂停该任务则满 5s 后静默回 resting；否则 5s 后拉起前台仅跑单任务。"""
+    db_path = tmp_path / "direct_start_5s_rest.db"
+    base_ms = _ts_ms(2026, 12, 15, 22, 30, 0)  # 窗外（默认 08:00-21:00）
+    f_hud = _make_clean_hud_frame()
+    bundle = build_offline_platform_ports(
+        frames=[f_hud.copy() for _ in range(30)],
+        start_wall_ms=base_ms,
+    )
+    store = StateStore(db_path, clock=bundle.clock.now_ms)
+    sink = EngineSink(store)
+    aid, cfg = _create_account(store, hosting_time="08:00-21:00")
+
+    runs: list[str] = []
+    reg = ModuleRegistry()
+    reg.register(
+        _DemoModule(
+            "demo.rest",
+            (
+                _ScriptedTaskUnit(
+                    TaskDescriptor(
+                        task_id="demo.rest:run",
+                        display_name="休息态直启任务",
+                        role=TaskRole.STANDALONE,
+                        default_tier=PriorityTier.P3,
+                        leaves_clean_hud=False,
+                    ),
+                    on_execute=lambda ctx: (
+                        runs.append("demo.rest:run")
+                        or TaskExecutionDraft.waiting_schedule(
+                            ctx.now_ms() + 18 * 60 * 1000,
+                            persistent=True,
+                            wait_summary="rest_done_18m",
+                            claimed_made_progress=True,
+                            action_evidences=(ActionEvidence(kind="rest_ok", before="0", after="1"),),
+                        )
+                    ),
+                ),
+            ),
+        )
+    )
+    eng = RealExecutionEngine(
+        sink,
+        module_registry=reg,
+        clock=bundle.clock.now_ms,
+        platform_ports=bundle.ports,
+        enable_background_loop=False,
+        scheduler_config=RealSchedulerConfig(
+            startup_delay_s=0.0,
+            resume_delay_s=0.0,
+            manual_trigger_delay_s=5.0,
+        ),
+    )
+
+    await eng.start(aid, cfg, 1)
+    assert eng.get_run_status(aid) == "resting"
+
+    bundle.activity_monitor.set_foreground_active(False)
+    bundle.activity_monitor.trigger_human_input()
+
+    # 1. 点立即启动进入 5s 缓冲，期间把该任务暂停 -> 满 5s 后安全回到 resting 且零拉起
+    res1 = await eng.trigger_task_now(aid, "demo.rest:run")
+    assert res1["startupReadyAtMs"] == base_ms + 5_000
+    bundle.clock.advance(2.0)
+    assert await eng.step_duty_cycle(aid) == "startup_wait"
+    await eng.set_task_paused(aid, "demo.rest:run", True)
+    bundle.clock.advance(3.0)
+    assert await eng.step_duty_cycle(aid) == "resting_wait"
+    assert eng.get_run_status(aid) == "resting"
+    assert bundle.window.raise_count == 0
+    assert runs == []
+
+    # 2. 取消暂停后再次点击立即启动 -> 满 5s 自动置前并仅跑单任务，完成后回到 resting
+    await eng.set_task_paused(aid, "demo.rest:run", False)
+    now2 = bundle.clock.now_ms()
+    bundle.activity_monitor.trigger_human_input()
+    res2 = await eng.trigger_task_now(aid, "demo.rest:run")
+    assert res2["startupReadyAtMs"] == now2 + 5_000
+    bundle.clock.advance(4.9)
+    assert await eng.step_duty_cycle(aid) == "startup_wait"
+    bundle.clock.advance(0.1)
+    assert await eng.step_duty_cycle(aid) == "cycled"
+    assert bundle.window.raise_count >= 1
+    assert runs == ["demo.rest:run"]
+    assert eng.get_run_status(aid) == "resting"
+
+    await eng.stop(aid)
+
+
+@pytest.mark.asyncio
+async def test_manual_trigger_5s_buffer_respects_active_mouse_at_expiry_and_breaks_yielding(
+    tmp_path: Path,
+) -> None:
+    """5s 缓冲结束前若用户仍在移动鼠标则安全退让不强抢；而在 yielding 状态再点立即启动可打破 60s 退让并重设 5s 缓冲。"""
+    db_path = tmp_path / "direct_start_5s_guard.db"
+    base_ms = _ts_ms(2026, 12, 15, 14, 0, 0)
+    f_hud = _make_clean_hud_frame()
+    bundle = build_offline_platform_ports(
+        frames=[f_hud.copy() for _ in range(30)],
+        start_wall_ms=base_ms,
+    )
+    store = StateStore(db_path, clock=bundle.clock.now_ms)
+    sink = EngineSink(store)
+    aid, cfg = _create_account(store)
+
+    reg = ModuleRegistry()
+    reg.register(
+        _DemoModule(
+            "demo.alpha",
+            (
+                _ScriptedTaskUnit(
+                    TaskDescriptor(
+                        task_id="demo.alpha:run",
+                        display_name="演示任务A",
+                        role=TaskRole.STANDALONE,
+                        default_tier=PriorityTier.P2,
+                        leaves_clean_hud=False,
+                    ),
+                    on_execute=lambda ctx: TaskExecutionDraft.completed(summary="ok"),
+                ),
+            ),
+        )
+    )
+    eng = RealExecutionEngine(
+        sink,
+        module_registry=reg,
+        clock=bundle.clock.now_ms,
+        platform_ports=bundle.ports,
+        enable_background_loop=False,
+        scheduler_config=RealSchedulerConfig(
+            startup_delay_s=0.0,
+            resume_delay_s=0.0,
+            manual_trigger_delay_s=5.0,
+        ),
+    )
+
+    await eng.start(aid, cfg, 1)
+    session = eng._sessions[aid]
+    assert session.safety is not None
+    session.run_status = "cooling"
+    session.safety.run_status = "cooling"
+    bundle.activity_monitor.set_foreground_active(False)
+    bundle.activity_monitor.trigger_human_input()
+
+    await eng.trigger_task_now(aid, "demo.alpha:run")
+    # 推进至第 4 秒用户又动了鼠标 -> 到第 5 秒时仅静默 1s (< 3s)，应返回 startup_human_active 不抢焦
+    bundle.clock.advance(4.0)
+    bundle.activity_monitor.trigger_human_input()
+    bundle.clock.advance(1.0)
+    assert await eng._startup_buffer_pending(session) is False
+    takeover_signal = await session.safety._prepare_takeover()
+    assert takeover_signal == "startup_human_active"
+    assert bundle.window.raise_count == 0
+
+    # 模拟当前已处于 yielding 人工退让态：点击立即启动应立即设置 user_takeover_pending 并重设 5s 缓冲
+    session.scheduler.consume_manual_trigger("demo.alpha:run")
+    session.run_status = "yielding"
+    session.safety.run_status = "yielding"
+    now_y = bundle.clock.now_ms()
+    res_y = await eng.trigger_task_now(aid, "demo.alpha:run")
+    assert res_y["triggered"] is True
+    assert res_y["startupReadyAtMs"] == now_y + 5_000
+    assert session.safety._user_takeover_pending is True
+
+    await eng.stop(aid)
