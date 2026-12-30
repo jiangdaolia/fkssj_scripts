@@ -22,8 +22,9 @@ from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
 from backend.engine.modules.world import _io
-from backend.engine.modules.world.fleet_service import WorldFleetService
+from backend.engine.modules.world.fleet_service import CheckboxState, WorldFleetService
 from backend.engine.modules.world.fleet_solver import FleetState
+from backend.engine.modules.world.fleet_state import FleetSelectSnapshot
 from backend.engine.modules.world.treasure_loot_vision import (
     FLEET_MAX_DURABILITY_MAX,
     FLEET_MAX_DURABILITY_MIN,
@@ -295,6 +296,168 @@ def repair_world_fleets_on_map(
     )
 
 
+@dataclass(frozen=True)
+class FleetSelectInlineRepairResult:
+    """`选择舰队` 弹窗内原地点击右侧免费「维修」按钮的执行结果。"""
+
+    repaired_indices: tuple[int, ...] = ()
+    failed_indices: tuple[int, ...] = ()
+    latest_frame: CapturedFrame | None = None
+    latest_snapshot: FleetSelectSnapshot | None = None
+    min_repair_remaining_s: int | None = None
+    evidences: tuple[ActionEvidence, ...] = ()
+
+
+def _republish_fleet_select_layer_a_hazards(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+) -> None:
+    ports = getattr(ctx, "ports", None)
+    detector = (
+        getattr(ports.vision, "detect_layer_a_hazards", None)
+        if ports is not None
+        else None
+    )
+    if callable(detector):
+        try:
+            detector(frame.frame_bgr, frame_id=frame.frame_id)
+        except RuntimeError:
+            pass
+
+
+def repair_fleets_in_select_modal(
+    ctx: TaskExecutionContext,
+    fleet_service: WorldFleetService,
+    *,
+    frame: CapturedFrame,
+    snapshot: FleetSelectSnapshot,
+    fleet_indices: Sequence[int],
+    label_prefix: str,
+    evidence_kind: str,
+    evidence_summary_prefix: str,
+    require_low_durability_text: bool = False,
+    settle_s: float = 0.0,
+) -> FleetSelectInlineRepairResult:
+    """在 `选择舰队` 弹窗内对指定空闲低耐久舰队逐行通过 `world_fleet_free_repair` 强上下文证明点击右侧蓝色「维修」按钮。
+
+    安全与正交验真契约：
+    - 每行点修前均经 `issue_fleet_free_repair_proof` 同帧验明空闲无倒计时 + 蓝色「维修」钮，绝不碰 `>>` 加速或付费项；
+    - 每次点击后立刻复采帧并重刷 Layer A 禁区锁住新出现的 `>>` 加速按钮；
+    - 复读选队快照正交核验该行已离开 `IDLE`（或隐藏复选框）才计入 `repaired_indices`，否则归入 `failed_indices` 交由外层大世界维修兜底。
+    """
+    unique_targets: list[int] = []
+    for raw_idx in fleet_indices:
+        idx = int(raw_idx)
+        if 0 <= idx < len(WORLD_FLEET_PORTRAIT_PTS) and idx not in unique_targets:
+            unique_targets.append(idx)
+    ordered_targets = sorted(unique_targets)
+    if not ordered_targets:
+        return FleetSelectInlineRepairResult(
+            latest_frame=frame,
+            latest_snapshot=snapshot,
+        )
+
+    ports = getattr(ctx, "ports", None)
+    issuer = (
+        getattr(ports.vision, "issue_fleet_free_repair_proof", None)
+        if ports is not None
+        else None
+    )
+    clicker = (
+        getattr(ports.input_driver, "click_with_context_proof", None)
+        if ports is not None
+        else None
+    )
+    if not callable(issuer) or not callable(clicker):
+        return FleetSelectInlineRepairResult(
+            failed_indices=tuple(ordered_targets),
+            latest_frame=frame,
+            latest_snapshot=snapshot,
+        )
+
+    repaired_indices: list[int] = []
+    failed_indices: list[int] = []
+    evidences: list[ActionEvidence] = []
+    repair_remaining_secs: list[int] = []
+    cur_frame = frame
+    cur_snapshot: FleetSelectSnapshot | None = snapshot
+    repair_settle = (
+        max(FLEET_DETAIL_REPAIR_POST_SETTLE_S, settle_s) if settle_s > 0.0 else 0.0
+    )
+
+    for pos, idx in enumerate(ordered_targets):
+        _io.raise_if_interrupted(ctx)
+        if cur_snapshot is None or not cur_snapshot.rows:
+            failed_indices.extend(ordered_targets[pos:])
+            break
+
+        try:
+            proof = issuer(
+                cur_frame.frame_bgr,
+                frame_id=cur_frame.frame_id,
+                row_index=idx,
+                require_low_durability_text=require_low_durability_text,
+            )
+        except TypeError:
+            proof = issuer(
+                cur_frame.frame_bgr,
+                frame_id=cur_frame.frame_id,
+                row_index=idx,
+            )
+        if proof is None:
+            failed_indices.append(idx)
+            continue
+
+        clicker(proof, label=f"{label_prefix}:inline_repair_fleet_{idx + 1}")
+        if repair_settle > 0.0:
+            _io.sleep_hard_interruptible(ctx, repair_settle)
+
+        cur_frame = _io.capture(ctx)
+        _republish_fleet_select_layer_a_hazards(ctx, cur_frame)
+        next_snapshot = fleet_service.read_fleet_select(ctx, cur_frame)
+        if next_snapshot is None or not next_snapshot.rows:
+            cur_snapshot = next_snapshot
+            failed_indices.extend(ordered_targets[pos:])
+            break
+
+        cur_snapshot = next_snapshot
+        row_after = next((r for r in cur_snapshot.rows if r.index == idx), None)
+        started_repair = row_after is not None and (
+            row_after.state is not FleetState.IDLE
+            or row_after.checkbox is CheckboxState.HIDDEN
+        )
+        if started_repair and row_after is not None:
+            repaired_indices.append(idx)
+            if (
+                row_after.march_remaining_s is not None
+                and row_after.march_remaining_s > 0
+            ):
+                repair_remaining_secs.append(int(row_after.march_remaining_s))
+            evidences.append(
+                ActionEvidence(
+                    kind=evidence_kind,
+                    summary=f"{evidence_summary_prefix}在选队弹窗启动舰队 {idx + 1} 普通维修",
+                    before="damaged_idle",
+                    after="repairing",
+                    verified=True,
+                    frame_id=cur_frame.frame_id,
+                )
+            )
+        else:
+            failed_indices.append(idx)
+
+    return FleetSelectInlineRepairResult(
+        repaired_indices=tuple(repaired_indices),
+        failed_indices=tuple(failed_indices),
+        latest_frame=cur_frame,
+        latest_snapshot=cur_snapshot,
+        min_repair_remaining_s=(
+            min(repair_remaining_secs) if repair_remaining_secs else None
+        ),
+        evidences=tuple(evidences),
+    )
+
+
 def read_busy_fleet_countdowns(
     fleet_service: WorldFleetService,
     ctx: TaskExecutionContext,
@@ -385,6 +548,7 @@ __all__ = [
     "FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX",
     "FLEET_DETAIL_SAFE_DISMISS_PT",
     "FLEET_PORTRAIT_PAN_SETTLE_S",
+    "FleetSelectInlineRepairResult",
     "WORLD_FLEET_PORTRAIT_PTS",
     "WORLD_FLEET_VIEW_BTN_PT",
     "WorldFleetRepairBatchResult",
@@ -392,5 +556,6 @@ __all__ = [
     "persist_world_module_cooldowns",
     "read_busy_fleet_countdowns",
     "read_marching_fleet_countdowns",
+    "repair_fleets_in_select_modal",
     "repair_world_fleets_on_map",
 ]

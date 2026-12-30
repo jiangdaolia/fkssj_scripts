@@ -72,6 +72,7 @@ from backend.engine.modules.world._treasure_loot_card import (
 from backend.engine.modules.world.fleet_repair import (
     persist_world_module_cooldowns,
     read_busy_fleet_countdowns,
+    repair_fleets_in_select_modal,
 )
 from backend.engine.modules.world.fleet_service import (
     CheckboxState,
@@ -377,6 +378,9 @@ class _FleetDispatchOutcome:
     transient_retry: bool = False
     dispatched_one_way_s: int | None = None
     low_durability_indices: tuple[int, ...] = ()
+    inline_repaired_indices: tuple[int, ...] = ()
+    inline_repair_evidences: tuple[ActionEvidence, ...] = ()
+    inline_repair_remaining_s: int | None = None
     durability_pcts: tuple[tuple[int, int], ...] = ()
     became_idle: bool = False
     preempted: bool = False
@@ -393,6 +397,9 @@ class _LootScanOutcome:
     transient_retry: bool = False
     dispatched_one_way_s: int | None = None
     low_durability_indices: tuple[int, ...] = ()
+    inline_repaired_indices: tuple[int, ...] = ()
+    inline_repair_evidences: tuple[ActionEvidence, ...] = ()
+    inline_repair_remaining_s: int | None = None
     became_idle: bool = False
 
 
@@ -424,7 +431,13 @@ def _build_dispatch_event(result: TreasureLootResult) -> TaskEventContribution:
             if isinstance(raw_lbls, list) and raw_lbls
             else ""
         )
-        parts.append(f"{e['targetName']}(舰队{fleets_str}){rew_suffix}")
+        raw_repaired = e.get("inlineRepairedFleets")
+        rep_suffix = (
+            f"（选队直修舰队 {_format_fleet_list_with_durability(raw_repaired, dur_map)}）"
+            if isinstance(raw_repaired, list) and raw_repaired
+            else ""
+        )
+        parts.append(f"{e['targetName']}(舰队{fleets_str}){rew_suffix}{rep_suffix}")
     desc = "、".join(parts)
     return TaskEventContribution(
         module=WORLD_CARD_NAME,
@@ -838,6 +851,9 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         transient_retry = scan_outcome.transient_retry
         dispatched_one_way_s = scan_outcome.dispatched_one_way_s
         low_durability_indices = scan_outcome.low_durability_indices
+        inline_repaired_indices = scan_outcome.inline_repaired_indices
+        inline_repair_evidences = scan_outcome.inline_repair_evidences
+        inline_repair_remaining_s = scan_outcome.inline_repair_remaining_s
         became_idle = scan_outcome.became_idle
 
         # 3. 多等待源取 min(...) 排程下次精准唤醒
@@ -892,8 +908,19 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     repeat_wait_from_march = True
                 wake_candidates.append(finish_now_ms + repeat_wait_s * 1000)
             elif dispatched_count == 0 and has_wanted_stock and low_durability_indices:
-                # 全员空闲舰队均低于维修阈值 -> 交由同模块 repair 立刻点修，30s 后复查（若仍在维修中则读维修倒计时接力）
+                # 弹窗直修未覆盖的残血空闲舰队 -> 交由同模块 repair 立刻点修，30s 后复查
                 wake_candidates.append(finish_now_ms + LOOT_TRANSIENT_RETRY_S * 1000)
+            elif dispatched_count == 0 and has_wanted_stock and inline_repaired_indices:
+                # 全部残血空闲舰队已在选队弹窗直接启动普通维修 -> 按最早修完/归港倒计时精准唤醒（无倒计时则 30s 复查）
+                wait_s = (
+                    max(LOOT_BATTLE_POLL_INTERVAL_S, int(inline_repair_remaining_s))
+                    if (
+                        inline_repair_remaining_s is not None
+                        and inline_repair_remaining_s > 0
+                    )
+                    else LOOT_TRANSIENT_RETRY_S
+                )
+                wake_candidates.append(finish_now_ms + wait_s * 1000)
             elif dispatched_count == 0 and has_wanted_stock and fleet_busy:
                 # 货轮仍在但目标舰队正行军/打仗/返航：
                 # - 原位快查已见归港空闲 -> 立刻唤醒出征；
@@ -996,11 +1023,12 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             extra_cooldowns=extra_cooldowns or None,
         )
 
-        made_progress = dispatched_count > 0
+        made_progress = dispatched_count > 0 or bool(inline_repaired_indices)
         if preempted:
             return TaskExecutionDraft.preempted(
                 claimed_made_progress=made_progress,
                 action_evidences=(
+                    *inline_repair_evidences,
                     ActionEvidence(
                         kind="world_treasure_loot",
                         summary=f"preempted: dispatched={dispatched_count}",
@@ -1008,6 +1036,25 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                         verified=True,
                     ),
                 ),
+            )
+        if dispatched_count == 0 and inline_repaired_indices:
+            repair_summary = (
+                skipped_reason
+                or f"已在选队弹窗直接启动舰队 {[i + 1 for i in inline_repaired_indices]} 普通维修"
+            )
+            return TaskExecutionDraft.waiting_schedule(
+                next_due_ms,
+                wait_summary=repair_summary,
+                persistent=True,
+                claimed_made_progress=True,
+                action_evidences=inline_repair_evidences,
+                event=TaskEventContribution(
+                    module=WORLD_CARD_NAME,
+                    title="货轮中途残血维修启动",
+                    status="success",
+                    desc=repair_summary,
+                ),
+                peer_drafts=peer_drafts or None,
             )
         if not made_progress:
             return TaskExecutionDraft.waiting_schedule(
@@ -1020,6 +1067,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             )
         has_repeat_plan = any(p.repeat_attack for p in eligible_by_daily)
         evidences = (
+            *inline_repair_evidences,
             ActionEvidence(
                 kind="world_treasure_loot",
                 summary=f"dispatched={dispatched_count}, next_due={next_due_ms}",
@@ -1206,6 +1254,9 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         transient_retry = False
         dispatched_one_way_s: int | None = None
         low_durability_indices: tuple[int, ...] = ()
+        inline_repaired_indices: tuple[int, ...] = ()
+        inline_repair_evidences: tuple[ActionEvidence, ...] = ()
+        inline_repair_remaining_s: int | None = None
         became_idle = False
 
         any_reward_filter = any(p.enabled and p.filter_reward for p in plans)
@@ -1509,6 +1560,9 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             busy_remaining_s = dispatch.busy_remaining_s
             dispatched_one_way_s = dispatch.dispatched_one_way_s
             low_durability_indices = dispatch.low_durability_indices
+            inline_repaired_indices = dispatch.inline_repaired_indices
+            inline_repair_evidences = dispatch.inline_repair_evidences
+            inline_repair_remaining_s = dispatch.inline_repair_remaining_s
             became_idle = dispatch.became_idle
             if dispatch.preempted:
                 return _LootScanOutcome(
@@ -1521,6 +1575,9 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     transient_retry=transient_retry,
                     dispatched_one_way_s=dispatched_one_way_s,
                     low_durability_indices=low_durability_indices,
+                    inline_repaired_indices=inline_repaired_indices,
+                    inline_repair_evidences=inline_repair_evidences,
+                    inline_repair_remaining_s=inline_repair_remaining_s,
                     became_idle=became_idle,
                 )
             if dispatch.sent_indices:
@@ -1533,6 +1590,10 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 }
                 if dur_dict:
                     entry_payload["durabilityPcts"] = dur_dict
+                if dispatch.inline_repaired_indices:
+                    entry_payload["inlineRepairedFleets"] = list(
+                        dispatch.inline_repaired_indices
+                    )
                 if effective_rewards:
                     entry_payload["rewards"] = list(effective_rewards)
                 if effective_labels:
@@ -1540,6 +1601,11 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 dispatched_entries.append(entry_payload)
                 fleets_detail = _format_fleet_list_with_durability(
                     dispatch.sent_indices, dur_dict or None
+                )
+                repair_suffix = (
+                    f" · 直修舰队 {_format_fleet_list_with_durability(dispatch.inline_repaired_indices, dur_dict or None)}"
+                    if dispatch.inline_repaired_indices
+                    else ""
                 )
                 reward_suffix = (
                     f" · {'、'.join(effective_labels)}" if effective_labels else ""
@@ -1549,12 +1615,25 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     {
                         "time": _format_op_time(live_now_ms(ctx)),
                         "action": "抢船出征",
-                        "detail": f"{target_obs.name} · 舰队 {fleets_detail}{reward_suffix}",
+                        "detail": f"{target_obs.name} · 舰队 {fleets_detail}{repair_suffix}{reward_suffix}",
                     },
                 )
                 skipped_reason = ""
                 transient_retry = False
             else:
+                if dispatch.inline_repaired_indices:
+                    dur_dict = dict(dispatch.durability_pcts)
+                    repaired_detail = _format_fleet_list_with_durability(
+                        dispatch.inline_repaired_indices, dur_dict or None
+                    )
+                    recent_ops.insert(
+                        0,
+                        {
+                            "time": _format_op_time(live_now_ms(ctx)),
+                            "action": "中途维修",
+                            "detail": f"{target_obs.name} · 选队直修舰队 {repaired_detail}",
+                        },
+                    )
                 skipped_reason = dispatch.reason
                 transient_retry = dispatch.transient_retry
             # 发现并处理完符合条件的目标后立即停止向下找
@@ -1578,6 +1657,9 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             transient_retry=transient_retry,
             dispatched_one_way_s=dispatched_one_way_s,
             low_durability_indices=low_durability_indices,
+            inline_repaired_indices=inline_repaired_indices,
+            inline_repair_evidences=inline_repair_evidences,
+            inline_repair_remaining_s=inline_repair_remaining_s,
             became_idle=became_idle,
         )
 
@@ -1725,13 +1807,14 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             label=f"treasure_loot:open_fleet_select_{target_name}",
             settle_s=max(1.0, settle) if settle > 0.0 else settle,
         )
-        frame = capture_frame(ctx)
-        obs = self._fleet_service.read_fleet_select(ctx, frame)
+        cur_frame = capture_frame(ctx)
+        obs = self._fleet_service.read_fleet_select(ctx, cur_frame)
         if (obs is None or not obs.rows) and settle > 0.0:
             ports = getattr(ctx, "ports", None)
             if ports is not None:
                 ports.clock.sleep_interruptible(0.5)
-            obs = self._fleet_service.read_fleet_select(ctx, capture_frame(ctx))
+            cur_frame = capture_frame(ctx)
+            obs = self._fleet_service.read_fleet_select(ctx, cur_frame)
         if obs is None or not obs.rows:
             return _FleetDispatchOutcome(
                 reason="未检测到「选择舰队」弹窗", transient_retry=True
@@ -1818,20 +1901,92 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             healthy_idle_targets.append(row.index)
 
         durability_pcts = tuple(sorted(durability_pcts_map.items()))
-        if not healthy_idle_targets:
-            safe_click(
+        inline_repaired_indices: tuple[int, ...] = ()
+        fallback_low_durability: tuple[int, ...] = tuple(low_durability_indices)
+        inline_repair_evidences: tuple[ActionEvidence, ...] = ()
+        inline_repair_remaining_s: int | None = None
+
+        # 优先在「选择舰队」弹窗内通过单帧强上下文证明直接点右侧蓝色「维修」按钮（零绕路），
+        # 仅当弹窗内点修未验真时才保留进 fallback_low_durability 交由大世界修船任务兜底。
+        if repair_enabled and low_durability_indices:
+            inline_res = repair_fleets_in_select_modal(
                 ctx,
-                FLEET_SELECT_SAFE_CLOSE_PT[0],
-                FLEET_SELECT_SAFE_CLOSE_PT[1],
-                label="treasure_loot:close_fleet_select_low_durability",
+                self._fleet_service,
+                frame=cur_frame,
+                snapshot=obs,
+                fleet_indices=low_durability_indices,
+                label_prefix="treasure_loot",
+                evidence_kind="treasure_loot_inline_repair",
+                evidence_summary_prefix="货轮中途",
+                require_low_durability_text=False,
                 settle_s=settle,
             )
-            low_desc = _format_fleet_list_with_durability(
-                low_durability_indices, durability_pcts_map or None
-            )
+            inline_repaired_indices = inline_res.repaired_indices
+            fallback_low_durability = inline_res.failed_indices
+            inline_repair_evidences = inline_res.evidences
+            inline_repair_remaining_s = inline_res.min_repair_remaining_s
+            if inline_res.latest_frame is not None:
+                cur_frame = inline_res.latest_frame
+            if inline_res.latest_snapshot is not None:
+                obs = inline_res.latest_snapshot
+
+        if not healthy_idle_targets:
+            all_busy_secs = [
+                int(r.march_remaining_s)
+                for r in (obs.rows if obs is not None else ())
+                if r.index in wanted_indices
+                and r.march_remaining_s is not None
+                and r.march_remaining_s > 0
+            ]
+            if inline_repair_remaining_s is not None and inline_repair_remaining_s > 0:
+                all_busy_secs.append(int(inline_repair_remaining_s))
+            min_wait_s = min(all_busy_secs) if all_busy_secs else None
+            if obs is not None and obs.rows:
+                safe_click(
+                    ctx,
+                    FLEET_SELECT_SAFE_CLOSE_PT[0],
+                    FLEET_SELECT_SAFE_CLOSE_PT[1],
+                    label="treasure_loot:close_fleet_select_low_durability",
+                    settle_s=settle,
+                )
+            if inline_repaired_indices and not fallback_low_durability:
+                repaired_desc = _format_fleet_list_with_durability(
+                    inline_repaired_indices, durability_pcts_map or None
+                )
+                reason_text = f"空闲舰队 [{repaired_desc}] 耐久低于维修阈值，已在选队弹窗直接启动普通维修"
+            elif inline_repaired_indices and fallback_low_durability:
+                repaired_desc = _format_fleet_list_with_durability(
+                    inline_repaired_indices, durability_pcts_map or None
+                )
+                fallback_desc = _format_fleet_list_with_durability(
+                    fallback_low_durability, durability_pcts_map or None
+                )
+                reason_text = (
+                    f"已在选队弹窗启动舰队 [{repaired_desc}] 普通维修；"
+                    f"舰队 [{fallback_desc}] 优先转大世界补修"
+                )
+            else:
+                low_desc = _format_fleet_list_with_durability(
+                    fallback_low_durability, durability_pcts_map or None
+                )
+                reason_text = f"空闲舰队 [{low_desc}] 耐久低于维修阈值，优先中途普通维修"
             return _FleetDispatchOutcome(
-                reason=f"空闲舰队 [{low_desc}] 耐久低于维修阈值，优先中途普通维修",
-                low_durability_indices=tuple(low_durability_indices),
+                reason=reason_text,
+                low_durability_indices=fallback_low_durability,
+                inline_repaired_indices=inline_repaired_indices,
+                inline_repair_evidences=inline_repair_evidences,
+                inline_repair_remaining_s=min_wait_s,
+                durability_pcts=durability_pcts,
+            )
+
+        if obs is None or not obs.rows:
+            return _FleetDispatchOutcome(
+                reason="选队弹窗中途直修后失真，等待复查出征",
+                transient_retry=True,
+                low_durability_indices=fallback_low_durability,
+                inline_repaired_indices=inline_repaired_indices,
+                inline_repair_evidences=inline_repair_evidences,
+                inline_repair_remaining_s=inline_repair_remaining_s,
                 durability_pcts=durability_pcts,
             )
 
@@ -1865,7 +2020,11 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             return _FleetDispatchOutcome(
                 reason="出征前复核「选择舰队」弹窗失真，已取消出征",
                 transient_retry=True,
-                low_durability_indices=tuple(low_durability_indices),
+                low_durability_indices=fallback_low_durability,
+                inline_repaired_indices=inline_repaired_indices,
+                inline_repair_evidences=inline_repair_evidences,
+                inline_repair_remaining_s=inline_repair_remaining_s,
+                durability_pcts=durability_pcts,
             )
         checked_indices = tuple(
             r.index for r in verify_obs.rows if r.checkbox is CheckboxState.CHECKED
@@ -1881,7 +2040,11 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             return _FleetDispatchOutcome(
                 reason="选择舰队勾选状态复核不一致，已安全取消出征",
                 transient_retry=True,
-                low_durability_indices=tuple(low_durability_indices),
+                low_durability_indices=fallback_low_durability,
+                inline_repaired_indices=inline_repaired_indices,
+                inline_repair_evidences=inline_repair_evidences,
+                inline_repair_remaining_s=inline_repair_remaining_s,
+                durability_pcts=durability_pcts,
             )
         if (
             verify_obs.gasoline_balance is None
@@ -1897,7 +2060,11 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             )
             return _FleetDispatchOutcome(
                 reason="汽油余额不可信或不足，已安全取消出征",
-                low_durability_indices=tuple(low_durability_indices),
+                low_durability_indices=fallback_low_durability,
+                inline_repaired_indices=inline_repaired_indices,
+                inline_repair_evidences=inline_repair_evidences,
+                inline_repair_remaining_s=inline_repair_remaining_s,
+                durability_pcts=durability_pcts,
             )
 
         safe_click(
@@ -1921,7 +2088,11 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             return _FleetDispatchOutcome(
                 reason="点击出征后选队弹窗未关闭，正交验真未通过",
                 transient_retry=True,
-                low_durability_indices=tuple(low_durability_indices),
+                low_durability_indices=fallback_low_durability,
+                inline_repaired_indices=inline_repaired_indices,
+                inline_repair_evidences=inline_repair_evidences,
+                inline_repair_remaining_s=inline_repair_remaining_s,
+                durability_pcts=durability_pcts,
             )
 
         # 弹窗已关闭回到大地图：若底层货轮详情弹窗仍压着先点左侧空白关掉（撤退本就要关，零额外点击），
@@ -1952,7 +2123,10 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         return _FleetDispatchOutcome(
             sent_indices=checked_indices,
             dispatched_one_way_s=min_one_way_s,
-            low_durability_indices=tuple(low_durability_indices),
+            low_durability_indices=fallback_low_durability,
+            inline_repaired_indices=inline_repaired_indices,
+            inline_repair_evidences=inline_repair_evidences,
+            inline_repair_remaining_s=inline_repair_remaining_s,
             durability_pcts=durability_pcts,
         )
 

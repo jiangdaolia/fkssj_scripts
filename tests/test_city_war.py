@@ -354,6 +354,104 @@ def test_free_repair_proof_allows_verified_idle_low_durability_and_blocks_speedu
     )
 
 
+def test_free_repair_proof_threshold_mode_without_low_durability_text() -> None:
+    store = VisionTemplateStore()
+    board = LayerAHazardBoard()
+    pipeline = OpenCVVisionPipeline(template_store=store, hazard_board=board)
+    frame = _make_fleet_select_frame_with_blue_repair(0)
+
+    # 实机血条低于阈值（如 44%）但未归零时：行内只有「空闲中」与右侧蓝色「维修」钮，无「耐久不足」字样
+    ocr_data = [
+        OcrLine("选择舰队", 0.99, (269, 155, 445, 208)),
+        OcrLine("舰队一", 0.99, (175, 275, 279, 311)),
+        OcrLine("150.16万 空闲中", 0.99, (320, 278, 620, 315)),
+        OcrLine("维修", 0.99, (651, 280, 710, 316)),
+        OcrLine("舰队二", 0.99, (172, 535, 274, 574)),
+        OcrLine("00:25", 0.99, (551, 540, 615, 570)),
+        OcrLine("舰队详情", 0.99, (116, 1111, 292, 1164)),
+        OcrLine("出征", 0.99, (474, 1112, 566, 1163)),
+    ]
+    pipeline.ocr_roi = lambda img, roi, **kw: (  # type: ignore[method-assign]
+        ocr_data if kw.get("roi_name") == "world_popup_scan" else []
+    )
+    pipeline.detect_shortage_modal = lambda img, **kw: (False, "")  # type: ignore[method-assign]
+
+    # 默认严格模式（城战兼容）在无「耐久不足」文案时仍拒签
+    assert (
+        pipeline.issue_fleet_free_repair_proof(frame, frame_id="f-th-1", row_index=0)
+        is None
+    )
+    # 阈值直修模式（require_low_durability_text=False）正向验明空闲 + 蓝色维修钮 -> 放行第 0 行并锁定其余行
+    proof = pipeline.issue_fleet_free_repair_proof(
+        frame,
+        frame_id="f-th-2",
+        row_index=0,
+        require_low_durability_text=False,
+    )
+    assert isinstance(proof, StrongContextProof)
+    assert proof.context_kind == "world_fleet_free_repair"
+    assert proof.action_word == "维修"
+    assert board.check(proof.x, proof.y) is None
+    assert board.check(775.0, 740.0) is not None  # Row 1 倒计时行仍硬阻断
+
+    # Row 1 有倒计时 00:25 -> 即使放宽文案也绝不放行（严防点到 >> 加速）
+    assert (
+        pipeline.issue_fleet_free_repair_proof(
+            frame,
+            frame_id="f-th-3",
+            row_index=1,
+            require_low_durability_text=False,
+        )
+        is None
+    )
+
+    # 出现钻石/加速字样 -> 一律严拒
+    ocr_data.append(OcrLine("加速", 0.99, (500, 500, 560, 530)))
+    assert (
+        pipeline.issue_fleet_free_repair_proof(
+            frame,
+            frame_id="f-th-4",
+            row_index=0,
+            require_low_durability_text=False,
+        )
+        is None
+    )
+
+
+def test_free_repair_proof_live_fleet_select_fixture_replay() -> None:
+    from tests.helpers.world_radar_fixtures import (
+        load_world_radar_frames,
+        register_recorded_ocr,
+        resolve_world_radar_fixture_root,
+    )
+    from backend.vision.testing import FixtureOcrBackend
+
+    if resolve_world_radar_fixture_root() is None:
+        return
+    frames = load_world_radar_frames()
+    frame_id = "11_fleet_select_single_default"
+    frame = frames[frame_id]
+    ocr = FixtureOcrBackend()
+    register_recorded_ocr(ocr)
+    board = LayerAHazardBoard()
+    pipeline = OpenCVVisionPipeline(
+        template_store=VisionTemplateStore(),
+        ocr_backend=ocr,
+        hazard_board=board,
+    )
+    for row_idx in (0, 1):
+        proof = pipeline.issue_fleet_free_repair_proof(
+            frame,
+            frame_id=frame_id,
+            row_index=row_idx,
+            require_low_durability_text=False,
+        )
+        assert isinstance(proof, StrongContextProof)
+        assert proof.context_kind == "world_fleet_free_repair"
+        assert 740.0 <= proof.x <= 850.0
+        assert proof.action_word == "维修"
+
+
 # ---------------------------------------------------------------------------
 # 3. 注册表与资格评估契约
 # ---------------------------------------------------------------------------

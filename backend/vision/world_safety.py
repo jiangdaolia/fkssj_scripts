@@ -837,10 +837,14 @@ class WorldSafetyContextMixin:
         *,
         frame_id: str,
         row_index: int,
+        require_low_durability_text: bool = True,
     ) -> StrongContextProof | None:
-        """为 `选择舰队` 弹窗内已正向验明「空闲中 + 耐久不足 + 蓝色 `维修` 钮」的单行签发免费维修强上下文证明。
+        """为 `选择舰队` 弹窗内已正向验明「空闲中 + 无倒计时 + 蓝色 `维修` 钮」的单行签发免费维修强上下文证明。
 
         安全红线：
+        - 默认 `require_low_durability_text=True` 时额外要求该行 OCR 出现 `耐久不足`/`耐久`（城战兼容）；
+        - `require_low_durability_text=False` 时供按血条比例阈值触发的玩法（如搁浅的货轮）原地免费点修，
+          仍严格要求同帧正向验明 `选择舰队` 弹窗、该行 `空闲中` 且无 `MM:SS` 倒计时、右侧为蓝色 `维修` 按钮；
         - 严禁放行 `>>` 加速按钮或任何含 `购买` / `💎` / `钻石` / `加速` 字样的界面；
         - 仅对目标行解除右侧列阻断，其余舰队行右侧仍保持 Layer A 硬阻断。
         """
@@ -879,7 +883,12 @@ class WorldSafetyContextMixin:
             (ln for ln in row_lines if ln.norm == "维修" and 710.0 <= ln.center[0] <= 855.0),
             None,
         )
-        if not (has_idle and not has_countdown and has_low_dur and repair_line is not None):
+        if not (
+            has_idle
+            and not has_countdown
+            and (has_low_dur or not require_low_durability_text)
+            and repair_line is not None
+        ):
             return None
 
         cx, cy = repair_line.center
@@ -931,7 +940,8 @@ class WorldSafetyContextMixin:
             y=ty,
             anchor_scores={
                 "fleet_select_modal": 1.0,
-                "row_idle_low_durability": 1.0,
+                "row_idle_low_durability": 1.0 if has_low_dur else 0.0,
+                "row_idle_free_repair": 1.0,
                 "repair_btn_blue": _score(fill),
                 "repair_ocr": _score(repair_line.confidence),
             },

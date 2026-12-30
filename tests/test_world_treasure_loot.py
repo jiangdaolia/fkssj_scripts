@@ -2737,3 +2737,324 @@ def test_treasure_loot_outside_hours_never_misreports_daily_full_and_aligns_lega
     assert draft_d.status is TaskOutcomeStatus.WAITING_SCHEDULE
     assert draft_d.wake_at_ms == ts_140005
 
+
+def test_treasure_loot_inline_repair_repairs_damaged_and_dispatches_healthy_in_same_modal() -> (
+    None
+):
+    """混合场景：选队弹窗发现舰队 1 健康(96%)、舰队 2 残血(40%<44%)时，在弹窗内原地点右侧免费维修并直发健康队，绝不退回基地绕道大世界修船。"""
+    from backend.engine.modules.world.treasure_loot_repair import (
+        WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
+    )
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_REPAIR_DUE_AT_KEY,
+        LOOT_REPAIR_MID_RUN_MASK_KEY,
+    )
+
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    h.ctx.desired_config["world"]["fleet"] = {
+        "repair": True,
+        "repairThresholds": [1100, 1100, 1100],
+    }
+    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][0]["repeatAttack"] = True
+    h.ctx.desired_config["world"]["treasureLoot"]["fleets"][1] = {
+        "enabled": True,
+        "levels": 3,
+        "hours": [],
+        "participationMode": "always",
+        "departureProgressMax": 99,
+        "maxPersonalProgress": 100,
+        "repeatAttack": True,
+    }
+    state["fleet0_checked"] = True
+    state["fleet1_checked"] = True
+    state["repaired_rows"] = set()
+    state["proof_clicks"] = []
+    state["hazard_refreshes"] = 0
+    state["issuer_kwargs"] = []
+
+    def _issue_proof(
+        _frame_bgr: Any,
+        *,
+        frame_id: str,
+        row_index: int,
+        require_low_durability_text: bool = True,
+    ) -> dict[str, Any] | None:
+        state["issuer_kwargs"].append((row_index, require_low_durability_text))
+        if row_index in state["repaired_rows"]:
+            return None
+        return {"kind": "world_fleet_free_repair", "row": row_index, "frame_id": frame_id}
+
+    orig_click_proof = h.bundle.ports.input_driver.click_with_context_proof
+
+    def _click_proof(proof: Any, *, label: str = "") -> None:
+        if isinstance(proof, dict) and proof.get("kind") == "world_fleet_free_repair":
+            state["proof_clicks"].append((label, proof["row"]))
+            state["repaired_rows"].add(int(proof["row"]))
+            if int(proof["row"]) == 1:
+                state["fleet1_checked"] = False
+            return
+        orig_click_proof(proof, label=label)
+
+    def _detect_hazards(_frame_bgr: Any, *, frame_id: str = "") -> tuple[Any, ...]:
+        _ = frame_id
+        state["hazard_refreshes"] += 1
+        return ()
+
+    h.bundle.ports.vision.issue_fleet_free_repair_proof = _issue_proof  # type: ignore[attr-defined]
+    h.bundle.ports.vision.detect_layer_a_hazards = _detect_hazards  # type: ignore[attr-defined]
+    h.bundle.ports.input_driver.click_with_context_proof = _click_proof  # type: ignore[method-assign]
+
+    def _fleet_select(ctx: Any, frame: Any) -> FleetSelectSnapshot:
+        _ = (ctx, frame)
+        if state["screen"] != "fleet_select":
+            return FleetSelectSnapshot(
+                frame_id="none", rows=(), gasoline_balance=None, gasoline_cost=None
+            )
+        f1_repairing = 1 in state["repaired_rows"]
+        return FleetSelectSnapshot(
+            frame_id="fs_inline_mix",
+            rows=(
+                FleetSelectRow(
+                    index=0,
+                    name="舰队一",
+                    state=FleetState.IDLE,
+                    power=8_200_000,
+                    checkbox=CheckboxState.CHECKED
+                    if state["fleet0_checked"]
+                    else CheckboxState.UNCHECKED,
+                    durability_ratio=0.96,
+                ),
+                FleetSelectRow(
+                    index=1,
+                    name="舰队二",
+                    state=FleetState.MARCHING if f1_repairing else FleetState.IDLE,
+                    power=2_600_000,
+                    checkbox=CheckboxState.HIDDEN
+                    if f1_repairing
+                    else (
+                        CheckboxState.CHECKED
+                        if state["fleet1_checked"]
+                        else CheckboxState.UNCHECKED
+                    ),
+                    march_remaining_s=88 if f1_repairing else None,
+                    durability_ratio=0.40,
+                ),
+            ),
+            gasoline_balance=50_000,
+            gasoline_cost=500,
+        )
+
+    unit._fleet_service.read_fleet_select = _fleet_select  # type: ignore[method-assign]
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert state["dispatched"] is True
+    assert state["issuer_kwargs"] == [(1, False)]
+    assert state["proof_clicks"] == [("treasure_loot:inline_repair_fleet_2", 1)]
+    assert state["hazard_refreshes"] >= 1
+    assert rep.pipeline_report is not None
+    outcome = rep.pipeline_report.outcome
+    # 弹窗内已修成功 -> 绝不武装或唤醒大世界修船任务
+    assert WORLD_TREASURE_LOOT_REPAIR_TASK_ID not in outcome.peer_outcomes
+    cds = h.ctx.runtime_state.get("cooldowns", {})
+    assert int(cds.get(f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_MID_RUN_MASK_KEY}", 0)) == 0
+    assert int(cds.get(f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_DUE_AT_KEY}", 0)) == 0
+    assert outcome.event is not None
+    assert "选队直修舰队 2(40%)" in outcome.event.desc
+
+
+def test_treasure_loot_inline_repair_all_idle_damaged_schedules_by_min_countdown() -> (
+    None
+):
+    """全员残血场景：舰队 1 正在修剩 18s，舰队 2/3 均 44% 触发阈值 -> 弹窗原地直修 2/3（剩 90s），不触发大世界修船，并按 min(18s, 90s)=18s 精准复查（早于 30s 兜底）。"""
+    from datetime import datetime
+
+    from backend.engine.mock_engine import SHANGHAI_TZ
+    from backend.engine.modules.world.treasure_loot_repair import (
+        WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
+    )
+
+    now_ms = int(datetime(2026, 12, 30, 13, 16, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    unit, _reg, h, state = _build_loot_contract_harness(
+        mode="dispatch_normal", now_ms=now_ms
+    )
+    h.ctx.desired_config["world"]["fleet"] = {
+        "repair": True,
+        "repairThresholds": [1100, 1100, 1100],
+    }
+    for idx in (0, 1, 2):
+        h.ctx.desired_config["world"]["treasureLoot"]["fleets"][idx] = {
+            "enabled": True,
+            "levels": 3,
+            "hours": [],
+            "participationMode": "always",
+            "departureProgressMax": 99,
+            "maxPersonalProgress": 100,
+            "repeatAttack": True,
+        }
+    state["repaired_rows"] = set()
+    state["proof_clicks"] = []
+
+    h.bundle.ports.vision.issue_fleet_free_repair_proof = (  # type: ignore[attr-defined]
+        lambda _img, *, frame_id, row_index, require_low_durability_text=True: (
+            {"kind": "world_fleet_free_repair", "row": row_index, "frame_id": frame_id}
+            if row_index not in state["repaired_rows"]
+            else None
+        )
+    )
+    orig_click_proof = h.bundle.ports.input_driver.click_with_context_proof
+
+    def _click_proof(proof: Any, *, label: str = "") -> None:
+        if isinstance(proof, dict) and proof.get("kind") == "world_fleet_free_repair":
+            state["proof_clicks"].append((label, proof["row"]))
+            state["repaired_rows"].add(int(proof["row"]))
+            return
+        orig_click_proof(proof, label=label)
+
+    h.bundle.ports.input_driver.click_with_context_proof = _click_proof  # type: ignore[method-assign]
+
+    def _fleet_select(ctx: Any, frame: Any) -> FleetSelectSnapshot:
+        _ = (ctx, frame)
+        if state["screen"] != "fleet_select":
+            return FleetSelectSnapshot(
+                frame_id="none", rows=(), gasoline_balance=None, gasoline_cost=None
+            )
+        rows = [
+            FleetSelectRow(
+                index=0,
+                name="舰队一",
+                state=FleetState.MARCHING,
+                power=8_200_000,
+                checkbox=CheckboxState.HIDDEN,
+                march_remaining_s=18,
+                durability_ratio=0.80,
+            )
+        ]
+        for idx, name in ((1, "舰队二"), (2, "舰队三")):
+            repaired = idx in state["repaired_rows"]
+            rows.append(
+                FleetSelectRow(
+                    index=idx,
+                    name=name,
+                    state=FleetState.MARCHING if repaired else FleetState.IDLE,
+                    power=2_600_000,
+                    checkbox=CheckboxState.HIDDEN if repaired else CheckboxState.UNCHECKED,
+                    march_remaining_s=90 if repaired else None,
+                    durability_ratio=0.44,
+                )
+            )
+        return FleetSelectSnapshot(
+            frame_id="fs_all_low",
+            rows=tuple(rows),
+            gasoline_balance=50_000,
+            gasoline_cost=500,
+        )
+
+    unit._fleet_service.read_fleet_select = _fleet_select  # type: ignore[method-assign]
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert state["dispatched"] is False
+    assert state["proof_clicks"] == [
+        ("treasure_loot:inline_repair_fleet_2", 1),
+        ("treasure_loot:inline_repair_fleet_3", 2),
+    ]
+    assert rep.pipeline_report is not None
+    outcome = rep.pipeline_report.outcome
+    assert outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert outcome.made_progress is True
+    assert WORLD_TREASURE_LOOT_REPAIR_TASK_ID not in outcome.peer_outcomes
+    assert outcome.event is not None
+    assert outcome.event.title == "货轮中途残血维修启动"
+    assert "已在选队弹窗直接启动普通维修" in outcome.event.desc
+    # 最早倒计时取 min(舰队1的18s, 舰队2/3的90s) = 18s（早于 30s 兜底且不含 90s 盲等）
+    assert outcome.wake_at_ms is not None
+    assert now_ms + 18 * 1000 <= outcome.wake_at_ms <= h.bundle.ports.clock.now_ms() + 18 * 1000
+    assert outcome.wake_at_ms < now_ms + 30 * 1000
+
+
+def test_treasure_loot_inline_repair_partial_failure_falls_back_only_unrepaired() -> None:
+    """部分兜底场景：舰队 1 弹窗直修成功、舰队 2 弹窗证明拒签 -> 仅将未修上的舰队 2 写入 mid_run_mask=2 交由大世界维修兜底。"""
+    from backend.engine.modules.world.treasure_loot_repair import (
+        WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
+    )
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_REPAIR_MID_RUN_MASK_KEY,
+    )
+
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    h.ctx.desired_config["world"]["fleet"] = {
+        "repair": True,
+        "repairThresholds": [1100, 1100, 1100],
+    }
+    for idx in (0, 1):
+        h.ctx.desired_config["world"]["treasureLoot"]["fleets"][idx] = {
+            "enabled": True,
+            "levels": 3,
+            "hours": [],
+            "participationMode": "always",
+            "departureProgressMax": 99,
+            "maxPersonalProgress": 100,
+            "repeatAttack": True,
+        }
+    state["repaired_rows"] = set()
+    # 仅放行第 0 行，第 1 行返回 None 模拟弹窗直修失败
+    h.bundle.ports.vision.issue_fleet_free_repair_proof = (  # type: ignore[attr-defined]
+        lambda _img, *, frame_id, row_index, require_low_durability_text=True: (
+            {"kind": "world_fleet_free_repair", "row": row_index, "frame_id": frame_id}
+            if row_index == 0 and row_index not in state["repaired_rows"]
+            else None
+        )
+    )
+    orig_click_proof = h.bundle.ports.input_driver.click_with_context_proof
+
+    def _click_proof(proof: Any, *, label: str = "") -> None:
+        if isinstance(proof, dict) and proof.get("kind") == "world_fleet_free_repair":
+            state["repaired_rows"].add(int(proof["row"]))
+            return
+        orig_click_proof(proof, label=label)
+
+    h.bundle.ports.input_driver.click_with_context_proof = _click_proof  # type: ignore[method-assign]
+
+    def _fleet_select(ctx: Any, frame: Any) -> FleetSelectSnapshot:
+        _ = (ctx, frame)
+        if state["screen"] != "fleet_select":
+            return FleetSelectSnapshot(
+                frame_id="none", rows=(), gasoline_balance=None, gasoline_cost=None
+            )
+        f0_rep = 0 in state["repaired_rows"]
+        return FleetSelectSnapshot(
+            frame_id="fs_partial",
+            rows=(
+                FleetSelectRow(
+                    index=0,
+                    name="舰队一",
+                    state=FleetState.MARCHING if f0_rep else FleetState.IDLE,
+                    power=8_200_000,
+                    checkbox=CheckboxState.HIDDEN if f0_rep else CheckboxState.UNCHECKED,
+                    march_remaining_s=80 if f0_rep else None,
+                    durability_ratio=0.40,
+                ),
+                FleetSelectRow(
+                    index=1,
+                    name="舰队二",
+                    state=FleetState.IDLE,
+                    power=2_600_000,
+                    checkbox=CheckboxState.UNCHECKED,
+                    durability_ratio=0.42,
+                ),
+            ),
+            gasoline_balance=50_000,
+            gasoline_cost=500,
+        )
+
+    unit._fleet_service.read_fleet_select = _fleet_select  # type: ignore[method-assign]
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert state["repaired_rows"] == {0}
+    assert rep.pipeline_report is not None
+    outcome = rep.pipeline_report.outcome
+    assert WORLD_TREASURE_LOOT_REPAIR_TASK_ID in outcome.peer_outcomes
+    cds = h.ctx.runtime_state.get("cooldowns", {})
+    assert int(cds[f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_REPAIR_MID_RUN_MASK_KEY}"]) == (
+        1 << 1
+    )
+    assert outcome.event is not None
+    assert outcome.event.title == "货轮中途残血维修启动"
+    assert "待转大世界补修" in outcome.event.desc or "转大世界补修" in outcome.event.desc
+
