@@ -97,6 +97,7 @@ from backend.engine.scheduling_projector import (
 from backend.engine.three_module_loop import (
     ARENA_ALLOWED_MODULE_IDS,
     BUILDING_BUBBLES_ALLOWED_TASK_IDS,
+    ANTIQUE_CORE_ALLOWED_MODULE_IDS,
     CITY_WAR_ALLOWED_MODULE_IDS,
     DAILY_TASKS_ALLOWED_TASK_IDS,
     DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
@@ -123,6 +124,7 @@ from backend.engine.three_module_loop import (
     compute_shortest_production_wake_at_ms,
     is_farm_linked_cycle_enabled,
     resolve_default_independent_group_wake_ms,
+    resolve_earliest_antique_cultivation_due_ms,
     resolve_earliest_arena_sweep_due_ms,
     resolve_earliest_equip_due_ms,
     resolve_earliest_pet_breed_due_ms,
@@ -210,6 +212,7 @@ class RealSchedulerConfig:
         include_pet_breed: bool = False,
         include_treasure_loot: bool = False,
         include_free_recruit: bool = False,
+        include_antique_core: bool = False,
         include_stage_afk: bool = False,
         include_league: bool = False,
         include_arena: bool = False,
@@ -251,6 +254,8 @@ class RealSchedulerConfig:
             extra_allowed.extend(TREASURE_LOOT_ALLOWED_MODULE_IDS)
         if include_free_recruit:
             extra_allowed.extend(FREE_RECRUIT_ALLOWED_MODULE_IDS)
+        if include_antique_core:
+            extra_allowed.extend(ANTIQUE_CORE_ALLOWED_MODULE_IDS)
         if include_league:
             extra_allowed.extend(LEAGUE_ALLOWED_MODULE_IDS)
         if include_arena:
@@ -298,6 +303,7 @@ class RealSchedulerConfig:
         include_pet_breed: bool = False,
         include_treasure_loot: bool = False,
         include_free_recruit: bool = False,
+        include_antique_core: bool = False,
         include_stage_afk: bool = False,
         include_league: bool = False,
         include_arena: bool = False,
@@ -323,6 +329,7 @@ class RealSchedulerConfig:
             include_pet_breed=include_pet_breed,
             include_treasure_loot=include_treasure_loot,
             include_free_recruit=include_free_recruit,
+            include_antique_core=include_antique_core,
             include_stage_afk=include_stage_afk,
             include_league=include_league,
             include_arena=include_arena,
@@ -1208,6 +1215,23 @@ class RealExecutionEngine:
             return False, None
         return True, rt_state
 
+    def _resolve_antique_cultivation_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="antique.core",
+            task_id="antique.core:cultivate",
+        )
+        if not allowed:
+            return None
+        return resolve_earliest_antique_cultivation_due_ms(
+            session.modular_ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
     def _resolve_idle_chest_earliest_due_ms(
         self, session: _RealAccountSession, *, now_ms: int
     ) -> int | None:
@@ -1433,11 +1457,26 @@ class RealExecutionEngine:
             earliest_free_recruit_ms = self._resolve_free_recruit_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_antique_cultivation_ms = (
+                self._resolve_antique_cultivation_earliest_due_ms(
+                    session, now_ms=now_ms
+                )
+            )
             if (
                 earliest_free_recruit_ms is not None
                 and int(earliest_free_recruit_ms) > now_ms
             ):
                 candidates.append(int(earliest_free_recruit_ms))
+            earliest_antique_cultivation_ms = (
+                self._resolve_antique_cultivation_earliest_due_ms(
+                    session, now_ms=now_ms
+                )
+            )
+            if (
+                earliest_antique_cultivation_ms is not None
+                and int(earliest_antique_cultivation_ms) > now_ms
+            ):
+                candidates.append(int(earliest_antique_cultivation_ms))
             earliest_idle_chest_ms = self._resolve_idle_chest_earliest_due_ms(
                 session, now_ms=now_ms
             )
@@ -1564,6 +1603,11 @@ class RealExecutionEngine:
             earliest_free_recruit_ms = self._resolve_free_recruit_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_antique_cultivation_ms = (
+                self._resolve_antique_cultivation_earliest_due_ms(
+                    session, now_ms=now_ms
+                )
+            )
             earliest_idle_chest_ms = self._resolve_idle_chest_earliest_due_ms(
                 session, now_ms=now_ms
             )
@@ -1598,6 +1642,7 @@ class RealExecutionEngine:
                 earliest_pet_breed_ms=earliest_pet_breed_ms,
                 earliest_treasure_loot_ms=earliest_treasure_loot_ms,
                 earliest_free_recruit_ms=earliest_free_recruit_ms,
+                earliest_antique_cultivation_ms=earliest_antique_cultivation_ms,
                 earliest_idle_chest_ms=earliest_idle_chest_ms,
                 earliest_league_hangup_ms=earliest_league_hangup_ms,
                 earliest_league_challenge_ms=earliest_league_challenge_ms,
@@ -1638,6 +1683,9 @@ class RealExecutionEngine:
         pet_breed_due = self._resolve_pet_breed_earliest_due_ms(session, now_ms=now_ms)
         treasure_loot_due = self._resolve_treasure_loot_earliest_due_ms(session, now_ms=now_ms)
         free_recruit_due = self._resolve_free_recruit_earliest_due_ms(session, now_ms=now_ms)
+        antique_cultivation_due = self._resolve_antique_cultivation_earliest_due_ms(
+            session, now_ms=now_ms
+        )
         league_due = self._resolve_league_hangup_earliest_due_ms(session, now_ms=now_ms)
         league_challenge_due = self._resolve_league_challenge_earliest_due_ms(
             session, now_ms=now_ms
@@ -1655,6 +1703,7 @@ class RealExecutionEngine:
                 pet_breed_due,
                 treasure_loot_due,
                 free_recruit_due,
+                antique_cultivation_due,
                 league_due,
                 league_challenge_due,
                 arena_due,

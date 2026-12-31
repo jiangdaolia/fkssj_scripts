@@ -901,6 +901,11 @@ def merge_batch_recruit_into_card(
     kv_list = list(base_card.kv_list)
     latest = dict(base_card.latest) if isinstance(base_card.latest, Mapping) else {}
 
+    score_kv_label = (
+        "周活动（面板积分）"
+        if decision.score_source == "panel_truth"
+        else "周活动（估算积分）"
+    )
     if decision.gating_active and decision.suppressed:
         header_stats.append(
             {
@@ -912,7 +917,7 @@ def merge_batch_recruit_into_card(
         kv_list.append({"label": f"{ticket_name}批量门控", "value": decision.summary})
         if decision.effective_score > 0 or decision.target_score is not None:
             kv_list.append(
-                {"label": "周活动（估算积分）", "value": format_weekly_score_display(decision)}
+                {"label": score_kv_label, "value": format_weekly_score_display(decision)}
             )
     else:
         bal_str = (
@@ -965,7 +970,7 @@ def merge_batch_recruit_into_card(
             kv_list.append({"label": f"{ticket_name}批量抽", "value": "已启用（右按钮 10/50 连）"})
         if decision.gating_active:
             kv_list.append(
-                {"label": "周活动（估算积分）", "value": format_weekly_score_display(decision)}
+                {"label": score_kv_label, "value": format_weekly_score_display(decision)}
             )
 
     return CardContribution(
@@ -1320,6 +1325,8 @@ class AntiqueBatchRecruitTask(_BaseBatchRecruitTask):
         leaves_clean_hud=True,
         watched_config_paths=(
             ("antique", "enabled"),
+            ("antique", "upgrade"),
+            ("antique", "activate"),
             ("antique", "recruit", "enabled"),
             ("antique", "recruit", "paid"),
             *weekly_watched_config_paths("antique"),
@@ -1336,6 +1343,31 @@ class AntiqueBatchRecruitTask(_BaseBatchRecruitTask):
 
     def _is_enabled(self, cfg_or_view: Any) -> bool:
         return is_antique_paid_recruit_enabled(cfg_or_view)
+
+    def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
+        base_el = super().evaluate_eligibility(view)
+        if base_el.status.value != "runnable":
+            return base_el
+        # ADR-0037：周三藏品活动窗口内若开启了藏品升星/激活，藏品券补抽由 `antique.core:cultivate`
+        # 按「先升星 → 抽 1 轮 → 升星核分」小步迭代统一接管，防止独立批量抽一口气抽光藏品券或破坏 16,000 止损
+        from backend.engine.modules.antique._cultivation_policy import (
+            is_antique_cultivation_enabled,
+        )
+
+        if is_antique_cultivation_enabled(view):
+            decision = evaluate_weekly_gating("antique", now_ms=view.now_ms, view=view)
+            if decision.gating_active and not decision.suppressed:
+                wake_ms = (
+                    int(decision.next_window_start_ms)
+                    if decision.next_window_start_ms is not None
+                    else int(view.now_ms) + BATCH_RECRUIT_RECHECK_COOLDOWN_S * 1000
+                )
+                return TaskEligibility.waiting_schedule(
+                    wake_ms,
+                    reason="weekly_antique_delegated_to_cultivation",
+                    persistent=True,
+                )
+        return base_el
 
 
 __all__ = [

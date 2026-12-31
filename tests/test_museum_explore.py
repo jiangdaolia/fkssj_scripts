@@ -760,6 +760,7 @@ async def test_museum_explore_runs_after_three_module_loop_and_respects_cooldown
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
     from backend.engine.three_module_loop import (
+        ANTIQUE_CORE_ALLOWED_MODULE_IDS,
         ORDER_MODULES_ALLOWED_MODULE_IDS,
         TRIAL_ALLOWED_MODULE_IDS,
     )
@@ -772,6 +773,7 @@ async def test_museum_explore_runs_after_three_module_loop_and_respects_cooldown
         *PET_BREED_ALLOWED_MODULE_IDS,
         *TREASURE_LOOT_ALLOWED_MODULE_IDS,
         *FREE_RECRUIT_ALLOWED_MODULE_IDS,
+        *ANTIQUE_CORE_ALLOWED_MODULE_IDS,
         *LEAGUE_ALLOWED_MODULE_IDS,
         *ARENA_ALLOWED_MODULE_IDS,
         *HOMELAND_ALLOWED_MODULE_IDS,

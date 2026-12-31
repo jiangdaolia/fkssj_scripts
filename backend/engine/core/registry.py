@@ -531,6 +531,7 @@ def build_default_module_registry(
     else:
         from backend.engine.modules.activity.week_order import ActivityWeekOrderModule
         from backend.engine.modules.antique.ad_recruit import AntiqueAdRecruitModule
+        from backend.engine.modules.antique.cultivation import AntiqueCoreModule
         from backend.engine.modules.antique.free_recruit import AntiqueFreeRecruitModule
         from backend.engine.modules.battle.arena import BattleArenaModule
         from backend.engine.modules.battle.league import BattleLeagueModule
@@ -582,6 +583,7 @@ def build_default_module_registry(
                 IslandHomelandModule(),
                 HeroFreeRecruitModule(),
                 AntiqueFreeRecruitModule(),
+                AntiqueCoreModule(),
                 WelfareDailyModule(),
                 WelfareAdShopModule(),
                 HeroAdRecruitModule(),

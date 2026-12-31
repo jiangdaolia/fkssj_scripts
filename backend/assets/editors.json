@@ -763,6 +763,13 @@
           "description": "按藏品搜集界面实测免费倒计时自动唤醒领取纯免费搜集（绝不耗券或触发激励广告）"
         },
         {
+          "id": "antique.core:cultivate",
+          "label": "藏品升星与培养",
+          "defaultTier": "P3",
+          "defaultOrder": 57,
+          "description": "零万能碎片专属碎片藏品升星/激活，并在周三藏品培养日按 16,000 分止损与小步补抽闭环冲分（禁碰藏品经验与套装）"
+        },
+        {
           "id": "island.homeland:workshop",
           "label": "家园工坊合成",
           "defaultTier": "P3",
@@ -890,6 +897,7 @@
           "island.museum:explore",
           "hero.recruit:free",
           "antique.recruit:free",
+          "antique.core:cultivate",
           "island.homeland:workshop",
           "island.equip:forge",
           "island.pet.breed:breed",

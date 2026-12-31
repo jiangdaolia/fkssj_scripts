@@ -42,9 +42,9 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(hits.some((h) => h.field.path === 'basic.taskPriorities')).toBe(true)
   })
 
-  it('默认 32 项可排档分组（覆盖全部已实现非 bootstrap 自治任务、贸易 3 泊位折叠、2 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
+  it('默认 33 项可排档分组（覆盖全部已实现非 bootstrap 自治任务、贸易 3 泊位折叠、2 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
     expect(TASK_PRIORITY_TIERS).toEqual(['P0', 'P1', 'P2', 'P3'])
-    expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(32)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(33)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'activity.weekOrder:deliver')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'island.equip:forge')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'island.pet.breed:breed')).toBe(true)
@@ -58,6 +58,7 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'island.museum:explore')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'hero.recruit:free')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'antique.recruit:free')).toBe(true)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'antique.core:cultivate')).toBe(true)
     expect(BOOTSTRAP_TASK_IDS).toEqual(
       new Set([
         'island.basic:calibration',
@@ -83,7 +84,7 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
       'island.factory:produce',
       'world.radar',
     ])
-    expect(defaultView.tiers.P3).toHaveLength(24)
+    expect(defaultView.tiers.P3).toHaveLength(25)
     expect(defaultView.tiers.P3.some((x) => x.id === 'island.equip:forge')).toBe(true)
     expect(defaultView.tiers.P3.some((x) => x.id === 'island.pet.breed:breed')).toBe(true)
     expect(defaultView.tiers.P3.some((x) => x.id === 'battle.arena:sweep')).toBe(true)
@@ -93,6 +94,7 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(defaultView.tiers.P3.some((x) => x.id === 'island.museum:explore')).toBe(true)
     expect(defaultView.tiers.P3.some((x) => x.id === 'hero.recruit:free')).toBe(true)
     expect(defaultView.tiers.P3.some((x) => x.id === 'antique.recruit:free')).toBe(true)
+    expect(defaultView.tiers.P3.some((x) => x.id === 'antique.core:cultivate')).toBe(true)
     expect(defaultView.tiers.P3.slice(-5).map((x) => x.id)).toEqual([
       'welfare.adShop:claim',
       'hero.adRecruit:claim',

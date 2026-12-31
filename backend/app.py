@@ -98,6 +98,7 @@ def create_app(
             include_pet_breed=True,
             include_treasure_loot=True,
             include_free_recruit=True,
+            include_antique_core=True,
             include_stage_afk=True,
             include_league=True,
             include_arena=True,

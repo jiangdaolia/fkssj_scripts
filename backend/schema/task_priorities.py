@@ -135,6 +135,12 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
         "defaultOrder": 57,
     },
     {
+        "id": "antique.core:cultivate",
+        "label": "藏品升星与培养",
+        "defaultTier": "P3",
+        "defaultOrder": 57,
+    },
+    {
         "id": "island.homeland:workshop",
         "label": "家园工坊合成",
         "defaultTier": "P3",

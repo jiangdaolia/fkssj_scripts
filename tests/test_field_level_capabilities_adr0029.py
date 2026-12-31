@@ -149,6 +149,14 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "antique.enabled",
         "antique.recruit.enabled",
         "antique.recruit.paid",
+        # antique.core (7，含 Issue #322 零万能碎片升星/激活与周三藏品培养门控；绝不启用 antique.suit.*)
+        "antique.upgrade",
+        "antique.activate",
+        "activity.weekly.antique.enabled",
+        "activity.weekly.antique.timeRange",
+        "activity.weekly.antique.stopCondition",
+        "activity.weekly.antique.scoreTarget",
+        "activity.weekly.antique.customScore",
         # battle.arena (3)
         "battle.arena.enabled",
         "battle.arena.sweep",
@@ -260,7 +268,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
                     visible_regular_fields[fpath] = fld
 
     reg = build_default_module_registry()
-    assert len(reg) == 30
+    assert len(reg) == 31
 
     for mod in reg:
         mod_id = mod.descriptor.module_id
@@ -278,11 +286,11 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     derived = reg.derive_implemented_config_paths()
     assert derived == EXPECTED_IMPLEMENTED_CONFIG_PATHS
 
-    # 精确校验开关数量（93 个真实生效开关，含 #318/#319 周活动与 #320 英雄/藏品批量抽与积分宝箱 3 项开关）
+    # 精确校验开关数量（96 个真实生效开关，含 #322 藏品升星/激活与周三藏品活动 3 项开关）
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 93
+    assert len(implemented_switches) == 96
 
     # ADR-0035：4 组历史隐藏 .weekly 字段严禁启用或进入已实现路径
     for legacy_hidden_weekly in (
@@ -418,11 +426,26 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
     assert sections["activity:不差钱商人"] == "partial"
     assert section_progress["activity:周（每日）活动"] == {
         "status": "partial",
-        "implementedCount": 13,
+        "implementedCount": 18,
         "totalCount": 35,
-        "label": "部分实现 13/35",
+        "label": "部分实现 18/35",
     }
     assert sections["activity:周（每日）活动"] == "partial"
+    assert section_progress["antique:藏品"] == {
+        "status": "partial",
+        "implementedCount": 5,
+        "totalCount": 10,
+        "label": "部分实现 5/10",
+    }
+    assert sections["antique:藏品"] == "partial"
+    for suit_path in (
+        "antique.suit.enabled",
+        "antique.suit.activate",
+        "antique.suit.levelUp",
+        "antique.suit.priority",
+        "antique.suit.targetLevel",
+    ):
+        assert fields[suit_path] == "unimplemented"
     assert resolved["demandSources"]["weekOrder"] == "connected"
     assert resolved["logCards"]["活动"] == "partial"
 

@@ -113,6 +113,7 @@ def test_app_default_single_module_policy_allows_only_idle_chest_task_from_welfa
     assert policy is not None
 
     from backend.engine.three_module_loop import (
+        ANTIQUE_CORE_ALLOWED_MODULE_IDS,
         BUILDING_BUBBLES_ALLOWED_TASK_IDS,
         DAILY_TASKS_ALLOWED_TASK_IDS,
         ORDER_MODULES_ALLOWED_MODULE_IDS,
@@ -127,6 +128,7 @@ def test_app_default_single_module_policy_allows_only_idle_chest_task_from_welfa
         *PET_BREED_ALLOWED_MODULE_IDS,
         *TREASURE_LOOT_ALLOWED_MODULE_IDS,
         *FREE_RECRUIT_ALLOWED_MODULE_IDS,
+        *ANTIQUE_CORE_ALLOWED_MODULE_IDS,
         *LEAGUE_ALLOWED_MODULE_IDS,
         *ARENA_ALLOWED_MODULE_IDS,
         *HOMELAND_ALLOWED_MODULE_IDS,

@@ -101,6 +101,9 @@ FREE_RECRUIT_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "antique.recruit",
 )
 
+# 藏品核心培养模块（零万能碎片升星/激活 + 周三小步迭代省券闭环，ADR-0037 / Issue #322）
+ANTIQUE_CORE_ALLOWED_MODULE_IDS: tuple[str, ...] = ("antique.core",)
+
 # 竞技场定时扫荡（每 9 小时扫荡完所有挑战券）：受 `battle.arena.enabled && battle.arena.sweep` 门控
 ARENA_ALLOWED_MODULE_IDS: tuple[str, ...] = ("battle.arena",)
 
@@ -915,6 +918,26 @@ def resolve_earliest_free_recruit_due_ms(
     return min(candidates)
 
 
+def resolve_earliest_antique_cultivation_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取藏品培养与周三藏品活动（`antique.core:cultivate`）下一次最早唤醒时间戳。"""
+    from backend.engine.modules.antique._cultivation_policy import (
+        resolve_antique_cultivation_due_ms,
+    )
+
+    return resolve_antique_cultivation_due_ms(
+        ctx,
+        runtime_state=runtime_state,
+        desired_config=desired_config,
+        now_ms=now_ms,
+    )
+
+
 def resolve_earliest_idle_chest_due_ms(
     ctx: CycleContext | None,
     *,
@@ -1242,6 +1265,7 @@ def compute_shortest_production_wake_at_ms(
     earliest_pet_breed_ms: int | None = None,
     earliest_treasure_loot_ms: int | None = None,
     earliest_free_recruit_ms: int | None = None,
+    earliest_antique_cultivation_ms: int | None = None,
     earliest_idle_chest_ms: int | None = None,
     earliest_league_hangup_ms: int | None = None,
     earliest_league_challenge_ms: int | None = None,
@@ -1324,6 +1348,13 @@ def compute_shortest_production_wake_at_ms(
         recruit_target_ms = int(earliest_free_recruit_ms)
         if recruit_target_ms > now_i:
             candidates.append((recruit_target_ms, "free_recruit_due"))
+
+    if earliest_antique_cultivation_ms is not None and not isinstance(
+        earliest_antique_cultivation_ms, bool
+    ):
+        antique_cult_target_ms = int(earliest_antique_cultivation_ms)
+        if antique_cult_target_ms > now_i:
+            candidates.append((antique_cult_target_ms, "antique_cultivation_due"))
 
     if earliest_idle_chest_ms is not None and not isinstance(
         earliest_idle_chest_ms, bool
@@ -1473,6 +1504,7 @@ def resolve_default_independent_group_wake_ms(
 
 
 __all__ = [
+    "ANTIQUE_CORE_ALLOWED_MODULE_IDS",
     "ARENA_ALLOWED_MODULE_IDS",
     "BUILDING_BUBBLES_ALLOWED_TASK_IDS",
     "CITY_WAR_ALLOWED_MODULE_IDS",
@@ -1508,6 +1540,7 @@ __all__ = [
     "compute_farm_wakeup_at_ms",
     "compute_shortest_production_wake_at_ms",
     "resolve_default_independent_group_wake_ms",
+    "resolve_earliest_antique_cultivation_due_ms",
     "resolve_earliest_arena_sweep_due_ms",
     "resolve_earliest_equip_due_ms",
     "resolve_earliest_pet_breed_due_ms",

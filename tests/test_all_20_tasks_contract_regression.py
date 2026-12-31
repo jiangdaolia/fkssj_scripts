@@ -90,6 +90,7 @@ EXPECTED_13_MODULE_IDS: frozenset[str] = frozenset(
         "island.homeland",
         "hero.recruit",
         "antique.recruit",
+        "antique.core",
         "welfare.daily",
         "welfare.adShop",
         "hero.adRecruit",
@@ -130,6 +131,7 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "hero.recruit:paid",
         "antique.recruit:free",
         "antique.recruit:paid",
+        "antique.core:cultivate",
         "welfare.daily:evening_tasks",
         "welfare.daily:idle_chest",
         "welfare.daily:redeem_codes",
@@ -270,13 +272,13 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     reg = build_default_module_registry()
     expected_default_modules = EXPECTED_13_MODULE_IDS
     expected_default_tasks = EXPECTED_20_TASK_IDS
-    assert len(expected_default_modules) == 30
-    assert len(expected_default_tasks) == 40
+    assert len(expected_default_modules) == 31
+    assert len(expected_default_tasks) == 41
     assert frozenset(reg.module_ids) == expected_default_modules
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 40
-    assert len(all_units) == 40
+    assert len(all_descs) == 41
+    assert len(all_units) == 41
     assert {t.task_id for t in all_descs} == expected_default_tasks
     assert {u.descriptor.task_id for u in all_units} == expected_default_tasks
 
@@ -323,6 +325,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         test_contract_batch_c_fulfillment_and_daily as batch_c,
         test_hero_antique_free_recruit_tasks as free_recruit_contract,
         test_shared_batch_recruit_tasks as batch_recruit_contract,
+        test_antique_weekly_cultivation as antique_cultivation_contract,
         test_homeland_workshop_skeleton as homeland_contract,
         test_island_equip_forge as equip_contract,
         test_island_pet_breed as pet_breed_contract,
@@ -376,11 +379,12 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         treasure_loot_contract._build_treasure_loot_repair_scenario(),
         # Homeland Workshop (10h persistent cycle, Spec #214 / Issue #215)
         homeland_contract._build_homeland_workshop_scenario(),
-        # Hero & Antique Free Recruit Countdown (Issue #196) & Shared Batch Recruit (Issue #320)
+        # Hero & Antique Free Recruit Countdown (Issue #196) & Shared Batch Recruit (Issue #320) & Antique Cultivation (#322)
         free_recruit_contract._build_contract_scenario("hero"),
         free_recruit_contract._build_contract_scenario("antique"),
         batch_recruit_contract._build_batch_recruit_contract_scenario("hero"),
         batch_recruit_contract._build_batch_recruit_contract_scenario("antique"),
+        antique_cultivation_contract._build_antique_cultivation_contract_scenario(),
         # World (Spec #101 / Issue #105)
         world_radar_contract._build_world_radar_scenario(),
         # City War (城战自动出征与宝箱 + 19:45 城战前满血维修)
@@ -392,12 +396,13 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
-    assert len(scenarios) == 40
+    assert len(scenarios) == 41
     assert len(scenarios) == len(EXPECTED_20_TASK_IDS)
     assert covered_ids == EXPECTED_20_TASK_IDS
 
     # 校验全部契约矩阵测试文件本身无 skip / skipif / xfail 豁免标记
     for mod in (
+        antique_cultivation_contract,
         arena_contract,
         batch_recruit_contract,
         city_war_contract,
