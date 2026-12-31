@@ -14,10 +14,15 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
+from backend.engine.modules.island._cargo_vision import (
+    TRADE_CLOSE_X_PT,
+    TRADE_PORT_SHORTCUT_PT,
+)
 from backend.engine.modules.island._supply_helpers import invalidate_stage1_camera_reset
 from backend.engine.modules.island._vision_helpers import (
     RED_BACK_PT,
     capture_frame,
+    click_verified_modal_control,
     is_clean_hud_frame,
     ocr_roi,
     raise_if_interrupted,
@@ -36,6 +41,16 @@ from backend.vision.ports import CapturedFrame, OcrLine
 MUSEUM_PAN_START_PT: tuple[float, float] = (460.0, 1180.0)
 MUSEUM_PAN_END_PT: tuple[float, float] = (410.0, 500.0)
 MUSEUM_PAN_DRAG_COUNT: int = 2
+
+# 经贸易港口快捷入口（TRADE_PORT_SHORTCUT_PT）打开并关闭后，镜头 100% 确定性停在码头，
+# 博物馆右半栋主体稳稳露出于左侧基础材料列表（y<=495）下方、装备厂快捷栏（y>=715）上方安全区（x=60..190, y=515..670）。
+# 2026-12-31 实机标定 + 一击直进验证通过；全部坐标远离 10 类付费硬黑名单且零拖拽。
+MUSEUM_FROM_CARGO_DEFAULT_PT: tuple[float, float] = (125.0, 595.0)
+MUSEUM_FROM_CARGO_FALLBACK_PTS: tuple[tuple[float, float], ...] = (
+    (110.0, 545.0),
+    (145.0, 645.0),
+    (75.0, 635.0),
+)
 
 # 居中后博物馆建筑主体默认点击点及抗漂移备选点（2026-12-20 实机复校：主体覆盖 x=420..735, y=500..950；
 # 全部点严守安全区 x<=645, y<=860，彻底远离左侧海面与 10 类付费黑名单）
@@ -758,6 +773,113 @@ def find_ocr_button_center(
     return None
 
 
+def reset_cargo_camera_for_museum(
+    ctx: TaskExecutionContext, *, settle_s: float
+) -> CapturedFrame:
+    """点击左侧贸易港口快捷入口将镜头确定性复位至码头并关闭面板（零拖拽，博物馆稳落左上角安全区）。"""
+    is_live_settle = settle_s > 0.0
+    try:
+        raise_if_interrupted(ctx)
+        safe_click(
+            ctx,
+            TRADE_PORT_SHORTCUT_PT[0],
+            TRADE_PORT_SHORTCUT_PT[1],
+            label="museum:cargo_camera_reset",
+            safe_radius_px=4.0,
+            settle_s=max(0.8, settle_s) if is_live_settle else 0.0,
+        )
+        ports = getattr(ctx, "ports", None)
+        if (
+            is_live_settle
+            and ports is not None
+            and not hasattr(ports.window, "_frames")
+        ):
+            closed_once = False
+            retried_focus_click = False
+            for step_idx in range(6):
+                raise_if_interrupted(ctx)
+                check_frame = capture_frame(ctx)
+                try:
+                    hud = ports.vision.check_clean_hud(check_frame.frame_bgr)
+                except RuntimeError:
+                    hud = None
+                if hud is not None and hud.is_clean_hud:
+                    if not closed_once and not retried_focus_click:
+                        retried_focus_click = True
+                        safe_click(
+                            ctx,
+                            TRADE_PORT_SHORTCUT_PT[0],
+                            TRADE_PORT_SHORTCUT_PT[1],
+                            label="museum:cargo_camera_reset_retry",
+                            safe_radius_px=4.0,
+                            settle_s=max(0.8, settle_s),
+                        )
+                        continue
+                    return check_frame
+                closed_trade = click_verified_modal_control(
+                    ctx,  # type: ignore[arg-type]
+                    check_frame,
+                    anchor_name="trade_close_x",
+                    expected_pt=TRADE_CLOSE_X_PT,
+                    panel_verified=True,
+                    label=(
+                        f"museum:cargo_camera_close_{step_idx}"
+                        if step_idx > 0
+                        else "museum:cargo_camera_close"
+                    ),
+                    safe_radius_px=4.0,
+                    settle_s=max(0.55, settle_s),
+                )
+                if closed_trade:
+                    closed_once = True
+                    continue
+                if hud is not None and hud.has_red_back_button:
+                    safe_click(
+                        ctx,
+                        RED_BACK_PT[0],
+                        RED_BACK_PT[1],
+                        label=f"museum:cargo_camera_back_{step_idx}",
+                        safe_radius_px=6.0,
+                        settle_s=max(0.5, settle_s),
+                    )
+                    closed_once = True
+                else:
+                    safe_click(
+                        ctx,
+                        MUSEUM_MODAL_SAFE_DISMISS_PT[0],
+                        MUSEUM_MODAL_SAFE_DISMISS_PT[1],
+                        label=f"museum:cargo_camera_dismiss_{step_idx}",
+                        safe_radius_px=6.0,
+                        settle_s=max(0.5, settle_s),
+                    )
+                    closed_once = True
+        else:
+            check_frame = capture_frame(ctx)
+            closed_trade = click_verified_modal_control(
+                ctx,  # type: ignore[arg-type]
+                check_frame,
+                anchor_name="trade_close_x",
+                expected_pt=TRADE_CLOSE_X_PT,
+                panel_verified=True,
+                label="museum:cargo_camera_close",
+                safe_radius_px=4.0,
+                settle_s=0.0,
+            )
+            if not closed_trade:
+                safe_click(
+                    ctx,
+                    MUSEUM_MODAL_SAFE_DISMISS_PT[0],
+                    MUSEUM_MODAL_SAFE_DISMISS_PT[1],
+                    label="museum:cargo_camera_close",
+                    safe_radius_px=6.0,
+                    settle_s=0.0,
+                )
+    finally:
+        # 镜头已从装备厂基准位切换至贸易港口码头，必须清零阶段 1 镜头复位缓存
+        invalidate_stage1_camera_reset(ctx)
+    return capture_frame(ctx)
+
+
 def pan_to_museum_building(ctx: TaskExecutionContext, *, settle_s: float) -> CapturedFrame:
     """从装备厂中心视口向南偏东平移两次，将博物馆建筑置于屏幕中央安全区。"""
     try:
@@ -833,6 +955,8 @@ __all__ = [
     "MUSEUM_BUILDING_DEFAULT_PT",
     "MUSEUM_BUILDING_FALLBACK_PTS",
     "MUSEUM_BUILDING_SEARCH_ROI",
+    "MUSEUM_FROM_CARGO_DEFAULT_PT",
+    "MUSEUM_FROM_CARGO_FALLBACK_PTS",
     "MUSEUM_COMPLETE_BANNER_ROI",
     "MUSEUM_COMPLETE_CLAIM_BTN_PT",
     "MUSEUM_COMPLETE_CLAIM_BTN_ROI",
@@ -896,6 +1020,7 @@ __all__ = [
     "observe_map_nodes",
     "observe_team_slots",
     "pan_to_museum_building",
+    "reset_cargo_camera_for_museum",
     "parse_countdown_seconds",
     "parse_form_team_supplies_sufficient",
     "read_museum_retry_interval_ms",
