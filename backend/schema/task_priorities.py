@@ -123,6 +123,12 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
         "defaultOrder": 55,
     },
     {
+        "id": "hero.growth:star_up",
+        "label": "英雄自动升星",
+        "defaultTier": "P3",
+        "defaultOrder": 55,
+    },
+    {
         "id": "hero.recruit:free",
         "label": "英雄免费招募",
         "defaultTier": "P3",

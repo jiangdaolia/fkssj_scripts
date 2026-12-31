@@ -1302,6 +1302,213 @@ class HeroBatchRecruitTask(_BaseBatchRecruitTask):
     def _should_claim_task_chest(self, ctx: TaskExecutionContext) -> bool:
         return is_hero_recruit_task_enabled(ctx)
 
+    def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
+        base = super().evaluate_eligibility(view)
+        if base.status.value != "runnable":
+            return base
+        decision = evaluate_weekly_gating("hero", now_ms=view.now_ms, view=view)
+        if decision.gating_active and not decision.suppressed:
+            from backend.engine.modules.hero.sunday_cultivation import (
+                read_sunday_hero_daily_state,
+            )
+
+            sunday_state = read_sunday_hero_daily_state(
+                day_key=decision.day_key, view=view
+            )
+            if sunday_state is not None and (
+                sunday_state.target_reached or sunday_state.stop_loss_skipped
+            ):
+                wake_ms = (
+                    int(decision.next_window_start_ms)
+                    if decision.next_window_start_ms is not None
+                    else int(view.now_ms) + BATCH_RECRUIT_RECHECK_COOLDOWN_S * 1000
+                )
+                return TaskEligibility.waiting_schedule(
+                    wake_ms,
+                    reason=(
+                        "weekly_hero_stop_loss_16000"
+                        if sunday_state.stop_loss_skipped
+                        else "weekly_hero_downgraded_target_reached"
+                    ),
+                    persistent=True,
+                )
+        return base
+
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: EntryVerificationResult,
+        session: Any = None,
+    ) -> TaskExecutionDraft:
+        raise_if_interrupted(ctx)
+        if ctx.dry_run:
+            return await super().execute(ctx, entry=entry, session=session)
+
+        now_ms = ctx.now_ms()
+        decision = evaluate_weekly_gating("hero", now_ms=now_ms, ctx=ctx)
+        if not decision.gating_active or decision.suppressed:
+            return await super().execute(ctx, entry=entry, session=session)
+
+        # 周日英雄活动窗口放行：统一走三段式省卡 + 阶梯降档止损闭环（严守 hero.starUp 开关）
+        from backend.engine.modules.hero.star_up import (
+            is_hero_starup_enabled,
+            persist_hero_starup_cooldown,
+        )
+        from backend.engine.modules.hero.sunday_cultivation import (
+            read_sunday_hero_daily_state,
+            run_sunday_hero_cultivation,
+        )
+
+        sunday_state = read_sunday_hero_daily_state(day_key=decision.day_key, ctx=ctx)
+        if sunday_state is not None and (
+            sunday_state.target_reached or sunday_state.stop_loss_skipped
+        ):
+            wake_ms = (
+                int(decision.next_window_start_ms)
+                if decision.next_window_start_ms is not None
+                else now_ms + BATCH_RECRUIT_RECHECK_COOLDOWN_S * 1000
+            )
+            await persist_batch_recruit_cooldown(
+                ctx,
+                module_id=self._module_id,
+                next_due_at_ms=wake_ms,
+                weekly_aligned_due_at_ms=wake_ms,
+            )
+            return TaskExecutionDraft.waiting_schedule(
+                wake_ms,
+                persistent=True,
+                wait_summary=sunday_state.summary or decision.summary,
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason="weekly_hero_sunday_settled",
+            )
+
+        ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
+        init_frame = (
+            ps["recruit_frame"]
+            if isinstance(ps.get("recruit_frame"), CapturedFrame)
+            else None
+        )
+        starup_on = is_hero_starup_enabled(ctx)
+        sun_res = await run_sunday_hero_cultivation(
+            ctx,
+            module_id=self._module_id,
+            allow_star_up=starup_on,
+            allow_paid_recruit=True,
+            claim_task_chest=self._should_claim_task_chest(ctx),
+            decision=decision,
+            initial_recruit_frame=init_frame,
+        )
+        total_stars = sun_res.pre_starups + sun_res.post_starups
+        has_progress = (
+            total_stars > 0 or sun_res.cards_consumed > 0 or sun_res.chest_claims > 0
+        )
+        event: TaskEventContribution | None = (
+            TaskEventContribution(
+                module=self.card_name,
+                title=(
+                    f"{self.target_label}消耗 {sun_res.cards_consumed} 张招募卡"
+                    if sun_res.cards_consumed > 0
+                    else (
+                        f"周日英雄培育升星 {total_stars} 次"
+                        if total_stars > 0
+                        else f"{self.target_label}领取积分宝箱 {sun_res.chest_claims} 次"
+                    )
+                ),
+                desc=sun_res.summary,
+                status="success",
+                meta={
+                    "taskId": self.descriptor.task_id,
+                    "cardsConsumed": sun_res.cards_consumed,
+                    "chestClaims": sun_res.chest_claims,
+                    "finalScore": sun_res.final_score,
+                    "effectiveTarget": sun_res.effective_target_score,
+                    "downgraded": sun_res.downgraded,
+                    "targetReached": sun_res.target_reached,
+                },
+            )
+            if has_progress
+            else None
+        )
+
+        if sun_res.preempted:
+            return TaskExecutionDraft.preempted(
+                claimed_made_progress=has_progress,
+                action_evidences=sun_res.action_evidences,
+                event=event,
+            )
+        if sun_res.degraded:
+            return TaskExecutionDraft.degraded(
+                sun_res.summary,
+                claimed_made_progress=has_progress,
+                action_evidences=sun_res.action_evidences,
+                event=event,
+            )
+
+        finish_now = ctx.now_ms()
+        if (sun_res.target_reached or sun_res.skipped_stop_loss) and (
+            decision.next_window_start_ms is not None
+        ):
+            effective_due = int(decision.next_window_start_ms)
+            aligned_due: int | None = effective_due
+        else:
+            raw_due = finish_now + BATCH_RECRUIT_RECHECK_COOLDOWN_S * 1000
+            post_dec = evaluate_weekly_gating("hero", now_ms=finish_now, ctx=ctx)
+            effective_due, aligned_due = align_due_with_weekly_window(raw_due, post_dec)
+
+        await persist_batch_recruit_cooldown(
+            ctx,
+            module_id=self._module_id,
+            next_due_at_ms=effective_due,
+            weekly_aligned_due_at_ms=aligned_due,
+        )
+        if starup_on:
+            await persist_hero_starup_cooldown(
+                ctx,
+                next_due_at_ms=effective_due,
+                weekly_aligned_due_at_ms=aligned_due,
+            )
+
+        ctx.set_module_output(
+            self.descriptor.task_id,
+            BatchRecruitOutcomeSnapshot(
+                verified=True,
+                rounds_executed=1 if sun_res.cards_consumed > 0 else 0,
+                cards_consumed=sun_res.cards_consumed,
+                remaining_balance=sun_res.remaining_ticket_balance,
+                chest_claims=sun_res.chest_claims,
+                stop_reason=(
+                    "quota_reached"
+                    if sun_res.target_reached
+                    else "insufficient_balance"
+                ),
+                next_due_at_ms=effective_due,
+                summary=sun_res.summary,
+            ),
+        )
+        if not has_progress:
+            return TaskExecutionDraft.waiting_schedule(
+                effective_due,
+                persistent=True,
+                wait_summary=sun_res.summary,
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason=(
+                    "weekly_hero_stop_loss_16000"
+                    if sun_res.skipped_stop_loss
+                    else sun_res.summary
+                ),
+            )
+        return TaskExecutionDraft.waiting_schedule(
+            effective_due,
+            persistent=True,
+            wait_summary=sun_res.summary,
+            claimed_made_progress=True,
+            action_evidences=sun_res.action_evidences,
+            event=event,
+        )
+
 
 class AntiqueBatchRecruitTask(_BaseBatchRecruitTask):
     """藏品 · 藏品券右按钮批量搜集任务（`antique.recruit:paid`）。"""

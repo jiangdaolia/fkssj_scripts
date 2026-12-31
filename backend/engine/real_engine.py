@@ -109,6 +109,7 @@ from backend.engine.three_module_loop import (
     FARM_LOOP_GROUP_ID,
     FLOATER_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
+    HERO_GROWTH_ALLOWED_MODULE_IDS,
     HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
@@ -134,6 +135,7 @@ from backend.engine.three_module_loop import (
     resolve_earliest_farm_mature_ms,
     resolve_earliest_floater_due_ms,
     resolve_earliest_free_recruit_due_ms,
+    resolve_earliest_hero_growth_due_ms,
     resolve_earliest_homeland_workshop_due_ms,
     resolve_earliest_idle_chest_due_ms,
     resolve_earliest_league_challenge_due_ms,
@@ -213,6 +215,7 @@ class RealSchedulerConfig:
         include_treasure_loot: bool = False,
         include_free_recruit: bool = False,
         include_antique_core: bool = False,
+        include_hero_growth: bool = False,
         include_stage_afk: bool = False,
         include_league: bool = False,
         include_arena: bool = False,
@@ -256,6 +259,8 @@ class RealSchedulerConfig:
             extra_allowed.extend(FREE_RECRUIT_ALLOWED_MODULE_IDS)
         if include_antique_core:
             extra_allowed.extend(ANTIQUE_CORE_ALLOWED_MODULE_IDS)
+        if include_hero_growth:
+            extra_allowed.extend(HERO_GROWTH_ALLOWED_MODULE_IDS)
         if include_league:
             extra_allowed.extend(LEAGUE_ALLOWED_MODULE_IDS)
         if include_arena:
@@ -304,6 +309,7 @@ class RealSchedulerConfig:
         include_treasure_loot: bool = False,
         include_free_recruit: bool = False,
         include_antique_core: bool = False,
+        include_hero_growth: bool = False,
         include_stage_afk: bool = False,
         include_league: bool = False,
         include_arena: bool = False,
@@ -330,6 +336,7 @@ class RealSchedulerConfig:
             include_treasure_loot=include_treasure_loot,
             include_free_recruit=include_free_recruit,
             include_antique_core=include_antique_core,
+            include_hero_growth=include_hero_growth,
             include_stage_afk=include_stage_afk,
             include_league=include_league,
             include_arena=include_arena,
@@ -1183,6 +1190,25 @@ class RealExecutionEngine:
             allowed_module_ids=allowed,
         )
 
+    def _resolve_hero_growth_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        policy = self._scheduler_config.cycle_loop_policy
+        if policy is not None and not policy.is_module_allowed("hero.growth"):
+            return None
+        ctx = session.modular_ctx
+        rt_state = (
+            ctx.runtime_state
+            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
+            else None
+        )
+        return resolve_earliest_hero_growth_due_ms(
+            ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
     def _check_task_wakeup_gate(
         self,
         session: _RealAccountSession,
@@ -1457,11 +1483,6 @@ class RealExecutionEngine:
             earliest_free_recruit_ms = self._resolve_free_recruit_earliest_due_ms(
                 session, now_ms=now_ms
             )
-            earliest_antique_cultivation_ms = (
-                self._resolve_antique_cultivation_earliest_due_ms(
-                    session, now_ms=now_ms
-                )
-            )
             if (
                 earliest_free_recruit_ms is not None
                 and int(earliest_free_recruit_ms) > now_ms
@@ -1477,6 +1498,14 @@ class RealExecutionEngine:
                 and int(earliest_antique_cultivation_ms) > now_ms
             ):
                 candidates.append(int(earliest_antique_cultivation_ms))
+            earliest_hero_growth_ms = self._resolve_hero_growth_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if (
+                earliest_hero_growth_ms is not None
+                and int(earliest_hero_growth_ms) > now_ms
+            ):
+                candidates.append(int(earliest_hero_growth_ms))
             earliest_idle_chest_ms = self._resolve_idle_chest_earliest_due_ms(
                 session, now_ms=now_ms
             )
@@ -1608,6 +1637,9 @@ class RealExecutionEngine:
                     session, now_ms=now_ms
                 )
             )
+            earliest_hero_growth_ms = self._resolve_hero_growth_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             earliest_idle_chest_ms = self._resolve_idle_chest_earliest_due_ms(
                 session, now_ms=now_ms
             )
@@ -1643,6 +1675,7 @@ class RealExecutionEngine:
                 earliest_treasure_loot_ms=earliest_treasure_loot_ms,
                 earliest_free_recruit_ms=earliest_free_recruit_ms,
                 earliest_antique_cultivation_ms=earliest_antique_cultivation_ms,
+                earliest_hero_growth_ms=earliest_hero_growth_ms,
                 earliest_idle_chest_ms=earliest_idle_chest_ms,
                 earliest_league_hangup_ms=earliest_league_hangup_ms,
                 earliest_league_challenge_ms=earliest_league_challenge_ms,

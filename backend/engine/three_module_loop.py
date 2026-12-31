@@ -104,6 +104,9 @@ FREE_RECRUIT_ALLOWED_MODULE_IDS: tuple[str, ...] = (
 # 藏品核心培养模块（零万能碎片升星/激活 + 周三小步迭代省券闭环，ADR-0037 / Issue #322）
 ANTIQUE_CORE_ALLOWED_MODULE_IDS: tuple[str, ...] = ("antique.core",)
 
+# 英雄自动升星与周日英雄培育模块：受 `hero.starUp` 与周活动日门控/持久化冷却门控（Issue #321）
+HERO_GROWTH_ALLOWED_MODULE_IDS: tuple[str, ...] = ("hero.growth",)
+
 # 竞技场定时扫荡（每 9 小时扫荡完所有挑战券）：受 `battle.arena.enabled && battle.arena.sweep` 门控
 ARENA_ALLOWED_MODULE_IDS: tuple[str, ...] = ("battle.arena",)
 
@@ -891,6 +894,22 @@ def resolve_earliest_free_recruit_due_ms(
                     weekly_suppressed = True
                     if weekly_decision.wake_at_ms is not None:
                         candidates.append(int(weekly_decision.wake_at_ms))
+                elif weekly_decision.gating_active and weekly_sub_key == "hero":
+                    from backend.engine.modules.hero.sunday_cultivation import (
+                        read_sunday_hero_daily_state,
+                    )
+
+                    sunday_state = read_sunday_hero_daily_state(
+                        day_key=weekly_decision.day_key,
+                        desired_config=cfg,
+                        ctx=ctx,
+                    )
+                    if sunday_state is not None and (
+                        sunday_state.target_reached or sunday_state.stop_loss_skipped
+                    ):
+                        weekly_suppressed = True
+                        if weekly_decision.next_window_start_ms is not None:
+                            candidates.append(int(weekly_decision.next_window_start_ms))
 
             if not weekly_suppressed:
                 if ctx is not None:
@@ -936,6 +955,81 @@ def resolve_earliest_antique_cultivation_due_ms(
         desired_config=desired_config,
         now_ms=now_ms,
     )
+
+
+def resolve_earliest_hero_growth_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取英雄自动升星（`hero.growth:star_up`）下一次计划唤醒时间戳；感知周活动日门控、降档止损与冷却并取 min(...)。"""
+    from backend.engine.modules.activity.weekly_policy import evaluate_weekly_gating
+    from backend.engine.modules.hero.star_up import (
+        HERO_STARUP_TASK_ID,
+        is_hero_starup_enabled,
+        read_hero_starup_next_due_ms,
+        read_hero_starup_weekly_aligned_due_ms,
+    )
+    from backend.engine.modules.hero.sunday_cultivation import (
+        read_sunday_hero_daily_state,
+    )
+
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    if isinstance(cfg, Mapping) and not is_hero_starup_enabled(cfg):
+        return None
+
+    rt_map = runtime_state
+    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+        rt_map = ctx.runtime_state
+
+    candidates: list[int] = []
+    weekly_suppressed = False
+    if now_ms is not None and isinstance(cfg, Mapping):
+        decision = evaluate_weekly_gating(
+            "hero",
+            now_ms=int(now_ms),
+            desired_config=cfg,
+            ctx=ctx,
+        )
+        if decision.gating_active and decision.suppressed:
+            weekly_suppressed = True
+            if decision.wake_at_ms is not None:
+                candidates.append(int(decision.wake_at_ms))
+        elif decision.gating_active:
+            sunday_state = read_sunday_hero_daily_state(
+                day_key=decision.day_key,
+                desired_config=cfg,
+                ctx=ctx,
+            )
+            if sunday_state is not None and (
+                sunday_state.target_reached or sunday_state.stop_loss_skipped
+            ):
+                weekly_suppressed = True
+                if decision.next_window_start_ms is not None:
+                    candidates.append(int(decision.next_window_start_ms))
+
+    if not weekly_suppressed:
+        if ctx is not None:
+            raw_out = ctx.get_module_output(HERO_STARUP_TASK_ID)
+            due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
+            if due_out is not None:
+                candidates.append(due_out)
+        stored_due = read_hero_starup_next_due_ms(rt_map)
+        if stored_due is not None:
+            aligned_due = read_hero_starup_weekly_aligned_due_ms(rt_map)
+            if aligned_due is None or stored_due != aligned_due:
+                candidates.append(stored_due)
+
+    if not candidates:
+        return None
+    if now_ms is not None:
+        future = [ts for ts in candidates if ts > int(now_ms)]
+        return min(future) if future else None
+    return min(candidates)
 
 
 def resolve_earliest_idle_chest_due_ms(
@@ -1266,6 +1360,7 @@ def compute_shortest_production_wake_at_ms(
     earliest_treasure_loot_ms: int | None = None,
     earliest_free_recruit_ms: int | None = None,
     earliest_antique_cultivation_ms: int | None = None,
+    earliest_hero_growth_ms: int | None = None,
     earliest_idle_chest_ms: int | None = None,
     earliest_league_hangup_ms: int | None = None,
     earliest_league_challenge_ms: int | None = None,
@@ -1355,6 +1450,13 @@ def compute_shortest_production_wake_at_ms(
         antique_cult_target_ms = int(earliest_antique_cultivation_ms)
         if antique_cult_target_ms > now_i:
             candidates.append((antique_cult_target_ms, "antique_cultivation_due"))
+
+    if earliest_hero_growth_ms is not None and not isinstance(
+        earliest_hero_growth_ms, bool
+    ):
+        hero_growth_target_ms = int(earliest_hero_growth_ms)
+        if hero_growth_target_ms > now_i:
+            candidates.append((hero_growth_target_ms, "hero_growth_due"))
 
     if earliest_idle_chest_ms is not None and not isinstance(
         earliest_idle_chest_ms, bool
@@ -1521,6 +1623,7 @@ __all__ = [
     "FARM_LOOP_GROUP_ID",
     "FLOATER_ALLOWED_MODULE_IDS",
     "FREE_RECRUIT_ALLOWED_MODULE_IDS",
+    "HERO_GROWTH_ALLOWED_MODULE_IDS",
     "HOMELAND_ALLOWED_MODULE_IDS",
     "LEAGUE_ALLOWED_MODULE_IDS",
     "MUSEUM_ALLOWED_MODULE_IDS",
@@ -1550,6 +1653,7 @@ __all__ = [
     "resolve_earliest_farm_mature_ms",
     "resolve_earliest_floater_due_ms",
     "resolve_earliest_free_recruit_due_ms",
+    "resolve_earliest_hero_growth_due_ms",
     "resolve_earliest_homeland_workshop_due_ms",
     "resolve_earliest_idle_chest_due_ms",
     "resolve_earliest_league_challenge_due_ms",

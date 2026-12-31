@@ -749,6 +749,13 @@
           "description": "按 4 小时探宝返航或缺料 5 分钟独立定时唤醒收奖并重新委派空闲英雄"
         },
         {
+          "id": "hero.growth:star_up",
+          "label": "英雄自动升星",
+          "defaultTier": "P3",
+          "defaultOrder": 55,
+          "description": "严守零万能碎片红线自动升星英雄，并在启用周日英雄培育门控时按先升星→按缺口批量抽→补升星闭环执行"
+        },
+        {
           "id": "hero.recruit:free",
           "label": "英雄免费招募",
           "defaultTier": "P3",
@@ -895,6 +902,7 @@
           "island.building:facility_bubbles",
           "welfare.daily:redeem_codes",
           "island.museum:explore",
+          "hero.growth:star_up",
           "hero.recruit:free",
           "antique.recruit:free",
           "antique.core:cultivate",

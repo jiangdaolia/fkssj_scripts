@@ -141,6 +141,14 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "activity.weekly.pet.stopCondition",
         "activity.weekly.pet.scoreTarget",
         "activity.weekly.pet.customScore",
+        # hero.growth (2 + ADR-0036 周日英雄培育门控 5 项，含 Issue #321 零万能碎片自动升星与白名单)
+        "hero.heroes",
+        "hero.starUp",
+        "activity.weekly.hero.enabled",
+        "activity.weekly.hero.timeRange",
+        "activity.weekly.hero.stopCondition",
+        "activity.weekly.hero.scoreTarget",
+        "activity.weekly.hero.customScore",
         # hero.recruit (3，含 Issue #320 招募卡批量招募与积分宝箱)
         "hero.recruit.enabled",
         "hero.recruit.paid",
@@ -268,7 +276,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
                     visible_regular_fields[fpath] = fld
 
     reg = build_default_module_registry()
-    assert len(reg) == 31
+    assert len(reg) == 32
 
     for mod in reg:
         mod_id = mod.descriptor.module_id
@@ -286,11 +294,11 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     derived = reg.derive_implemented_config_paths()
     assert derived == EXPECTED_IMPLEMENTED_CONFIG_PATHS
 
-    # 精确校验开关数量（96 个真实生效开关，含 #322 藏品升星/激活与周三藏品活动 3 项开关）
+    # 精确校验开关数量（98 个真实生效开关，含 #318/#319/#320/#321/#322 周活动、英雄自动升星与藏品升星/激活）
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 96
+    assert len(implemented_switches) == 98
 
     # ADR-0035：4 组历史隐藏 .weekly 字段严禁启用或进入已实现路径
     for legacy_hidden_weekly in (
@@ -426,9 +434,9 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
     assert sections["activity:不差钱商人"] == "partial"
     assert section_progress["activity:周（每日）活动"] == {
         "status": "partial",
-        "implementedCount": 18,
+        "implementedCount": 23,
         "totalCount": 35,
-        "label": "部分实现 18/35",
+        "label": "部分实现 23/35",
     }
     assert sections["activity:周（每日）活动"] == "partial"
     assert section_progress["antique:藏品"] == {
