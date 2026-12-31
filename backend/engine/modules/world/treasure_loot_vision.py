@@ -42,9 +42,18 @@ LOOT_MEDIUM_REMAIN_ROI: tuple[int, int, int, int] = (150, 930, 380, 1055)
 LOOT_SMALL_REMAIN_ROI: tuple[int, int, int, int] = (520, 930, 750, 1055)
 LOOT_DAILY_REWARDS_ROI: tuple[int, int, int, int] = (240, 1360, 640, 1425)
 LOOT_OPEN_LIST_BTN_PT: tuple[float, float] = (430.0, 1468.0)
+LOOT_OPEN_LIST_BTN_ROI: tuple[int, int, int, int] = (260, 1400, 620, 1540)
+LOOT_OPEN_LIST_BTN_SAFE_BOUNDS: tuple[float, float, float, float] = (
+    300.0,
+    1420.0,
+    560.0,
+    1515.0,
+)
 
 # 「货轮列表」弹窗（行 0/1/3 安全点击点严格避开全部黑名单；行 2 需滚动移入行 1）
 LOOT_LIST_TITLE_ROI: tuple[int, int, int, int] = (300, 290, 600, 365)
+# 列表右侧「前往」按钮列 ROI（供顶部全服广播横幅压住标题时的正交结构兜底与排他守卫复用）
+LOOT_LIST_GO_COL_ROI: tuple[int, int, int, int] = (670, 390, 810, 1275)
 LOOT_LIST_ROWS: tuple[dict[str, Any], ...] = (
     {
         "row_index": 0,
@@ -603,6 +612,117 @@ def _extract_int_by_regex(
     return int(m.group(1)) if m is not None else None
 
 
+def _has_loot_list_go_button_column(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+) -> bool:
+    """快速检测「货轮列表」右侧按钮列是否出现「前往」按钮。"""
+    go_lines = ocr_roi(ctx, frame, LOOT_LIST_GO_COL_ROI, roi_name="loot_list_go_col")
+    return any(
+        "前往" in re.sub(r"\s+", "", str(ln.text or "")) for ln in go_lines
+    )
+
+
+def _has_loot_list_structural_rows(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+) -> bool:
+    """在「货轮列表」标题被全服横幅遮挡时，校验列表行是否同时存在具体货轮档位名与「占领舰队」。"""
+    for spec in LOOT_LIST_ROWS:
+        ridx = int(spec["row_index"])
+        row_roi = tuple(spec["roi"])
+        rlines = ocr_roi(ctx, frame, row_roi, roi_name=f"loot_list_row_{ridx}")
+        if not rlines:
+            continue
+        has_level = False
+        for ln in rlines:
+            txt = str(ln.text or "").strip()
+            if "货轮" in txt and normalize_loot_level_code(txt) is not None:
+                has_level = True
+                break
+        if has_level and _extract_int_by_regex(rlines, _OCCUPY_FLEET_RE) is not None:
+            return True
+    return False
+
+
+def locate_open_list_button_pt(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+) -> tuple[float, float] | None:
+    """动态 OCR 定位总览弹窗底部「货轮列表」按钮文字中心（仅在安全盒内返回，否则返回 None）。"""
+    btn_lines = ocr_roi(
+        ctx,
+        frame,
+        LOOT_OPEN_LIST_BTN_ROI,
+        roi_name="loot_overview_open_list_btn",
+    )
+    rx1, ry1, _rx2, _ry2 = LOOT_OPEN_LIST_BTN_ROI
+    sx1, sy1, sx2, sy2 = LOOT_OPEN_LIST_BTN_SAFE_BOUNDS
+    for ln in btn_lines:
+        compact = re.sub(r"\s+", "", str(ln.text or ""))
+        if "货轮列表" not in compact:
+            continue
+        bx1, by1, bx2, by2 = ln.bbox
+        if bx2 <= bx1 or by2 <= by1:
+            continue
+        cx = float(rx1) + (float(bx1) + float(bx2)) / 2.0
+        cy = float(ry1) + (float(by1) + float(by2)) / 2.0
+        if sx1 <= cx <= sx2 and sy1 <= cy <= sy2:
+            return (cx, cy)
+    return None
+
+
+def _parse_loot_list_rows(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    *,
+    reward_matcher: TreasureLootRewardMatcher | None = None,
+) -> tuple[TreasureLootListRow, ...]:
+    matcher = reward_matcher or get_default_reward_matcher()
+    img_bgr = getattr(frame, "frame_bgr", None)
+    rows: list[TreasureLootListRow] = []
+    for spec in LOOT_LIST_ROWS:
+        ridx = int(spec["row_index"])
+        row_roi = tuple(spec["roi"])
+        rlines = ocr_roi(ctx, frame, row_roi, roi_name=f"loot_list_row_{ridx}")
+        if not rlines:
+            continue
+        name = ""
+        level_code = "unknown"
+        for ln in rlines:
+            txt = str(ln.text or "").strip()
+            if "货轮" in txt:
+                name = txt
+                level_code = normalize_loot_level_code(txt) or "unknown"
+                break
+        if not name:
+            continue
+        occ = _extract_int_by_regex(rlines, _OCCUPY_FLEET_RE)
+        rewards: tuple[str, ...] = ()
+        reward_labels: tuple[str, ...] = ()
+        has_unknown = False
+        if img_bgr is not None and getattr(img_bgr, "ndim", 0) >= 3:
+            rew_obs, _ = matcher.observe_list_row(img_bgr, row_roi=row_roi)
+            rewards = rew_obs.recognized_values
+            reward_labels = rew_obs.recognized_labels
+            has_unknown = rew_obs.has_unknown_slot
+        rows.append(
+            TreasureLootListRow(
+                row_index=ridx,
+                name=name,
+                level_code=level_code,
+                occupying_fleets=occ,
+                go_pt=tuple(spec["go_pt"]),
+                safe_direct_click=bool(spec["safe_direct_click"]),
+                row_roi=row_roi,
+                rewards=rewards,
+                reward_labels=reward_labels,
+                has_unknown_reward=has_unknown,
+            )
+        )
+    return tuple(rows)
+
+
 def observe_treasure_loot_overview(
     ctx: TaskExecutionContext,
     frame: CapturedFrame,
@@ -628,6 +748,14 @@ def observe_treasure_loot_overview(
         return TreasureLootOverview(
             is_overview_panel=False,
             raw_texts=tuple(ln.text for ln in title_lines),
+        )
+    # 抗全服横幅排他守卫：列表弹窗盖在总览上且标题被横幅压住时，不得因背后露出「搁浅的货轮」误判为仍在总览页
+    if _has_loot_list_go_button_column(ctx, frame) and _has_loot_list_structural_rows(
+        ctx, frame
+    ):
+        return TreasureLootOverview(
+            is_overview_panel=False,
+            raw_texts=("loot_list_structural_guard",),
         )
 
     timer_lines = ocr_roi(
@@ -676,56 +804,29 @@ def observe_treasure_loot_list(
     *,
     reward_matcher: TreasureLootRewardMatcher | None = None,
 ) -> TreasureLootListObservation:
-    """解析「货轮列表」弹窗内当前可见的最多 4 条货轮记录及其奖励图标。"""
+    """解析「货轮列表」弹窗内当前可见的最多 4 条货轮记录及其奖励图标。
+
+    主通道匹配标题「货轮列表」；若顶部全服广播横幅（y=290..415）短暂遮挡标题，
+    则以右侧按钮列「前往」+ 至少一条有效货轮行（「小型/中型/万吨货轮」+「占领舰队」）正交兜底验真。
+    """
     title_lines = ocr_roi(ctx, frame, LOOT_LIST_TITLE_ROI, roi_name="loot_list_title")
     title_text = " ".join(ln.text for ln in title_lines)
     compact_title = re.sub(r"\s+", "", title_text)
-    if "货轮列表" not in compact_title:
-        return TreasureLootListObservation(is_list_panel=False)
+    title_matched = "货轮列表" in compact_title
 
-    matcher = reward_matcher or get_default_reward_matcher()
-    img_bgr = getattr(frame, "frame_bgr", None)
-    rows: list[TreasureLootListRow] = []
-    for spec in LOOT_LIST_ROWS:
-        ridx = int(spec["row_index"])
-        row_roi = tuple(spec["roi"])
-        rlines = ocr_roi(ctx, frame, row_roi, roi_name=f"loot_list_row_{ridx}")
-        if not rlines:
-            continue
-        name = ""
-        level_code = "unknown"
-        for ln in rlines:
-            txt = str(ln.text or "").strip()
-            if "货轮" in txt:
-                name = txt
-                level_code = normalize_loot_level_code(txt) or "unknown"
-                break
-        if not name:
-            continue
-        occ = _extract_int_by_regex(rlines, _OCCUPY_FLEET_RE)
-        rewards: tuple[str, ...] = ()
-        reward_labels: tuple[str, ...] = ()
-        has_unknown = False
-        if img_bgr is not None and getattr(img_bgr, "ndim", 0) >= 3:
-            rew_obs, _ = matcher.observe_list_row(img_bgr, row_roi=row_roi)
-            rewards = rew_obs.recognized_values
-            reward_labels = rew_obs.recognized_labels
-            has_unknown = rew_obs.has_unknown_slot
-        rows.append(
-            TreasureLootListRow(
-                row_index=ridx,
-                name=name,
-                level_code=level_code,
-                occupying_fleets=occ,
-                go_pt=tuple(spec["go_pt"]),
-                safe_direct_click=bool(spec["safe_direct_click"]),
-                row_roi=row_roi,
-                rewards=rewards,
-                reward_labels=reward_labels,
-                has_unknown_reward=has_unknown,
-            )
-        )
-    return TreasureLootListObservation(is_list_panel=True, rows=tuple(rows))
+    if not title_matched:
+        if not _has_loot_list_go_button_column(ctx, frame):
+            return TreasureLootListObservation(is_list_panel=False)
+        rows = _parse_loot_list_rows(ctx, frame, reward_matcher=reward_matcher)
+        if not any(
+            row.level_code != "unknown" and row.occupying_fleets is not None
+            for row in rows
+        ):
+            return TreasureLootListObservation(is_list_panel=False)
+        return TreasureLootListObservation(is_list_panel=True, rows=rows)
+
+    rows = _parse_loot_list_rows(ctx, frame, reward_matcher=reward_matcher)
+    return TreasureLootListObservation(is_list_panel=True, rows=rows)
 
 
 def observe_treasure_loot_target(

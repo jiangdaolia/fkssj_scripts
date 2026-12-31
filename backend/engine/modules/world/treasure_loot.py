@@ -113,12 +113,15 @@ from backend.engine.modules.world.treasure_loot_vision import (
     LOOT_LEVEL_MEGA1,
     LOOT_LEVEL_MEGA2,
     LOOT_LEVEL_SMALL,
+    LOOT_LIST_GO_COL_ROI,
     LOOT_LIST_SWIPE_UP_END,
     LOOT_LIST_SWIPE_UP_START,
+    LOOT_LIST_TITLE_ROI,
     LOOT_MAX_ARRIVAL_RECHECK_S,
     LOOT_MIN_RETURN_RECHECK_S,
     LOOT_MODAL_SAFE_DISMISS_PT,
     LOOT_OPEN_LIST_BTN_PT,
+    LOOT_OPEN_LIST_BTN_ROI,
     LOOT_OVERVIEW_CLOSE_PT,
     LOOT_RANK_BODY_ROI,
     LOOT_RANK_TITLE_ROI,
@@ -141,6 +144,7 @@ from backend.engine.modules.world.treasure_loot_vision import (
     compute_refresh_wake_at_ms,
     filter_eligible_plans_for_target,
     is_hour_allowed_for_plan,
+    locate_open_list_button_pt,
     next_shanghai_midnight_ms,
     observe_treasure_loot_list,
     observe_treasure_loot_overview,
@@ -1107,7 +1111,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         *,
         settle: float,
     ) -> TreasureLootListObservation:
-        """点击「货轮列表」并正向验真；若动画略慢则复采一帧，若首击被吞仍停在总览弹窗则补点一次。"""
+        """点击「货轮列表」并正向验真；若动画略慢则复采一帧，若首击被吞仍停在总览弹窗则动态定位按钮补点一次并留证诊断。"""
         self._last_list_frame: CapturedFrame | None = None
         safe_click(
             ctx,
@@ -1131,17 +1135,61 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             if list_obs.is_list_panel:
                 return list_obs
 
-        if observe_treasure_loot_overview(ctx, frame).is_overview_panel:
+        ov_after = observe_treasure_loot_overview(ctx, frame)
+        retry_pt: tuple[float, float] | None = None
+        if ov_after.is_overview_panel:
+            dyn_pt = locate_open_list_button_pt(ctx, frame)
+            retry_pt = dyn_pt if dyn_pt is not None else LOOT_OPEN_LIST_BTN_PT
             safe_click(
                 ctx,
-                LOOT_OPEN_LIST_BTN_PT[0],
-                LOOT_OPEN_LIST_BTN_PT[1],
+                retry_pt[0],
+                retry_pt[1],
                 label="treasure_loot:open_list_retry",
                 settle_s=settle,
             )
             frame = capture_frame(ctx)
             self._last_list_frame = frame
             list_obs = observe_treasure_loot_list(ctx, frame)
+            if list_obs.is_list_panel:
+                return list_obs
+            if settle > 0.0 and ports is not None:
+                ports.clock.sleep_interruptible(0.5)
+                frame = capture_frame(ctx)
+                self._last_list_frame = frame
+                list_obs = observe_treasure_loot_list(ctx, frame)
+                if list_obs.is_list_panel:
+                    return list_obs
+
+        title_diag = [
+            str(ln.text or "")
+            for ln in ocr_roi(
+                ctx, frame, LOOT_LIST_TITLE_ROI, roi_name="loot_list_title"
+            )
+        ]
+        go_col_diag = [
+            str(ln.text or "")
+            for ln in ocr_roi(
+                ctx, frame, LOOT_LIST_GO_COL_ROI, roi_name="loot_list_go_col"
+            )
+        ]
+        open_btn_diag = [
+            str(ln.text or "")
+            for ln in ocr_roi(
+                ctx,
+                frame,
+                LOOT_OPEN_LIST_BTN_ROI,
+                roi_name="loot_overview_open_list_btn",
+            )
+        ]
+        _LOGGER.warning(
+            "world.treasureLoot:loot 点击「货轮列表」后未验真列表弹窗 "
+            "still_overview=%s retry_pt=%s title_ocr=%s go_col_ocr=%s open_btn_ocr=%s",
+            ov_after.is_overview_panel,
+            retry_pt,
+            title_diag,
+            go_col_diag,
+            open_btn_diag,
+        )
         return list_obs
 
     def _inspect_row_unknown_rewards(
@@ -2165,6 +2213,20 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     if callable(close_verifier)
                     else None
                 )
+                if (
+                    close_proof is None
+                    and callable(close_verifier)
+                    and settle > 0.0
+                    and ports is not None
+                ):
+                    # 顶部全服横幅短暂遮挡「货轮列表」标题时，短等横幅飘过再复检签发强上下文证明
+                    ports.clock.sleep_interruptible(0.8)
+                    retry_frame = capture_frame(ctx)
+                    close_proof = close_verifier(
+                        retry_frame.frame_bgr,
+                        frame_id=retry_frame.frame_id
+                        or f"loot_list_close_retry_{step}",
+                    )
                 if close_proof is not None and callable(clicker):
                     clicker(
                         close_proof,

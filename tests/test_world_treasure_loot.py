@@ -3058,3 +3058,127 @@ def test_treasure_loot_inline_repair_partial_failure_falls_back_only_unrepaired(
     assert outcome.event.title == "货轮中途残血维修启动"
     assert "待转大世界补修" in outcome.event.desc or "转大世界补修" in outcome.event.desc
 
+
+def test_treasure_loot_open_list_succeeds_under_marquee_banner_without_false_retry() -> (
+    None
+):
+    """实机回归（09:05:43）：点击「货轮列表」后列表已弹出但全服横幅盖住标题时，须直接验真列表并出征，不误判失败也不重复补点。"""
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_LIST_GO_COL_ROI,
+        LOOT_LIST_TITLE_ROI,
+        LOOT_OVERVIEW_TITLE_ROI,
+    )
+
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    orig_ocr = h.bundle.ports.vision.ocr_roi
+    orig_click = h.bundle.ports.input_driver.click
+    open_clicks: list[tuple[float, float, str]] = []
+
+    def _banner_ocr(
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        **kwargs: Any,
+    ) -> list[OcrLine]:
+        if state["screen"] == "list":
+            if roi == LOOT_LIST_TITLE_ROI:
+                return [OcrLine(text="恭喜玩家占领万吨货轮", confidence=0.95)]
+            if roi == LOOT_OVERVIEW_TITLE_ROI:
+                # 列表背后上方总览标题仍露出
+                return [OcrLine(text="搁浅的货轮", confidence=0.95)]
+            if roi == LOOT_LIST_GO_COL_ROI:
+                return [OcrLine(text="前往", confidence=0.99)]
+        return orig_ocr(frame_bgr, roi, **kwargs)
+
+    def _track_click(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        if label.startswith("treasure_loot:open_list"):
+            open_clicks.append((x, y, label))
+        return orig_click(x, y, **kwargs)
+
+    h.bundle.ports.vision.ocr_roi = _banner_ocr  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click = _track_click  # type: ignore[method-assign]
+
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert len(open_clicks) == 1
+    assert state["dispatched"] is True
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+
+
+def test_treasure_loot_open_list_retry_uses_dynamic_ocr_btn_pt_and_logs_on_failure(
+    caplog: Any,
+) -> None:
+    """实机回归（12:10:00 现场）：首击被吞仍停总览页时补点采用按钮动态 OCR 坐标；若最终仍未验真，须输出结构化诊断日志。"""
+    import logging
+
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_OPEN_LIST_BTN_ROI,
+    )
+
+    # 1. 首击被吞 -> 补点命中动态 OCR 偏移坐标 (rx1 + 190, ry1 + 85) = (450, 1485) 并成功出征
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    orig_ocr = h.bundle.ports.vision.ocr_roi
+    orig_click = h.bundle.ports.input_driver.click
+    open_clicks: list[tuple[float, float, str]] = []
+    rx1, ry1, _rx2, _ry2 = LOOT_OPEN_LIST_BTN_ROI
+
+    def _shifted_btn_ocr(
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        **kwargs: Any,
+    ) -> list[OcrLine]:
+        if state["screen"] == "overview" and roi == LOOT_OPEN_LIST_BTN_ROI:
+            return [
+                OcrLine(
+                    text="货轮列表",
+                    confidence=0.99,
+                    bbox=(100, 65, 280, 105),
+                )
+            ]
+        return orig_ocr(frame_bgr, roi, **kwargs)
+
+    def _accept_retry_click(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        if label.startswith("treasure_loot:open_list"):
+            open_clicks.append((x, y, label))
+            if len(open_clicks) == 1:
+                return None
+            state["screen"] = "list"
+            return None
+        return orig_click(x, y, **kwargs)
+
+    h.bundle.ports.vision.ocr_roi = _shifted_btn_ocr  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click = _accept_retry_click  # type: ignore[method-assign]
+
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert len(open_clicks) == 2
+    assert open_clicks[1][2] == "treasure_loot:open_list_retry"
+    assert open_clicks[1][0] == rx1 + 190.0
+    assert open_clicks[1][1] == ry1 + 85.0
+    assert state["dispatched"] is True
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+
+    # 2. 两次均未打开列表时，输出结构化诊断 warning 日志
+    unit2, _reg2, h2, state2 = _build_loot_contract_harness(mode="dispatch_normal")
+    orig_click2 = h2.bundle.ports.input_driver.click
+
+    def _never_open(x: float, y: float, **kwargs: Any) -> Any:
+        if str(kwargs.get("label") or "").startswith("treasure_loot:open_list"):
+            return None
+        return orig_click2(x, y, **kwargs)
+
+    h2.bundle.ports.input_driver.click = _never_open  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING, logger="backend.engine.modules.world.treasure_loot"):
+        rep2 = asyncio.run(h2.runner.run_task_unit(unit2, h2.ctx))
+    assert state2["dispatched"] is False
+    assert rep2.pipeline_report is not None
+    assert rep2.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert any(
+        "点击「货轮列表」后未验真列表弹窗" in rec.message
+        and "still_overview=True" in rec.message
+        and "title_ocr=" in rec.message
+        for rec in caplog.records
+    )
+
+

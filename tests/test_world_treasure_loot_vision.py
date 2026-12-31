@@ -693,3 +693,104 @@ def test_verify_world_treasure_loot_entry_high_masked_consensus_low_edge() -> No
             break
 
 
+def test_observe_treasure_loot_list_survives_marquee_banner_covering_title() -> None:
+    """实机回归（09:05:43 现场）：全服广播横幅压住顶部「货轮列表」标题时，仍须经右侧「前往」+ 货轮行正交兜底验真，且总览排他守卫不得误判。"""
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_OPEN_LIST_BTN_PT,
+        LOOT_OPEN_LIST_BTN_ROI,
+        locate_open_list_button_pt,
+    )
+
+    # 1. 构造列表弹窗 OCR（顶部标题被全服广播横幅遮挡，但背后总览露出「搁浅的货轮」，下方列表行与右侧「前往」完整）
+    banner_list_items: list[dict[str, Any]] = [
+        {"text": "搁浅的货轮", "bbox": [82, 177, 333, 237], "conf": 1.0},
+        {"text": "恭喜玩家成功占领万吨货轮", "bbox": [240, 305, 650, 355], "conf": 1.0},
+        {"text": "万吨货轮1", "bbox": [255, 406, 452, 448], "conf": 1.0},
+        {"text": "前往", "bbox": [709, 431, 775, 467], "conf": 1.0},
+        {"text": "占领舰队:2", "bbox": [296, 464, 454, 497], "conf": 1.0},
+        {"text": "中型货轮26", "bbox": [255, 656, 452, 700], "conf": 1.0},
+        {"text": "前往", "bbox": [709, 684, 775, 720], "conf": 1.0},
+        {"text": "占领舰队:0", "bbox": [296, 718, 454, 747], "conf": 1.0},
+    ]
+    ctx_banner = SimpleNamespace(
+        ports=SimpleNamespace(vision=_PreRecordedOcrVision(banner_list_items))
+    )
+    frame = CapturedFrame(
+        frame_bgr=np.zeros((1674, 894, 3), dtype=np.uint8),
+        timestamp_s=1.0,
+        frame_id="banner_over_list_title",
+    )
+    lst = observe_treasure_loot_list(ctx_banner, frame)
+    assert lst.is_list_panel is True
+    assert [r.name for r in lst.rows] == ["万吨货轮1", "中型货轮26"]
+    # 总览排他守卫：列表已盖在总览上且标题被横幅遮挡，绝不可误判为仍在总览页
+    ov = observe_treasure_loot_overview(ctx_banner, frame)
+    assert ov.is_overview_panel is False
+
+    # 2. 负样本：总览页与大地图目标详情弹窗绝不可被兜底通道误判为列表弹窗
+    overview_items: list[dict[str, Any]] = [
+        {"text": "搁浅的货轮", "bbox": [80, 177, 335, 239], "conf": 1.0},
+        {"text": "万吨货轮", "bbox": [366, 641, 518, 687], "conf": 1.0},
+        {"text": "当前剩余:1", "bbox": [377, 706, 525, 742], "conf": 1.0},
+        {"text": "今日可领奖次数:3", "bbox": [296, 1375, 551, 1409], "conf": 1.0},
+        {"text": "货轮列表", "bbox": [338, 1443, 525, 1494], "conf": 1.0},
+    ]
+    ctx_ov = SimpleNamespace(
+        ports=SimpleNamespace(vision=_PreRecordedOcrVision(overview_items))
+    )
+    assert observe_treasure_loot_list(ctx_ov, frame).is_list_panel is False
+    assert observe_treasure_loot_overview(ctx_ov, frame).is_overview_panel is True
+
+    target_popup_items: list[dict[str, Any]] = [
+        {"text": "万吨货轮", "bbox": [360, 330, 520, 375], "conf": 1.0},
+        {"text": "占领舰队:1", "bbox": [369, 391, 508, 425], "conf": 1.0},
+        {"text": "前往", "bbox": [540, 1180, 620, 1220], "conf": 1.0},
+    ]
+    ctx_tgt = SimpleNamespace(
+        ports=SimpleNamespace(vision=_PreRecordedOcrVision(target_popup_items))
+    )
+    assert observe_treasure_loot_list(ctx_tgt, frame).is_list_panel is False
+
+    # 3. locate_open_list_button_pt 动态定位与越界/零 bbox 保护
+    rx1, ry1, _rx2, _ry2 = LOOT_OPEN_LIST_BTN_ROI
+
+    class _ExactBboxVision:
+        def __init__(self, lines: list[OcrLine]) -> None:
+            self._lines = lines
+
+        def ocr_roi(self, *_args: Any, **_kwargs: Any) -> list[OcrLine]:
+            return list(self._lines)
+
+    # 合法安全盒内 bbox（相对 LOOT_OPEN_LIST_BTN_ROI 的 (x1, y1, x2, y2)）
+    ctx_btn_ok = SimpleNamespace(
+        ports=SimpleNamespace(
+            vision=_ExactBboxVision(
+                [OcrLine(text="货轮列表", confidence=0.98, bbox=(90, 50, 270, 96))]
+            )
+        )
+    )
+    pt_ok = locate_open_list_button_pt(ctx_btn_ok, frame)
+    assert pt_ok == (rx1 + 180.0, ry1 + 73.0)
+    assert abs(pt_ok[0] - LOOT_OPEN_LIST_BTN_PT[0]) <= 20.0
+
+    # 零 bbox 或越出安全盒坐标时保守返回 None
+    ctx_btn_zero = SimpleNamespace(
+        ports=SimpleNamespace(
+            vision=_ExactBboxVision(
+                [OcrLine(text="货轮列表", confidence=0.98, bbox=(0, 0, 0, 0))]
+            )
+        )
+    )
+    assert locate_open_list_button_pt(ctx_btn_zero, frame) is None
+
+    ctx_btn_oob = SimpleNamespace(
+        ports=SimpleNamespace(
+            vision=_ExactBboxVision(
+                [OcrLine(text="货轮列表", confidence=0.98, bbox=(320, 120, 355, 138))]
+            )
+        )
+    )
+    assert locate_open_list_button_pt(ctx_btn_oob, frame) is None
+
+
+
