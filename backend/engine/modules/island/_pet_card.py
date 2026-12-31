@@ -9,6 +9,16 @@ from typing import Any
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
 from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.modules.activity.weekly_policy import (
+    evaluate_weekly_gating,
+    format_shanghai_window_label,
+    format_weekly_score_display,
+)
+from backend.engine.modules.island._pet_breed_state import (
+    PET_BREED_RUNTIME_SNAPSHOT_KEY,
+    compute_pet_weekly_suppressed_wake_ms,
+    is_pet_daily_breed_done_today,
+)
 from backend.engine.modules.island._pet_breed_vision import (
     PET_BREED_COOLDOWN_KEY,
     PET_QUALITY_BY_CODE,
@@ -23,7 +33,6 @@ from backend.engine.modules.island._pet_breed_vision import (
 )
 
 PET_CARD_NAME = "海兽"
-PET_BREED_RUNTIME_SNAPSHOT_KEY = "petBreedSnapshot"
 
 
 def _format_hhmmss(ts_ms: int | None) -> str:
@@ -172,15 +181,28 @@ def build_pet_breed_card(
         if (result is not None and result.gold is not None)
         else cached_meta.get("gold")
     )
-    today_str = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%Y-%m-%d")
     daily_done = (
         result.daily_breed_done
         if result is not None
-        else (
-            cached_meta.get("dailyBreedDate") == today_str
-            and bool(cached_meta.get("dailyBreedDone", False))
+        else is_pet_daily_breed_done_today(
+            ctx.runtime_state,
+            module_id,
+            now_ms,
+            daily_ledger=getattr(ctx, "daily_ledger", None),
+            ctx=ctx,
         )
     )
+
+    weekly_decision = evaluate_weekly_gating("pet", now_ms=now_ms, ctx=ctx)
+    is_weekly_suppressed = bool(
+        enabled and weekly_decision.gating_active and weekly_decision.suppressed
+    )
+    if is_weekly_suppressed and (not daily_breed_enabled or daily_done):
+        next_due_ms = compute_pet_weekly_suppressed_wake_ms(
+            now_ms=now_ms,
+            weekly_decision=weekly_decision,
+            daily_breed_enabled=daily_breed_enabled,
+        )
 
     raw_slots: tuple[PetBreedSlotState, ...] = ()
     if result is not None and result.slots:
@@ -226,14 +248,24 @@ def build_pet_breed_card(
         status = "warning"
         title = "海兽培育室巡检异常"
         summary = result.skipped_reason or "界面验真失败，已安全退回主界面"
-    elif breeding_cnt > 0:
-        status = "ok"
-        title = f"培育中（{breeding_cnt}/{max(1, unlocked_cnt)} 槽）"
-        summary = f"最早成熟倒计时 {_format_remaining(rem_s)}，预计 {_format_hhmmss(next_due_ms)} 唤醒领取"
     elif result is not None and (result.claimed_count > 0 or result.bred_count > 0):
         status = "ok"
         title = "海兽培育室巡检完成"
         summary = result.skipped_reason or f"领取 {result.claimed_count} 次，新开培育 {result.bred_count} 只"
+        if weekly_decision.gating_active and "积分" not in summary:
+            summary = f"{summary} · 周活动 {format_weekly_score_display(weekly_decision)}"
+    elif is_weekly_suppressed:
+        if weekly_decision.phase == "score_reached":
+            status = "ok"
+            title = "周活动已达标，海兽培育室已切回抑制态"
+        else:
+            status = "info"
+            title = f"活动日门控抑制中（下次：{format_shanghai_window_label(next_due_ms)}）"
+        summary = weekly_decision.summary
+    elif breeding_cnt > 0:
+        status = "ok"
+        title = f"培育中（{breeding_cnt}/{max(1, unlocked_cnt)} 槽）"
+        summary = f"最早成熟倒计时 {_format_remaining(rem_s)}，预计 {_format_hhmmss(next_due_ms)} 唤醒领取"
     else:
         status = "info"
         title = "海兽培育室待命中"
@@ -261,12 +293,68 @@ def build_pet_breed_card(
 
     stats: list[dict[str, Any]] = [
         {"label": "培育槽位", "value": slot_summary},
-        {"label": "最早成熟", "value": _format_hhmmss(next_due_ms)},
+        {
+            "label": "下次窗口" if is_weekly_suppressed else "最早成熟",
+            "value": (
+                format_shanghai_window_label(next_due_ms)
+                if is_weekly_suppressed
+                else _format_hhmmss(next_due_ms)
+            ),
+        },
         {"label": "培育等级", "value": lv_text},
         {"label": "每日养一只", "value": daily_text},
     ]
+    if enabled and weekly_decision.gating_active:
+        gating_label = (
+            "周活动已达标"
+            if weekly_decision.phase == "score_reached"
+            else ("活动日抑制中" if is_weekly_suppressed else "周二放行中")
+        )
+        stats.append(
+            {
+                "label": "活动日门控",
+                "value": gating_label,
+                "color": (
+                    "green"
+                    if weekly_decision.phase == "score_reached"
+                    else ("amber" if is_weekly_suppressed else "blue")
+                ),
+            }
+        )
+        score_label_title = (
+            "周活动面板积分"
+            if weekly_decision.score_source == "panel_truth"
+            else "周活动估算积分"
+        )
+        score_value = (
+            f"{weekly_decision.effective_score}/{weekly_decision.target_score}"
+            if weekly_decision.target_score is not None
+            else str(weekly_decision.effective_score)
+        )
+        stats.append(
+            {
+                "label": score_label_title,
+                "value": score_value,
+                "color": "green" if weekly_decision.score_reached else "blue",
+            }
+        )
 
     details: list[dict[str, Any]] = []
+    if enabled and weekly_decision.gating_active:
+        details.append({"label": "活动日门控", "value": weekly_decision.summary})
+        details.append(
+            {
+                "label": "周活动积分",
+                "value": format_weekly_score_display(weekly_decision),
+            }
+        )
+        if is_weekly_suppressed and next_due_ms is not None:
+            details.append(
+                {
+                    "label": "下次窗口",
+                    "value": format_shanghai_window_label(next_due_ms),
+                }
+            )
     if raw_slots:
         slot_desc_parts = []
         for s in raw_slots:
@@ -363,5 +451,10 @@ def build_pet_breed_card(
         meta={
             "nextDueAtMs": next_due_ms,
             "dailyBreedDone": daily_done,
+            "weeklyGatingActive": weekly_decision.gating_active,
+            "weeklyPhase": weekly_decision.phase,
+            "weeklyScore": weekly_decision.effective_score,
+            "weeklyScoreSource": weekly_decision.score_source,
+            "weeklyTargetScore": weekly_decision.target_score,
         },
     )

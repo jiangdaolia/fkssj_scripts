@@ -597,15 +597,17 @@ def resolve_earliest_pet_breed_due_ms(
     desired_config: Mapping[str, Any] | None = None,
     now_ms: int | None = None,
 ) -> int | None:
-    """读取海兽培育室（`island.pet.breed:breed`）下一次计划唤醒时间戳（最短成熟倒计时或复检冷却）。"""
+    """读取海兽培育室（`island.pet.breed:breed`）下一次计划唤醒时间戳（含周活动日门控、每日养一只跨日唤醒与最短成熟倒计时）。"""
     cfg = desired_config
     if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
         cfg = ctx.desired_config
+    pet_cfg: Mapping[str, Any] | None = None
     if isinstance(cfg, Mapping):
         island_cfg = cfg.get("island")
-        pet_cfg = island_cfg.get("pet") if isinstance(island_cfg, Mapping) else None
+        raw_pet = island_cfg.get("pet") if isinstance(island_cfg, Mapping) else None
+        pet_cfg = raw_pet if isinstance(raw_pet, Mapping) else None
         if not (
-            isinstance(pet_cfg, Mapping)
+            pet_cfg is not None
             and bool(pet_cfg.get("enabled", False))
             and (
                 bool(pet_cfg.get("claim", True))
@@ -615,14 +617,119 @@ def resolve_earliest_pet_breed_due_ms(
         ):
             return None
 
-    return _resolve_module_cooldown_due_ms(
+    rt_map = runtime_state
+    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+        rt_map = ctx.runtime_state
+
+    weekly_decision = None
+    daily_breed_enabled = bool(pet_cfg.get("dailyBreed", False)) if pet_cfg is not None else False
+    daily_done = False
+
+    if now_ms is not None and (isinstance(cfg, Mapping) or ctx is not None):
+        from backend.engine.modules.activity.weekly_policy import evaluate_weekly_gating
+        from backend.engine.modules.island._pet_breed_state import (
+            compute_pet_post_window_wake_ms,
+            compute_pet_weekly_suppressed_wake_ms,
+            is_pet_daily_breed_done_today,
+        )
+
+        weekly_decision = evaluate_weekly_gating(
+            "pet",
+            now_ms=int(now_ms),
+            desired_config=cfg if isinstance(cfg, Mapping) else None,
+            ctx=ctx,
+        )
+        daily_done = is_pet_daily_breed_done_today(
+            rt_map,
+            "island.pet.breed",
+            int(now_ms),
+            daily_ledger=getattr(ctx, "daily_ledger", None) if ctx is not None else None,
+            ctx=ctx,
+        )
+        if weekly_decision.gating_active and weekly_decision.suppressed:
+            suppressed_wake = compute_pet_weekly_suppressed_wake_ms(
+                now_ms=int(now_ms),
+                weekly_decision=weekly_decision,
+                daily_breed_enabled=daily_breed_enabled,
+            )
+            if not daily_breed_enabled or daily_done:
+                return suppressed_wake if suppressed_wake > int(now_ms) else None
+
+            raw_sup_due = _resolve_module_cooldown_due_ms(
+                ctx,
+                module_id="island.pet.breed",
+                output_key="island.pet.breed:breed",
+                cooldown_key="breed_next_due_at",
+                runtime_state=rt_map,
+                now_ms=now_ms,
+            )
+            if raw_sup_due is None:
+                return None
+            aligned_due = _resolve_module_cooldown_due_ms(
+                ctx,
+                module_id="island.pet.breed",
+                output_key="",
+                cooldown_key="weekly_aligned_due_at",
+                runtime_state=rt_map,
+                now_ms=None,
+            )
+            snap = (
+                rt_map.get("petBreedSnapshot")
+                if isinstance(rt_map, Mapping)
+                else None
+            )
+            aligned_mode = (
+                str(snap.get("weeklyAlignedMode") or "").strip()
+                if isinstance(snap, Mapping)
+                else ""
+            )
+            if (
+                aligned_due is not None
+                and raw_sup_due == aligned_due
+                and aligned_mode == "suppressed_idle"
+            ):
+                return None
+            return min(raw_sup_due, suppressed_wake)
+
+    raw_due = _resolve_module_cooldown_due_ms(
         ctx,
         module_id="island.pet.breed",
         output_key="island.pet.breed:breed",
         cooldown_key="breed_next_due_at",
-        runtime_state=runtime_state,
+        runtime_state=rt_map,
         now_ms=now_ms,
     )
+    if raw_due is not None:
+        aligned_due = _resolve_module_cooldown_due_ms(
+            ctx,
+            module_id="island.pet.breed",
+            output_key="",
+            cooldown_key="weekly_aligned_due_at",
+            runtime_state=rt_map,
+            now_ms=None,
+        )
+        if aligned_due is not None and raw_due == aligned_due:
+            return None
+        if (
+            weekly_decision is not None
+            and now_ms is not None
+            and weekly_decision.gating_active
+            and not (daily_breed_enabled and not daily_done)
+            and weekly_decision.window_end_ms is not None
+            and raw_due >= int(weekly_decision.window_end_ms)
+        ):
+            from backend.engine.modules.island._pet_breed_state import (
+                compute_pet_post_window_wake_ms,
+            )
+
+            post_wake = compute_pet_post_window_wake_ms(
+                now_ms=int(now_ms),
+                weekly_decision=weekly_decision,
+                daily_breed_enabled=daily_breed_enabled,
+            )
+            if post_wake is not None:
+                return post_wake
+    return raw_due
 
 
 def resolve_earliest_treasure_loot_due_ms(

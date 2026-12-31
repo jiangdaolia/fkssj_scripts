@@ -127,7 +127,7 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "island.homeland.workshop.useCoins",
         "island.homeland.workshop.coinLevel",
         "island.homeland.workshop.buyFree",
-        # island.pet.breed (7)
+        # island.pet.breed (7，海兽培育室核心闭环 + ADR-0035 周二周活动门控 6 项)
         "island.pet.enabled",
         "island.pet.claim",
         "island.pet.breed",
@@ -135,6 +135,12 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "island.pet.breedMinQuality",
         "island.pet.universal",
         "island.pet.dailyBreed",
+        "activity.weekly.pet.enabled",
+        "activity.weekly.pet.qualityOrder",
+        "activity.weekly.pet.timeRange",
+        "activity.weekly.pet.stopCondition",
+        "activity.weekly.pet.scoreTarget",
+        "activity.weekly.pet.customScore",
         # hero.recruit (1)
         "hero.recruit.enabled",
         # antique.recruit (2)
@@ -269,11 +275,11 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     derived = reg.derive_implemented_config_paths()
     assert derived == EXPECTED_IMPLEMENTED_CONFIG_PATHS
 
-    # 精确校验开关数量（89 个真实生效开关，含 activity.weekly.enabled 与 activity.weekly.equipment.enabled）
+    # 精确校验开关数量（90 个真实生效开关，含 activity.weekly.enabled、equipment.enabled 与 pet.enabled）
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 89
+    assert len(implemented_switches) == 90
 
     # ADR-0035：4 组历史隐藏 .weekly 字段严禁启用或进入已实现路径
     for legacy_hidden_weekly in (
@@ -409,9 +415,9 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
     assert sections["activity:不差钱商人"] == "partial"
     assert section_progress["activity:周（每日）活动"] == {
         "status": "partial",
-        "implementedCount": 7,
+        "implementedCount": 13,
         "totalCount": 35,
-        "label": "部分实现 7/35",
+        "label": "部分实现 13/35",
     }
     assert sections["activity:周（每日）活动"] == "partial"
     assert resolved["demandSources"]["weekOrder"] == "connected"
