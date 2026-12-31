@@ -748,8 +748,9 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
             assert cap_data["logCards"]["活动"] == "partial"
             assert cap_data["tabs"]["world"]["status"] == "partial"
             assert cap_data["tabs"]["activity"]["status"] == "partial"
-            assert cap_data["tabs"]["activity"]["label"] == "部分实现 1/16"
+            assert cap_data["tabs"]["activity"]["label"] == "部分实现 2/16"
             assert cap_data["sections"]["activity:不差钱商人"] == "partial"
+            assert cap_data["sections"]["activity:周（每日）活动"] == "partial"
             assert cap_data["demandSources"]["weekOrder"] == "connected"
 
             # 所有 unimplemented 日志卡片严格不含任何模块数据（零 Mock 模拟污染）；

@@ -73,6 +73,7 @@ EQUIP_UNIVERSAL_CHECKED_MIN_GREEN_PX = 120
 EQUIP_SHORTCUT_BADGE_MIN_GREEN_PX = 180
 
 EQUIP_COOLDOWN_KEY = "forge_next_due_at"
+EQUIP_WEEKLY_ALIGNED_COOLDOWN_KEY = "weekly_aligned_due_at"
 EQUIP_DEFAULT_RETRY_COOLDOWN_S = 1800
 EQUIP_FORGE_FINISH_BUFFER_MS = 3_000
 
@@ -232,6 +233,9 @@ class EquipForgeResult:
     skipped_reason: str = ""
     reward_text: str = ""
     recent_ops: tuple[dict[str, Any], ...] = ()
+    weekly_score_delta: int = 0
+    weekly_suppressed: bool = False
+    weekly_summary: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -684,10 +688,15 @@ def resolve_rotated_equip_types(
 
 def resolve_ordered_equip_qualities(
     make_qualities: Sequence[str] | None,
+    *,
+    quality_order: str = "asc",
 ) -> tuple[str, ...]:
-    """按配置过滤并保持蓝→紫→橙→红由低到高优先级（与 `schema.json` 一致）。"""
+    """按配置过滤并按指定品质方向排序（`asc`：蓝→紫→橙→红；`desc`：红→橙→紫→蓝）。"""
     configured = normalize_equip_qualities(make_qualities)
-    return configured if configured else EQUIP_QUALITIES_ASC
+    base = configured if configured else EQUIP_QUALITIES_ASC
+    if str(quality_order or "asc").strip().lower() == "desc":
+        return tuple(reversed(base))
+    return base
 
 
 def choose_equip_forge_candidate(
@@ -698,12 +707,15 @@ def choose_equip_forge_candidate(
     allow_universal: bool,
     gold: int | None,
     last_forged_type: str | None = None,
+    quality_order: str | None = None,
 ) -> EquipForgeCandidate | None:
     """从已扫描的材料矩阵中挑选最优先的可打造 `(equip_type, quality_code)`。
 
     规则：
     1. 类型顺序：遵循 `makeTypes`（空=三类轮流，从 `last_forged_type` 下一类起）；
-    2. 品质顺序：遵循 `makeQualities`（空=不限，按蓝→紫→橙→红由低到高，优先最低可打造档位）；
+    2. 品质顺序：常规模式（`quality_order=None`）保持类型优先+低品质优先；
+       周活动覆盖模式（`quality_order="asc"|"desc"`）品质优先、同品质内按类型轮换，
+       防止高阶品质被其他类型的低阶品质遮蔽；
     3. 金币校验：若已观测到顶栏金币且低于该品质金币花费，跳过；
     4. 材料校验：专属库存 >= 需求时无需勾选万能图纸；仅当 `allow_universal=True` 且
        `专属库存 + 万能库存 >= 需求` 时允许勾选「快速兑换」补齐缺口。
@@ -711,43 +723,62 @@ def choose_equip_forge_candidate(
     ordered_types = resolve_rotated_equip_types(
         make_types, last_forged_type=last_forged_type
     )
-    ordered_qualities = resolve_ordered_equip_qualities(make_qualities)
+    eff_order = (
+        str(quality_order).strip().lower()
+        if quality_order is not None
+        else "asc"
+    )
+    ordered_qualities = resolve_ordered_equip_qualities(
+        make_qualities, quality_order=eff_order
+    )
 
-    for equip_type in ordered_types:
-        for quality_code in ordered_qualities:
-            slot = slots.get((equip_type, quality_code))
-            if slot is None or not slot.unlocked:
-                continue
-            if slot.material_stock is None or slot.material_need <= 0:
-                continue
-            if gold is not None and gold < slot.gold_cost:
-                continue
-            if slot.material_stock >= slot.material_need:
-                return EquipForgeCandidate(
-                    equip_type=equip_type,
-                    quality_code=quality_code,
-                    needs_universal=False,
-                    material_stock=slot.material_stock,
-                    material_need=slot.material_need,
-                    universal_stock=slot.universal_stock or 0,
-                    gold_cost=slot.gold_cost,
-                    duration_text=slot.duration_text,
-                )
-            if (
-                allow_universal
-                and slot.universal_stock is not None
-                and slot.material_stock + slot.universal_stock >= slot.material_need
-            ):
-                return EquipForgeCandidate(
-                    equip_type=equip_type,
-                    quality_code=quality_code,
-                    needs_universal=True,
-                    material_stock=slot.material_stock,
-                    material_need=slot.material_need,
-                    universal_stock=slot.universal_stock,
-                    gold_cost=slot.gold_cost,
-                    duration_text=slot.duration_text,
-                )
+    if quality_order is not None:
+        search_pairs = (
+            (equip_type, quality_code)
+            for quality_code in ordered_qualities
+            for equip_type in ordered_types
+        )
+    else:
+        search_pairs = (
+            (equip_type, quality_code)
+            for equip_type in ordered_types
+            for quality_code in ordered_qualities
+        )
+
+    for equip_type, quality_code in search_pairs:
+        slot = slots.get((equip_type, quality_code))
+        if slot is None or not slot.unlocked:
+            continue
+        if slot.material_stock is None or slot.material_need <= 0:
+            continue
+        if gold is not None and gold < slot.gold_cost:
+            continue
+        if slot.material_stock >= slot.material_need:
+            return EquipForgeCandidate(
+                equip_type=equip_type,
+                quality_code=quality_code,
+                needs_universal=False,
+                material_stock=slot.material_stock,
+                material_need=slot.material_need,
+                universal_stock=slot.universal_stock or 0,
+                gold_cost=slot.gold_cost,
+                duration_text=slot.duration_text,
+            )
+        if (
+            allow_universal
+            and slot.universal_stock is not None
+            and slot.material_stock + slot.universal_stock >= slot.material_need
+        ):
+            return EquipForgeCandidate(
+                equip_type=equip_type,
+                quality_code=quality_code,
+                needs_universal=True,
+                material_stock=slot.material_stock,
+                material_need=slot.material_need,
+                universal_stock=slot.universal_stock,
+                gold_cost=slot.gold_cost,
+                duration_text=slot.duration_text,
+            )
     return None
 
 
@@ -764,6 +795,143 @@ def resolve_card_center(
         EQUIP_DEFAULT_CARD_CENTERS_S2 if has_red else EQUIP_DEFAULT_CARD_CENTERS_S1
     )
     return defaults.get(quality_code)
+
+
+def update_slots_from_obs(
+    slots: dict[tuple[str, str], EquipMaterialSlot],
+    obs: EquipPanelObservation,
+    *,
+    tab_type: str | None,
+    detail_verified_keys: set[tuple[str, str]] | None = None,
+) -> None:
+    """将当前帧的卡面与详情观测合入材料矩阵（本轮详情栏优先于卡面数字，新帧卡面覆盖跨轮旧缓存）。"""
+    effective_type = obs.active_type or tab_type
+    if effective_type not in EQUIP_TYPE_TAB_MAP:
+        return
+
+    seen_qualities = set(obs.card_fractions.keys())
+    if seen_qualities:
+        for spec in EQUIP_QUALITY_SPECS:
+            key = (effective_type, spec.code)
+            existing = slots.get(key)
+            if spec.code in obs.card_fractions:
+                card_stock, card_need, card_center = obs.card_fractions[spec.code]
+                keep_detail_stock = (
+                    detail_verified_keys is not None
+                    and key in detail_verified_keys
+                    and existing is not None
+                    and existing.material_stock is not None
+                )
+                resolved_stock = (
+                    existing.material_stock
+                    if keep_detail_stock
+                    else (
+                        card_stock
+                        if card_stock is not None
+                        else (existing.material_stock if existing is not None else None)
+                    )
+                )
+                slots[key] = EquipMaterialSlot(
+                    equip_type=effective_type,
+                    quality_code=spec.code,
+                    material_name=(
+                        existing.material_name
+                        if (existing and existing.material_name)
+                        else default_material_name(effective_type, spec.code)
+                    ),
+                    material_stock=resolved_stock,
+                    material_need=card_need or spec.material_need,
+                    universal_stock=(
+                        existing.universal_stock if existing is not None else None
+                    ),
+                    gold_cost=(
+                        existing.gold_cost if existing is not None else spec.gold_cost
+                    ),
+                    duration_text=(
+                        existing.duration_text
+                        if existing is not None
+                        else spec.default_duration_text
+                    ),
+                    unlocked=True,
+                    unlock_text="",
+                    card_center=card_center,
+                )
+            elif spec.code == "RED" and existing is None:
+                slots[key] = EquipMaterialSlot(
+                    equip_type=effective_type,
+                    quality_code="RED",
+                    material_name=default_material_name(effective_type, "RED"),
+                    material_stock=0,
+                    material_need=spec.material_need,
+                    universal_stock=0,
+                    gold_cost=spec.gold_cost,
+                    duration_text=spec.default_duration_text,
+                    unlocked=False,
+                    unlock_text="S2解锁",
+                    card_center=None,
+                )
+
+    if obs.active_quality in EQUIP_QUALITY_BY_CODE:
+        q_code = obs.active_quality
+        spec = EQUIP_QUALITY_BY_CODE[q_code]
+        key = (effective_type, q_code)
+        existing = slots.get(key)
+        if detail_verified_keys is not None and obs.dedicated_stock is not None:
+            detail_verified_keys.add(key)
+        slots[key] = EquipMaterialSlot(
+            equip_type=effective_type,
+            quality_code=q_code,
+            material_name=obs.material_name
+            or (
+                existing.material_name
+                if existing
+                else default_material_name(effective_type, q_code)
+            ),
+            material_stock=(
+                obs.dedicated_stock
+                if obs.dedicated_stock is not None
+                else (existing.material_stock if existing else None)
+            ),
+            material_need=obs.material_need or spec.material_need,
+            universal_stock=(
+                obs.universal_stock
+                if obs.universal_stock is not None
+                else (existing.universal_stock if existing else None)
+            ),
+            gold_cost=obs.gold_cost or spec.gold_cost,
+            duration_text=obs.duration_text or spec.default_duration_text,
+            unlocked=True,
+            unlock_text="",
+            card_center=resolve_card_center(obs.card_fractions, q_code),
+        )
+
+
+def sync_universal_for_quality(
+    slots: dict[tuple[str, str], EquipMaterialSlot],
+    *,
+    quality_code: str,
+    universal_stock: int | None,
+) -> None:
+    """同一品质档的万能图纸在枪械/防具/兵刃之间共享，读取一次即可同步补齐。"""
+    if universal_stock is None:
+        return
+    for equip_type in EQUIP_TYPES:
+        key = (equip_type, quality_code)
+        slot = slots.get(key)
+        if slot is not None and slot.universal_stock is None:
+            slots[key] = EquipMaterialSlot(
+                equip_type=slot.equip_type,
+                quality_code=slot.quality_code,
+                material_name=slot.material_name,
+                material_stock=slot.material_stock,
+                material_need=slot.material_need,
+                universal_stock=universal_stock,
+                gold_cost=slot.gold_cost,
+                duration_text=slot.duration_text,
+                unlocked=slot.unlocked,
+                unlock_text=slot.unlock_text,
+                card_center=slot.card_center,
+            )
 
 
 __all__ = [
@@ -801,6 +969,7 @@ __all__ = [
     "EQUIP_UNIVERSAL_CHECKBOX_ROI",
     "EQUIP_UNIVERSAL_CHECKED_MIN_GREEN_PX",
     "EQUIP_UNIVERSAL_STOCK_ROI",
+    "EQUIP_WEEKLY_ALIGNED_COOLDOWN_KEY",
     "EquipForgeCandidate",
     "EquipForgeResult",
     "EquipMaterialSlot",
@@ -820,4 +989,6 @@ __all__ = [
     "resolve_card_center",
     "resolve_ordered_equip_qualities",
     "resolve_rotated_equip_types",
+    "sync_universal_for_quality",
+    "update_slots_from_obs",
 ]

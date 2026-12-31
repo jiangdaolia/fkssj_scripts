@@ -522,7 +522,7 @@ def resolve_earliest_equip_due_ms(
     desired_config: Mapping[str, Any] | None = None,
     now_ms: int | None = None,
 ) -> int | None:
-    """读取装备厂（`island.equip:forge`）下一次计划唤醒时间戳（含锻造完工倒计时与缺料复检；仅在开关开启时生效）。"""
+    """读取装备厂（`island.equip:forge`）下一次计划唤醒时间戳（含周活动日门控对齐、锻造完工倒计时与缺料复检；仅在开关开启时生效）。"""
     cfg = desired_config
     if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
         cfg = ctx.desired_config
@@ -539,7 +539,25 @@ def resolve_earliest_equip_due_ms(
         ):
             return None
 
-    return _resolve_module_cooldown_due_ms(
+    weekly_decision = None
+    if now_ms is not None and (isinstance(cfg, Mapping) or ctx is not None):
+        from backend.engine.modules.activity.weekly_policy import evaluate_weekly_gating
+
+        weekly_decision = evaluate_weekly_gating(
+            "equipment",
+            now_ms=int(now_ms),
+            desired_config=cfg if isinstance(cfg, Mapping) else None,
+            ctx=ctx,
+        )
+        if weekly_decision.gating_active and weekly_decision.suppressed:
+            return (
+                int(weekly_decision.wake_at_ms)
+                if weekly_decision.wake_at_ms is not None
+                and int(weekly_decision.wake_at_ms) > int(now_ms)
+                else None
+            )
+
+    raw_due = _resolve_module_cooldown_due_ms(
         ctx,
         module_id="island.equip",
         output_key="island.equip:forge",
@@ -547,6 +565,29 @@ def resolve_earliest_equip_due_ms(
         runtime_state=runtime_state,
         now_ms=now_ms,
     )
+    if raw_due is not None:
+        rt_map = runtime_state
+        if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+            rt_map = ctx.runtime_state
+        aligned_due = _resolve_module_cooldown_due_ms(
+            ctx,
+            module_id="island.equip",
+            output_key="",
+            cooldown_key="weekly_aligned_due_at",
+            runtime_state=rt_map,
+            now_ms=None,
+        )
+        if aligned_due is not None and raw_due == aligned_due:
+            return None
+        if (
+            weekly_decision is not None
+            and weekly_decision.gating_active
+            and weekly_decision.window_end_ms is not None
+            and weekly_decision.next_window_start_ms is not None
+            and raw_due >= int(weekly_decision.window_end_ms)
+        ):
+            return int(weekly_decision.next_window_start_ms)
+    return raw_due
 
 
 def resolve_earliest_pet_breed_due_ms(

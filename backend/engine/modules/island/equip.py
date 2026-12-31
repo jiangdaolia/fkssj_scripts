@@ -43,6 +43,17 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.modules.activity.weekly_policy import (
+    WeeklyGatingDecision,
+    align_due_with_weekly_window,
+    evaluate_weekly_gating,
+    format_weekly_score_display,
+    get_equip_quality_score,
+    read_module_cooldown_ms,
+    record_weekly_estimated_score,
+    weekly_implemented_config_paths,
+    weekly_watched_config_paths,
+)
 from backend.engine.modules.island._equip_card import (
     EQUIP_CARD_NAME,
     EQUIP_RUNTIME_SNAPSHOT_KEY,
@@ -53,18 +64,17 @@ from backend.engine.modules.island._equip_vision import (
     EQUIP_DEFAULT_RETRY_COOLDOWN_S,
     EQUIP_FORGE_FINISH_BUFFER_MS,
     EQUIP_QUALITY_BY_CODE,
-    EQUIP_QUALITY_SPECS,
     EQUIP_REWARD_DISMISS_PT,
     EQUIP_SHORTCUT_PT,
     EQUIP_START_FORGE_SAFE_PT,
     EQUIP_TYPE_TAB_MAP,
     EQUIP_TYPES,
     EQUIP_UNIVERSAL_CHECKBOX_PT,
+    EQUIP_WEEKLY_ALIGNED_COOLDOWN_KEY,
     EquipForgeResult,
     EquipMaterialSlot,
     EquipPanelObservation,
     choose_equip_forge_candidate,
-    default_material_name,
     has_equip_shortcut_ready_badge,
     is_universal_checkbox_checked,
     normalize_equip_qualities,
@@ -74,6 +84,8 @@ from backend.engine.modules.island._equip_vision import (
     resolve_card_center,
     resolve_ordered_equip_qualities,
     resolve_rotated_equip_types,
+    sync_universal_for_quality,
+    update_slots_from_obs,
 )
 from backend.engine.modules.island._supply_helpers import (
     _STAGE1_CAMERA_RESET_KEY,
@@ -93,6 +105,7 @@ EQUIP_MODULE_ID = "island.equip"
 EQUIP_FORGE_TASK_ID = "island.equip:forge"
 _EQUIP_OUTPUT_KEY = "island.equip:forge"
 _ENTRY_COLLECT_BLOCKED_KEY = "island.equip:_collect_blocked"
+_ENTRY_WEEKLY_SUPPRESSED_KEY = "island.equip:_weekly_suppressed"
 _ENTRY_COLLECTED_COUNT_KEY = "island.equip:_collected_count"
 _ENTRY_OBS_KEY = "island.equip:_entry_obs"
 _MAX_RECENT_OPS = 10
@@ -123,19 +136,26 @@ def is_equip_enabled(cfg_source: Any) -> bool:
 def _read_stored_next_due_ms(
     runtime_state: Mapping[str, Any] | None, module_id: str
 ) -> int | None:
-    if not isinstance(runtime_state, Mapping):
-        return None
-    cooldowns = runtime_state.get("cooldowns")
-    if not isinstance(cooldowns, Mapping):
-        return None
-    raw = cooldowns.get(f"{module_id}:{EQUIP_COOLDOWN_KEY}")
-    if isinstance(raw, bool) or raw is None:
-        return None
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if val > 0 else None
+    return read_module_cooldown_ms(runtime_state, module_id, EQUIP_COOLDOWN_KEY)
+
+
+def _read_weekly_aligned_due_ms(
+    runtime_state: Mapping[str, Any] | None, module_id: str
+) -> int | None:
+    from_cd = read_module_cooldown_ms(
+        runtime_state, module_id, EQUIP_WEEKLY_ALIGNED_COOLDOWN_KEY
+    )
+    if from_cd is not None:
+        return from_cd
+    snap = _read_snapshot_dict(runtime_state)
+    raw = snap.get("weeklyGatingAlignedDueAt")
+    if not isinstance(raw, bool) and raw is not None:
+        try:
+            val = int(raw)
+            return val if val > 0 else None
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def _read_snapshot_dict(runtime_state: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -152,14 +172,39 @@ async def _persist_equip_state(
     next_due_at_ms: int,
     now_ms: int,
     snapshot_payload: Mapping[str, Any],
+    weekly_aligned_due_at: int | None = None,
 ) -> None:
     """将装备厂下次完工/复检冷却持久化写入 `real_engine_runtime_state.cooldowns_json`，并更新内存与当日轮换快照。"""
+    snap_dict = dict(snapshot_payload)
+    snap_dict["weeklyGatingAlignedDueAt"] = (
+        int(weekly_aligned_due_at) if weekly_aligned_due_at is not None else None
+    )
+
+    if hasattr(ctx, "update_module_cooldowns"):
+        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
+            await ctx.update_module_cooldowns(
+                module_id,
+                {
+                    EQUIP_COOLDOWN_KEY: int(next_due_at_ms),
+                    EQUIP_WEEKLY_ALIGNED_COOLDOWN_KEY: (
+                        int(weekly_aligned_due_at)
+                        if weekly_aligned_due_at is not None
+                        else None
+                    ),
+                },
+            )
+
     namespaced_key = f"{module_id}:{EQUIP_COOLDOWN_KEY}"
+    aligned_key = f"{module_id}:{EQUIP_WEEKLY_ALIGNED_COOLDOWN_KEY}"
     cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
     cooldowns[namespaced_key] = int(next_due_at_ms)
+    if weekly_aligned_due_at is not None:
+        cooldowns[aligned_key] = int(weekly_aligned_due_at)
+    else:
+        cooldowns.pop(aligned_key, None)
     updated_rt = dict(ctx.runtime_state)
     updated_rt["cooldowns"] = cooldowns
-    updated_rt[EQUIP_RUNTIME_SNAPSHOT_KEY] = dict(snapshot_payload)
+    updated_rt[EQUIP_RUNTIME_SNAPSHOT_KEY] = snap_dict
     ctx.runtime_state = updated_rt
     legacy = (
         ctx.as_legacy_cycle_context()
@@ -169,152 +214,52 @@ async def _persist_equip_state(
     if legacy is not None:
         legacy.runtime_state = dict(updated_rt)
 
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(
-                module_id,
-                {EQUIP_COOLDOWN_KEY: int(next_due_at_ms)},
-            )
     if ctx.sink is not None and hasattr(ctx.sink, "update_module_daily_state"):
         await ctx.sink.update_module_daily_state(
             ctx.account_id,
             module_id,
             {
-                "lastForgedType": snapshot_payload.get("lastForgedType"),
-                "activeForgingType": snapshot_payload.get("activeForgingType"),
-                "activeForgingQuality": snapshot_payload.get("activeForgingQuality"),
+                "lastForgedType": snap_dict.get("lastForgedType"),
+                "activeForgingType": snap_dict.get("activeForgingType"),
+                "activeForgingQuality": snap_dict.get("activeForgingQuality"),
+                "activeForgingScored": bool(snap_dict.get("activeForgingScored", False)),
             },
             now_ms=now_ms,
         )
 
 
+def _finish_or_wait_draft(
+    *,
+    collected_count: int,
+    next_due_ms: int,
+    wait_summary: str,
+    noop_reason: str,
+    collect_summary: str | None = None,
+) -> TaskExecutionDraft:
+    if collected_count > 0:
+        return TaskExecutionDraft.completed(
+            finish_scope=FinishScope.CYCLE,
+            claimed_made_progress=True,
+            action_evidences=(
+                ActionEvidence(
+                    kind="equip_collect",
+                    summary=collect_summary or f"领取完工装备 {collected_count} 件",
+                    delta=collected_count,
+                    verified=True,
+                ),
+            ),
+        )
+    return TaskExecutionDraft.waiting_schedule(
+        next_due_ms,
+        persistent=True,
+        wait_summary=wait_summary,
+        verified_noop=True,
+        verified_noop_reason=noop_reason,
+    )
+
+
 def _format_op_time(now_ms: int) -> str:
     return datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%H:%M:%S")
-
-
-def _update_slots_from_obs(
-    slots: dict[tuple[str, str], EquipMaterialSlot],
-    obs: EquipPanelObservation,
-    *,
-    tab_type: str | None,
-) -> None:
-    """将当前帧的卡面与详情观测合入材料矩阵（详情栏优先覆盖精度较低的卡面数字）。"""
-    effective_type = obs.active_type or tab_type
-    if effective_type not in EQUIP_TYPE_TAB_MAP:
-        return
-
-    # 1. 从卡面行更新可见品质的解锁态与粗略库存（若尚未由详情栏精确读取）
-    seen_qualities = set(obs.card_fractions.keys())
-    if seen_qualities:
-        for spec in EQUIP_QUALITY_SPECS:
-            key = (effective_type, spec.code)
-            existing = slots.get(key)
-            if spec.code in obs.card_fractions:
-                card_stock, card_need, card_center = obs.card_fractions[spec.code]
-                slots[key] = EquipMaterialSlot(
-                    equip_type=effective_type,
-                    quality_code=spec.code,
-                    material_name=(
-                        existing.material_name
-                        if (existing and existing.material_name)
-                        else default_material_name(effective_type, spec.code)
-                    ),
-                    material_stock=(
-                        existing.material_stock
-                        if (existing and existing.material_stock is not None)
-                        else card_stock
-                    ),
-                    material_need=card_need or spec.material_need,
-                    universal_stock=(
-                        existing.universal_stock if existing is not None else None
-                    ),
-                    gold_cost=(
-                        existing.gold_cost if existing is not None else spec.gold_cost
-                    ),
-                    duration_text=(
-                        existing.duration_text
-                        if existing is not None
-                        else spec.default_duration_text
-                    ),
-                    unlocked=True,
-                    unlock_text="",
-                    card_center=card_center,
-                )
-            elif spec.code == "RED" and existing is None:
-                slots[key] = EquipMaterialSlot(
-                    equip_type=effective_type,
-                    quality_code="RED",
-                    material_name=default_material_name(effective_type, "RED"),
-                    material_stock=0,
-                    material_need=spec.material_need,
-                    universal_stock=0,
-                    gold_cost=spec.gold_cost,
-                    duration_text=spec.default_duration_text,
-                    unlocked=False,
-                    unlock_text="S2解锁",
-                    card_center=None,
-                )
-
-    # 2. 用当前选中的高清晰详情栏精确覆盖
-    if obs.active_quality in EQUIP_QUALITY_BY_CODE:
-        q_code = obs.active_quality
-        spec = EQUIP_QUALITY_BY_CODE[q_code]
-        key = (effective_type, q_code)
-        existing = slots.get(key)
-        slots[key] = EquipMaterialSlot(
-            equip_type=effective_type,
-            quality_code=q_code,
-            material_name=obs.material_name
-            or (
-                existing.material_name
-                if existing
-                else default_material_name(effective_type, q_code)
-            ),
-            material_stock=(
-                obs.dedicated_stock
-                if obs.dedicated_stock is not None
-                else (existing.material_stock if existing else None)
-            ),
-            material_need=obs.material_need or spec.material_need,
-            universal_stock=(
-                obs.universal_stock
-                if obs.universal_stock is not None
-                else (existing.universal_stock if existing else None)
-            ),
-            gold_cost=obs.gold_cost or spec.gold_cost,
-            duration_text=obs.duration_text or spec.default_duration_text,
-            unlocked=True,
-            unlock_text="",
-            card_center=resolve_card_center(obs.card_fractions, q_code),
-        )
-
-
-def _sync_universal_for_quality(
-    slots: dict[tuple[str, str], EquipMaterialSlot],
-    *,
-    quality_code: str,
-    universal_stock: int | None,
-) -> None:
-    """同一品质档的万能图纸在枪械/防具/兵刃之间共享，读取一次即可同步补齐。"""
-    if universal_stock is None:
-        return
-    for equip_type in EQUIP_TYPES:
-        key = (equip_type, quality_code)
-        slot = slots.get(key)
-        if slot is not None and slot.universal_stock is None:
-            slots[key] = EquipMaterialSlot(
-                equip_type=slot.equip_type,
-                quality_code=slot.quality_code,
-                material_name=slot.material_name,
-                material_stock=slot.material_stock,
-                material_need=slot.material_need,
-                universal_stock=universal_stock,
-                gold_cost=slot.gold_cost,
-                duration_text=slot.duration_text,
-                unlocked=slot.unlocked,
-                unlock_text=slot.unlock_text,
-                card_center=slot.card_center,
-            )
 
 
 class IslandEquipForgeTask(BaseAutonomousTask):
@@ -338,6 +283,7 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             ("island", "equip", "makeQualities"),
             ("island", "equip", "universal"),
             ("basic", "reconnectInterval"),
+            *weekly_watched_config_paths("equipment"),
         ),
         implemented_config_paths=(
             "island.equip.enabled",
@@ -346,6 +292,7 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             "island.equip.makeTypes",
             "island.equip.makeQualities",
             "island.equip.universal",
+            *weekly_implemented_config_paths("equipment"),
         ),
     )
 
@@ -355,10 +302,27 @@ class IslandEquipForgeTask(BaseAutonomousTask):
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         if not is_equip_enabled(view):
             return TaskEligibility.disabled("switch_disabled")
-        next_due = _read_stored_next_due_ms(view.runtime_state, self._module_id)
-        if next_due is not None and view.now_ms < next_due:
+        weekly_decision = evaluate_weekly_gating(
+            "equipment", now_ms=view.now_ms, view=view
+        )
+        if weekly_decision.gating_active and weekly_decision.suppressed:
+            assert weekly_decision.wake_at_ms is not None
             return TaskEligibility.waiting_schedule(
-                next_due,
+                weekly_decision.wake_at_ms,
+                reason=weekly_decision.reason,
+                persistent=True,
+            )
+
+        next_due = _read_stored_next_due_ms(view.runtime_state, self._module_id)
+        aligned_due = _read_weekly_aligned_due_ms(view.runtime_state, self._module_id)
+        # 若此前持久化冷却仅为周活动门控对齐，关闭周活动或已进入活动窗口后不再错误阻塞
+        if next_due is not None and aligned_due is not None and next_due == aligned_due:
+            next_due = None
+
+        if next_due is not None and view.now_ms < next_due:
+            effective_due, _ = align_due_with_weekly_window(next_due, weekly_decision)
+            return TaskEligibility.waiting_schedule(
+                effective_due,
                 reason="equip_forge_cooldown",
                 persistent=True,
             )
@@ -375,8 +339,20 @@ class IslandEquipForgeTask(BaseAutonomousTask):
         cfg = _equip_cfg_slice(ctx)
         allow_collect = bool(cfg.get("collect", True))
         ctx.set_module_output(_ENTRY_COLLECT_BLOCKED_KEY, False)
+        ctx.set_module_output(_ENTRY_WEEKLY_SUPPRESSED_KEY, None)
         ctx.set_module_output(_ENTRY_COLLECTED_COUNT_KEY, 0)
         ctx.set_module_output(_ENTRY_OBS_KEY, None)
+
+        # 周活动门控二次兜底：非周五/窗外/达标后严格零点击抑制，不领也不造
+        weekly_decision = evaluate_weekly_gating(
+            "equipment", now_ms=live_now_ms(ctx), ctx=ctx
+        )
+        if weekly_decision.gating_active and weekly_decision.suppressed:
+            ctx.set_module_output(_ENTRY_WEEKLY_SUPPRESSED_KEY, weekly_decision)
+            return EntryVerificationResult.ok(
+                target_name="equip_weekly_suppressed",
+                meta={"reason": weekly_decision.reason},
+            )
 
         wait_s = post_click_settle_s(ctx)
         hud_frame = capture_frame(ctx)
@@ -483,9 +459,60 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             else []
         )
 
+        weekly_decision = ctx.get_module_output(_ENTRY_WEEKLY_SUPPRESSED_KEY)
+        if not isinstance(weekly_decision, WeeklyGatingDecision):
+            weekly_decision = evaluate_weekly_gating(
+                "equipment", now_ms=now_ms, ctx=ctx
+            )
+
+        # Case 0: 周活动「活动日门控」抑制态（非周五 / 窗外 / 估算积分达标）-> 零点击休眠并持久化对齐下个周五起点
+        if (
+            weekly_decision.gating_active
+            and weekly_decision.suppressed
+            and weekly_decision.wake_at_ms is not None
+        ):
+            aligned_due = int(weekly_decision.wake_at_ms)
+            result = EquipForgeResult(
+                verified=True,
+                panel_state=str(prev_snap.get("panelState") or "idle"),
+                next_due_at_ms=aligned_due,
+                active_forging_type=prev_snap.get("activeForgingType"),
+                active_forging_quality=prev_snap.get("activeForgingQuality"),
+                forge_level=prev_snap.get("forgeLevel"),
+                forge_exp_current=prev_snap.get("forgeExpCurrent"),
+                forge_exp_total=prev_snap.get("forgeExpTotal"),
+                gold=prev_snap.get("gold"),
+                skipped_reason=weekly_decision.summary,
+                recent_ops=tuple(recent_ops[:_MAX_RECENT_OPS]),
+                weekly_suppressed=True,
+                weekly_summary=weekly_decision.summary,
+            )
+            ctx.set_module_output(_EQUIP_OUTPUT_KEY, result)
+            await _persist_equip_state(
+                ctx,
+                module_id=self._module_id,
+                next_due_at_ms=aligned_due,
+                now_ms=now_ms,
+                snapshot_payload={
+                    **prev_snap,
+                    "recentOps": recent_ops[:_MAX_RECENT_OPS],
+                },
+                weekly_aligned_due_at=aligned_due,
+            )
+            return TaskExecutionDraft.waiting_schedule(
+                aligned_due,
+                persistent=True,
+                wait_summary=weekly_decision.summary,
+                verified_noop=True,
+                verified_noop_reason=weekly_decision.reason,
+            )
+
         # Case A: 完工但关闭自动领取 -> 零点击退避 30 分钟
         if bool(ctx.get_module_output(_ENTRY_COLLECT_BLOCKED_KEY, False)):
-            next_due = now_ms + EQUIP_DEFAULT_RETRY_COOLDOWN_S * 1000
+            next_due, aligned_due = align_due_with_weekly_window(
+                now_ms + EQUIP_DEFAULT_RETRY_COOLDOWN_S * 1000,
+                weekly_decision,
+            )
             result = EquipForgeResult(
                 verified=True,
                 panel_state="blocked",
@@ -504,6 +531,7 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                     "panelState": "blocked",
                     "recentOps": recent_ops[:_MAX_RECENT_OPS],
                 },
+                weekly_aligned_due_at=aligned_due,
             )
             return TaskExecutionDraft.waiting_schedule(
                 next_due,
@@ -529,18 +557,59 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             ctx.set_module_output(_EQUIP_OUTPUT_KEY, result)
             return TaskExecutionDraft.degraded("装备厂面板未通过验真")
 
+        weekly_score_delta = 0
+        prev_active_quality = str(prev_snap.get("activeForgingQuality") or "").strip() or None
+        prev_active_scored = bool(prev_snap.get("activeForgingScored", False))
+        if prev_active_quality is None and hasattr(ctx, "get_module_daily_state"):
+            try:
+                equip_daily = ctx.get_module_daily_state(self._module_id)
+                if isinstance(equip_daily, Mapping):
+                    prev_active_quality = (
+                        str(equip_daily.get("activeForgingQuality") or "").strip() or None
+                    )
+                    prev_active_scored = bool(
+                        equip_daily.get("activeForgingScored", prev_active_scored)
+                    )
+            except Exception:
+                pass
+
         if collected_count > 0:
+            collect_score_added = 0
+            if (
+                weekly_decision.gating_active
+                and not weekly_decision.suppressed
+                and prev_active_quality is not None
+                and not prev_active_scored
+            ):
+                collect_score_added = get_equip_quality_score(prev_active_quality)
+                if collect_score_added > 0:
+                    await record_weekly_estimated_score(
+                        ctx,
+                        "equipment",
+                        delta=collect_score_added,
+                        now_ms=now_ms,
+                        category=f"collect_{prev_active_quality}",
+                        count=collected_count,
+                    )
+                    weekly_score_delta += collect_score_added
+                    weekly_decision = evaluate_weekly_gating(
+                        "equipment", now_ms=now_ms, ctx=ctx
+                    )
+            score_note = (
+                f"（+{collect_score_added} 估算积分）" if collect_score_added > 0 else ""
+            )
             recent_ops.insert(
                 0,
                 {
                     "time": _format_op_time(now_ms),
                     "title": "领取完工装备",
-                    "gains": f"{collected_count} 件",
+                    "gains": f"{collected_count} 件{score_note}",
                 },
             )
 
         # 恢复历史材料快照并在本轮用实测值覆盖
         slots: dict[tuple[str, str], EquipMaterialSlot] = {}
+        detail_verified_keys: set[tuple[str, str]] = set()
         raw_prev_slots = prev_snap.get("materialSlots")
         if isinstance(raw_prev_slots, list):
             for item in raw_prev_slots:
@@ -549,9 +618,14 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                     if parsed is not None:
                         slots[(parsed.equip_type, parsed.quality_code)] = parsed
 
-        _update_slots_from_obs(slots, obs, tab_type=obs.active_type or "枪械")
+        update_slots_from_obs(
+            slots,
+            obs,
+            tab_type=obs.active_type or "枪械",
+            detail_verified_keys=detail_verified_keys,
+        )
         if obs.active_quality is not None and obs.universal_stock is not None:
-            _sync_universal_for_quality(
+            sync_universal_for_quality(
                 slots,
                 quality_code=obs.active_quality,
                 universal_stock=obs.universal_stock,
@@ -565,7 +639,9 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                 if (rem_s is not None and rem_s > 0)
                 else EQUIP_DEFAULT_RETRY_COOLDOWN_S * 1000
             )
-            next_due = now_ms + wait_ms
+            next_due, aligned_due = align_due_with_weekly_window(
+                now_ms + wait_ms, weekly_decision
+            )
             result = EquipForgeResult(
                 verified=True,
                 panel_state="forging",
@@ -580,6 +656,11 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                 gold=obs.gold,
                 material_slots=dict(slots),
                 recent_ops=tuple(recent_ops[:_MAX_RECENT_OPS]),
+                weekly_score_delta=weekly_score_delta,
+                weekly_suppressed=bool(weekly_decision.suppressed),
+                weekly_summary=(
+                    weekly_decision.summary if weekly_decision.gating_active else ""
+                ),
             )
             ctx.set_module_output(_EQUIP_OUTPUT_KEY, result)
             await _persist_equip_state(
@@ -592,32 +673,68 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                     slots=slots,
                     last_forged_type=last_forged_type,
                     recent_ops=recent_ops,
+                    active_forging_scored=prev_active_scored,
                 ),
+                weekly_aligned_due_at=aligned_due,
             )
-            if collected_count > 0:
-                return TaskExecutionDraft.completed(
-                    finish_scope=FinishScope.CYCLE,
-                    claimed_made_progress=True,
-                    action_evidences=(
-                        ActionEvidence(
-                            kind="equip_collect",
-                            summary=f"领取完工装备 {collected_count} 件",
-                            delta=collected_count,
-                            verified=True,
-                        ),
-                    ),
-                )
-            return TaskExecutionDraft.waiting_schedule(
-                next_due,
-                persistent=True,
+            return _finish_or_wait_draft(
+                collected_count=collected_count,
+                next_due_ms=next_due,
                 wait_summary="equip_forging_in_progress",
-                verified_noop=True,
-                verified_noop_reason="forging_in_progress",
+                noop_reason="forging_in_progress",
+            )
+
+        # Case B2: 领取预造装备后估算积分已达标 -> 立即切回抑制态，不再开造新装备
+        if (
+            weekly_decision.gating_active
+            and weekly_decision.suppressed
+            and weekly_decision.wake_at_ms is not None
+        ):
+            aligned_due = int(weekly_decision.wake_at_ms)
+            result = EquipForgeResult(
+                verified=True,
+                panel_state="idle",
+                collected_count=collected_count,
+                next_due_at_ms=aligned_due,
+                forge_level=obs.forge_level,
+                forge_exp_current=obs.forge_exp_current,
+                forge_exp_total=obs.forge_exp_total,
+                gold=obs.gold,
+                material_slots=dict(slots),
+                skipped_reason=weekly_decision.summary,
+                recent_ops=tuple(recent_ops[:_MAX_RECENT_OPS]),
+                weekly_score_delta=weekly_score_delta,
+                weekly_suppressed=True,
+                weekly_summary=weekly_decision.summary,
+            )
+            ctx.set_module_output(_EQUIP_OUTPUT_KEY, result)
+            await _persist_equip_state(
+                ctx,
+                module_id=self._module_id,
+                next_due_at_ms=aligned_due,
+                now_ms=now_ms,
+                snapshot_payload=self._build_snapshot_payload(
+                    result=result,
+                    slots=slots,
+                    last_forged_type=last_forged_type,
+                    recent_ops=recent_ops,
+                    active_forging_scored=False,
+                ),
+                weekly_aligned_due_at=aligned_due,
+            )
+            return _finish_or_wait_draft(
+                collected_count=collected_count,
+                next_due_ms=aligned_due,
+                wait_summary=weekly_decision.summary,
+                noop_reason=weekly_decision.reason,
+                collect_summary=f"领取完工装备 {collected_count} 件并达成周活动估算积分目标",
             )
 
         # Case C: 空闲但未开启自动打造
         if not allow_make:
-            next_due = now_ms + EQUIP_DEFAULT_RETRY_COOLDOWN_S * 1000
+            next_due, aligned_due = align_due_with_weekly_window(
+                now_ms + EQUIP_DEFAULT_RETRY_COOLDOWN_S * 1000, weekly_decision
+            )
             reason_msg = (
                 "已领取完工装备，自动打造未开启"
                 if collected_count > 0
@@ -635,6 +752,11 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                 material_slots=dict(slots),
                 skipped_reason=reason_msg,
                 recent_ops=tuple(recent_ops[:_MAX_RECENT_OPS]),
+                weekly_score_delta=weekly_score_delta,
+                weekly_suppressed=bool(weekly_decision.suppressed),
+                weekly_summary=(
+                    weekly_decision.summary if weekly_decision.gating_active else ""
+                ),
             )
             ctx.set_module_output(_EQUIP_OUTPUT_KEY, result)
             await _persist_equip_state(
@@ -647,27 +769,15 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                     slots=slots,
                     last_forged_type=last_forged_type,
                     recent_ops=recent_ops,
+                    active_forging_scored=False,
                 ),
+                weekly_aligned_due_at=aligned_due,
             )
-            if collected_count > 0:
-                return TaskExecutionDraft.completed(
-                    finish_scope=FinishScope.CYCLE,
-                    claimed_made_progress=True,
-                    action_evidences=(
-                        ActionEvidence(
-                            kind="equip_collect",
-                            summary=f"领取完工装备 {collected_count} 件",
-                            delta=collected_count,
-                            verified=True,
-                        ),
-                    ),
-                )
-            return TaskExecutionDraft.waiting_schedule(
-                next_due,
-                persistent=True,
+            return _finish_or_wait_draft(
+                collected_count=collected_count,
+                next_due_ms=next_due,
                 wait_summary=reason_msg,
-                verified_noop=True,
-                verified_noop_reason="make_disabled",
+                noop_reason="make_disabled",
             )
 
         # Case D: 空闲且开启自动打造 -> 扫描三类页签 & 候选品质，选出最优可打造项
@@ -678,7 +788,15 @@ class IslandEquipForgeTask(BaseAutonomousTask):
         ordered_types = resolve_rotated_equip_types(
             make_types, last_forged_type=last_forged_type
         )
-        ordered_qualities = resolve_ordered_equip_qualities(make_qualities)
+        quality_order_override = (
+            weekly_decision.quality_order_override
+            if weekly_decision.gating_active and not weekly_decision.suppressed
+            else None
+        )
+        ordered_qualities = resolve_ordered_equip_qualities(
+            make_qualities,
+            quality_order=quality_order_override or "asc",
+        )
 
         # 依次扫描需要查看的类型页签（当前已打开的页签零点击直接读取）
         scan_tabs: list[str] = [current_tab]
@@ -719,12 +837,17 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                 current_tab = tab_obs.active_type or tab_name
                 if tab_obs.gold is not None:
                     gold = tab_obs.gold
-                _update_slots_from_obs(slots, tab_obs, tab_type=current_tab)
+                update_slots_from_obs(
+                    slots,
+                    tab_obs,
+                    tab_type=current_tab,
+                    detail_verified_keys=detail_verified_keys,
+                )
                 if tab_obs.active_quality and tab_obs.universal_stock is not None:
                     universal_by_quality[tab_obs.active_quality] = (
                         tab_obs.universal_stock
                     )
-                    _sync_universal_for_quality(
+                    sync_universal_for_quality(
                         slots,
                         quality_code=tab_obs.active_quality,
                         universal_stock=tab_obs.universal_stock,
@@ -778,19 +901,24 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                     current_obs = q_obs
                     if q_obs.gold is not None:
                         gold = q_obs.gold
-                    _update_slots_from_obs(slots, q_obs, tab_type=tab_name)
+                    update_slots_from_obs(
+                        slots,
+                        q_obs,
+                        tab_type=tab_name,
+                        detail_verified_keys=detail_verified_keys,
+                    )
                     if q_obs.active_quality and q_obs.universal_stock is not None:
                         universal_by_quality[q_obs.active_quality] = (
                             q_obs.universal_stock
                         )
-                        _sync_universal_for_quality(
+                        sync_universal_for_quality(
                             slots,
                             quality_code=q_obs.active_quality,
                             universal_stock=q_obs.universal_stock,
                         )
 
         for q_code, u_stock in universal_by_quality.items():
-            _sync_universal_for_quality(
+            sync_universal_for_quality(
                 slots, quality_code=q_code, universal_stock=u_stock
             )
 
@@ -801,11 +929,14 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             allow_universal=allow_universal,
             gold=gold,
             last_forged_type=last_forged_type,
+            quality_order=quality_order_override,
         )
 
-        # 无可打造项：持久化 30 分钟复检冷却
+        # 无可打造项：持久化 30 分钟复检冷却（周活动越窗则直接对齐下周五起点）
         if candidate is None:
-            next_due = now_ms + EQUIP_DEFAULT_RETRY_COOLDOWN_S * 1000
+            next_due, aligned_due = align_due_with_weekly_window(
+                now_ms + EQUIP_DEFAULT_RETRY_COOLDOWN_S * 1000, weekly_decision
+            )
             result = EquipForgeResult(
                 verified=True,
                 panel_state="idle",
@@ -818,6 +949,11 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                 material_slots=dict(slots),
                 skipped_reason="所选装备的打造材料或金币不足",
                 recent_ops=tuple(recent_ops[:_MAX_RECENT_OPS]),
+                weekly_score_delta=weekly_score_delta,
+                weekly_suppressed=bool(weekly_decision.suppressed),
+                weekly_summary=(
+                    weekly_decision.summary if weekly_decision.gating_active else ""
+                ),
             )
             ctx.set_module_output(_EQUIP_OUTPUT_KEY, result)
             await _persist_equip_state(
@@ -830,27 +966,15 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                     slots=slots,
                     last_forged_type=last_forged_type,
                     recent_ops=recent_ops,
+                    active_forging_scored=False,
                 ),
+                weekly_aligned_due_at=aligned_due,
             )
-            if collected_count > 0:
-                return TaskExecutionDraft.completed(
-                    finish_scope=FinishScope.CYCLE,
-                    claimed_made_progress=True,
-                    action_evidences=(
-                        ActionEvidence(
-                            kind="equip_collect",
-                            summary=f"领取完工装备 {collected_count} 件",
-                            delta=collected_count,
-                            verified=True,
-                        ),
-                    ),
-                )
-            return TaskExecutionDraft.waiting_schedule(
-                next_due,
-                persistent=True,
+            return _finish_or_wait_draft(
+                collected_count=collected_count,
+                next_due_ms=next_due,
                 wait_summary="所选装备的打造材料或金币不足",
-                verified_noop=True,
-                verified_noop_reason="materials_or_gold_insufficient",
+                noop_reason="materials_or_gold_insufficient",
             )
 
         # 导航至选中的目标页签与品质卡
@@ -977,7 +1101,7 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             ctx.set_module_output(_EQUIP_OUTPUT_KEY, result)
             return TaskExecutionDraft.degraded("点击开始锻造后未检测到进入锻造状态")
 
-        # 按实测剩余倒计时计算精确完工唤醒时刻
+        # 按实测剩余倒计时计算精确完工唤醒时刻，并在周五窗口内累加当日估算积分台账
         fallback_dur_s = (
             parse_equip_countdown_s(candidate.duration_text)
             or EQUIP_QUALITY_BY_CODE[candidate.quality_code].default_duration_s
@@ -987,16 +1111,42 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             if (after_obs.remaining_s is not None and after_obs.remaining_s > 0)
             else fallback_dur_s
         )
-        next_due = now_ms + int(rem_s) * 1000 + EQUIP_FORGE_FINISH_BUFFER_MS
+        raw_next_due = now_ms + int(rem_s) * 1000 + EQUIP_FORGE_FINISH_BUFFER_MS
+
+        forge_score_added = 0
+        active_forging_scored = False
+        if weekly_decision.gating_active and not weekly_decision.suppressed:
+            forge_score_added = get_equip_quality_score(candidate.quality_code)
+            if forge_score_added > 0:
+                await record_weekly_estimated_score(
+                    ctx,
+                    "equipment",
+                    delta=forge_score_added,
+                    now_ms=now_ms,
+                    category=f"forge_{candidate.quality_code}",
+                    count=1,
+                )
+                weekly_score_delta += forge_score_added
+                active_forging_scored = True
+                weekly_decision = evaluate_weekly_gating(
+                    "equipment", now_ms=now_ms, ctx=ctx
+                )
+
+        next_due, aligned_due = align_due_with_weekly_window(
+            raw_next_due, weekly_decision
+        )
 
         q_label = EQUIP_QUALITY_BY_CODE[candidate.quality_code].label
         univ_tag = "+万能" if desired_checked else ""
+        score_tag = (
+            f" · +{forge_score_added} 估算积分" if forge_score_added > 0 else ""
+        )
         recent_ops.insert(
             0,
             {
                 "time": _format_op_time(now_ms),
                 "title": f"开始锻造 {q_label}{candidate.equip_type}{univ_tag}",
-                "gains": f"剩余 {rem_s // 60} 分 {rem_s % 60} 秒",
+                "gains": f"剩余 {rem_s // 60} 分 {rem_s % 60} 秒{score_tag}",
             },
         )
 
@@ -1046,6 +1196,11 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             gold=after_obs.gold if after_obs.gold is not None else gold,
             material_slots=dict(slots),
             recent_ops=tuple(recent_ops[:_MAX_RECENT_OPS]),
+            weekly_score_delta=weekly_score_delta,
+            weekly_suppressed=bool(weekly_decision.suppressed),
+            weekly_summary=(
+                weekly_decision.summary if weekly_decision.gating_active else ""
+            ),
         )
         ctx.set_module_output(_EQUIP_OUTPUT_KEY, result)
         await _persist_equip_state(
@@ -1058,7 +1213,9 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                 slots=slots,
                 last_forged_type=candidate.equip_type,
                 recent_ops=recent_ops,
+                active_forging_scored=active_forging_scored,
             ),
+            weekly_aligned_due_at=aligned_due,
         )
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
@@ -1080,6 +1237,7 @@ class IslandEquipForgeTask(BaseAutonomousTask):
         slots: Mapping[tuple[str, str], EquipMaterialSlot],
         last_forged_type: str | None,
         recent_ops: list[dict[str, Any]],
+        active_forging_scored: bool = False,
     ) -> dict[str, Any]:
         return {
             "panelState": result.panel_state,
@@ -1090,6 +1248,7 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             "lastForgedType": last_forged_type,
             "activeForgingType": result.active_forging_type,
             "activeForgingQuality": result.active_forging_quality,
+            "activeForgingScored": bool(active_forging_scored),
             "materialSlots": [slot.to_dict() for slot in slots.values()],
             "recentOps": recent_ops[:_MAX_RECENT_OPS],
         }
@@ -1157,6 +1316,12 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                 if (result.remaining_s is not None and result.remaining_s > 0)
                 else "已按倒计时排程"
             )
+            weekly_decision = evaluate_weekly_gating(
+                "equipment", now_ms=live_now_ms(ctx), ctx=ctx
+            )
+            if weekly_decision.gating_active:
+                score_text = format_weekly_score_display(weekly_decision)
+                rem_desc = f"{rem_desc} · 周活动 {score_text}"
             return TaskEventContribution(
                 module=EQUIP_CARD_NAME,
                 title=f"装备厂：{collect_tag}开始锻造 {q_label}{result.forged_type or ''}{univ_tag}",
@@ -1168,6 +1333,8 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                     "forgedQuality": result.forged_quality,
                     "usedUniversal": result.used_universal,
                     "remainingSeconds": result.remaining_s,
+                    "weeklyScoreDelta": result.weekly_score_delta,
+                    "weeklyScoreSource": weekly_decision.score_source,
                 },
             )
         if result.collected_count > 0:

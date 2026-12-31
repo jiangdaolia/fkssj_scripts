@@ -102,13 +102,20 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "island.museum.enabled",
         "island.museum.factor",
         "island.museum.maps",
-        # island.equip (6，装备厂自动领取与自动打造核心闭环)
+        # island.equip (6，装备厂自动领取与自动打造核心闭环 + ADR-0035 周五周活动门控 7 项)
         "island.equip.enabled",
         "island.equip.collect",
         "island.equip.make",
         "island.equip.makeTypes",
         "island.equip.makeQualities",
         "island.equip.universal",
+        "activity.weekly.enabled",
+        "activity.weekly.equipment.enabled",
+        "activity.weekly.equipment.qualityOrder",
+        "activity.weekly.equipment.timeRange",
+        "activity.weekly.equipment.stopCondition",
+        "activity.weekly.equipment.scoreTarget",
+        "activity.weekly.equipment.customScore",
         # island.homeland (10，ADR-0032 家园工坊无钻闭环)
         "island.homeland.enabled",
         "island.homeland.workshop.enabled",
@@ -262,11 +269,25 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     derived = reg.derive_implemented_config_paths()
     assert derived == EXPECTED_IMPLEMENTED_CONFIG_PATHS
 
-    # 精确校验开关数量（66 个真实生效开关，含 battle.arena 2 项 + battle.league.challenge 1 项 + resident.orderReward 1 项 + homeland 7 项 + cityWar 5 项）
+    # 精确校验开关数量（89 个真实生效开关，含 activity.weekly.enabled 与 activity.weekly.equipment.enabled）
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 87
+    assert len(implemented_switches) == 89
+
+    # ADR-0035：4 组历史隐藏 .weekly 字段严禁启用或进入已实现路径
+    for legacy_hidden_weekly in (
+        "island.pet.breedWeekly.enabled",
+        "island.pet.breedWeekly.targetScore",
+        "island.equip.weekly.enabled",
+        "island.equip.weekly.targetScore",
+        "hero.recruit.weekly.enabled",
+        "hero.recruit.weekly.targetScore",
+        "antique.weekly.enabled",
+        "antique.weekly.targetScore",
+    ):
+        assert legacy_hidden_weekly in hidden_fields
+        assert legacy_hidden_weekly not in derived
 
     # 契约反例校验：禁止元组前缀、虚拟开关与非法空白/点分路径
     with pytest.raises(TypeError):
@@ -386,6 +407,13 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
         "label": "部分实现 1/2",
     }
     assert sections["activity:不差钱商人"] == "partial"
+    assert section_progress["activity:周（每日）活动"] == {
+        "status": "partial",
+        "implementedCount": 7,
+        "totalCount": 35,
+        "label": "部分实现 7/35",
+    }
+    assert sections["activity:周（每日）活动"] == "partial"
     assert resolved["demandSources"]["weekOrder"] == "connected"
     assert resolved["logCards"]["活动"] == "partial"
 
@@ -479,8 +507,8 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
     assert tabs["battle"]["label"] == "部分实现 4/9"
     assert tabs["activity"] == {
         "status": "partial",
-        "label": "部分实现 1/16",
-        "connectedCount": 1,
+        "label": "部分实现 2/16",
+        "connectedCount": 2,
         "totalCount": 16,
     }
     assert tabs["cityWar"]["status"] == "partial"

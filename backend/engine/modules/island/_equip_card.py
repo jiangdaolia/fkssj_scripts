@@ -9,6 +9,11 @@ from typing import Any
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
 from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.modules.activity.weekly_policy import (
+    evaluate_weekly_gating,
+    format_shanghai_window_label,
+    format_weekly_score_display,
+)
 from backend.engine.modules.island._equip_vision import (
     EQUIP_COOLDOWN_KEY,
     EQUIP_QUALITY_BY_CODE,
@@ -199,6 +204,14 @@ def build_equip_card(
             ],
         )
 
+    weekly_decision = evaluate_weekly_gating("equipment", now_ms=now_ms, ctx=ctx)
+    if (
+        weekly_decision.gating_active
+        and weekly_decision.suppressed
+        and weekly_decision.wake_at_ms is not None
+    ):
+        next_due_ms = int(weekly_decision.wake_at_ms)
+
     in_cooldown = next_due_ms is not None and now_ms < next_due_ms
     panel_state = (
         result.panel_state
@@ -224,8 +237,18 @@ def build_equip_card(
         )
     )
 
-    is_forging = panel_state == "forging" and in_cooldown
-    status_label = "锻造中" if is_forging else "空闲"
+    is_weekly_suppressed = bool(
+        weekly_decision.gating_active and weekly_decision.suppressed
+    )
+    is_forging = (
+        panel_state == "forging" and in_cooldown and not is_weekly_suppressed
+    )
+    if is_weekly_suppressed:
+        status_label = (
+            "周活动已达标" if weekly_decision.phase == "score_reached" else "活动日抑制中"
+        )
+    else:
+        status_label = "锻造中" if is_forging else "空闲"
     header_stats: list[dict[str, Any]] = []
     if forge_level is not None:
         header_stats.append({"label": "锻造等级", "value": forge_level, "color": "blue"})
@@ -235,18 +258,52 @@ def build_equip_card(
         {
             "label": "状态",
             "value": status_label,
-            "color": "green" if is_forging else "blue",
+            "color": (
+                "green"
+                if (is_forging or weekly_decision.phase == "score_reached")
+                else ("amber" if is_weekly_suppressed else "blue")
+            ),
         }
     )
+    if weekly_decision.gating_active:
+        score_label_title = (
+            "周活动面板积分"
+            if weekly_decision.score_source == "panel_truth"
+            else "周活动估算积分"
+        )
+        score_value = (
+            f"{weekly_decision.effective_score}/{weekly_decision.target_score}"
+            if weekly_decision.target_score is not None
+            else str(weekly_decision.effective_score)
+        )
+        header_stats.append(
+            {
+                "label": score_label_title,
+                "value": score_value,
+                "color": "green" if weekly_decision.score_reached else "blue",
+            }
+        )
 
-    if is_forging:
+    if is_weekly_suppressed:
+        queue_item: dict[str, Any] = {
+            "id": "1装备厂",
+            "title": (
+                "周活动已达标（抑制中）"
+                if weekly_decision.phase == "score_reached"
+                else "活动日门控抑制中"
+            ),
+            "status": "taken",
+            "countdown": next_due_ms,
+            "subtitle": f"下次窗口 {format_shanghai_window_label(next_due_ms)}",
+        }
+    elif is_forging:
         q_label = (
             EQUIP_QUALITY_BY_CODE[active_quality].label
             if active_quality in EQUIP_QUALITY_BY_CODE
             else ""
         )
         forging_title = f"{q_label}{active_type or '装备'}锻造中"
-        queue_item: dict[str, Any] = {
+        queue_item = {
             "id": "1装备厂",
             "title": forging_title,
             "status": "busy",
@@ -274,8 +331,25 @@ def build_equip_card(
                 "value": f"{int(exp_cur)}/{int(exp_tot)}",
             }
         )
+    if weekly_decision.gating_active:
+        kv_list.append({"label": "活动日门控", "value": weekly_decision.summary})
+        kv_list.append(
+            {
+                "label": "周活动积分",
+                "value": format_weekly_score_display(weekly_decision),
+            }
+        )
     if next_due_ms is not None and in_cooldown:
-        kv_list.append({"label": "下次检查", "value": _format_hhmmss(next_due_ms)})
+        kv_list.append(
+            {
+                "label": "下次窗口" if is_weekly_suppressed else "下次检查",
+                "value": (
+                    format_shanghai_window_label(next_due_ms)
+                    if is_weekly_suppressed
+                    else _format_hhmmss(next_due_ms)
+                ),
+            }
+        )
 
     matrix_rows = _build_material_matrix_rows(
         slots=slots,
@@ -308,17 +382,28 @@ def build_equip_card(
     ]
 
     if result is None:
-        latest_status = "waiting" if in_cooldown else "info"
-        latest_title = (
-            f"锻造中，预计 {_format_hhmmss(next_due_ms)} 完工"
-            if is_forging
-            else (
-                f"等待复检（{_format_hhmmss(next_due_ms)}）"
-                if in_cooldown
-                else "等待本轮进入装备厂巡检"
+        if is_weekly_suppressed:
+            latest_status = (
+                "success" if weekly_decision.phase == "score_reached" else "waiting"
             )
-        )
-        latest_desc = "按配置自动领取完工装备并安排下一件锻造"
+            latest_title = (
+                "周活动已达标，装备厂已切回抑制态"
+                if weekly_decision.phase == "score_reached"
+                else f"活动日门控抑制中（下次：{format_shanghai_window_label(next_due_ms)}）"
+            )
+            latest_desc = weekly_decision.summary
+        else:
+            latest_status = "waiting" if in_cooldown else "info"
+            latest_title = (
+                f"锻造中，预计 {_format_hhmmss(next_due_ms)} 完工"
+                if is_forging
+                else (
+                    f"等待复检（{_format_hhmmss(next_due_ms)}）"
+                    if in_cooldown
+                    else "等待本轮进入装备厂巡检"
+                )
+            )
+            latest_desc = "按配置自动领取完工装备并安排下一件锻造"
     elif not result.verified:
         latest_status = "warning"
         latest_title = "装备厂界面未通过验真"
