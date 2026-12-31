@@ -658,7 +658,11 @@ def resolve_earliest_pet_breed_due_ms(
                 weekly_decision=weekly_decision,
                 daily_breed_enabled=daily_breed_enabled,
             )
-            if not daily_breed_enabled or daily_done:
+            if (
+                not daily_breed_enabled
+                or daily_done
+                or weekly_decision.phase == "score_reached"
+            ):
                 return suppressed_wake if suppressed_wake > int(now_ms) else None
 
             raw_sup_due = _resolve_module_cooldown_due_ms(
@@ -805,136 +809,18 @@ def resolve_earliest_free_recruit_due_ms(
     now_ms: int | None = None,
     allowed_module_ids: Sequence[str] | None = None,
 ) -> int | None:
-    """读取英雄/藏品纯免费倒计时下一次最早计划唤醒时间戳（仅计入已启用且被白名单放行的模块）。"""
-    from backend.engine.modules.activity.weekly_policy import evaluate_weekly_gating
-    from backend.engine.modules.antique.free_recruit import (
-        ANTIQUE_FREE_RECRUIT_MODULE_ID,
-        ANTIQUE_FREE_RECRUIT_TASK_ID,
-        is_antique_free_recruit_enabled,
-    )
-    from backend.engine.modules.hero.batch_recruit import (
-        ANTIQUE_BATCH_RECRUIT_TASK_ID,
-        HERO_BATCH_RECRUIT_TASK_ID,
-        is_antique_paid_recruit_enabled,
-        is_hero_paid_recruit_enabled,
-        read_batch_recruit_next_due_ms,
-        read_batch_recruit_weekly_aligned_due_ms,
-    )
-    from backend.engine.modules.hero.free_recruit import (
-        HERO_FREE_RECRUIT_MODULE_ID,
-        HERO_FREE_RECRUIT_TASK_ID,
-        is_hero_free_recruit_enabled,
-        read_free_recruit_next_due_ms,
+    """读取英雄/藏品纯免费与付费批量招募下一次最早计划唤醒时间戳（薄转发至 `hero._batch_recruit_card`）。"""
+    from backend.engine.modules.hero._batch_recruit_card import (
+        resolve_free_and_paid_recruit_due_ms,
     )
 
-    cfg = desired_config
-    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
-        cfg = ctx.desired_config
-    rt_map = runtime_state
-    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
-        rt_map = ctx.runtime_state
-
-    allowed_set = (
-        {str(m).strip() for m in allowed_module_ids if str(m).strip()}
-        if allowed_module_ids is not None
-        else None
+    return resolve_free_and_paid_recruit_due_ms(
+        ctx,
+        runtime_state=runtime_state,
+        desired_config=desired_config,
+        now_ms=now_ms,
+        allowed_module_ids=allowed_module_ids,
     )
-
-    module_specs = (
-        (
-            HERO_FREE_RECRUIT_MODULE_ID,
-            HERO_FREE_RECRUIT_TASK_ID,
-            is_hero_free_recruit_enabled,
-            HERO_BATCH_RECRUIT_TASK_ID,
-            is_hero_paid_recruit_enabled,
-            "hero",
-        ),
-        (
-            ANTIQUE_FREE_RECRUIT_MODULE_ID,
-            ANTIQUE_FREE_RECRUIT_TASK_ID,
-            is_antique_free_recruit_enabled,
-            ANTIQUE_BATCH_RECRUIT_TASK_ID,
-            is_antique_paid_recruit_enabled,
-            "antique",
-        ),
-    )
-    candidates: list[int] = []
-
-    for (
-        mod_id,
-        task_id,
-        is_enabled_fn,
-        paid_task_id,
-        is_paid_enabled_fn,
-        weekly_sub_key,
-    ) in module_specs:
-        if allowed_set is not None and mod_id not in allowed_set:
-            continue
-        if not isinstance(cfg, Mapping) or is_enabled_fn(cfg):
-            if ctx is not None:
-                raw_out = ctx.get_module_output(task_id)
-                due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
-                if due_out is not None:
-                    candidates.append(due_out)
-
-            stored_due = read_free_recruit_next_due_ms(rt_map, mod_id)
-            if stored_due is not None:
-                candidates.append(stored_due)
-
-        if isinstance(cfg, Mapping) and is_paid_enabled_fn(cfg):
-            weekly_suppressed = False
-            if now_ms is not None:
-                weekly_decision = evaluate_weekly_gating(
-                    weekly_sub_key,
-                    now_ms=int(now_ms),
-                    desired_config=cfg,
-                    ctx=ctx,
-                )
-                if weekly_decision.gating_active and weekly_decision.suppressed:
-                    weekly_suppressed = True
-                    if weekly_decision.wake_at_ms is not None:
-                        candidates.append(int(weekly_decision.wake_at_ms))
-                elif weekly_decision.gating_active and weekly_sub_key == "hero":
-                    from backend.engine.modules.hero.sunday_cultivation import (
-                        read_sunday_hero_daily_state,
-                    )
-
-                    sunday_state = read_sunday_hero_daily_state(
-                        day_key=weekly_decision.day_key,
-                        desired_config=cfg,
-                        ctx=ctx,
-                    )
-                    if sunday_state is not None and (
-                        sunday_state.target_reached or sunday_state.stop_loss_skipped
-                    ):
-                        weekly_suppressed = True
-                        if weekly_decision.next_window_start_ms is not None:
-                            candidates.append(int(weekly_decision.next_window_start_ms))
-
-            if not weekly_suppressed:
-                if ctx is not None:
-                    raw_paid_out = ctx.get_module_output(paid_task_id)
-                    paid_due_out = _extract_positive_int(
-                        getattr(raw_paid_out, "next_due_at_ms", None)
-                    )
-                    if paid_due_out is not None:
-                        candidates.append(paid_due_out)
-                stored_paid_due = read_batch_recruit_next_due_ms(rt_map, mod_id)
-                if stored_paid_due is not None:
-                    aligned_paid_due = read_batch_recruit_weekly_aligned_due_ms(
-                        rt_map, mod_id
-                    )
-                    if aligned_paid_due is None or stored_paid_due != aligned_paid_due:
-                        candidates.append(stored_paid_due)
-
-    if not candidates:
-        return None
-    if now_ms is not None:
-        future = [ts for ts in candidates if ts > int(now_ms)]
-        if future:
-            return min(future)
-        return None
-    return min(candidates)
 
 
 def resolve_earliest_antique_cultivation_due_ms(
@@ -964,72 +850,17 @@ def resolve_earliest_hero_growth_due_ms(
     desired_config: Mapping[str, Any] | None = None,
     now_ms: int | None = None,
 ) -> int | None:
-    """读取英雄自动升星（`hero.growth:star_up`）下一次计划唤醒时间戳；感知周活动日门控、降档止损与冷却并取 min(...)。"""
-    from backend.engine.modules.activity.weekly_policy import evaluate_weekly_gating
-    from backend.engine.modules.hero.star_up import (
-        HERO_STARUP_TASK_ID,
-        is_hero_starup_enabled,
-        read_hero_starup_next_due_ms,
-        read_hero_starup_weekly_aligned_due_ms,
-    )
-    from backend.engine.modules.hero.sunday_cultivation import (
-        read_sunday_hero_daily_state,
+    """读取英雄自动升星（`hero.growth:star_up`）下一次计划唤醒时间戳（薄转发至 `hero._hero_growth_policy`）。"""
+    from backend.engine.modules.hero._hero_growth_policy import (
+        resolve_hero_growth_due_ms,
     )
 
-    cfg = desired_config
-    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
-        cfg = ctx.desired_config
-    if isinstance(cfg, Mapping) and not is_hero_starup_enabled(cfg):
-        return None
-
-    rt_map = runtime_state
-    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
-        rt_map = ctx.runtime_state
-
-    candidates: list[int] = []
-    weekly_suppressed = False
-    if now_ms is not None and isinstance(cfg, Mapping):
-        decision = evaluate_weekly_gating(
-            "hero",
-            now_ms=int(now_ms),
-            desired_config=cfg,
-            ctx=ctx,
-        )
-        if decision.gating_active and decision.suppressed:
-            weekly_suppressed = True
-            if decision.wake_at_ms is not None:
-                candidates.append(int(decision.wake_at_ms))
-        elif decision.gating_active:
-            sunday_state = read_sunday_hero_daily_state(
-                day_key=decision.day_key,
-                desired_config=cfg,
-                ctx=ctx,
-            )
-            if sunday_state is not None and (
-                sunday_state.target_reached or sunday_state.stop_loss_skipped
-            ):
-                weekly_suppressed = True
-                if decision.next_window_start_ms is not None:
-                    candidates.append(int(decision.next_window_start_ms))
-
-    if not weekly_suppressed:
-        if ctx is not None:
-            raw_out = ctx.get_module_output(HERO_STARUP_TASK_ID)
-            due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
-            if due_out is not None:
-                candidates.append(due_out)
-        stored_due = read_hero_starup_next_due_ms(rt_map)
-        if stored_due is not None:
-            aligned_due = read_hero_starup_weekly_aligned_due_ms(rt_map)
-            if aligned_due is None or stored_due != aligned_due:
-                candidates.append(stored_due)
-
-    if not candidates:
-        return None
-    if now_ms is not None:
-        future = [ts for ts in candidates if ts > int(now_ms)]
-        return min(future) if future else None
-    return min(candidates)
+    return resolve_hero_growth_due_ms(
+        ctx,
+        runtime_state=runtime_state,
+        desired_config=desired_config,
+        now_ms=now_ms,
+    )
 
 
 def resolve_earliest_idle_chest_due_ms(

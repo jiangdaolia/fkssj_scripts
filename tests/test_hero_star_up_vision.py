@@ -356,3 +356,40 @@ def test_live_hero_list_fixture_detects_red_badge_cards() -> None:
     assert (1, 0) in flagged
     assert (2, 0) not in flagged
     assert (3, 3) not in flagged
+
+
+def test_empty_frame_is_strictly_fail_closed_for_auto_exchange_and_starup_probe() -> None:
+    """Spec #7（Standards Smell 2）：空帧/无效帧对自动兑换复选框探针必须严格 Fail-Closed（绝不返回 False 放行）。"""
+    from backend.engine.modules.hero._star_up_vision import (
+        measure_auto_exchange_checkbox_checked,
+    )
+
+    empty_bgr = np.empty((0, 0, 3), dtype=np.uint8)
+    assert measure_auto_exchange_checkbox_checked(empty_bgr) is True
+    assert measure_auto_exchange_checkbox_checked(None) is True  # type: ignore[arg-type]
+
+    bundle = build_offline_platform_ports(frames=[])
+    for roi_name, lines in {
+        "hero_detail_name": [OcrLine("北境大帝", 0.99, (100, 20, 300, 70))],
+        "hero_starup_shard_progress": [OcrLine("40/30", 0.99, (120, 20, 260, 60))],
+        "hero_starup_auto_exchange": [OcrLine("自动兑换", 0.98, (60, 20, 190, 60))],
+        "hero_starup_btn": [OcrLine("升星", 0.99, (120, 20, 240, 70))],
+        "hero_starup_dialog_guard": [],
+    }.items():
+        bundle.ocr.register("f_empty", roi_name, lines)
+    ctx = TaskExecutionContext.standalone(
+        account_id=1,
+        epoch="ep-starup-empty",
+        desired_config={"hero": {"starUp": True}},
+        ports=bundle.ports,
+    )
+    frame = CapturedFrame(
+        frame_id="f_empty",
+        frame_bgr=empty_bgr,
+        timestamp_s=1_782_000_000.0,
+    )
+    probe = probe_hero_starup_detail(ctx, frame)
+    assert probe.auto_exchange_checked is True
+    assert probe.can_click_starup is False
+    assert probe.state == "auto_exchange_checked"
+

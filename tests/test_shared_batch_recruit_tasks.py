@@ -829,3 +829,125 @@ def test_default_registry_exposes_paid_batch_recruit_tasks_and_priority_groups()
     assert "hero.recruit.task" in hero_td.implemented_config_paths
     assert "antique.recruit.paid" in ant_td.implemented_config_paths
 
+
+def test_shared_batch_recruit_allows_final_10_pull_overshoot_for_sunday_16000_and_20000_targets() -> None:
+    """Spec #1（#321 AC3-4）：270 张冲 16,000（需 267 张）与 340 张冲 20,000（需 334 张），末次缺口 < 10 须允许最后一次 10 连直接达标。"""
+    store = VisionTemplateStore()
+    hero_bgr = _make_panel_bgr(store, active="hero")
+    modal_bgr = _make_modal_bgr()
+
+    # 1. 270 张冲 16,000 分（ceil(16000/60) = 267 张）：5×50 + 2×10 = 270 张（末次缺口 7 < 10，余额 10 须执行最后一次 10 连）
+    h16k = build_contract_offline_context(
+        frames=[
+            ("p_270", hero_bgr),
+            ("r_220", modal_bgr),
+            ("r_170", modal_bgr),
+            ("r_120", modal_bgr),
+            ("r_70", modal_bgr),
+            ("r_20", modal_bgr),
+            ("r_10", modal_bgr),
+            ("r_0", modal_bgr),
+            ("p_0", hero_bgr),
+        ]
+    )
+    _register_recruit_panel(h16k.bundle.ocr, "p_270", target="hero", batch_size=50, balance_text="270")
+    _register_result_continue(h16k.bundle.ocr, "r_220", target="hero", continue_size=50, balance_text="220")
+    _register_result_continue(h16k.bundle.ocr, "r_170", target="hero", continue_size=50, balance_text="170")
+    _register_result_continue(h16k.bundle.ocr, "r_120", target="hero", continue_size=50, balance_text="120")
+    _register_result_continue(h16k.bundle.ocr, "r_70", target="hero", continue_size=50, balance_text="70")
+    _register_result_continue(h16k.bundle.ocr, "r_20", target="hero", continue_size=10, balance_text="20")
+    _register_result_continue(h16k.bundle.ocr, "r_10", target="hero", continue_size=10, balance_text="10")
+    _register_result_continue(h16k.bundle.ocr, "r_0", target="hero", continue_size=10, balance_text="0")
+    _register_recruit_panel(h16k.bundle.ocr, "p_0", target="hero", batch_size=10, balance_text="0")
+
+    res16k = run_shared_batch_recruit(
+        h16k.ctx,
+        target="hero",
+        module_id="hero.recruit",
+        target_cards=267,
+        allow_overshoot_50=True,
+        claim_task_chest=False,
+    )
+    assert res16k.cards_consumed == 270
+    assert res16k.cards_consumed * HERO_RECRUIT_CARD_WEEKLY_SCORE == 16_200
+    assert res16k.rounds_executed == 7
+    assert res16k.remaining_balance == 0
+    assert res16k.stop_reason == "quota_reached"
+    h16k.bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)
+
+    # 2. 340 张冲 20,000 分（ceil(20000/60) = 334 张）：6×50 + 4×10 = 340 张（末次缺口 4 < 10，余额 10 须执行最后一次 10 连）
+    h20k = build_contract_offline_context(
+        frames=[
+            ("q_340", hero_bgr),
+            ("qr_290", modal_bgr),
+            ("qr_240", modal_bgr),
+            ("qr_190", modal_bgr),
+            ("qr_140", modal_bgr),
+            ("qr_90", modal_bgr),
+            ("qr_40", modal_bgr),
+            ("qr_30", modal_bgr),
+            ("qr_20", modal_bgr),
+            ("qr_10", modal_bgr),
+            ("qr_0", modal_bgr),
+            ("q_0", hero_bgr),
+        ]
+    )
+    _register_recruit_panel(h20k.bundle.ocr, "q_340", target="hero", batch_size=50, balance_text="340")
+    for fid, bal in (("qr_290", "290"), ("qr_240", "240"), ("qr_190", "190"), ("qr_140", "140"), ("qr_90", "90")):
+        _register_result_continue(h20k.bundle.ocr, fid, target="hero", continue_size=50, balance_text=bal)
+    for fid, bal in (("qr_40", "40"), ("qr_30", "30"), ("qr_20", "20"), ("qr_10", "10"), ("qr_0", "0")):
+        _register_result_continue(h20k.bundle.ocr, fid, target="hero", continue_size=10, balance_text=bal)
+    _register_recruit_panel(h20k.bundle.ocr, "q_0", target="hero", batch_size=10, balance_text="0")
+
+    res20k = run_shared_batch_recruit(
+        h20k.ctx,
+        target="hero",
+        module_id="hero.recruit",
+        target_cards=334,
+        allow_overshoot_50=True,
+        claim_task_chest=False,
+    )
+    assert res20k.cards_consumed == 340
+    assert res20k.cards_consumed * HERO_RECRUIT_CARD_WEEKLY_SCORE == 20_400
+    assert res20k.rounds_executed == 10
+    assert res20k.remaining_balance == 0
+    assert res20k.stop_reason == "quota_reached"
+    h20k.bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)
+
+
+def test_shared_batch_recruit_exits_result_page_to_main_panel_when_50_drops_balance_into_10_to_49() -> None:
+    """Spec #2（#320 AC3）：余额 60 张先 50 连后结果页仍显「再招募50次」且余额 10，须退回主面板切 10 连续抽至总耗 60 张。"""
+    store = VisionTemplateStore()
+    hero_bgr = _make_panel_bgr(store, active="hero")
+    modal_bgr = _make_modal_bgr()
+
+    h = build_contract_offline_context(
+        frames=[
+            ("p_60", hero_bgr),         # 主面板：右按钮 50 连，余额 60
+            ("res_50_bal10", modal_bgr),# 结果页：续抽按钮仍显示 50 连，余额落入 10 (10 <= 10 < 50)
+            ("p_10", hero_bgr),         # 退回主面板：游戏已自动切换右按钮为 10 连，余额 10
+            ("res_10_bal0", modal_bgr), # 10 连结果页：余额 0
+            ("p_0", hero_bgr),          # 收尾退回主面板：余额 0
+        ]
+    )
+    _register_recruit_panel(h.bundle.ocr, "p_60", target="hero", batch_size=50, balance_text="60")
+    _register_result_continue(h.bundle.ocr, "res_50_bal10", target="hero", continue_size=50, balance_text="10")
+    _register_recruit_panel(h.bundle.ocr, "p_10", target="hero", batch_size=10, balance_text="10")
+    _register_result_continue(h.bundle.ocr, "res_10_bal0", target="hero", continue_size=10, balance_text="0")
+    _register_recruit_panel(h.bundle.ocr, "p_0", target="hero", batch_size=10, balance_text="0")
+
+    res = run_shared_batch_recruit(
+        h.ctx,
+        target="hero",
+        module_id="hero.recruit",
+        claim_task_chest=False,
+    )
+    assert res.rounds_executed == 2
+    assert res.cards_consumed == 60
+    assert res.initial_balance == 60
+    assert res.remaining_balance == 0
+    assert res.stop_reason == "insufficient_balance"
+    assert res.degraded is False
+    h.bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)
+
+

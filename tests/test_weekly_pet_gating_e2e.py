@@ -26,7 +26,6 @@ from backend.engine.modules.activity.weekly_policy import (
 )
 from backend.engine.modules.island._pet_breed_vision import (
     PET_BREED_COOLDOWN_KEY,
-    PET_BREED_FINISH_BUFFER_MS,
     PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY,
     PET_CLAIM_CARD_SAFE_PT,
     PET_SHORTCUT_BADGE_ROI,
@@ -689,13 +688,12 @@ def test_non_tuesday_all_slots_occupied_skips_claim_and_breed_with_min_wake(
         for c in h_a.bundle.raw_input.clicks
     )
 
-    # 场景 B：槽 1 还剩 1 小时成熟（今日 11:00 可腾出空槽做 dailyBreed）-> 多等待源取 min(11:00+buf, 次日, 下周二)
-    expected_slot_free = wed_ms + 3600 * 1000 + PET_BREED_FINISH_BUFFER_MS
+    # 场景 B：槽 1 还剩 10 分钟成熟，但非周二抑制态严禁点击「可领取」，成熟不会腾出空槽 -> 绝不按 10 分钟唤醒，直接对齐次日/周二
     state_short: dict[str, Any] = {
         "screen": "hud",
         "has_claimable": True,
         "slots": ["breeding", "breeding", "locked"],
-        "slot_rems": [3600, 43_200, None],
+        "slot_rems": [600, 43_200, None],
         "selected_slot": 1,
         "species": "声波海豚",
         "quality": "BLUE",
@@ -710,11 +708,8 @@ def test_non_tuesday_all_slots_occupied_skips_claim_and_breed_with_min_wake(
     entry_b = asyncio.run(task_b.enter(h_b.ctx))
     assert entry_b.verified is True
     draft_b = asyncio.run(task_b.execute(h_b.ctx, entry=entry_b))
-    expected_slot_free = (
-        h_b.bundle.ports.clock.now_ms() + 3600 * 1000 + PET_BREED_FINISH_BUFFER_MS
-    )
     assert draft_b.status.value == "waiting_schedule"
-    assert draft_b.wake_at_ms == expected_slot_free
+    assert draft_b.wake_at_ms == expected_thu_midnight
     assert state_short.get("claim_clicks", 0) == 0
     assert not any(
         (c.x, c.y) in (PET_CLAIM_CARD_SAFE_PT, PET_START_BREED_SAFE_PT)
@@ -1182,3 +1177,125 @@ def test_pet_card_displays_weekly_gating_estimated_and_panel_truth_scores(
     assert truth_stat_map["周活动面板积分"] == "20000/16000"
     truth_kv_map = {k["label"]: k["value"] for k in card_truth.kv_list}
     assert "面板积分" in truth_kv_map["周活动积分"]
+
+
+def test_tuesday_claim_preheld_orange_pet_scores_16000_and_brakes_without_new_breeding(
+    tmp_path: Path,
+) -> None:
+    """Spec #3（#319 / ADR-0035）：前日预憋 1 只橙海兽（16,000 分），周二窗口领取后立即计入估算积分并达标刹车、跳过 Step 2 零新增培育；当日已计分开育海兽领取不重复双倍计分。"""
+    _store, acc_id, sink = _create_account_and_sink(tmp_path, "tue_preheld_claim_brake")
+    tue_ms = _shanghai_ms(2026, 12, 29, 10, 0)  # Tuesday 10:00
+    expected_wed_midnight = _shanghai_ms(2026, 12, 30, 0, 0, 5)
+    cfg = _make_cfg(
+        pet_enabled=True,
+        pet_claim=True,
+        pet_breed=True,
+        daily_breed=True,
+        breed_species=["声波海豚", "机械章鱼"],
+        breed_min_quality="传说",
+        quality_order="desc",
+        weekly_enabled=True,
+        weekly_pet_enabled=True,
+        time_range={"start": "08:00", "end": "22:00"},
+        stop_condition="score",
+        score_target="16000",
+    )
+    preheld_runtime_state: dict[str, Any] = {
+        "petBreedSnapshot": {
+            "pendingClaimPets": [
+                {
+                    "species": "声波海豚",
+                    "qualityCode": "ORANGE",
+                    "bredDate": "2026-12-28",
+                    "scoredOnBreed": False,
+                }
+            ]
+        }
+    }
+    state: dict[str, Any] = {
+        "screen": "hud",
+        "has_claimable": True,
+        "slots": ["empty", "empty", "locked"],
+        "slot_rems": [None, None, None],
+        "selected_slot": 1,
+        "species": "声波海豚",
+        "quality": "BLUE",
+        "stocks": {
+            "声波海豚": {"BLUE": 500, "PURPLE": 600, "ORANGE": 1800},
+            "机械章鱼": {"BLUE": 500, "PURPLE": 600, "ORANGE": 1800},
+        },
+    }
+    _mod, task, h = _build_interactive_pet_harness(
+        cfg=cfg,
+        now_ms=tue_ms,
+        account_id=acc_id,
+        sink=sink,
+        state=state,
+        runtime_state=preheld_runtime_state,
+    )
+
+    entry = asyncio.run(task.enter(h.ctx))
+    assert entry.verified is True
+    draft = asyncio.run(task.execute(h.ctx, entry=entry))
+    assert draft.status.value == "completed"
+    assert draft.claimed_made_progress is True
+
+    # 领取预憋橙海兽 -> +16,000 分达标立即切回抑制态，跳过 Step 2 零新增培育
+    res = h.ctx.get_module_output("island.pet.breed:breed")
+    assert isinstance(res, PetBreedResult)
+    assert res.claimed_count == 1
+    assert res.bred_count == 0
+    assert res.weekly_score_delta == 16_000
+    assert res.weekly_suppressed is True
+    assert state["slots"] == ["empty", "empty", "locked"]
+    assert res.next_due_at_ms == expected_wed_midnight
+    assert not any((c.x, c.y) == PET_START_BREED_SAFE_PT for c in h.bundle.raw_input.clicks)
+
+    score_rec = read_weekly_score_record("pet", day_key=format_shanghai_day(tue_ms), ctx=h.ctx)
+    assert score_rec.estimated_score == 16_000
+
+    # 防重复双倍计分验证：当日周二已开育计分的紫海兽（scoredOnBreed=True）在同日领取时不得重复累加 +2,000
+    _store2, acc_id2, sink2 = _create_account_and_sink(tmp_path, "tue_no_double_score")
+    cfg_20k = _make_cfg(
+        pet_enabled=True,
+        pet_claim=True,
+        pet_breed=False,
+        daily_breed=False,
+        weekly_enabled=True,
+        weekly_pet_enabled=True,
+        time_range={"start": "08:00", "end": "22:00"},
+        stop_condition="score",
+        score_target="20000",
+    )
+    same_day_rt = {
+        "petBreedSnapshot": {
+            "pendingClaimPets": [
+                {
+                    "species": "声波海豚",
+                    "qualityCode": "PURPLE",
+                    "bredDate": "2026-12-29",
+                    "scoredOnBreed": True,
+                }
+            ]
+        }
+    }
+    state2 = dict(state)
+    state2["has_claimable"] = True
+    state2["claim_clicks"] = 0
+    _mod2, task2, h2 = _build_interactive_pet_harness(
+        cfg=cfg_20k,
+        now_ms=tue_ms,
+        account_id=acc_id2,
+        sink=sink2,
+        state=state2,
+        runtime_state=same_day_rt,
+    )
+    entry2 = asyncio.run(task2.enter(h2.ctx))
+    assert entry2.verified is True
+    asyncio.run(task2.execute(h2.ctx, entry=entry2))
+    res2 = h2.ctx.get_module_output("island.pet.breed:breed")
+    assert isinstance(res2, PetBreedResult)
+    assert res2.claimed_count == 1
+    assert res2.weekly_score_delta == 0
+    assert read_weekly_score_record("pet", day_key="2026-12-29", ctx=h2.ctx).estimated_score == 0
+

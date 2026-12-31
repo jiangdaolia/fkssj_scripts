@@ -382,3 +382,74 @@ def test_weekly_custom_score_zero_suppresses_immediately() -> None:
     assert decision.phase == "score_reached"
     assert decision.target_score == 0
     assert decision.wake_at_ms == _shanghai_ms(2027, 1, 1, 0, 0)
+
+
+def test_shared_plan_weekly_tiered_target_unifies_custom_unlimited_time_and_downgrade() -> None:
+    """Standards Smell 1：共享阶梯降档纯函数对 time/unlimited/custom/24000->20000->16000/16000 止损行为一致。"""
+    from backend.engine.modules.activity.weekly_policy import plan_weekly_tiered_target
+
+    # 1. time 与 unlimited 均豁免 16,000 底线
+    p_time = plan_weekly_tiered_target(
+        stop_condition="time",
+        configured_target_score=None,
+        current_score=0,
+        projected_total_score=500,
+    )
+    assert p_time.should_proceed is True and p_time.reason == "time_window"
+
+    p_unlim = plan_weekly_tiered_target(
+        stop_condition="score",
+        score_target_raw="unlimited",
+        configured_target_score=None,
+        current_score=0,
+        projected_total_score=500,
+    )
+    assert p_unlim.should_proceed is True and p_unlim.reason == "unlimited_target"
+
+    # 2. custom=22,000 预估 18,000 -> 降档至 16,000；预估 15,000 -> 止损
+    p_custom_down = plan_weekly_tiered_target(
+        stop_condition="score",
+        score_target_raw="custom",
+        configured_target_score=22_000,
+        current_score=0,
+        projected_total_score=18_000,
+    )
+    assert p_custom_down.should_proceed is True
+    assert p_custom_down.effective_target_score == 16_000
+    assert p_custom_down.downgraded is True
+
+    p_custom_stop = plan_weekly_tiered_target(
+        stop_condition="score",
+        score_target_raw="custom",
+        configured_target_score=22_000,
+        current_score=0,
+        projected_total_score=15_000,
+    )
+    assert p_custom_stop.should_proceed is False
+    assert p_custom_stop.stop_loss_triggered is True
+
+    # 3. custom 显式设低于 16,000 的自定义目标（如 10,000）：满足时按自定义目标执行
+    p_custom_low = plan_weekly_tiered_target(
+        stop_condition="score",
+        score_target_raw="custom",
+        configured_target_score=10_000,
+        current_score=0,
+        projected_total_score=11_000,
+    )
+    assert p_custom_low.should_proceed is True
+    assert p_custom_low.effective_target_score == 10_000
+    assert p_custom_low.downgraded is False
+
+    # 4. 降档后当前分已达生效档位 -> directly already_reached
+    p_reached_after_down = plan_weekly_tiered_target(
+        stop_condition="score",
+        score_target_raw="24000",
+        configured_target_score=24_000,
+        current_score=16_500,
+        projected_total_score=18_000,
+    )
+    assert p_reached_after_down.should_proceed is False
+    assert p_reached_after_down.reason == "already_reached"
+    assert p_reached_after_down.effective_target_score == 16_000
+    assert p_reached_after_down.downgraded is True
+

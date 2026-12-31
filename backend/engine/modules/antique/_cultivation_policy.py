@@ -17,9 +17,15 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.modules.activity.weekly_policy import (
+    WEEKLY_DEFAULT_STOP_LOSS_FLOOR,
+    WEEKLY_DEFAULT_TIER_LADDER,
     WeeklyGatingDecision,
     evaluate_weekly_gating,
+    persist_module_cooldowns,
+    persist_module_daily_state,
+    plan_weekly_tiered_target,
     read_module_cooldown_ms,
+    read_module_daily_state,
 )
 
 ANTIQUE_CORE_MODULE_ID: str = "antique.core"
@@ -28,9 +34,9 @@ ANTIQUE_CULTIVATION_COOLDOWN_KEY: str = "cultivate_next_due_at"
 ANTIQUE_CULTIVATION_WEEKLY_ALIGNED_KEY: str = "cultivate_weekly_aligned_due_at"
 ANTIQUE_CULTIVATION_RECHECK_COOLDOWN_S: int = 1800  # 30 分钟常规复检
 
-# ADR-0037 阶梯降档与 16,000 分整包止损底线
-ANTIQUE_WEEKLY_TIER_LADDER: tuple[int, ...] = (24_000, 20_000, 16_000)
-ANTIQUE_WEEKLY_STOP_LOSS_FLOOR: int = 16_000
+# ADR-0037 阶梯降档与 16,000 分整包止损底线（统一复用 weekly_policy 常量）
+ANTIQUE_WEEKLY_TIER_LADDER: tuple[int, ...] = WEEKLY_DEFAULT_TIER_LADDER
+ANTIQUE_WEEKLY_STOP_LOSS_FLOOR: int = WEEKLY_DEFAULT_STOP_LOSS_FLOOR
 
 # 每张藏品券保守期望升星分（每 10 连保守 250 分、每 50 连保守 1,250 分，绝不虚高误触发）
 ANTIQUE_TICKET_CONSERVATIVE_SCORE_PER_TICKET: int = 25
@@ -52,6 +58,138 @@ class AntiqueWeeklyPlan:
     stop_loss_triggered: bool
     reason: str
     summary: str
+
+
+@dataclass(frozen=True)
+class AntiqueWeeklyDailyState:
+    """当日持久化的周三藏品培养降档/止损/达标决策快照（带配置签名用于热改配置自动解锁）。"""
+
+    day_key: str
+    config_sig: str
+    effective_target_score: int | None
+    downgraded: bool
+    target_reached: bool
+    stop_loss_skipped: bool
+    summary: str = ""
+
+
+def compute_antique_weekly_config_sig(desired_config: Mapping[str, Any] | None) -> str:
+    """计算影响周三藏品培养策略的配置签名，用于热更新配置后立即解除旧止损/对齐锁。"""
+    if not isinstance(desired_config, Mapping):
+        return ""
+    ant_cfg = desired_config.get("antique")
+    ant_m = ant_cfg if isinstance(ant_cfg, Mapping) else {}
+    rec_cfg = ant_m.get("recruit")
+    rec_m = rec_cfg if isinstance(rec_cfg, Mapping) else {}
+    act_cfg = desired_config.get("activity")
+    act_m = act_cfg if isinstance(act_cfg, Mapping) else {}
+    wk_cfg = act_m.get("weekly")
+    wk_m = wk_cfg if isinstance(wk_cfg, Mapping) else {}
+    wk_ant = wk_m.get("antique")
+    wka_m = wk_ant if isinstance(wk_ant, Mapping) else {}
+    tr = wka_m.get("timeRange")
+    tr_str = (
+        f"{tr.get('start', '00:00')}-{tr.get('end', '24:00')}"
+        if isinstance(tr, Mapping)
+        else "00:00-24:00"
+    )
+    return "|".join(
+        (
+            f"wk={int(bool(wk_m.get('enabled', False)))}",
+            f"wka={int(bool(wka_m.get('enabled', False)))}",
+            f"tr={tr_str}",
+            f"sc={str(wka_m.get('stopCondition') or 'time').strip().lower()}",
+            f"st={str(wka_m.get('scoreTarget') or 'unlimited').strip().lower()}",
+            f"cs={wka_m.get('customScore')}",
+            f"ae={int(bool(ant_m.get('enabled', False)))}",
+            f"up={int(bool(ant_m.get('upgrade', False)))}",
+            f"ac={int(bool(ant_m.get('activate', False)))}",
+            f"re={int(bool(rec_m.get('enabled', False)))}",
+            f"rp={int(bool(rec_m.get('paid', False)))}",
+        )
+    )
+
+
+def read_antique_weekly_daily_state(
+    *,
+    day_key: str,
+    desired_config: Mapping[str, Any] | None = None,
+    daily_ledger: Mapping[str, Any] | None = None,
+    view: Any = None,
+    ctx: Any = None,
+    module_id: str = ANTIQUE_CORE_MODULE_ID,
+) -> AntiqueWeeklyDailyState | None:
+    """读取当日周三藏品培养止损/达标决策；跨日或配置签名变化时返回 None（自动热更新解锁）。"""
+    raw = read_module_daily_state(
+        module_id,
+        day_key=day_key,
+        daily_ledger=daily_ledger,
+        view=view,
+        ctx=ctx,
+    )
+    if not raw:
+        return None
+    stored_day = str(raw.get("wednesdayDayKey") or "").strip()
+    if stored_day != day_key:
+        return None
+    cfg = desired_config
+    if cfg is None and view is not None:
+        cfg = getattr(view, "desired_config", None)
+    if cfg is None and ctx is not None:
+        cfg = getattr(ctx, "desired_config", None)
+    cur_sig = compute_antique_weekly_config_sig(cfg)
+    stored_sig = str(raw.get("wednesdayConfigSig") or "").strip()
+    if cur_sig and stored_sig and stored_sig != cur_sig:
+        return None
+    raw_target = raw.get("wednesdayEffectiveTarget")
+    eff_target = (
+        int(raw_target)
+        if isinstance(raw_target, (int, float))
+        and not isinstance(raw_target, bool)
+        and int(raw_target) > 0
+        else None
+    )
+    return AntiqueWeeklyDailyState(
+        day_key=stored_day,
+        config_sig=stored_sig,
+        effective_target_score=eff_target,
+        downgraded=bool(raw.get("wednesdayDowngraded", False)),
+        target_reached=bool(raw.get("wednesdayTargetReached", False)),
+        stop_loss_skipped=bool(raw.get("wednesdayStopLossSkipped", False)),
+        summary=str(raw.get("wednesdaySummary") or ""),
+    )
+
+
+async def persist_antique_weekly_daily_state(
+    ctx: TaskExecutionContext,
+    *,
+    day_key: str,
+    now_ms: int,
+    effective_target_score: int | None,
+    downgraded: bool,
+    target_reached: bool,
+    stop_loss_skipped: bool,
+    summary: str,
+    module_id: str = ANTIQUE_CORE_MODULE_ID,
+) -> None:
+    """将当日周三藏品培养止损/降档/达标决策持久化至 SQLite 日台账。"""
+    patch: dict[str, Any] = {
+        "wednesdayDayKey": day_key,
+        "wednesdayConfigSig": compute_antique_weekly_config_sig(ctx.desired_config),
+        "wednesdayEffectiveTarget": effective_target_score,
+        "wednesdayDowngraded": bool(downgraded),
+        "wednesdayTargetReached": bool(target_reached),
+        "wednesdayStopLossSkipped": bool(stop_loss_skipped),
+        "wednesdaySummary": summary,
+        "updatedAt": int(now_ms),
+    }
+    await persist_module_daily_state(
+        ctx,
+        module_id,
+        patch,
+        day_key=day_key,
+        now_ms=now_ms,
+    )
 
 
 def _extract_desired(cfg_or_view: Any) -> Mapping[str, Any]:
@@ -117,11 +255,16 @@ def plan_antique_weekly_cultivation(
     expected_ticket_score = safe_tickets * per_ticket
     projected_total = cur_score + det_score + expected_ticket_score
 
-    if (
-        not decision.gating_active
-        or decision.stop_condition != "score"
-        or decision.target_score is None
-    ):
+    tiered = plan_weekly_tiered_target(
+        gating_active=decision.gating_active,
+        stop_condition=decision.stop_condition,
+        configured_target_score=decision.target_score,
+        current_score=cur_score,
+        projected_total_score=projected_total,
+        tier_ladder=ANTIQUE_WEEKLY_TIER_LADDER,
+        stop_loss_floor=stop_loss_floor,
+    )
+    if tiered.reason in ("time_window", "unlimited_target"):
         return AntiqueWeeklyPlan(
             should_proceed=True,
             configured_target_score=decision.target_score,
@@ -139,29 +282,26 @@ def plan_antique_weekly_cultivation(
                 f"（当前 {cur_score}，确定性可升星 {det_score}）"
             ),
         )
-
-    configured_target = int(decision.target_score)
-    if configured_target <= 0 or cur_score >= configured_target:
+    if tiered.reason == "already_reached":
         return AntiqueWeeklyPlan(
             should_proceed=False,
-            configured_target_score=configured_target,
-            effective_target_score=configured_target,
+            configured_target_score=tiered.configured_target_score,
+            effective_target_score=tiered.effective_target_score,
             current_score=cur_score,
             deterministic_starup_score=det_score,
             ticket_balance=safe_tickets,
             expected_ticket_score=expected_ticket_score,
             projected_total_score=projected_total,
-            downgraded=False,
+            downgraded=tiered.downgraded,
             stop_loss_triggered=False,
             reason="weekly_antique_score_reached",
-            summary=f"当日有效积分 {cur_score}/{configured_target} 已达目标，停止操作",
+            summary=f"当日有效积分 {cur_score}/{tiered.effective_target_score} 已达目标，停止操作",
         )
-
-    floor = max(0, int(stop_loss_floor))
-    if projected_total < floor:
+    if tiered.stop_loss_triggered:
+        floor = max(0, int(stop_loss_floor))
         return AntiqueWeeklyPlan(
             should_proceed=False,
-            configured_target_score=configured_target,
+            configured_target_score=tiered.configured_target_score,
             effective_target_score=None,
             current_score=cur_score,
             deterministic_starup_score=det_score,
@@ -177,60 +317,41 @@ def plan_antique_weekly_cultivation(
                 f"整包憋到下周三（一分不动）"
             ),
         )
-
-    if projected_total >= configured_target:
+    assert tiered.effective_target_score is not None
+    if tiered.downgraded:
         return AntiqueWeeklyPlan(
             should_proceed=True,
-            configured_target_score=configured_target,
-            effective_target_score=configured_target,
+            configured_target_score=tiered.configured_target_score,
+            effective_target_score=tiered.effective_target_score,
             current_score=cur_score,
             deterministic_starup_score=det_score,
             ticket_balance=safe_tickets,
             expected_ticket_score=expected_ticket_score,
             projected_total_score=projected_total,
-            downgraded=False,
+            downgraded=True,
             stop_loss_triggered=False,
-            reason="target_reachable",
+            reason=f"downgraded_to_{tiered.effective_target_score}",
             summary=(
-                f"总预估 {projected_total} 分满足目标 {configured_target} 分，"
-                f"启动周三小步迭代省券闭环"
+                f"总预估 {projected_total} 分不足原目标 {tiered.configured_target_score}，"
+                f"自动降档至 {tiered.effective_target_score} 分执行小步迭代闭环"
             ),
         )
-
-    # 沿 24000 -> 20000 -> 16000 阶梯自动降档至最高可达成档位
-    for tier in ANTIQUE_WEEKLY_TIER_LADDER:
-        if tier < configured_target and tier >= floor and projected_total >= tier:
-            return AntiqueWeeklyPlan(
-                should_proceed=True,
-                configured_target_score=configured_target,
-                effective_target_score=tier,
-                current_score=cur_score,
-                deterministic_starup_score=det_score,
-                ticket_balance=safe_tickets,
-                expected_ticket_score=expected_ticket_score,
-                projected_total_score=projected_total,
-                downgraded=True,
-                stop_loss_triggered=False,
-                reason=f"downgraded_to_{tier}",
-                summary=(
-                    f"总预估 {projected_total} 分不足原目标 {configured_target}，"
-                    f"自动降档至 {tier} 分执行小步迭代闭环"
-                ),
-            )
-
     return AntiqueWeeklyPlan(
-        should_proceed=False,
-        configured_target_score=configured_target,
-        effective_target_score=None,
+        should_proceed=True,
+        configured_target_score=tiered.configured_target_score,
+        effective_target_score=tiered.effective_target_score,
         current_score=cur_score,
         deterministic_starup_score=det_score,
         ticket_balance=safe_tickets,
         expected_ticket_score=expected_ticket_score,
         projected_total_score=projected_total,
         downgraded=False,
-        stop_loss_triggered=True,
-        reason="weekly_antique_stop_loss_below_16000",
-        summary=f"总预估 {projected_total} 分无法达成任何目标档位，整包憋到下周三",
+        stop_loss_triggered=False,
+        reason="target_reachable",
+        summary=(
+            f"总预估 {projected_total} 分满足目标 {tiered.effective_target_score} 分，"
+            f"启动周三小步迭代省券闭环"
+        ),
     )
 
 
@@ -268,35 +389,7 @@ async def persist_antique_cultivation_cooldown(
             int(weekly_aligned_due_at_ms) if weekly_aligned_due_at_ms is not None else 0
         ),
     }
-    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
-    for key, val in updates.items():
-        cooldowns[f"{module_id}:{key}"] = val
-    updated_rt = dict(ctx.runtime_state)
-    updated_rt["cooldowns"] = cooldowns
-
-    mod_cds_raw = updated_rt.get("moduleCooldowns")
-    mod_cds = dict(mod_cds_raw) if isinstance(mod_cds_raw, Mapping) else {}
-    cur_mod_cd = (
-        dict(mod_cds.get(module_id) or {})
-        if isinstance(mod_cds.get(module_id), Mapping)
-        else {}
-    )
-    cur_mod_cd.update(updates)
-    mod_cds[module_id] = cur_mod_cd
-    updated_rt["moduleCooldowns"] = mod_cds
-    ctx.runtime_state = updated_rt
-
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
-
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(module_id, updates)
+    await persist_module_cooldowns(ctx, module_id, updates)
 
 
 def resolve_antique_cultivation_due_ms(
@@ -319,7 +412,6 @@ def resolve_antique_cultivation_due_ms(
 
     candidates: list[int] = []
     weekly_suppressed = False
-    weekly_active = False
 
     if now_ms is not None and isinstance(cfg, Mapping):
         decision = evaluate_weekly_gating(
@@ -328,11 +420,22 @@ def resolve_antique_cultivation_due_ms(
             desired_config=cfg,
             ctx=ctx,
         )
-        weekly_active = decision.gating_active
         if decision.gating_active and decision.suppressed:
             weekly_suppressed = True
             if decision.wake_at_ms is not None:
                 candidates.append(int(decision.wake_at_ms))
+        elif decision.gating_active:
+            wed_state = read_antique_weekly_daily_state(
+                day_key=decision.day_key,
+                desired_config=cfg,
+                ctx=ctx,
+            )
+            if wed_state is not None and (
+                wed_state.target_reached or wed_state.stop_loss_skipped
+            ):
+                weekly_suppressed = True
+                if decision.next_window_start_ms is not None:
+                    candidates.append(int(decision.next_window_start_ms))
 
     if not weekly_suppressed:
         if ctx is not None:
@@ -347,10 +450,8 @@ def resolve_antique_cultivation_due_ms(
         stored_due = read_antique_cultivation_next_due_ms(rt_map)
         if stored_due is not None:
             aligned_due = read_antique_cultivation_weekly_aligned_due_ms(rt_map)
-            # 若此前因周活动对齐（如非周三或整包止损）写入，但当前已关闭周活动，则忽略旧对齐冷却
-            if aligned_due is not None and stored_due == aligned_due and not weekly_active:
-                pass
-            else:
+            # 若此前因周活动对齐/止损写入，但当前已处于可执行窗口（或已关闭周活动/热改配置导致旧止损失效），忽略旧对齐冷却
+            if aligned_due is None or stored_due != aligned_due:
                 candidates.append(stored_due)
 
     if not candidates:
@@ -370,13 +471,17 @@ __all__ = [
     "ANTIQUE_TICKET_CONSERVATIVE_SCORE_PER_TICKET",
     "ANTIQUE_WEEKLY_STOP_LOSS_FLOOR",
     "ANTIQUE_WEEKLY_TIER_LADDER",
+    "AntiqueWeeklyDailyState",
     "AntiqueWeeklyPlan",
+    "compute_antique_weekly_config_sig",
     "is_antique_activate_enabled",
     "is_antique_cultivation_enabled",
     "is_antique_upgrade_enabled",
     "persist_antique_cultivation_cooldown",
+    "persist_antique_weekly_daily_state",
     "plan_antique_weekly_cultivation",
     "read_antique_cultivation_next_due_ms",
     "read_antique_cultivation_weekly_aligned_due_ms",
+    "read_antique_weekly_daily_state",
     "resolve_antique_cultivation_due_ms",
 ]

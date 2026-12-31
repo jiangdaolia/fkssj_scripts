@@ -61,9 +61,11 @@ from backend.engine.modules.antique._cultivation_policy import (
     is_antique_cultivation_enabled,
     is_antique_upgrade_enabled,
     persist_antique_cultivation_cooldown,
+    persist_antique_weekly_daily_state,
     plan_antique_weekly_cultivation,
     read_antique_cultivation_next_due_ms,
     read_antique_cultivation_weekly_aligned_due_ms,
+    read_antique_weekly_daily_state,
 )
 from backend.engine.modules.antique._cultivation_vision import (
     ANTIQUE_DETAIL_ACTION_BTN_SAFE_PT,
@@ -528,6 +530,28 @@ class AntiqueCultivationTask(BaseAutonomousTask):
                 persistent=True,
             )
 
+        if decision.gating_active:
+            wed_state = read_antique_weekly_daily_state(
+                day_key=decision.day_key, view=view, module_id=self._module_id
+            )
+            if wed_state is not None and (
+                wed_state.target_reached or wed_state.stop_loss_skipped
+            ):
+                wake_ms = (
+                    int(decision.next_window_start_ms)
+                    if decision.next_window_start_ms is not None
+                    else int(view.now_ms) + ANTIQUE_CULTIVATION_RECHECK_COOLDOWN_S * 1000
+                )
+                return TaskEligibility.waiting_schedule(
+                    wake_ms,
+                    reason=(
+                        "weekly_antique_stop_loss_below_16000"
+                        if wed_state.stop_loss_skipped
+                        else "weekly_antique_downgraded_target_reached"
+                    ),
+                    persistent=True,
+                )
+
         next_due = read_antique_cultivation_next_due_ms(
             view.runtime_state, self._module_id
         )
@@ -535,12 +559,8 @@ class AntiqueCultivationTask(BaseAutonomousTask):
             aligned_due = read_antique_cultivation_weekly_aligned_due_ms(
                 view.runtime_state, self._module_id
             )
-            if (
-                aligned_due is not None
-                and next_due == aligned_due
-                and not decision.gating_active
-            ):
-                # 曾因周活动对齐或止损休眠，但当前已关闭周活动 -> 立即重评放行
+            if aligned_due is not None and next_due == aligned_due:
+                # 曾因周活动对齐或旧止损休眠，但当前已进入可执行窗口/已关闭周活动/热改配置 -> 立即解除旧对齐锁放行
                 return TaskEligibility.runnable()
             return TaskEligibility.waiting_schedule(
                 next_due,
@@ -629,17 +649,22 @@ class AntiqueCultivationTask(BaseAutonomousTask):
             and decision.stop_condition == "score"
             and decision.target_score is not None
         ):
-            ticket_balance = 0
-            if (
+            ticket_balance: int | None = 0
+            ticket_check_error: str | None = None
+            need_ticket_check = (
                 decision.effective_score + deterministic_score < decision.target_score
                 and paid_recruit_enabled
-            ):
+            )
+            if need_ticket_check:
+                ticket_balance = None
                 # 仅在确定性可升星分尚不足配置目标且允许藏品券搜集时，纯只读查看顶栏藏品券余额
-                if _withdraw_antique_to_hud(
+                if not _withdraw_antique_to_hud(
                     ctx,
                     module_id=self._module_id,
                     known_non_hud_frame=cur_list_frame,
                 ):
+                    ticket_check_error = "查询藏品券余额前未能安全退回主界面（Fail-Closed 短冷却重试）"
+                else:
                     rec_entry = enter_recruit_panel(
                         ctx,
                         target="antique",
@@ -647,7 +672,11 @@ class AntiqueCultivationTask(BaseAutonomousTask):
                         module_id=self._module_id,
                         target_label="藏品批量搜集",
                     )
-                    if rec_entry.verified:
+                    if not rec_entry.verified:
+                        ticket_check_error = (
+                            f"查询藏品券余额进入搜集页失败（Fail-Closed 短冷却重试）：{rec_entry.reason}"
+                        )
+                    else:
                         rec_ps = (
                             rec_entry.panel_session
                             if isinstance(rec_entry.panel_session, Mapping)
@@ -659,11 +688,58 @@ class AntiqueCultivationTask(BaseAutonomousTask):
                             bal_probe = probe_ticket_balance(ctx, cur_recruit_frame)
                             if bal_probe.verified and bal_probe.balance is not None:
                                 ticket_balance = bal_probe.balance
+                            else:
+                                ticket_check_error = (
+                                    f"顶栏藏品券余额读取失败（Fail-Closed 短冷却重试，不误锁止损）：{bal_probe.reason}"
+                                )
+                        else:
+                            ticket_check_error = "查询藏品券余额未获取到搜集页画面（Fail-Closed 短冷却重试）"
+
+            if need_ticket_check and ticket_balance is None:
+                err_msg = (
+                    ticket_check_error
+                    or "顶栏藏品券余额读取失败（Fail-Closed 短冷却重试，不误锁止损）"
+                )
+                retry_now_ms = ctx.now_ms()
+                raw_retry_ms = retry_now_ms + ANTIQUE_CULTIVATION_RECHECK_COOLDOWN_S * 1000
+                retry_due_ms, retry_aligned_ms = align_due_with_weekly_window(
+                    raw_retry_ms, decision
+                )
+                await persist_antique_cultivation_cooldown(
+                    ctx,
+                    next_due_at_ms=retry_due_ms,
+                    weekly_aligned_due_at_ms=retry_aligned_ms,
+                    module_id=self._module_id,
+                )
+                ctx.set_module_output(
+                    self.descriptor.task_id,
+                    AntiqueCultivationOutcomeSnapshot(
+                        verified=False,
+                        upgrade_count=0,
+                        activate_count=0,
+                        score_gained=0,
+                        recruit_rounds=0,
+                        tickets_consumed=0,
+                        stop_loss_triggered=False,
+                        downgraded_target=None,
+                        projected_total_score=None,
+                        next_due_at_ms=retry_due_ms,
+                        summary=err_msg,
+                    ),
+                )
+                return TaskExecutionDraft.waiting_schedule(
+                    retry_due_ms,
+                    persistent=True,
+                    wait_summary=err_msg,
+                    claimed_made_progress=False,
+                    verified_noop=True,
+                    verified_noop_reason="antique_ticket_balance_unreadable",
+                )
 
             plan = plan_antique_weekly_cultivation(
                 decision,
                 deterministic_starup_score=deterministic_score,
-                ticket_balance=ticket_balance,
+                ticket_balance=int(ticket_balance or 0),
                 paid_recruit_enabled=paid_recruit_enabled,
             )
             projected_total = plan.projected_total_score
@@ -672,6 +748,17 @@ class AntiqueCultivationTask(BaseAutonomousTask):
                     int(decision.next_window_start_ms)
                     if decision.next_window_start_ms is not None
                     else now_ms + ANTIQUE_CULTIVATION_RECHECK_COOLDOWN_S * 1000
+                )
+                await persist_antique_weekly_daily_state(
+                    ctx,
+                    day_key=decision.day_key,
+                    now_ms=ctx.now_ms(),
+                    effective_target_score=plan.effective_target_score,
+                    downgraded=plan.downgraded,
+                    target_reached=not plan.stop_loss_triggered,
+                    stop_loss_skipped=plan.stop_loss_triggered,
+                    summary=plan.summary,
+                    module_id=self._module_id,
                 )
                 await persist_antique_cultivation_cooldown(
                     ctx,
@@ -987,6 +1074,17 @@ class AntiqueCultivationTask(BaseAutonomousTask):
         if target_reached and final_dec.gating_active and final_dec.next_window_start_ms is not None:
             effective_due_ms = int(final_dec.next_window_start_ms)
             aligned_due_ms: int | None = effective_due_ms
+            await persist_antique_weekly_daily_state(
+                ctx,
+                day_key=final_dec.day_key,
+                now_ms=finish_now_ms,
+                effective_target_score=effective_target_score,
+                downgraded=downgraded_target is not None,
+                target_reached=True,
+                stop_loss_skipped=False,
+                summary=summary_text,
+                module_id=self._module_id,
+            )
         else:
             effective_due_ms, aligned_due_ms = align_due_with_weekly_window(
                 raw_due_ms, final_dec

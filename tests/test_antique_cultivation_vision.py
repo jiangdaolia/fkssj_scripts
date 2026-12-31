@@ -344,3 +344,59 @@ def test_detail_modal_triple_zero_universal_guard_pass_and_reject_cases() -> Non
     )
     assert p_exp.triple_guard_passed is False
     assert p_exp.forbidden_guard_hit is True
+
+
+def test_detail_modal_rejects_red_text_action_button_and_empty_frame_fail_closed() -> None:
+    """Spec #7（#322 AC1 + Standards Smell 2）：藏品升星/激活按钮若出现红字像素须优先拒点；空帧必须严格 Fail-Closed 拒点。"""
+    # 1. 蓝底 + 红字文字（即使同时存在白像素与右上红感叹号、OCR 误读为升星且 25/20）-> 优先检出红字并拒点！
+    img_red_txt = _make_detail_modal_frame(
+        auto_exchange_checked=False,
+        btn_color="blue",
+        white_text=True,
+        red_badge=True,
+        quality_color="ORANGE",
+    )
+    bx1, by1, bx2, by2 = ANTIQUE_DETAIL_ACTION_BTN_ROI
+    # 在按钮居中文字区域绘制红字像素（避开右上角 badge ROI x>=560）
+    _paint_hsv(img_red_txt, (bx1 + 120, by1 + 42, bx1 + 260, by1 + 88), (2, 220, 225))
+    ctx_red, f_red = _make_ctx_with_ocr(
+        img_red_txt,
+        "detail_red_text",
+        {
+            "antique_detail_header": [OcrLine("黄金罗盘 传说", 0.99, (40, 20, 320, 70))],
+            "antique_detail_shard_bar": [OcrLine("25/20", 0.99, (180, 30, 340, 80))],
+            "antique_detail_auto_exchange": [OcrLine("自动兑换", 0.99, (60, 20, 220, 65))],
+            "antique_detail_action_btn": [OcrLine("升星", 0.99, (140, 30, 280, 85))],
+            "antique_detail_guard": [OcrLine("升星属性加成", 0.99, (80, 100, 360, 145))],
+        },
+    )
+    p_red = probe_antique_detail_modal(
+        ctx_red, f_red, allow_upgrade=True, allow_activate=True
+    )
+    assert p_red.triple_guard_passed is False
+    assert p_red.btn_has_white_text is False
+    assert p_red.btn_text_color == "red"
+    assert "红字" in p_red.guard_reason
+
+    # 2. 空帧：严格 Fail-Closed，复选框判已勾选/不可信，严禁放行
+    empty_bgr = np.empty((0, 0, 3), dtype=np.uint8)
+    h_empty = build_contract_offline_context(frames=[], desired_config={})
+    for roi_name, lines in {
+        "antique_detail_header": [OcrLine("黄金罗盘 传说", 0.99, (40, 20, 320, 70))],
+        "antique_detail_shard_bar": [OcrLine("25/20", 0.99, (180, 30, 340, 80))],
+        "antique_detail_auto_exchange": [OcrLine("自动兑换", 0.99, (60, 20, 220, 65))],
+        "antique_detail_action_btn": [OcrLine("升星", 0.99, (140, 30, 280, 85))],
+        "antique_detail_guard": [OcrLine("升星属性加成", 0.99, (80, 100, 360, 145))],
+    }.items():
+        h_empty.bundle.ocr.register("detail_empty", roi_name, lines)
+    f_empty = CapturedFrame(
+        frame_id="detail_empty",
+        frame_bgr=empty_bgr,
+        timestamp_s=1_782_000_000.0,
+    )
+    p_empty = probe_antique_detail_modal(
+        h_empty.ctx, f_empty, allow_upgrade=True, allow_activate=True
+    )
+    assert p_empty.auto_exchange_checked is True
+    assert p_empty.triple_guard_passed is False
+

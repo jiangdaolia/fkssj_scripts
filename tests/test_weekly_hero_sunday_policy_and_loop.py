@@ -372,7 +372,7 @@ async def test_sunday_three_stage_loop_starup_then_batch_draw_overshoot_50_chest
     for fid in ("f0", "f2", "f7", "f14"):
         bundle.ocr.register(fid, "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (120, 40, 320, 95))])
 
-    _reg_recruit(bundle.ocr, "f1", batch_size=50, balance_text="60", chest_text="400/1000")
+    _reg_recruit(bundle.ocr, "f1", batch_size=50, balance_text="59", chest_text="400/1000")
     for fid in ("f3", "f4", "f6", "f8", "f9"):
         _reg_starup(bundle.ocr, fid, name="测试橙将", shards="40/30")
     _reg_starup(bundle.ocr, "f5", name="测试紫将", shards="30/20")
@@ -535,8 +535,8 @@ async def test_sunday_stop_loss_below_16000_skips_draw_and_keeps_all_cards() -> 
 async def test_sunday_three_stage_post_draw_starup_rescan_reaches_target() -> None:
     """周日三段式第③步验证：
     ① 先升星（红将 +2000，叠加已有 10500 -> 12500）；
-    ② 目标 16000 剩缺口 3500（59张），手头 60 张余额显示 50 连：抽 50 连后余 10 张、剩余缺口 9 张 < 10 停手省卡（15500 未达标）；
-    ③ 抽后仍未达标且爆出新碎片 -> 退回英雄列表补扫一轮升星（蓝将 +500 -> 16000 刚好达标，实省 10 张招募卡！）。
+    ② 目标 16000 剩缺口 3500（59张），手头 59 张余额显示 50 连：抽 50 连后余 9 张（不足 10 连安全停手，15500 未达标）；
+    ③ 抽后仍未达标且爆出新碎片 -> 退回英雄列表补扫一轮升星（蓝将 +500 -> 16000 刚好达标！）。
     """
     store = VisionTemplateStore()
     f_list = _make_hero_list_bgr(store)
@@ -549,7 +549,7 @@ async def test_sunday_three_stage_post_draw_starup_rescan_reaches_target() -> No
 
     frames = [
         ("f0", f_list),          # 初始英雄列表
-        ("f1", f_rec_pre),       # Step0 进招募页探余额 (60张 -> 10500+3600=14100<16000 -> 进预估)
+        ("f1", f_rec_pre),       # Step0 进招募页探余额 (59张 -> 10500+3540=14040<16000 -> 进预估)
         ("f2", f_list),          # 返回列表预估
         ("f3", f_red_ready),     # 点首卡
         ("f4", f_red_ready),     # 点升星页签（红 2000 -> 16100 >= 16000 可行）
@@ -561,8 +561,8 @@ async def test_sunday_three_stage_post_draw_starup_rescan_reaches_target() -> No
         ("f10", f_blue_done),    # 点 `>` 蓝将此时碎片不足
         ("f11", f_red_done),     # 回到红将，①结束
         ("f12", f_list),         # 返回列表
-        ("f13", f_rec_pre),      # ②进招募页（余额 60，50 连）
-        ("f14", f_rec_after_50), # 50 连后余额 10（右按钮 10 连，缺口 9 张 < 10 停手 -> 15500 未达 16000！）
+        ("f13", f_rec_pre),      # ②进招募页（余额 59，50 连）
+        ("f14", f_rec_after_50), # 50 连后余额 9（不足 10 连停手 -> 15500 未达 16000！）
         ("f15", f_list),         # ③退回英雄列表补扫升星（抽卡爆出蓝将新碎片！）
         ("f16", f_blue_ready),   # 点首卡
         ("f17", f_blue_ready),   # 点升星页签（蓝将 30/20 可升！）
@@ -575,14 +575,14 @@ async def test_sunday_three_stage_post_draw_starup_rescan_reaches_target() -> No
     )
     for fid in ("f0", "f2", "f6", "f12", "f15"):
         bundle.ocr.register(fid, "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (120, 40, 320, 95))])
-    _reg_recruit(bundle.ocr, "f1", batch_size=50, balance_text="60", chest_text="400/1000")
+    _reg_recruit(bundle.ocr, "f1", batch_size=50, balance_text="59", chest_text="400/1000")
     for fid in ("f3", "f4", "f5", "f7", "f8"):
         _reg_starup(bundle.ocr, fid, name="北境大帝", shards="40/30")
     _reg_starup(bundle.ocr, "f9", name="北境大帝", shards="10/40")
     _reg_starup(bundle.ocr, "f10", name="测试蓝将", shards="10/20")
     _reg_starup(bundle.ocr, "f11", name="北境大帝", shards="10/40")
-    _reg_recruit(bundle.ocr, "f13", batch_size=50, balance_text="60", chest_text="400/1000")
-    _reg_recruit(bundle.ocr, "f14", batch_size=10, balance_text="10", chest_text="450/1000")
+    _reg_recruit(bundle.ocr, "f13", batch_size=50, balance_text="59", chest_text="400/1000")
+    _reg_recruit(bundle.ocr, "f14", batch_size=10, balance_text="9", chest_text="450/1000")
     for fid in ("f16", "f17"):
         _reg_starup(bundle.ocr, fid, name="测试蓝将", shards="30/20")
     _reg_starup(bundle.ocr, "f18", name="测试蓝将", shards="10/30")
@@ -641,7 +641,7 @@ async def test_sunday_three_stage_post_draw_starup_rescan_reaches_target() -> No
 
     assert res.pre_starups == 1
     assert res.cards_consumed == 50
-    assert res.remaining_ticket_balance == 10
+    assert res.remaining_ticket_balance == 9
     assert res.post_starups == 1
     assert res.starup_score_gained == 2_500
     assert res.card_score_gained == 3_000

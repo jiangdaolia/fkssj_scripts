@@ -35,12 +35,21 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.activity.weekly_policy import (
-    align_due_with_weekly_window,
     evaluate_weekly_gating,
     format_weekly_score_display,
+    persist_module_cooldowns,
     read_module_cooldown_ms,
     weekly_implemented_config_paths,
     weekly_watched_config_paths,
+)
+from backend.engine.modules.hero._batch_recruit_card import (
+    is_hero_paid_recruit_enabled,
+    is_hero_recruit_task_enabled,
+)
+from backend.engine.modules.hero._hero_growth_policy import (
+    evaluate_sunday_hero_settled_eligibility,
+    execute_sunday_hero_cultivation_for_task,
+    persist_hero_paid_recruit_cooldown_bridge,
 )
 from backend.engine.modules.hero.ad_recruit import (
     HERO_BOTTOM_TAB_PT,
@@ -48,17 +57,10 @@ from backend.engine.modules.hero.ad_recruit import (
     verify_recruit_panel_context,
     withdraw_recruit_panel,
 )
-from backend.engine.modules.hero.batch_recruit import (
-    HERO_BATCH_RECRUIT_MODULE_ID,
-    is_hero_paid_recruit_enabled,
-    is_hero_recruit_task_enabled,
-    persist_batch_recruit_cooldown,
-)
 from backend.engine.modules.hero.sunday_cultivation import (
     HERO_GROWTH_LEDGER_MODULE_ID,
     read_sunday_hero_daily_state,
     run_hero_starup_pass,
-    run_sunday_hero_cultivation,
 )
 from backend.engine.modules.island._vision_helpers import (
     capture_frame,
@@ -132,33 +134,7 @@ async def persist_hero_starup_cooldown(
             int(weekly_aligned_due_at_ms) if weekly_aligned_due_at_ms is not None else 0
         ),
     }
-    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
-    for key, val in updates.items():
-        cooldowns[f"{HERO_GROWTH_MODULE_ID}:{key}"] = val
-    updated_rt = dict(ctx.runtime_state)
-    updated_rt["cooldowns"] = cooldowns
-
-    mod_cds_raw = updated_rt.get("moduleCooldowns")
-    mod_cds = dict(mod_cds_raw) if isinstance(mod_cds_raw, Mapping) else {}
-    cur_mod_cd = (
-        dict(mod_cds.get(HERO_GROWTH_MODULE_ID) or {})
-        if isinstance(mod_cds.get(HERO_GROWTH_MODULE_ID), Mapping)
-        else {}
-    )
-    cur_mod_cd.update(updates)
-    mod_cds[HERO_GROWTH_MODULE_ID] = cur_mod_cd
-    updated_rt["moduleCooldowns"] = mod_cds
-    ctx.runtime_state = updated_rt
-
-    legacy = (
-        ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
-
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(HERO_GROWTH_MODULE_ID, updates)
+    await persist_module_cooldowns(ctx, HERO_GROWTH_MODULE_ID, updates)
 
 
 @dataclass(frozen=True)
@@ -237,28 +213,13 @@ class HeroStarUpTask(BaseAutonomousTask):
                 persistent=True,
             )
 
-        if decision.gating_active:
-            sunday_state = read_sunday_hero_daily_state(
-                day_key=decision.day_key, view=view
-            )
-            if sunday_state is not None and (
-                sunday_state.target_reached or sunday_state.stop_loss_skipped
-            ):
-                wake_ms = (
-                    int(decision.next_window_start_ms)
-                    if decision.next_window_start_ms is not None
-                    else int(view.now_ms) + HERO_STARUP_RECHECK_COOLDOWN_S * 1000
-                )
-                reason = (
-                    "weekly_hero_stop_loss_16000"
-                    if sunday_state.stop_loss_skipped
-                    else "weekly_hero_downgraded_target_reached"
-                )
-                return TaskEligibility.waiting_schedule(
-                    wake_ms,
-                    reason=reason,
-                    persistent=True,
-                )
+        settled = evaluate_sunday_hero_settled_eligibility(
+            view,
+            decision,
+            recheck_cooldown_s=HERO_STARUP_RECHECK_COOLDOWN_S,
+        )
+        if settled is not None:
+            return settled
 
         next_due = read_hero_starup_next_due_ms(view.runtime_state)
         if next_due is not None and view.now_ms < next_due:
@@ -363,142 +324,53 @@ class HeroStarUpTask(BaseAutonomousTask):
             else None
         )
 
-        # 1. 周日英雄活动门控窗口放行 -> 执行完整三段式省卡闭环（严守用户开关边界）
+        # 1. 周日英雄活动门控窗口放行 -> 调用共享周日英雄培育编排 helper（严守用户开关边界）
         if decision.gating_active:
-            sunday_state = read_sunday_hero_daily_state(day_key=decision.day_key, ctx=ctx)
-            if sunday_state is not None and (
-                sunday_state.target_reached or sunday_state.stop_loss_skipped
-            ):
-                wake_ms = (
-                    int(decision.next_window_start_ms)
-                    if decision.next_window_start_ms is not None
-                    else now_ms + HERO_STARUP_RECHECK_COOLDOWN_S * 1000
-                )
-                await persist_hero_starup_cooldown(
-                    ctx, next_due_at_ms=wake_ms, weekly_aligned_due_at_ms=wake_ms
-                )
-                return TaskExecutionDraft.waiting_schedule(
-                    wake_ms,
-                    persistent=True,
-                    wait_summary=sunday_state.summary or decision.summary,
-                    claimed_made_progress=False,
-                    verified_noop=True,
-                    verified_noop_reason="weekly_hero_sunday_settled",
-                )
-
             paid_on = is_hero_paid_recruit_enabled(ctx)
             chest_on = is_hero_recruit_task_enabled(ctx)
-            sun_res = await run_sunday_hero_cultivation(
+
+            async def _persist_primary(due_ms: int, aligned_ms: int | None) -> None:
+                await persist_hero_starup_cooldown(
+                    ctx,
+                    next_due_at_ms=due_ms,
+                    weekly_aligned_due_at_ms=aligned_ms,
+                )
+
+            async def _persist_secondary(due_ms: int, aligned_ms: int | None) -> None:
+                await persist_hero_paid_recruit_cooldown_bridge(
+                    ctx, due_ms, aligned_ms
+                )
+
+            return await execute_sunday_hero_cultivation_for_task(
                 ctx,
+                task_id=self.descriptor.task_id,
                 module_id=self._module_id,
+                card_name="英雄",
+                decision=decision,
                 allow_star_up=True,
                 allow_paid_recruit=paid_on,
                 claim_task_chest=chest_on,
-                decision=decision,
+                recheck_cooldown_s=HERO_STARUP_RECHECK_COOLDOWN_S,
                 initial_hero_list_frame=init_frame,
-            )
-            total_stars = sun_res.pre_starups + sun_res.post_starups
-            has_progress = (
-                total_stars > 0 or sun_res.cards_consumed > 0 or sun_res.chest_claims > 0
-            )
-            event: TaskEventContribution | None = None
-            if has_progress:
-                event = TaskEventContribution(
-                    module="英雄",
-                    title=(
-                        f"周日英雄培育：升星 {total_stars} 次、抽卡 {sun_res.cards_consumed} 张"
-                        if sun_res.cards_consumed > 0
-                        else f"周日英雄培育：零万能碎片升星 {total_stars} 次"
-                    ),
-                    desc=sun_res.summary,
-                    status="success",
-                    meta={
-                        "taskId": self.descriptor.task_id,
-                        "preStarups": sun_res.pre_starups,
-                        "postStarups": sun_res.post_starups,
-                        "cardsConsumed": sun_res.cards_consumed,
-                        "chestClaims": sun_res.chest_claims,
-                        "finalScore": sun_res.final_score,
-                        "effectiveTarget": sun_res.effective_target_score,
-                        "downgraded": sun_res.downgraded,
-                        "targetReached": sun_res.target_reached,
-                    },
-                )
-
-            if sun_res.preempted:
-                ctx.set_module_output(
-                    self.descriptor.task_id,
-                    HeroStarUpOutcomeSnapshot(
-                        verified=True,
-                        starups_completed=total_stars,
-                        cards_consumed=sun_res.cards_consumed,
-                        chest_claims=sun_res.chest_claims,
-                        score_gained=sun_res.starup_score_gained + sun_res.card_score_gained,
-                        effective_target_score=sun_res.effective_target_score,
-                        downgraded=sun_res.downgraded,
-                        target_reached=sun_res.target_reached,
-                        skipped_stop_loss=sun_res.skipped_stop_loss,
-                        next_due_at_ms=None,
-                        summary=sun_res.summary,
-                    ),
-                )
-                return TaskExecutionDraft.preempted(
-                    claimed_made_progress=has_progress,
-                    action_evidences=sun_res.action_evidences,
-                    event=event,
-                )
-
-            if sun_res.degraded:
-                ctx.set_module_output(
-                    self.descriptor.task_id,
-                    HeroStarUpOutcomeSnapshot(
-                        verified=False,
-                        starups_completed=total_stars,
-                        cards_consumed=sun_res.cards_consumed,
-                        chest_claims=sun_res.chest_claims,
-                        score_gained=sun_res.starup_score_gained + sun_res.card_score_gained,
-                        effective_target_score=sun_res.effective_target_score,
-                        downgraded=sun_res.downgraded,
-                        target_reached=sun_res.target_reached,
-                        skipped_stop_loss=sun_res.skipped_stop_loss,
-                        next_due_at_ms=None,
-                        summary=sun_res.summary,
-                    ),
-                )
-                return TaskExecutionDraft.degraded(
-                    sun_res.summary,
-                    claimed_made_progress=has_progress,
-                    action_evidences=sun_res.action_evidences,
-                    event=event,
-                )
-
-            finish_now = ctx.now_ms()
-            if (sun_res.target_reached or sun_res.skipped_stop_loss) and (
-                decision.next_window_start_ms is not None
-            ):
-                effective_due = int(decision.next_window_start_ms)
-                aligned_due: int | None = effective_due
-            else:
-                raw_due = finish_now + HERO_STARUP_RECHECK_COOLDOWN_S * 1000
-                post_dec = evaluate_weekly_gating("hero", now_ms=finish_now, ctx=ctx)
-                effective_due, aligned_due = align_due_with_weekly_window(raw_due, post_dec)
-
-            await persist_hero_starup_cooldown(
-                ctx, next_due_at_ms=effective_due, weekly_aligned_due_at_ms=aligned_due
-            )
-            if paid_on:
-                await persist_batch_recruit_cooldown(
-                    ctx,
-                    module_id=HERO_BATCH_RECRUIT_MODULE_ID,
-                    next_due_at_ms=effective_due,
-                    weekly_aligned_due_at_ms=aligned_due,
-                )
-
-            ctx.set_module_output(
-                self.descriptor.task_id,
-                HeroStarUpOutcomeSnapshot(
-                    verified=True,
-                    starups_completed=total_stars,
+                build_event_title=lambda sun_res, total_stars: (
+                    f"周日英雄培育：升星 {total_stars} 次、抽卡 {sun_res.cards_consumed} 张"
+                    if sun_res.cards_consumed > 0
+                    else f"周日英雄培育：零万能碎片升星 {total_stars} 次"
+                ),
+                build_event_meta=lambda sun_res: {
+                    "taskId": self.descriptor.task_id,
+                    "preStarups": sun_res.pre_starups,
+                    "postStarups": sun_res.post_starups,
+                    "cardsConsumed": sun_res.cards_consumed,
+                    "chestClaims": sun_res.chest_claims,
+                    "finalScore": sun_res.final_score,
+                    "effectiveTarget": sun_res.effective_target_score,
+                    "downgraded": sun_res.downgraded,
+                    "targetReached": sun_res.target_reached,
+                },
+                build_snapshot=lambda sun_res, verified, due_ms: HeroStarUpOutcomeSnapshot(
+                    verified=verified,
+                    starups_completed=sun_res.pre_starups + sun_res.post_starups,
                     cards_consumed=sun_res.cards_consumed,
                     chest_claims=sun_res.chest_claims,
                     score_gained=sun_res.starup_score_gained + sun_res.card_score_gained,
@@ -506,30 +378,12 @@ class HeroStarUpTask(BaseAutonomousTask):
                     downgraded=sun_res.downgraded,
                     target_reached=sun_res.target_reached,
                     skipped_stop_loss=sun_res.skipped_stop_loss,
-                    next_due_at_ms=effective_due,
+                    next_due_at_ms=due_ms,
                     summary=sun_res.summary,
                 ),
-            )
-            if not has_progress:
-                return TaskExecutionDraft.waiting_schedule(
-                    effective_due,
-                    persistent=True,
-                    wait_summary=sun_res.summary,
-                    claimed_made_progress=False,
-                    verified_noop=True,
-                    verified_noop_reason=(
-                        "weekly_hero_stop_loss_16000"
-                        if sun_res.skipped_stop_loss
-                        else sun_res.summary
-                    ),
-                )
-            return TaskExecutionDraft.waiting_schedule(
-                effective_due,
-                persistent=True,
-                wait_summary=sun_res.summary,
-                claimed_made_progress=True,
-                action_evidences=sun_res.action_evidences,
-                event=event,
+                persist_primary_cooldown=_persist_primary,
+                persist_secondary_cooldown=_persist_secondary if paid_on else None,
+                record_snapshot_on_preempt_or_degraded=True,
             )
 
         # 2. 周活动门控未启用 -> 独立执行零万能碎片自动升星（绝不触发抽卡）

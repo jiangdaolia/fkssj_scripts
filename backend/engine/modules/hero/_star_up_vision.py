@@ -24,11 +24,20 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
+from backend.engine.modules.activity._star_up_vision_primitives import (
+    DEFAULT_AUTO_EXCHANGE_CHECKED_MARKERS as _CHECKED_TEXT_MARKERS,
+    StarUpBtnTextColor,
+    crop_scaled_roi as _crop_scaled,
+    measure_auto_exchange_checkbox_checked as _shared_measure_auto_exchange_checked,
+    measure_red_pixels_ref as _measure_red_pixels_ref,
+    measure_starup_button_visual as _shared_measure_starup_button_visual,
+    parse_shard_ratio as parse_shard_progress,
+)
 from backend.engine.modules.hero._batch_recruit_vision import (
     detect_diamond_shortage_prompt,
 )
 from backend.engine.modules.island._vision_helpers import ocr_roi
-from backend.vision.calibration import REF_WIN_H, REF_WIN_W, crop_ref
+from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import CapturedFrame
 
 # ---------------------------------------------------------------------------
@@ -83,7 +92,6 @@ HERO_STARUP_BTN_BADGE_RED_PX_MIN: float = 120.0
 HERO_STARUP_AUTO_EXCHANGE_CHECKED_PX_MIN: float = 80.0
 
 HeroQualityCode = Literal["BLUE", "PURPLE", "ORANGE", "RED"]
-StarUpBtnTextColor = Literal["white", "red", "unknown"]
 HeroStarUpProbeState = Literal[
     "ready_to_star_up",
     "auto_exchange_checked",
@@ -96,10 +104,6 @@ HeroStarUpProbeState = Literal[
     "unknown",
 ]
 
-_SHARD_RATIO_RE = re.compile(
-    r"(?<![0-9])([0-9Il|Oo]{1,5})\s*[/／]\s*([0-9Il|Oo]{1,5})(?![0-9])"
-)
-_CHECKED_TEXT_MARKERS: tuple[str, ...] = ("✓", "✔", "☑", "√", "已勾选")
 _UNIVERSAL_MODAL_KEYWORDS: tuple[str, ...] = (
     "万能碎片",
     "碎片兑换",
@@ -141,18 +145,6 @@ class HeroStarUpDetailProbe:
     btn_ocr: str
     dialog_ocr: str
     reason: str = ""
-
-
-def _clean_digits(raw: str) -> str:
-    return (
-        str(raw or "")
-        .replace("I", "1")
-        .replace("l", "1")
-        .replace("|", "1")
-        .replace("O", "0")
-        .replace("o", "0")
-        .strip()
-    )
 
 
 def _normalize_hero_token(raw: str) -> str:
@@ -239,24 +231,6 @@ def resolve_hero_quality_code(
     return fallback_quality
 
 
-def parse_shard_progress(ocr_text: str) -> tuple[int, int] | None:
-    """解析专属碎片进度条文案 `cur/req`（例如 `40/30`、`15/30`），非法或分母 <= 0 返回 None。"""
-    text = str(ocr_text or "").strip()
-    if not text:
-        return None
-    m = _SHARD_RATIO_RE.search(text)
-    if m is None:
-        return None
-    try:
-        cur = int(_clean_digits(m.group(1)))
-        req = int(_clean_digits(m.group(2)))
-    except ValueError:
-        return None
-    if cur < 0 or req <= 0 or cur > 1_000_000 or req > 100_000:
-        return None
-    return cur, req
-
-
 def detect_universal_shard_modal(ocr_text: str) -> bool:
     """检测是否出现万能碎片兑换提示或钻石补齐弹窗（严守零万能碎片与零钻石红线）。"""
     compact = re.sub(r"\s+", "", str(ocr_text or ""))
@@ -267,26 +241,6 @@ def detect_universal_shard_modal(ocr_text: str) -> bool:
     if any(kw in compact for kw in _UNIVERSAL_MODAL_KEYWORDS):
         return True
     return "万能" in compact and ("碎片" in compact or "兑换" in compact)
-
-
-def _crop_scaled(
-    frame_bgr: np.ndarray,
-    roi: tuple[int, int, int, int],
-) -> tuple[np.ndarray, float]:
-    h, w = frame_bgr.shape[:2]
-    x1, y1, x2, y2 = roi
-    if w == REF_WIN_W and h == REF_WIN_H:
-        return crop_ref(frame_bgr, x1, y1, x2, y2), 1.0
-    sx = w / float(REF_WIN_W)
-    sy = h / float(REF_WIN_H)
-    crop = crop_ref(
-        frame_bgr,
-        int(round(x1 * sx)),
-        int(round(y1 * sy)),
-        int(round(x2 * sx)),
-        int(round(y2 * sy)),
-    )
-    return crop, max(sx * sy, 1e-6)
 
 
 def detect_hero_list_cards_with_red_badge(frame_bgr: np.ndarray) -> list[tuple[int, int]]:
@@ -302,16 +256,7 @@ def detect_hero_list_cards_with_red_badge(frame_bgr: np.ndarray) -> list[tuple[i
                 min(REF_WIN_W, x2 + 12),
                 min(REF_WIN_H, y1 + 48),
             )
-            crop, scale_area = _crop_scaled(frame_bgr, badge_roi)
-            if crop.size == 0:
-                continue
-            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-            red_mask = (
-                ((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 170))
-                & (hsv[:, :, 1] >= 120)
-                & (hsv[:, :, 2] >= 120)
-            )
-            red_ref = float(int(red_mask.sum())) / scale_area
+            red_ref = _measure_red_pixels_ref(frame_bgr, badge_roi)
             if red_ref >= HERO_LIST_CARD_RED_BADGE_PX_MIN:
                 flagged.append((row_idx, col_idx))
     return flagged
@@ -337,76 +282,35 @@ def measure_hero_quality_from_frame(frame_bgr: np.ndarray) -> HeroQualityCode | 
     return best_qual if best_cnt >= 300 else None
 
 
-def measure_auto_exchange_checkbox_checked(frame_bgr: np.ndarray) -> bool:
-    """检测右下 `[ ] 自动兑换` 复选框内是否出现亮绿/亮黄勾选对勾像素。"""
-    if frame_bgr is None or frame_bgr.size == 0:
-        return False
-    crop, scale_area = _crop_scaled(frame_bgr, HERO_STARUP_AUTO_EXCHANGE_BOX_ROI)
-    if crop.size == 0:
-        return False
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    # 游戏复选框勾选对勾通常为亮绿（H 35..85）或亮黄/橙（H 15..34）高饱和亮色
-    check_mask = (
-        (hsv[:, :, 0] >= 15)
-        & (hsv[:, :, 0] <= 88)
-        & (hsv[:, :, 1] >= 110)
-        & (hsv[:, :, 2] >= 140)
+def measure_auto_exchange_checkbox_checked(
+    frame_bgr: np.ndarray | None,
+    *,
+    auto_exchange_ocr: str = "",
+) -> bool:
+    """检测右下 `[ ] 自动兑换` 复选框是否已勾选（严格 Fail-Closed：空帧/无效帧判 True 拒点）。"""
+    return _shared_measure_auto_exchange_checked(
+        frame_bgr,
+        HERO_STARUP_AUTO_EXCHANGE_BOX_ROI,
+        auto_exchange_ocr=auto_exchange_ocr,
+        min_checked_px=HERO_STARUP_AUTO_EXCHANGE_CHECKED_PX_MIN,
+        checked_text_markers=_CHECKED_TEXT_MARKERS,
     )
-    checked_ref = float(int(check_mask.sum())) / scale_area
-    return checked_ref >= HERO_STARUP_AUTO_EXCHANGE_CHECKED_PX_MIN
 
 
 def measure_starup_button_visual(
-    frame_bgr: np.ndarray,
+    frame_bgr: np.ndarray | None,
 ) -> tuple[bool, StarUpBtnTextColor, bool]:
     """测量居中蓝色「升星」按钮三重视觉特征：`(is_blue, text_color, has_red_badge)`。"""
-    if frame_bgr is None or frame_bgr.size == 0:
-        return False, "unknown", False
-
-    btn_crop, btn_scale = _crop_scaled(frame_bgr, HERO_STARUP_BTN_ROI)
-    if btn_crop.size == 0:
-        return False, "unknown", False
-    bhsv = cv2.cvtColor(btn_crop, cv2.COLOR_BGR2HSV)
-    blue_mask = (
-        (bhsv[:, :, 0] >= 92)
-        & (bhsv[:, :, 0] <= 132)
-        & (bhsv[:, :, 1] >= 80)
-        & (bhsv[:, :, 2] >= 110)
+    return _shared_measure_starup_button_visual(
+        frame_bgr,
+        btn_roi=HERO_STARUP_BTN_ROI,
+        text_roi=HERO_STARUP_BTN_TEXT_ROI,
+        badge_roi=HERO_STARUP_BTN_BADGE_ROI,
+        min_blue_px=HERO_STARUP_BTN_BLUE_PX_MIN,
+        min_white_text_px=HERO_STARUP_BTN_WHITE_TEXT_PX_MIN,
+        min_red_text_px=HERO_STARUP_BTN_RED_TEXT_PX_MIN,
+        min_badge_red_px=HERO_STARUP_BTN_BADGE_RED_PX_MIN,
     )
-    blue_ref = float(int(blue_mask.sum())) / btn_scale
-    is_blue = blue_ref >= HERO_STARUP_BTN_BLUE_PX_MIN
-
-    text_crop, text_scale = _crop_scaled(frame_bgr, HERO_STARUP_BTN_TEXT_ROI)
-    text_color: StarUpBtnTextColor = "unknown"
-    if text_crop.size > 0:
-        thsv = cv2.cvtColor(text_crop, cv2.COLOR_BGR2HSV)
-        red_text_mask = (
-            ((thsv[:, :, 0] <= 12) | (thsv[:, :, 0] >= 168))
-            & (thsv[:, :, 1] >= 110)
-            & (thsv[:, :, 2] >= 110)
-        )
-        white_text_mask = (thsv[:, :, 1] <= 55) & (thsv[:, :, 2] >= 200)
-        red_text_ref = float(int(red_text_mask.sum())) / text_scale
-        white_text_ref = float(int(white_text_mask.sum())) / text_scale
-        # 优先判定红字：只要按钮中心出现明确红字，即刻判定为专属碎片不足红字按钮，绝不误判为白字
-        if red_text_ref >= HERO_STARUP_BTN_RED_TEXT_PX_MIN:
-            text_color = "red"
-        elif white_text_ref >= HERO_STARUP_BTN_WHITE_TEXT_PX_MIN:
-            text_color = "white"
-
-    badge_crop, badge_scale = _crop_scaled(frame_bgr, HERO_STARUP_BTN_BADGE_ROI)
-    has_red_badge = False
-    if badge_crop.size > 0:
-        rhsv = cv2.cvtColor(badge_crop, cv2.COLOR_BGR2HSV)
-        badge_red_mask = (
-            ((rhsv[:, :, 0] <= 10) | (rhsv[:, :, 0] >= 170))
-            & (rhsv[:, :, 1] >= 120)
-            & (rhsv[:, :, 2] >= 120)
-        )
-        badge_red_ref = float(int(badge_red_mask.sum())) / badge_scale
-        has_red_badge = badge_red_ref >= HERO_STARUP_BTN_BADGE_RED_PX_MIN
-
-    return is_blue, text_color, has_red_badge
 
 
 def probe_hero_starup_detail(
@@ -447,9 +351,9 @@ def probe_hero_starup_detail(
     btn_compact = re.sub(r"\s+", "", btn_ocr)
 
     is_blue, text_color, has_red_badge = measure_starup_button_visual(frame.frame_bgr)
-    pixel_checked = measure_auto_exchange_checkbox_checked(frame.frame_bgr)
-    text_checked = any(mark in auto_ocr for mark in _CHECKED_TEXT_MARKERS)
-    auto_checked = bool(pixel_checked or text_checked)
+    auto_checked = measure_auto_exchange_checkbox_checked(
+        frame.frame_bgr, auto_exchange_ocr=auto_ocr
+    )
 
     # 0. 高危万能碎片/钻石弹窗拦截优先
     if detect_universal_shard_modal(dialog_ocr):

@@ -900,3 +900,202 @@ def test_capability_matrix_exposes_weekly_antique_and_excludes_suit_and_hidden_w
     )
     assert wake_ms == next_wed_08
     assert src == "antique_cultivation_due"
+
+
+@pytest.mark.asyncio
+async def test_wednesday_ticket_balance_read_failure_retries_with_short_cooldown_not_stop_loss() -> None:
+    """Spec #6a（#320 AC2 / #322 AC3）：周三查藏品券余额失败（OCR 读不到）绝不按 ticket_balance=0 误锁整包止损至下周三，而是 Fail-Closed 短冷却重试。"""
+    from backend.engine.modules.antique._cultivation_policy import (
+        ANTIQUE_CULTIVATION_RECHECK_COOLDOWN_S,
+        read_antique_cultivation_next_due_ms,
+        read_antique_cultivation_weekly_aligned_due_ms,
+    )
+
+    store = VisionTemplateStore()
+    hud = synthesize_clean_hud_frame(store)
+    list_ready = _make_list_bgr(store, {0: "ORANGE"})
+    hero_main = synthesize_non_hud_frame(store, with_red_back=True)
+    recruit_panel = _make_antique_recruit_panel_bgr(store)
+
+    wed_10 = _ts_ms(2026, 7, 1, 10, 0)
+    next_wed_08 = _ts_ms(2026, 7, 8, 8, 0)
+    cfg = _make_antique_config(
+        stop_condition="score",
+        score_target="24000",
+        time_range={"start": "08:00", "end": "22:00"},
+    )
+    frames = [
+        ("hud_pre", hud),
+        ("list_enter", list_ready),
+        ("hud_before_bal", hud),
+        ("hero_main", hero_main),
+        ("recruit_bal_unreadable", recruit_panel),  # 故意不注册 recruit_ticket_balance -> 读券失败
+        ("hud_exit", hud),
+    ]
+    mod = AntiqueCoreModule()
+    unit = mod.task_units()[0]
+    reg = ModuleRegistry((mod,))
+    h = build_contract_offline_context(
+        frames=frames,
+        registry=reg,
+        desired_config=cfg,
+        start_wall_ms=wed_10,
+    )
+    _register_list_ocr(h.bundle.ocr, "list_enter", {0: "25/20"})
+    h.bundle.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (80, 30, 260, 80))])
+    # 搜集页只注册面板锚点，不注册余额 -> probe_ticket_balance 返回 verified=False / balance=None
+    h.bundle.ocr.register("recruit_bal_unreadable", "recruit_pity_band", [OcrLine("再搜集5次必得史诗品质藏品", 0.99, (40, 20, 450, 60))])
+    h.bundle.ocr.register("recruit_bal_unreadable", "recruit_cta_band", [OcrLine("搜集10次", 0.99, (480, 70, 620, 115))])
+
+    rep = await h.runner.run_task_unit(unit, h.ctx)
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.pipeline_report.outcome.made_progress is False
+    assert rep.pipeline_report.outcome.wake_at_ms is not None
+    # 严禁误锁至下周三！必须是短冷却重试（~30 分钟）
+    assert rep.pipeline_report.outcome.wake_at_ms < next_wed_08
+    assert abs(rep.pipeline_report.outcome.wake_at_ms - (wed_10 + ANTIQUE_CULTIVATION_RECHECK_COOLDOWN_S * 1000)) <= 60_000
+
+    snap = h.ctx.get_module_output(ANTIQUE_CULTIVATION_TASK_ID)
+    assert snap is not None
+    assert snap.stop_loss_triggered is False
+    assert snap.verified is False
+    assert "余额" in snap.summary
+
+    assert read_antique_cultivation_next_due_ms(h.ctx.runtime_state) == rep.pipeline_report.outcome.wake_at_ms
+    assert read_antique_cultivation_weekly_aligned_due_ms(h.ctx.runtime_state) is None
+    # 零升星、零抽券
+    clicks = [(c.x, c.y) for c in h.bundle.raw_input.clicks]
+    assert not any(
+        abs(x - ANTIQUE_DETAIL_ACTION_BTN_SAFE_PT[0]) <= 20
+        and abs(y - ANTIQUE_DETAIL_ACTION_BTN_SAFE_PT[1]) <= 20
+        for x, y in clicks
+    )
+    assert not any(
+        abs(x - RECRUIT_RIGHT_BTN_SAFE_PT[0]) <= 20
+        and abs(y - RECRUIT_RIGHT_BTN_SAFE_PT[1]) <= 20
+        for x, y in clicks
+    )
+
+
+@pytest.mark.asyncio
+async def test_wednesday_hot_config_update_unlocks_stale_aligned_due_and_stop_loss() -> None:
+    """Spec #6b（#322 AC3）：周三热改配置（提前 timeRange.start、切换 unlimited、调整 scoreTarget/customScore）须立即清除过期 aligned_due 解锁调度。"""
+    from backend.engine.modules.antique._cultivation_policy import (
+        ANTIQUE_CORE_MODULE_ID,
+        ANTIQUE_CULTIVATION_COOLDOWN_KEY,
+        ANTIQUE_CULTIVATION_WEEKLY_ALIGNED_KEY,
+        resolve_antique_cultivation_due_ms,
+    )
+
+    task = AntiqueCultivationTask()
+    wed_10 = _ts_ms(2026, 7, 1, 10, 0)
+    wed_18 = _ts_ms(2026, 7, 1, 18, 0)
+    next_wed_08 = _ts_ms(2026, 7, 8, 8, 0)
+
+    # 场景 1：先前因 timeRange=18:00-22:00 落盘 aligned_due=周三18:00，热改提前 timeRange.start 至 08:00 -> 立即解锁 RUNNABLE
+    stale_before_window_rt = {
+        "cooldowns": {
+            f"{ANTIQUE_CORE_MODULE_ID}:{ANTIQUE_CULTIVATION_COOLDOWN_KEY}": wed_18,
+            f"{ANTIQUE_CORE_MODULE_ID}:{ANTIQUE_CULTIVATION_WEEKLY_ALIGNED_KEY}": wed_18,
+        }
+    }
+    cfg_earlier = _make_antique_config(
+        stop_condition="score",
+        score_target="24000",
+        time_range={"start": "08:00", "end": "22:00"},
+    )
+    view_earlier = EligibilityView(
+        account_id=1,
+        day_key="2026-07-01",
+        desired_config=cfg_earlier,
+        now_ms=wed_10,
+        runtime_state=stale_before_window_rt,
+        daily_ledger={},
+    )
+    assert task.evaluate_eligibility(view_earlier).status is TaskEligibilityStatus.RUNNABLE
+    assert (
+        resolve_antique_cultivation_due_ms(
+            None,
+            runtime_state=stale_before_window_rt,
+            desired_config=cfg_earlier,
+            now_ms=wed_10,
+        )
+        is None
+    )
+
+    # 场景 2：周三触发 16,000 整包止损后落盘对齐下周三 -> 原配置保持休眠；热改 scoreTarget=unlimited 或 customScore 后立即解锁 RUNNABLE
+    store = VisionTemplateStore()
+    hud = synthesize_clean_hud_frame(store)
+    list_ready = _make_list_bgr(store, {0: "ORANGE"})
+    hero_main = synthesize_non_hud_frame(store, with_red_back=True)
+    recruit_panel = _make_antique_recruit_panel_bgr(store)
+    mod = AntiqueCoreModule()
+    unit = mod.task_units()[0]
+    reg = ModuleRegistry((mod,))
+    h = build_contract_offline_context(
+        frames=[
+            ("hud_pre", hud),
+            ("list_enter", list_ready),
+            ("hud_bal", hud),
+            ("hero_main", hero_main),
+            ("rec_bal", recruit_panel),
+            ("hud_out", hud),
+        ],
+        registry=reg,
+        desired_config=cfg_earlier,
+        start_wall_ms=wed_10,
+    )
+    _register_list_ocr(h.bundle.ocr, "list_enter", {0: "25/20"})
+    h.bundle.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (80, 30, 260, 80))])
+    _register_antique_recruit_ocr(h.bundle.ocr, "rec_bal", batch_size=50, balance_text="100")
+
+    rep = await h.runner.run_task_unit(unit, h.ctx)
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.pipeline_report.outcome.wake_at_ms == next_wed_08
+
+    # 原配置不变：继续休眠至下周三 08:00
+    view_same = EligibilityView(
+        account_id=1,
+        day_key="2026-07-01",
+        desired_config=cfg_earlier,
+        now_ms=wed_10 + 60_000,
+        runtime_state=h.ctx.runtime_state,
+        daily_ledger=h.ctx.daily_ledger,
+    )
+    el_same = task.evaluate_eligibility(view_same)
+    assert el_same.status is TaskEligibilityStatus.WAITING_SCHEDULE
+    assert el_same.wake_at_ms == next_wed_08
+
+    # 热改为 unlimited -> 立即解锁 RUNNABLE
+    cfg_unlim = _make_antique_config(
+        stop_condition="score",
+        score_target="unlimited",
+        time_range={"start": "08:00", "end": "22:00"},
+    )
+    view_unlim = EligibilityView(
+        account_id=1,
+        day_key="2026-07-01",
+        desired_config=cfg_unlim,
+        now_ms=wed_10 + 60_000,
+        runtime_state=h.ctx.runtime_state,
+        daily_ledger=h.ctx.daily_ledger,
+    )
+    assert task.evaluate_eligibility(view_unlim).status is TaskEligibilityStatus.RUNNABLE
+
+    # 热改为 customScore=10000 -> 立即解锁 RUNNABLE
+    cfg_custom = _make_antique_config(
+        stop_condition="score",
+        score_target="custom",
+        custom_score=10_000,
+        time_range={"start": "08:00", "end": "22:00"},
+    )
+    view_custom = EligibilityView(
+        account_id=1,
+        day_key="2026-07-01",
+        desired_config=cfg_custom,
+        now_ms=wed_10 + 60_000,
+        runtime_state=h.ctx.runtime_state,
+        daily_ledger=h.ctx.daily_ledger,
+    )
+    assert task.evaluate_eligibility(view_custom).status is TaskEligibilityStatus.RUNNABLE
+

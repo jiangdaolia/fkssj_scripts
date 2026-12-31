@@ -677,3 +677,76 @@ def test_hero_growth_shortest_wakeup_takes_min_across_wait_sources() -> None:
     )
     assert wake_hero == sun_08
     assert src_hero == "hero_growth_due"
+
+
+def test_real_engine_non_quiescent_branch_includes_hero_growth_earliest_due_ms(
+    tmp_path: Path,
+) -> None:
+    """Spec #4 & Standards 规则 5：real_engine 非 quiescent 唤醒分支必须纳入 hero_growth_due 参与 min(...)。"""
+    from types import SimpleNamespace
+    from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
+
+    sat_22 = _shanghai_ms(2026, 12, 26, 22, 0)
+    hero_earlier_due = sat_22 + 10 * 60_000   # 10 分钟后
+    antique_later_due = sat_22 + 120 * 60_000  # 2 小时后
+
+    store = StateStore(tmp_path / "real_engine_hero_due.db")
+    cfg = {
+        "hero": {"starUp": True, "heroes": []},
+        "antique": {"enabled": True, "upgrade": True, "activate": False},
+        "activity": {"weekly": {"enabled": False}},
+    }
+    acct = store.create_account(
+        nickname="real-engine-hero-due",
+        channel="微信小游戏",
+        server_name="1服",
+        server_no="1",
+        account_code="real-hero-due",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    sink = EngineSink(store)
+    engine = RealExecutionEngine(
+        sink,
+        scheduler_config=RealSchedulerConfig(
+            cycle_loop_policy=None,
+            factory_wakeup_min_cooldown_s=5.0,
+        ),
+    )
+    rt_state = {
+        "cooldowns": {
+            "hero.growth:star_up_next_due_at": hero_earlier_due,
+            "antique.core:cultivate_next_due_at": antique_later_due,
+        }
+    }
+    modular_ctx = CycleContext(
+        account_id=acct["id"],
+        epoch="ep-non-quiescent",
+        day_key="2026-12-26",
+        desired_config=cfg,
+        projection=project_scheduling_config(cfg),
+        sink=sink,
+        runtime_state=rt_state,
+        now_ms_override=sat_22,
+    )
+    fake_session = SimpleNamespace(
+        account_id=acct["id"],
+        scheduler=None,
+        safety=None,
+        modular_ctx=modular_ctx,
+        desired_config=cfg,
+        runtime_state=rt_state,
+        daily_ledger={},
+        anchor_stage_completed_at_ms=None,
+        farm_stage_completed_at_ms=None,
+    )
+
+    _kind, _wmin, _wmax, t_regular, next_wake_at, wake_kind = (
+        engine._compute_quiescent_cooldown_window(fake_session, now_ms=sat_22)  # type: ignore[arg-type]
+    )
+    assert wake_kind == "regular"
+    assert t_regular == hero_earlier_due
+    assert next_wake_at == hero_earlier_due
+

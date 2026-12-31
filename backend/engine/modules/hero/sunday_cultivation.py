@@ -26,8 +26,13 @@ from backend.engine.core.contracts import ActionEvidence
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.modules.activity.weekly_policy import (
     HERO_RECRUIT_CARD_WEEKLY_SCORE,
+    WEEKLY_DEFAULT_STOP_LOSS_FLOOR,
+    WEEKLY_DEFAULT_TIER_LADDER,
     WeeklyGatingDecision,
     get_hero_starup_score,
+    persist_module_daily_state,
+    plan_weekly_tiered_target,
+    read_module_daily_state,
     read_weekly_score_record,
     record_weekly_estimated_score,
 )
@@ -48,7 +53,7 @@ from backend.engine.modules.hero.ad_recruit import (
     HERO_TAB_SAFE_PT,
     verify_recruit_panel_context,
 )
-from backend.engine.modules.hero.batch_recruit import (
+from backend.engine.modules.hero._batch_recruit_runner import (
     claim_recruit_task_chest_if_ready,
     run_shared_batch_recruit,
 )
@@ -66,8 +71,8 @@ from backend.vision.ports import CapturedFrame
 from backend.vision.rewarded_ad import CONGRATS_SAFE_BLANK_PT, probe_ad_frame
 
 HERO_GROWTH_LEDGER_MODULE_ID: str = "hero.growth"
-HERO_WEEKLY_SCORE_TIERS_DESC: tuple[int, ...] = (24_000, 20_000, 16_000)
-HERO_WEEKLY_MIN_STOP_LOSS_SCORE: int = 16_000
+HERO_WEEKLY_SCORE_TIERS_DESC: tuple[int, ...] = WEEKLY_DEFAULT_TIER_LADDER
+HERO_WEEKLY_MIN_STOP_LOSS_SCORE: int = WEEKLY_DEFAULT_STOP_LOSS_FLOOR
 HERO_STARUP_MAX_TRAVERSAL_STEPS: int = 60
 HERO_STARUP_MAX_STARS_PER_HERO: int = 10
 
@@ -206,42 +211,13 @@ def _extract_hero_growth_daily_state(
     view: Any = None,
     ctx: Any = None,
 ) -> Mapping[str, Any]:
-    if isinstance(daily_ledger, Mapping):
-        ledger_day = str(daily_ledger.get("dayKey") or "").strip()
-        if not ledger_day or ledger_day == day_key:
-            ms = daily_ledger.get("moduleStates")
-            if isinstance(ms, Mapping):
-                raw = ms.get(HERO_GROWTH_LEDGER_MODULE_ID)
-                if isinstance(raw, Mapping):
-                    return raw
-    if view is not None:
-        v_day = str(getattr(view, "day_key", "") or "").strip()
-        if not v_day or v_day == day_key:
-            getter = getattr(view, "get_module_daily_state", None)
-            if callable(getter):
-                raw = getter(HERO_GROWTH_LEDGER_MODULE_ID)
-                if isinstance(raw, Mapping) and raw:
-                    return raw
-        v_ledger = getattr(view, "daily_ledger", None)
-        if isinstance(v_ledger, Mapping):
-            ledger_day = str(v_ledger.get("dayKey") or "").strip()
-            if not ledger_day or ledger_day == day_key:
-                ms = v_ledger.get("moduleStates")
-                if isinstance(ms, Mapping):
-                    raw = ms.get(HERO_GROWTH_LEDGER_MODULE_ID)
-                    if isinstance(raw, Mapping):
-                        return raw
-    if ctx is not None:
-        c_ledger = getattr(ctx, "daily_ledger", None)
-        if isinstance(c_ledger, Mapping):
-            ledger_day = str(c_ledger.get("dayKey") or "").strip()
-            if not ledger_day or ledger_day == day_key:
-                ms = c_ledger.get("moduleStates")
-                if isinstance(ms, Mapping):
-                    raw = ms.get(HERO_GROWTH_LEDGER_MODULE_ID)
-                    if isinstance(raw, Mapping):
-                        return raw
-    return {}
+    return read_module_daily_state(
+        HERO_GROWTH_LEDGER_MODULE_ID,
+        day_key=day_key,
+        daily_ledger=daily_ledger,
+        view=view,
+        ctx=ctx,
+    )
 
 
 def read_sunday_hero_daily_state(
@@ -310,49 +286,13 @@ async def persist_sunday_hero_daily_state(
         "sundaySummary": summary,
         "updatedAt": int(now_ms),
     }
-    sink = getattr(ctx, "sink", None)
-    if sink is not None and hasattr(sink, "update_module_daily_state"):
-        await sink.update_module_daily_state(
-            int(getattr(ctx, "account_id", 0)),
-            HERO_GROWTH_LEDGER_MODULE_ID,
-            patch,
-            day_key=day_key,
-            now_ms=int(now_ms),
-        )
-        if hasattr(sink, "get_daily_ledger"):
-            refreshed = await sink.get_daily_ledger(
-                int(getattr(ctx, "account_id", 0)),
-                day_key=day_key,
-                now_ms=int(now_ms),
-            )
-            ctx.day_key = day_key
-            ctx.daily_ledger = refreshed
-            legacy = (
-                ctx.as_legacy_cycle_context()
-                if hasattr(ctx, "as_legacy_cycle_context")
-                else None
-            )
-            if legacy is not None:
-                legacy.day_key = day_key
-                legacy.daily_ledger = dict(refreshed)
-            return
-
-    if hasattr(ctx, "update_module_daily_state"):
-        await ctx.update_module_daily_state(HERO_GROWTH_LEDGER_MODULE_ID, patch)
-        if isinstance(getattr(ctx, "daily_ledger", None), dict):
-            ctx.daily_ledger.setdefault("dayKey", day_key)
-        return
-
-    ledger = dict(getattr(ctx, "daily_ledger", None) or {})
-    if str(ledger.get("dayKey") or "").strip() not in ("", day_key):
-        ledger["moduleStates"] = {}
-    ledger["dayKey"] = day_key
-    mod_states = dict(ledger.get("moduleStates") or {})
-    cur = dict(mod_states.get(HERO_GROWTH_LEDGER_MODULE_ID) or {})
-    cur.update(patch)
-    mod_states[HERO_GROWTH_LEDGER_MODULE_ID] = cur
-    ledger["moduleStates"] = mod_states
-    ctx.daily_ledger = ledger
+    await persist_module_daily_state(
+        ctx,
+        HERO_GROWTH_LEDGER_MODULE_ID,
+        patch,
+        day_key=day_key,
+        now_ms=now_ms,
+    )
 
 
 def plan_sunday_hero_target(
@@ -364,16 +304,24 @@ def plan_sunday_hero_target(
     pending_starup_score: int,
     ticket_balance: int | None,
 ) -> SundayHeroTargetPlan:
-    """ADR-0036 纯领域降档与止损决策：按 24000 → 20000 → 16000 降档，不足 16,000 分止损留卡。"""
+    """ADR-0036 纯领域降档与止损决策：委托共享阶梯降档纯函数按 24000 → 20000 → 16000 降档，不足 16,000 分止损留卡。"""
     cur = max(0, int(current_score))
     pending = max(0, int(pending_starup_score))
     cards = max(0, int(ticket_balance)) if ticket_balance is not None else 0
     total_potential = cur + pending + cards * HERO_RECRUIT_CARD_WEEKLY_SCORE
 
-    clean_stop = str(stop_condition or "time").strip().lower()
-    clean_raw_target = str(score_target_raw or "unlimited").strip().lower()
+    tiered = plan_weekly_tiered_target(
+        gating_active=True,
+        stop_condition=stop_condition,
+        score_target_raw=score_target_raw,
+        configured_target_score=configured_target_score,
+        current_score=cur,
+        projected_total_score=total_potential,
+        tier_ladder=HERO_WEEKLY_SCORE_TIERS_DESC,
+        stop_loss_floor=HERO_WEEKLY_MIN_STOP_LOSS_SCORE,
+    )
 
-    if clean_stop != "score":
+    if tiered.reason == "time_window":
         return SundayHeroTargetPlan(
             should_run=True,
             skip_draw=False,
@@ -386,8 +334,7 @@ def plan_sunday_hero_target(
             reason="time_window",
             summary="按设置时间段放行周日英雄培育",
         )
-
-    if clean_raw_target == "unlimited" or configured_target_score is None:
+    if tiered.reason == "unlimited_target":
         return SundayHeroTargetPlan(
             should_run=True,
             skip_draw=False,
@@ -400,43 +347,29 @@ def plan_sunday_hero_target(
             reason="unlimited_target",
             summary="积分目标不设上限，放行周日英雄培育（不受 16000 底线限制）",
         )
-
-    cfg_target = max(0, int(configured_target_score))
-    if cur >= cfg_target:
+    if tiered.reason == "already_reached":
         return SundayHeroTargetPlan(
             should_run=False,
             skip_draw=True,
-            effective_target_score=cfg_target,
-            configured_target_score=cfg_target,
-            downgraded=False,
+            effective_target_score=tiered.effective_target_score,
+            configured_target_score=tiered.configured_target_score,
+            downgraded=tiered.downgraded,
             total_potential_score=total_potential,
             remaining_score_gap=0,
             recommended_target_cards=0,
             reason="already_reached",
-            summary=f"当日积分 {cur}/{cfg_target} 已达标，切回抑制态",
+            summary=(
+                f"当日积分 {cur} 已达成生效档位 {tiered.effective_target_score}，切回抑制态"
+                if tiered.downgraded
+                else f"当日积分 {cur}/{tiered.effective_target_score} 已达标，切回抑制态"
+            ),
         )
-
-    chosen_target: int | None = None
-    if clean_raw_target == "custom":
-        if total_potential >= cfg_target:
-            chosen_target = cfg_target
-        elif cfg_target >= HERO_WEEKLY_MIN_STOP_LOSS_SCORE:
-            for tier in HERO_WEEKLY_SCORE_TIERS_DESC:
-                if tier <= cfg_target and total_potential >= tier:
-                    chosen_target = tier
-                    break
-    else:
-        for tier in HERO_WEEKLY_SCORE_TIERS_DESC:
-            if tier <= cfg_target and total_potential >= tier:
-                chosen_target = tier
-                break
-
-    if chosen_target is None:
+    if tiered.stop_loss_triggered:
         return SundayHeroTargetPlan(
             should_run=False,
             skip_draw=True,
             effective_target_score=None,
-            configured_target_score=cfg_target,
+            configured_target_score=tiered.configured_target_score,
             downgraded=False,
             total_potential_score=total_potential,
             remaining_score_gap=None,
@@ -448,43 +381,31 @@ def plan_sunday_hero_target(
             ),
         )
 
-    if cur >= chosen_target:
-        return SundayHeroTargetPlan(
-            should_run=False,
-            skip_draw=True,
-            effective_target_score=chosen_target,
-            configured_target_score=cfg_target,
-            downgraded=chosen_target < cfg_target,
-            total_potential_score=total_potential,
-            remaining_score_gap=0,
-            recommended_target_cards=0,
-            reason="already_reached",
-            summary=f"当日积分 {cur} 已达成生效档位 {chosen_target}，切回抑制态",
-        )
-
-    downgraded = chosen_target < cfg_target
-    gap = max(0, chosen_target - cur)
+    assert tiered.effective_target_score is not None
+    gap = tiered.remaining_score_gap or 0
     rec_cards = (gap + HERO_RECRUIT_CARD_WEEKLY_SCORE - 1) // HERO_RECRUIT_CARD_WEEKLY_SCORE
-    if downgraded:
+    if tiered.downgraded:
         reason: SundayPlanReason = (
-            "downgraded_to_20000" if chosen_target == 20_000 else "downgraded_to_16000"
+            "downgraded_to_20000"
+            if tiered.effective_target_score == 20_000
+            else "downgraded_to_16000"
         )
         summary = (
-            f"预估总分 {total_potential} 不足原目标 {cfg_target}，"
-            f"自动降档至 {chosen_target}（剩余缺口 {gap} 分 ≈ {rec_cards} 张卡）"
+            f"预估总分 {total_potential} 不足原目标 {tiered.configured_target_score}，"
+            f"自动降档至 {tiered.effective_target_score}（剩余缺口 {gap} 分 ≈ {rec_cards} 张卡）"
         )
     else:
         reason = "target_feasible"
         summary = (
-            f"预估总分 {total_potential} 满足目标 {chosen_target}"
+            f"预估总分 {total_potential} 满足目标 {tiered.effective_target_score}"
             f"（剩余缺口 {gap} 分 ≈ {rec_cards} 张卡）"
         )
     return SundayHeroTargetPlan(
         should_run=True,
         skip_draw=False,
-        effective_target_score=chosen_target,
-        configured_target_score=cfg_target,
-        downgraded=downgraded,
+        effective_target_score=tiered.effective_target_score,
+        configured_target_score=tiered.configured_target_score,
+        downgraded=tiered.downgraded,
         total_potential_score=total_potential,
         remaining_score_gap=gap,
         recommended_target_cards=rec_cards,

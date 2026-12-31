@@ -732,21 +732,22 @@ def evaluate_weekly_gating(
     )
 
 
-async def _persist_weekly_sub_entry(
+async def persist_module_daily_state(
     ctx: Any,
+    module_id: str,
+    patch: Mapping[str, Any],
     *,
-    sub_key: str,
     day_key: str,
     now_ms: int,
-    entry: Mapping[str, Any],
 ) -> None:
-    patch = {sub_key: dict(entry)}
+    """将模块当日状态补丁持久化写入 SQLite 日台账，并同步刷新 `ctx.daily_ledger` 与 legacy 上下文。"""
+    clean_patch = dict(patch)
     sink = getattr(ctx, "sink", None)
     if sink is not None and hasattr(sink, "update_module_daily_state"):
         await sink.update_module_daily_state(
             int(getattr(ctx, "account_id", 0)),
-            WEEKLY_LEDGER_MODULE_ID,
-            patch,
+            module_id,
+            clean_patch,
             day_key=day_key,
             now_ms=int(now_ms),
         )
@@ -769,7 +770,7 @@ async def _persist_weekly_sub_entry(
             return
 
     if hasattr(ctx, "update_module_daily_state"):
-        await ctx.update_module_daily_state(WEEKLY_LEDGER_MODULE_ID, patch)
+        await ctx.update_module_daily_state(module_id, clean_patch)
         if isinstance(getattr(ctx, "daily_ledger", None), dict):
             ctx.daily_ledger.setdefault("dayKey", day_key)
         return
@@ -780,11 +781,75 @@ async def _persist_weekly_sub_entry(
         ledger["moduleStates"] = {}
     ledger["dayKey"] = day_key
     mod_states = dict(ledger.get("moduleStates") or {})
-    weekly_root = dict(mod_states.get(WEEKLY_LEDGER_MODULE_ID) or {})
-    weekly_root[sub_key] = dict(entry)
-    mod_states[WEEKLY_LEDGER_MODULE_ID] = weekly_root
+    cur = dict(mod_states.get(module_id) or {})
+    cur.update(clean_patch)
+    mod_states[module_id] = cur
     ledger["moduleStates"] = mod_states
     ctx.daily_ledger = ledger
+
+
+def read_module_daily_state(
+    module_id: str,
+    *,
+    day_key: str,
+    daily_ledger: Mapping[str, Any] | None = None,
+    view: Any = None,
+    ctx: Any = None,
+) -> Mapping[str, Any]:
+    """按 `daily_ledger` → `view` → `ctx` 顺序读取指定模块在 `day_key` 当日的持久化状态。"""
+    if isinstance(daily_ledger, Mapping):
+        ledger_day = str(daily_ledger.get("dayKey") or "").strip()
+        if not ledger_day or ledger_day == day_key:
+            ms = daily_ledger.get("moduleStates")
+            if isinstance(ms, Mapping):
+                raw = ms.get(module_id)
+                if isinstance(raw, Mapping):
+                    return raw
+    if view is not None:
+        v_day = str(getattr(view, "day_key", "") or "").strip()
+        if not v_day or v_day == day_key:
+            getter = getattr(view, "get_module_daily_state", None)
+            if callable(getter):
+                raw = getter(module_id)
+                if isinstance(raw, Mapping) and raw:
+                    return raw
+        v_ledger = getattr(view, "daily_ledger", None)
+        if isinstance(v_ledger, Mapping):
+            ledger_day = str(v_ledger.get("dayKey") or "").strip()
+            if not ledger_day or ledger_day == day_key:
+                ms = v_ledger.get("moduleStates")
+                if isinstance(ms, Mapping):
+                    raw = ms.get(module_id)
+                    if isinstance(raw, Mapping):
+                        return raw
+    if ctx is not None:
+        c_ledger = getattr(ctx, "daily_ledger", None)
+        if isinstance(c_ledger, Mapping):
+            ledger_day = str(c_ledger.get("dayKey") or "").strip()
+            if not ledger_day or ledger_day == day_key:
+                ms = c_ledger.get("moduleStates")
+                if isinstance(ms, Mapping):
+                    raw = ms.get(module_id)
+                    if isinstance(raw, Mapping):
+                        return raw
+    return {}
+
+
+async def _persist_weekly_sub_entry(
+    ctx: Any,
+    *,
+    sub_key: str,
+    day_key: str,
+    now_ms: int,
+    entry: Mapping[str, Any],
+) -> None:
+    await persist_module_daily_state(
+        ctx,
+        WEEKLY_LEDGER_MODULE_ID,
+        {sub_key: dict(entry)},
+        day_key=day_key,
+        now_ms=now_ms,
+    )
 
 
 def _serialize_score_record(
@@ -926,6 +991,204 @@ def read_module_cooldown_ms(
     return None
 
 
+WEEKLY_DEFAULT_TIER_LADDER: tuple[int, ...] = (24_000, 20_000, 16_000)
+WEEKLY_DEFAULT_STOP_LOSS_FLOOR: int = 16_000
+
+WeeklyTieredPlanReason = Literal[
+    "time_window",
+    "unlimited_target",
+    "already_reached",
+    "target_feasible",
+    "downgraded",
+    "below_stop_loss_floor",
+]
+
+
+@dataclass(frozen=True)
+class WeeklyTieredTargetPlan:
+    """跨模块共享的周活动阶梯降档（24000 → 20000 → 16000）与 16,000 止损底线规划结果。"""
+
+    should_proceed: bool
+    configured_target_score: int | None
+    effective_target_score: int | None
+    current_score: int
+    projected_total_score: int
+    remaining_score_gap: int | None
+    downgraded: bool
+    stop_loss_triggered: bool
+    reason: WeeklyTieredPlanReason
+
+
+def plan_weekly_tiered_target(
+    *,
+    gating_active: bool = True,
+    stop_condition: str,
+    score_target_raw: str | None = None,
+    configured_target_score: int | None,
+    current_score: int,
+    projected_total_score: int,
+    tier_ladder: tuple[int, ...] = WEEKLY_DEFAULT_TIER_LADDER,
+    stop_loss_floor: int = WEEKLY_DEFAULT_STOP_LOSS_FLOOR,
+) -> WeeklyTieredTargetPlan:
+    """统一周活动阶梯降档与 16,000 分止损底线纯领域裁决（供周日英雄与周三藏品共同复用）。
+
+    统一规范边界：
+    - `not gating_active` 或 `stop_condition != "score"`：按时间段放行，豁免止损底线；
+    - `score_target_raw == "unlimited"` 或 `configured_target_score is None`：不设上限放行，豁免止损底线；
+    - `configured_target_score <= 0` 或 `current_score >= configured_target_score`：已达标停手；
+    - `custom` 与标准档统一逻辑：
+      - 若 `configured_target_score >= stop_loss_floor`：先判断 `projected_total_score >= configured_target_score`；
+        不足则沿 `tier_ladder`（`24000 -> 20000 -> 16000`）降档至满足 `stop_loss_floor <= tier <= configured_target_score`
+        且 `projected_total_score >= tier` 的最高档；若仍无满足档位（含 `< stop_loss_floor`），触发止损；
+      - 若用户显式设置了低于 `stop_loss_floor` 的自定义目标（`custom` 且 `0 < configured_target_score < stop_loss_floor`）：
+        达标可行则按自定义目标执行，否则触发止损。
+    - 降档后若 `current_score >= chosen_target`，直接判 `already_reached` 避免无效多耗。
+    """
+    cur = max(0, int(current_score))
+    projected = max(0, int(projected_total_score))
+    clean_stop = str(stop_condition or "time").strip().lower()
+    clean_raw = str(score_target_raw or "").strip().lower()
+
+    if not gating_active or clean_stop != "score":
+        return WeeklyTieredTargetPlan(
+            should_proceed=True,
+            configured_target_score=None,
+            effective_target_score=None,
+            current_score=cur,
+            projected_total_score=projected,
+            remaining_score_gap=None,
+            downgraded=False,
+            stop_loss_triggered=False,
+            reason="time_window",
+        )
+
+    if clean_raw == "unlimited" or configured_target_score is None:
+        return WeeklyTieredTargetPlan(
+            should_proceed=True,
+            configured_target_score=None,
+            effective_target_score=None,
+            current_score=cur,
+            projected_total_score=projected,
+            remaining_score_gap=None,
+            downgraded=False,
+            stop_loss_triggered=False,
+            reason="unlimited_target",
+        )
+
+    cfg_target = max(0, int(configured_target_score))
+    if cfg_target <= 0 or cur >= cfg_target:
+        return WeeklyTieredTargetPlan(
+            should_proceed=False,
+            configured_target_score=cfg_target,
+            effective_target_score=cfg_target,
+            current_score=cur,
+            projected_total_score=projected,
+            remaining_score_gap=0,
+            downgraded=False,
+            stop_loss_triggered=False,
+            reason="already_reached",
+        )
+
+    floor = max(0, int(stop_loss_floor))
+    chosen_target: int | None = None
+    if cfg_target < floor:
+        if projected >= cfg_target:
+            chosen_target = cfg_target
+    elif projected >= cfg_target:
+        chosen_target = cfg_target
+    elif projected >= floor:
+        for tier in tier_ladder:
+            if floor <= tier <= cfg_target and projected >= tier:
+                chosen_target = tier
+                break
+
+    if chosen_target is None:
+        return WeeklyTieredTargetPlan(
+            should_proceed=False,
+            configured_target_score=cfg_target,
+            effective_target_score=None,
+            current_score=cur,
+            projected_total_score=projected,
+            remaining_score_gap=None,
+            downgraded=False,
+            stop_loss_triggered=True,
+            reason="below_stop_loss_floor",
+        )
+
+    downgraded = chosen_target < cfg_target
+    if cur >= chosen_target:
+        return WeeklyTieredTargetPlan(
+            should_proceed=False,
+            configured_target_score=cfg_target,
+            effective_target_score=chosen_target,
+            current_score=cur,
+            projected_total_score=projected,
+            remaining_score_gap=0,
+            downgraded=downgraded,
+            stop_loss_triggered=False,
+            reason="already_reached",
+        )
+
+    return WeeklyTieredTargetPlan(
+        should_proceed=True,
+        configured_target_score=cfg_target,
+        effective_target_score=chosen_target,
+        current_score=cur,
+        projected_total_score=projected,
+        remaining_score_gap=max(0, chosen_target - cur),
+        downgraded=downgraded,
+        stop_loss_triggered=False,
+        reason="downgraded" if downgraded else "target_feasible",
+    )
+
+
+async def persist_module_cooldowns(
+    ctx: Any,
+    module_id: str,
+    updates: Mapping[str, int | None],
+) -> None:
+    """将模块冷却补丁同步写入 `ctx.runtime_state`（扁平 + 嵌套）、legacy 上下文及持久化 sink。"""
+    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
+    for key, val in updates.items():
+        ns_key = f"{module_id}:{key}"
+        if val is None:
+            cooldowns.pop(ns_key, None)
+        else:
+            cooldowns[ns_key] = int(val)
+
+    updated_rt = dict(ctx.runtime_state)
+    updated_rt["cooldowns"] = cooldowns
+
+    mod_cds_raw = updated_rt.get("moduleCooldowns")
+    mod_cds = dict(mod_cds_raw) if isinstance(mod_cds_raw, Mapping) else {}
+    cur_mod_cd = (
+        dict(mod_cds.get(module_id) or {})
+        if isinstance(mod_cds.get(module_id), Mapping)
+        else {}
+    )
+    for key, val in updates.items():
+        if val is None:
+            cur_mod_cd.pop(key, None)
+        else:
+            cur_mod_cd[key] = int(val)
+    mod_cds[module_id] = cur_mod_cd
+    updated_rt["moduleCooldowns"] = mod_cds
+    ctx.runtime_state = updated_rt
+
+    legacy = (
+        ctx.as_legacy_cycle_context()
+        if hasattr(ctx, "as_legacy_cycle_context")
+        else None
+    )
+    if legacy is not None:
+        legacy.runtime_state = dict(updated_rt)
+
+    if hasattr(ctx, "update_module_cooldowns"):
+        sink = getattr(ctx, "sink", None)
+        if sink is None or hasattr(sink, "update_module_cooldowns"):
+            await ctx.update_module_cooldowns(module_id, dict(updates))
+
+
 def align_due_with_weekly_window(
     raw_due_ms: int,
     decision: WeeklyGatingDecision,
@@ -955,6 +1218,8 @@ __all__ = [
     "HERO_RECRUIT_CARD_WEEKLY_SCORE",
     "HERO_STARUP_WEEKLY_SCORES",
     "PET_WEEKLY_SCORES",
+    "WEEKLY_DEFAULT_STOP_LOSS_FLOOR",
+    "WEEKLY_DEFAULT_TIER_LADDER",
     "WEEKLY_LEDGER_MODULE_ID",
     "WEEKLY_SUB_EVENT_SPECS",
     "WeeklyGatingDecision",
@@ -964,6 +1229,8 @@ __all__ = [
     "WeeklyScoreSource",
     "WeeklySubEventSpec",
     "WeeklySubKey",
+    "WeeklyTieredPlanReason",
+    "WeeklyTieredTargetPlan",
     "WeeklyTimeRange",
     "WeeklyTruthScoreProvider",
     "align_due_with_weekly_window",
@@ -976,7 +1243,11 @@ __all__ = [
     "get_hero_starup_score",
     "get_pet_quality_score",
     "parse_weekly_time_range",
+    "persist_module_cooldowns",
+    "persist_module_daily_state",
+    "plan_weekly_tiered_target",
     "read_module_cooldown_ms",
+    "read_module_daily_state",
     "read_weekly_score_record",
     "record_weekly_estimated_score",
     "record_weekly_verified_score",

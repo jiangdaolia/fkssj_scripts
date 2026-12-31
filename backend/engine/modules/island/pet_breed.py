@@ -59,7 +59,9 @@ from backend.engine.modules.island._pet_breed_state import (
     is_pet_daily_breed_done_today,
     next_shanghai_midnight_ms as _next_shanghai_midnight_ms,
     persist_pet_breed_state as _persist_pet_breed_state,
+    pop_claimed_pending_pets as _pop_claimed_pending_pets,
     read_daily_state_dict as _read_daily_state_dict,
+    read_pending_claim_pets as _read_pending_claim_pets,
     read_snapshot_dict as _read_snapshot_dict,
     read_stored_next_due_ms as _read_stored_next_due_ms,
     read_weekly_aligned_due_ms as _read_weekly_aligned_due_ms,
@@ -154,6 +156,19 @@ def _check_congrats_overlay(ctx: TaskExecutionContext, frame: CapturedFrame) -> 
     return is_pet_congrats_modal(foot_lines)
 
 
+def _extract_congrats_pet_qualities(
+    ctx: TaskExecutionContext, frame: CapturedFrame
+) -> list[str]:
+    """从「恭喜获得」结算浮层提取海兽品质标签（当历史待领记录为空时的视觉兜底）。"""
+    top_lines = ocr_roi(ctx, frame, PET_CONGRATS_ROI, roi_name="pet_breed_congrats_top")
+    joined = " ".join(str(line.text or "") for line in top_lines)
+    qualities: list[str] = []
+    for code, spec in PET_QUALITY_BY_CODE.items():
+        if spec.label in joined:
+            qualities.append(code)
+    return qualities
+
+
 def _resolve_retry_cooldown_s(ctx: TaskExecutionContext) -> int:
     basic_cfg = ctx.get_config_slice("basic")
     if isinstance(basic_cfg, Mapping):
@@ -218,7 +233,11 @@ class IslandPetBreedTask(BaseAutonomousTask):
         weekly_decision = evaluate_weekly_gating("pet", now_ms=view.now_ms, view=view)
         is_suppressed = weekly_decision.gating_active and weekly_decision.suppressed
 
-        if is_suppressed and (not daily_breed_enabled or daily_done):
+        if is_suppressed and (
+            not daily_breed_enabled
+            or daily_done
+            or weekly_decision.phase == "score_reached"
+        ):
             wake_ms = compute_pet_weekly_suppressed_wake_ms(
                 now_ms=view.now_ms,
                 weekly_decision=weekly_decision,
@@ -310,7 +329,11 @@ class IslandPetBreedTask(BaseAutonomousTask):
         if (
             weekly_decision.gating_active
             and weekly_decision.suppressed
-            and (not daily_breed_enabled or daily_done)
+            and (
+                not daily_breed_enabled
+                or daily_done
+                or weekly_decision.phase == "score_reached"
+            )
         ):
             ctx.set_module_output(_ENTRY_WEEKLY_SUPPRESSED_KEY, weekly_decision)
             return EntryVerificationResult.ok(
@@ -406,16 +429,23 @@ class IslandPetBreedTask(BaseAutonomousTask):
         recent_ops: list[dict[str, Any]] = (
             list(snap.get("recentOps", [])) if isinstance(snap.get("recentOps"), list) else []
         )
+        pending_claim_pets: list[dict[str, Any]] = _read_pending_claim_pets(
+            snap, daily_state
+        )
 
         weekly_decision = ctx.get_module_output(_ENTRY_WEEKLY_SUPPRESSED_KEY)
         if not isinstance(weekly_decision, WeeklyGatingDecision):
             weekly_decision = evaluate_weekly_gating("pet", now_ms=now_ms, ctx=ctx)
 
-        # Case 0: 周活动「活动日门控」抑制态且今日无需执行每日养一只 -> 零点击休眠
+        # Case 0: 周活动「活动日门控」抑制态且今日无需执行每日养一只（或已达标刹车） -> 零点击休眠
         if (
             weekly_decision.gating_active
             and weekly_decision.suppressed
-            and (not daily_breed_enabled or daily_breed_done)
+            and (
+                not daily_breed_enabled
+                or daily_breed_done
+                or weekly_decision.phase == "score_reached"
+            )
         ):
             aligned_due = compute_pet_weekly_suppressed_wake_ms(
                 now_ms=now_ms,
@@ -497,6 +527,7 @@ class IslandPetBreedTask(BaseAutonomousTask):
         # Step 1: 自动领取成熟海兽（顶部右侧「可领取」卡片，非周二抑制态下绝对禁点！）
         # ------------------------------------------------------------------
         is_weekly_suppressed = weekly_decision.gating_active and weekly_decision.suppressed
+        congrats_detected_qualities: list[str] = []
         if obs.has_claimable:
             if is_weekly_suppressed:
                 # ADR-0035 红线：实机点击「可领取」会一键全领全部已完工海兽，抑制态下严禁点击
@@ -516,6 +547,9 @@ class IslandPetBreedTask(BaseAutonomousTask):
                     post_claim_frame = capture_frame(ctx)
                     saw_congrats = _check_congrats_overlay(ctx, post_claim_frame)
                     if saw_congrats:
+                        congrats_detected_qualities.extend(
+                            _extract_congrats_pet_qualities(ctx, post_claim_frame)
+                        )
                         safe_click(
                             ctx,
                             PET_REWARD_DISMISS_PT[0],
@@ -544,11 +578,63 @@ class IslandPetBreedTask(BaseAutonomousTask):
             else:
                 skipped_reason = "存在可领取海兽但自动领取开关未开启"
 
+        # Step 1b: 周二活动窗口领取预憋海兽后，按未计分记录累加当日估算积分并复核达标即停（防与当日开育重复双倍计分）
+        skip_step2_after_claim_brake = False
+        if claimed_count > 0:
+            claim_now_ms = live_now_ms(ctx)
+            rem_breeding_slots = sum(1 for s in obs.slots if s.state == "breeding")
+            claimed_entries, pending_claim_pets = _pop_claimed_pending_pets(
+                pending_claim_pets,
+                remaining_breeding_slots=rem_breeding_slots,
+                claimed_count=claimed_count,
+                now_ms=claim_now_ms,
+            )
+            if weekly_decision.gating_active and not is_weekly_suppressed:
+                unscored_qualities: list[str] = []
+                for entry in claimed_entries:
+                    already_scored_today = bool(entry.get("scoredOnBreed", False)) and (
+                        str(entry.get("bredDate") or "").strip() == today_str
+                    )
+                    if not already_scored_today:
+                        q_code = str(entry.get("qualityCode") or "").strip().upper()
+                        if q_code in PET_QUALITY_BY_CODE:
+                            unscored_qualities.append(q_code)
+                if not claimed_entries and congrats_detected_qualities:
+                    unscored_qualities.extend(congrats_detected_qualities)
+
+                claim_score_total = 0
+                for q_code in unscored_qualities:
+                    q_score = get_pet_quality_score(q_code)
+                    if q_score > 0:
+                        await record_weekly_estimated_score(
+                            ctx,
+                            "pet",
+                            delta=q_score,
+                            now_ms=claim_now_ms,
+                            category=f"claim_{q_code}",
+                            count=1,
+                        )
+                        claim_score_total += q_score
+                if claim_score_total > 0:
+                    weekly_score_delta += claim_score_total
+                    recent_ops[0]["detail"] = (
+                        f"已领出预憋成熟海兽 · +{claim_score_total} 估算积分"
+                    )
+                    weekly_decision = evaluate_weekly_gating(
+                        "pet", now_ms=claim_now_ms, ctx=ctx
+                    )
+                    is_weekly_suppressed = (
+                        weekly_decision.gating_active and weekly_decision.suppressed
+                    )
+                    if is_weekly_suppressed and weekly_decision.phase == "score_reached":
+                        skipped_reason = weekly_decision.summary
+                        skip_step2_after_claim_brake = True
+
         # ------------------------------------------------------------------
         # Step 2: 多空槽自动培育（非周二仅放行 1 只最低品质每日养一只；周二按 qualityOrder 放行并控分）
         # ------------------------------------------------------------------
         preempted = False
-        for _slot_round in range(_MAX_BREED_SLOTS_PER_RUN):
+        for _slot_round in range(0 if skip_step2_after_claim_brake else _MAX_BREED_SLOTS_PER_RUN):
             raise_if_interrupted(ctx)
             if ctx.should_preempt():
                 preempted = True
@@ -729,7 +815,17 @@ class IslandPetBreedTask(BaseAutonomousTask):
                         "pet", now_ms=breed_now_ms, ctx=ctx
                     )
 
-            q_label = PET_QUALITY_BY_CODE[candidate.quality_code].label
+            q_spec = PET_QUALITY_BY_CODE[candidate.quality_code]
+            q_label = q_spec.label
+            pending_claim_pets.append(
+                {
+                    "species": candidate.species,
+                    "qualityCode": candidate.quality_code,
+                    "bredDate": _today_shanghai_str(breed_now_ms),
+                    "scoredOnBreed": breed_score_added > 0,
+                    "finishAtMs": breed_now_ms + q_spec.default_duration_s * 1000,
+                }
+            )
             bred_entries.append(
                 {
                     "species": candidate.species,
@@ -790,18 +886,20 @@ class IslandPetBreedTask(BaseAutonomousTask):
                 weekly_decision=weekly_decision,
                 daily_breed_enabled=daily_breed_enabled,
             )
-            if not need_daily_after:
+            if (
+                not need_daily_after
+                or skip_step2_after_claim_brake
+                or weekly_decision.phase == "score_reached"
+            ):
                 next_due_ms = suppressed_base_wake
                 weekly_aligned_due_at = next_due_ms
                 weekly_aligned_mode = "suppressed_idle"
             else:
                 wake_candidates: list[int] = [suppressed_base_wake]
+                # 仅在存在空槽（因暂缺材料/金币未完成每日养一只）时纳入短冷却复检；
+                # 非周二全满槽严禁点击「可领取」，成熟倒计时不会腾出空槽，绝不按 shortest_s 误唤醒！
                 if obs.empty_slot_indices:
                     wake_candidates.append(retry_due_ms)
-                elif shortest_s is not None and shortest_s > 0:
-                    wake_candidates.append(
-                        finish_now_ms + shortest_s * 1000 + PET_BREED_FINISH_BUFFER_MS
-                    )
                 next_due_ms = min(wake_candidates)
                 weekly_aligned_due_at = next_due_ms
                 weekly_aligned_mode = "suppressed_daily_wait"
@@ -887,6 +985,7 @@ class IslandPetBreedTask(BaseAutonomousTask):
             "dailyBreedDone": daily_breed_done,
             "breedSlots": [s.to_dict() for s in result.slots],
             "geneSlots": [s.to_dict() for s in gene_slots.values()],
+            "pendingClaimPets": pending_claim_pets[-6:],
             "recentOps": list(result.recent_ops),
         }
         await _persist_pet_breed_state(

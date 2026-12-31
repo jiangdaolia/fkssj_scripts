@@ -1719,6 +1719,9 @@ class RealExecutionEngine:
         antique_cultivation_due = self._resolve_antique_cultivation_earliest_due_ms(
             session, now_ms=now_ms
         )
+        hero_growth_due = self._resolve_hero_growth_earliest_due_ms(
+            session, now_ms=now_ms
+        )
         league_due = self._resolve_league_hangup_earliest_due_ms(session, now_ms=now_ms)
         league_challenge_due = self._resolve_league_challenge_earliest_due_ms(
             session, now_ms=now_ms
@@ -1737,6 +1740,7 @@ class RealExecutionEngine:
                 treasure_loot_due,
                 free_recruit_due,
                 antique_cultivation_due,
+                hero_growth_due,
                 league_due,
                 league_challenge_due,
                 arena_due,

@@ -21,13 +21,20 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
+from backend.engine.modules.activity._star_up_vision_primitives import (
+    StarUpBtnTextColor,
+    crop_scaled_roi as _crop_scaled,
+    measure_auto_exchange_checkbox_checked as _shared_measure_auto_exchange_checked,
+    measure_red_pixels_ref as _measure_red_pixels,
+    measure_starup_button_visual as _shared_measure_starup_button_visual,
+    parse_shard_ratio as parse_antique_shard_ratio,
+)
 from backend.engine.modules.activity.weekly_policy import get_antique_starup_score
 from backend.engine.modules.hero._batch_recruit_vision import (
     detect_diamond_shortage_prompt,
     is_point_clear_of_forbidden_zones,
 )
 from backend.engine.modules.island._vision_helpers import ocr_roi
-from backend.vision.calibration import REF_WIN_H, REF_WIN_W, crop_ref
 from backend.vision.ports import CapturedFrame
 
 AntiqueQualityCode = Literal["BLUE", "PURPLE", "ORANGE", "RED"]
@@ -50,6 +57,8 @@ ANTIQUE_DETAIL_AUTO_EXCHANGE_BOX_ROI: tuple[int, int, int, int] = (490, 1180, 54
 
 # 蓝色「升星」/「激活」按钮 ROI 与安全点（距 shortage_modal_buy_diamond +70px，距 factory_auto_produce_vip -95px）
 ANTIQUE_DETAIL_ACTION_BTN_ROI: tuple[int, int, int, int] = (210, 1355, 645, 1485)
+# 居中文字区严格避开右上角红感叹号角标（x>=560），避免红感叹号误触发红字拦截
+ANTIQUE_DETAIL_ACTION_BTN_TEXT_ROI: tuple[int, int, int, int] = (290, 1380, 550, 1460)
 ANTIQUE_DETAIL_ACTION_BADGE_ROI: tuple[int, int, int, int] = (560, 1355, 645, 1420)
 ANTIQUE_DETAIL_ACTION_BTN_SAFE_PT: tuple[float, float] = (430.0, 1420.0)
 
@@ -69,6 +78,7 @@ ANTIQUE_CARD_FULL_BAR_RATIO_MIN: float = 0.72
 ANTIQUE_AUTO_EXCHANGE_CHECKED_PX_MIN: float = 120.0
 ANTIQUE_ACTION_BTN_BLUE_PX_MIN: float = 6_000.0
 ANTIQUE_ACTION_BTN_WHITE_TEXT_PX_MIN: float = 400.0
+ANTIQUE_ACTION_BTN_RED_TEXT_PX_MIN: float = 120.0
 ANTIQUE_ACTION_BTN_RED_BADGE_PX_MIN: float = 120.0
 ANTIQUE_NEXT_ARROW_BRIGHT_PX_MIN: float = 200.0
 
@@ -111,10 +121,6 @@ def _build_list_card_slots() -> tuple[AntiqueListCardSlot, ...]:
 
 
 ANTIQUE_LIST_CARD_SLOTS: tuple[AntiqueListCardSlot, ...] = _build_list_card_slots()
-
-_SHARD_RATIO_RE = re.compile(
-    r"(?<![0-9])([0-9Il|Oo]{1,5})\s*[/／]\s*([0-9Il|Oo]{1,5})(?![0-9])"
-)
 
 _LIST_ANCHOR_KEYWORDS: tuple[str, ...] = ("藏品", "总加成", "图鉴", "藏品属性", "藏品库")
 _SUIT_GUARD_KEYWORDS: tuple[str, ...] = (
@@ -193,6 +199,7 @@ class AntiqueDetailModalProbe:
     btn_ocr_text: str
     forbidden_guard_hit: bool
     guard_reason: str = ""
+    btn_text_color: StarUpBtnTextColor = "unknown"
 
 
 @dataclass(frozen=True)
@@ -202,55 +209,6 @@ class AntiqueNextPageArrowProbe:
     has_next_page: bool
     click_pt: tuple[float, float] | None
     bright_px_ref: float
-
-
-def _clean_digits(raw: str) -> str:
-    return (
-        raw.replace("I", "1")
-        .replace("l", "1")
-        .replace("|", "1")
-        .replace("O", "0")
-        .replace("o", "0")
-        .strip()
-    )
-
-
-def parse_antique_shard_ratio(ocr_text: str) -> tuple[int, int] | None:
-    """解析藏品专属碎片进度条 `cur/req`（严禁空读或分母 <= 0）。"""
-    text = str(ocr_text or "").strip()
-    if not text:
-        return None
-    m = _SHARD_RATIO_RE.search(text)
-    if m is None:
-        return None
-    try:
-        cur = int(_clean_digits(m.group(1)))
-        req = int(_clean_digits(m.group(2)))
-    except ValueError:
-        return None
-    if cur < 0 or req <= 0:
-        return None
-    return cur, req
-
-
-def _crop_scaled(
-    frame_bgr: np.ndarray,
-    roi: tuple[int, int, int, int],
-) -> tuple[np.ndarray, float]:
-    h, w = frame_bgr.shape[:2]
-    x1, y1, x2, y2 = roi
-    if w == REF_WIN_W and h == REF_WIN_H:
-        return crop_ref(frame_bgr, x1, y1, x2, y2), 1.0
-    sx = w / float(REF_WIN_W)
-    sy = h / float(REF_WIN_H)
-    crop = crop_ref(
-        frame_bgr,
-        int(round(x1 * sx)),
-        int(round(y1 * sy)),
-        int(round(x2 * sx)),
-        int(round(y2 * sy)),
-    )
-    return crop, max(sx * sy, 1e-6)
 
 
 def classify_antique_quality_from_roi(
@@ -287,24 +245,6 @@ def classify_antique_quality_from_roi(
     }
     best_code: AntiqueQualityCode = max(counts, key=lambda k: counts[k])
     return best_code if counts[best_code] >= 80 else "BLUE"
-
-
-def _measure_red_pixels(
-    frame_bgr: np.ndarray,
-    roi: tuple[int, int, int, int],
-) -> float:
-    if frame_bgr is None or frame_bgr.size == 0:
-        return 0.0
-    crop, scale_area = _crop_scaled(frame_bgr, roi)
-    if crop.size == 0:
-        return 0.0
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    red_mask = (
-        ((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 170))
-        & (hsv[:, :, 1] >= 120)
-        & (hsv[:, :, 2] >= 120)
-    )
-    return float(int(red_mask.sum())) / scale_area
 
 
 def _measure_full_progress_bar_ratio(
@@ -433,55 +373,31 @@ def scan_antique_list_ready_cards(
 
 
 def _measure_auto_exchange_checked(
-    frame_bgr: np.ndarray,
+    frame_bgr: np.ndarray | None,
     auto_exchange_ocr: str,
 ) -> bool:
-    """检测右下 `[ ] 自动兑换` 复选框是否被勾选（Fail-Closed：绿/黄对勾或勾选词即判已勾选）。"""
-    compact = re.sub(r"\s+", "", str(auto_exchange_ocr or ""))
-    if any(kw in compact for kw in ("已勾选", "自动兑换已开启", "✔", "☑")):
-        return True
-    if frame_bgr is None or frame_bgr.size == 0:
-        return True
-    crop, scale_area = _crop_scaled(frame_bgr, ANTIQUE_DETAIL_AUTO_EXCHANGE_BOX_ROI)
-    if crop.size == 0:
-        return True
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    # 勾选态常见为亮绿或亮黄对勾/填充
-    checked_mask = (
-        (
-            ((hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 90))
-            | ((hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 34))
-        )
-        & (hsv[:, :, 1] >= 100)
-        & (hsv[:, :, 2] >= 130)
+    """检测右下 `[ ] 自动兑换` 复选框是否被勾选（复用共享 Fail-Closed 原语）。"""
+    return _shared_measure_auto_exchange_checked(
+        frame_bgr,
+        ANTIQUE_DETAIL_AUTO_EXCHANGE_BOX_ROI,
+        auto_exchange_ocr=auto_exchange_ocr,
+        min_checked_px=ANTIQUE_AUTO_EXCHANGE_CHECKED_PX_MIN,
     )
-    checked_ref = float(int(checked_mask.sum())) / scale_area
-    return checked_ref >= ANTIQUE_AUTO_EXCHANGE_CHECKED_PX_MIN
 
 
-def _measure_action_btn_visual(frame_bgr: np.ndarray) -> tuple[bool, bool, bool]:
-    """检测主动作按钮是否同时满足：蓝底 + 白字 + 右上角红感叹号。"""
-    if frame_bgr is None or frame_bgr.size == 0:
-        return False, False, False
-    btn_crop, scale_area = _crop_scaled(frame_bgr, ANTIQUE_DETAIL_ACTION_BTN_ROI)
-    if btn_crop.size == 0:
-        return False, False, False
-    hsv = cv2.cvtColor(btn_crop, cv2.COLOR_BGR2HSV)
-    blue_mask = (
-        (hsv[:, :, 0] >= 95)
-        & (hsv[:, :, 0] <= 135)
-        & (hsv[:, :, 1] >= 70)
-        & (hsv[:, :, 2] >= 100)
-    )
-    white_mask = (hsv[:, :, 1] <= 55) & (hsv[:, :, 2] >= 200)
-    blue_ref = float(int(blue_mask.sum())) / scale_area
-    white_ref = float(int(white_mask.sum())) / scale_area
-
-    red_badge_ref = _measure_red_pixels(frame_bgr, ANTIQUE_DETAIL_ACTION_BADGE_ROI)
-    return (
-        blue_ref >= ANTIQUE_ACTION_BTN_BLUE_PX_MIN,
-        white_ref >= ANTIQUE_ACTION_BTN_WHITE_TEXT_PX_MIN,
-        red_badge_ref >= ANTIQUE_ACTION_BTN_RED_BADGE_PX_MIN,
+def _measure_action_btn_visual(
+    frame_bgr: np.ndarray | None,
+) -> tuple[bool, StarUpBtnTextColor, bool]:
+    """检测主动作按钮视觉特征：优先拦截红字，正向确认蓝底 + 白字 + 右上红感叹号。"""
+    return _shared_measure_starup_button_visual(
+        frame_bgr,
+        btn_roi=ANTIQUE_DETAIL_ACTION_BTN_ROI,
+        text_roi=ANTIQUE_DETAIL_ACTION_BTN_TEXT_ROI,
+        badge_roi=ANTIQUE_DETAIL_ACTION_BADGE_ROI,
+        min_blue_px=ANTIQUE_ACTION_BTN_BLUE_PX_MIN,
+        min_white_text_px=ANTIQUE_ACTION_BTN_WHITE_TEXT_PX_MIN,
+        min_red_text_px=ANTIQUE_ACTION_BTN_RED_TEXT_PX_MIN,
+        min_badge_red_px=ANTIQUE_ACTION_BTN_RED_BADGE_PX_MIN,
     )
 
 
@@ -529,9 +445,10 @@ def probe_antique_detail_modal(
     shard_req = parsed_ratio[1] if parsed_ratio is not None else None
 
     auto_checked = _measure_auto_exchange_checked(frame.frame_bgr, auto_text)
-    btn_is_blue, btn_has_white, btn_has_red = _measure_action_btn_visual(
+    btn_is_blue, btn_text_color, btn_has_red = _measure_action_btn_visual(
         frame.frame_bgr
     )
+    btn_has_white = btn_text_color == "white"
 
     compact_btn = re.sub(r"\s+", "", btn_text)
     compact_guard = re.sub(r"\s+", "", f"{title_text} {shard_text} {guard_text}")
@@ -564,9 +481,11 @@ def probe_antique_detail_modal(
         guard_reasons.append(
             f"防呆2拦截：专属碎片不足或不可读(cur={shard_cur}, req={shard_req})"
         )
-    if not btn_is_blue or not btn_has_white or not btn_has_red:
+    if btn_text_color == "red":
+        guard_reasons.append("防呆3拦截：动作按钮文字为红字（专属碎片不足），坚决拒点")
+    elif not btn_is_blue or not btn_has_white or not btn_has_red:
         guard_reasons.append(
-            f"防呆3拦截：动作按钮未满足蓝底白字带红感叹号(blue={btn_is_blue}, white={btn_has_white}, red={btn_has_red})"
+            f"防呆3拦截：动作按钮未满足蓝底白字带红感叹号(blue={btn_is_blue}, text={btn_text_color}, red={btn_has_red})"
         )
     if action_kind is None:
         guard_reasons.append(f"按钮未命中允许的升星/激活文案(ocr={btn_text!r})")
@@ -606,6 +525,7 @@ def probe_antique_detail_modal(
         btn_ocr_text=btn_text,
         forbidden_guard_hit=forbidden_hit,
         guard_reason="；".join(guard_reasons),
+        btn_text_color=btn_text_color,
     )
 
 
@@ -639,6 +559,7 @@ def probe_detail_next_page_arrow(
 __all__ = [
     "ANTIQUE_ACTION_BTN_BLUE_PX_MIN",
     "ANTIQUE_ACTION_BTN_RED_BADGE_PX_MIN",
+    "ANTIQUE_ACTION_BTN_RED_TEXT_PX_MIN",
     "ANTIQUE_ACTION_BTN_WHITE_TEXT_PX_MIN",
     "ANTIQUE_AUTO_EXCHANGE_CHECKED_PX_MIN",
     "ANTIQUE_CARD_FULL_BAR_RATIO_MIN",
@@ -646,6 +567,7 @@ __all__ = [
     "ANTIQUE_DETAIL_ACTION_BADGE_ROI",
     "ANTIQUE_DETAIL_ACTION_BTN_ROI",
     "ANTIQUE_DETAIL_ACTION_BTN_SAFE_PT",
+    "ANTIQUE_DETAIL_ACTION_BTN_TEXT_ROI",
     "ANTIQUE_DETAIL_AUTO_EXCHANGE_BOX_ROI",
     "ANTIQUE_DETAIL_AUTO_EXCHANGE_ROI",
     "ANTIQUE_DETAIL_CLOSE_SAFE_PT",

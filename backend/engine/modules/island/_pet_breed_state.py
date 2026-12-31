@@ -230,6 +230,86 @@ def compute_pet_post_window_wake_ms(
     return min(candidates) if candidates else None
 
 
+def read_pending_claim_pets(
+    snap: Mapping[str, Any] | None,
+    daily_state: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """读取尚未领出的海兽培育记录列表（兼容 `pendingClaimPets` 与简化 `pendingClaimQualities`）。"""
+    out: list[dict[str, Any]] = []
+    sources: tuple[Mapping[str, Any] | None, ...] = (snap, daily_state)
+    for src in sources:
+        if not isinstance(src, Mapping):
+            continue
+        raw_list = src.get("pendingClaimPets")
+        if isinstance(raw_list, list) and raw_list:
+            for item in raw_list:
+                if not isinstance(item, Mapping):
+                    continue
+                q_code = str(item.get("qualityCode") or "").strip().upper()
+                if q_code not in PET_QUALITY_BY_CODE:
+                    continue
+                entry: dict[str, Any] = {
+                    "species": str(item.get("species") or "").strip(),
+                    "qualityCode": q_code,
+                    "bredDate": str(item.get("bredDate") or "").strip(),
+                    "scoredOnBreed": bool(item.get("scoredOnBreed", False)),
+                }
+                raw_fin = item.get("finishAtMs")
+                if isinstance(raw_fin, (int, float)) and not isinstance(raw_fin, bool) and int(raw_fin) > 0:
+                    entry["finishAtMs"] = int(raw_fin)
+                out.append(entry)
+            if out:
+                return out
+        raw_quals = src.get("pendingClaimQualities")
+        if isinstance(raw_quals, list) and raw_quals:
+            for q_raw in raw_quals:
+                q_code = str(q_raw or "").strip().upper()
+                if q_code in PET_QUALITY_BY_CODE:
+                    out.append(
+                        {
+                            "species": "",
+                            "qualityCode": q_code,
+                            "bredDate": "",
+                            "scoredOnBreed": False,
+                        }
+                    )
+            if out:
+                return out
+    return out
+
+
+def pop_claimed_pending_pets(
+    pending_pets: list[dict[str, Any]],
+    *,
+    remaining_breeding_slots: int,
+    claimed_count: int,
+    now_ms: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """根据领取后剩余培育中槽位数与预计完工时间，从待领队列中拆分出本轮已领出的海兽记录。"""
+    if not pending_pets or claimed_count <= 0:
+        return [], list(pending_pets)
+
+    claimed: list[dict[str, Any]] = []
+    still_pending: list[dict[str, Any]] = []
+    for entry in pending_pets:
+        fin_ms = entry.get("finishAtMs")
+        if isinstance(fin_ms, int) and fin_ms <= int(now_ms):
+            claimed.append(entry)
+        else:
+            still_pending.append(entry)
+
+    # 若无 finishAtMs 或仍多于当前剩余培育中槽位数，按 FIFO 弹出最早开育的已完工记录
+    safe_breeding = max(0, int(remaining_breeding_slots))
+    while len(still_pending) > safe_breeding:
+        claimed.append(still_pending.pop(0))
+
+    # 明确发生了领取但队列里所有项都未标完工：至少领出最早的 1 条
+    if not claimed and still_pending:
+        claimed.append(still_pending.pop(0))
+
+    return claimed, still_pending
+
+
 async def persist_pet_breed_state(
     ctx: TaskExecutionContext,
     *,
@@ -256,13 +336,15 @@ async def persist_pet_breed_state(
         snap_dict.pop("weeklyAlignedMode", None)
 
     today = today_shanghai_str(now_ms)
-    daily_payload = {
+    daily_payload: dict[str, Any] = {
         "dailyBreedDate": today
         if daily_breed_done
         else snap_dict.get("dailyBreedDate", ""),
         "dailyBreedDone": bool(daily_breed_done),
         "lastBredSpecies": last_bred_species,
     }
+    if isinstance(snap_dict.get("pendingClaimPets"), list):
+        daily_payload["pendingClaimPets"] = list(snap_dict["pendingClaimPets"])
     daily_state_all = dict(ctx.runtime_state.get("daily_state") or {})
     daily_state_all[module_id] = dict(daily_payload)
 
