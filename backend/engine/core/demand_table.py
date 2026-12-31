@@ -51,6 +51,10 @@ def _disabled_demand_sources_from_projection(
             clean_ds = str(ds or "").strip()
             if clean_ds:
                 disabled.add(clean_ds)
+    for raw_ds in getattr(projection, "disabled_demand_sources", ()):
+        clean_ds = str(raw_ds or "").strip()
+        if clean_ds:
+            disabled.add(clean_ds)
     connected = set(projection.connected_modules)
     if (not connected or "island.cargo" in connected) and not projection.trade.enabled:
         disabled.add("trade")
@@ -58,6 +62,11 @@ def _disabled_demand_sources_from_projection(
         disabled.add("resident")
     if (not connected or "guild.order" in connected) and not projection.guild_recruitment.enabled:
         disabled.add("guild")
+    if (
+        (not connected or "activity.weekOrder" in connected)
+        and getattr(projection, "week_order_enabled", None) is False
+    ):
+        disabled.add("weekOrder")
     if (not connected or "island.farm" in connected) and not (
         projection.farm.enabled and projection.farm.planting_enabled
     ):

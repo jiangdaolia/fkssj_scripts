@@ -83,6 +83,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "island.cargo",
         "guild.order",
         "island.resident",
+        "activity.weekOrder",
         "island.museum",
         "island.equip",
         "island.pet.breed",
@@ -123,6 +124,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "island.cargo",
         "island.resident",
         "guild.order",
+        "activity.weekOrder",
         "hero.recruit",
         "antique.recruit",
         "welfare.daily",
@@ -471,6 +473,7 @@ async def test_gather_and_floater_resource_card_dedup_across_all_checkpoints_and
         "积分赛",
         "福利",
         "世界",
+        "活动",
     }
 
     await engine.stop(acc_id)

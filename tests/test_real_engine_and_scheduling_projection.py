@@ -133,7 +133,7 @@ def test_read_only_12_demand_priority_pruning_zero_ghost_reservations_and_topolo
     assert dropped["museum"] == "unimplemented"
     assert dropped["guildShip"] == "unimplemented"
     assert dropped["heroRaid"] == "unimplemented"
-    assert dropped["weekOrder"] == "unimplemented"
+    assert dropped["weekOrder"] == "switch_disabled"
     assert dropped["building"] == "unimplemented"
     assert dropped["refugee"] == "unimplemented"
     assert dropped["petAdvance"] == "unimplemented"
@@ -745,18 +745,23 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
             assert cap_data["logCards"]["联盟"] == "partial"
             assert cap_data["logCards"]["资源"] == "partial"
             assert cap_data["logCards"]["世界"] == "partial"
+            assert cap_data["logCards"]["活动"] == "partial"
             assert cap_data["tabs"]["world"]["status"] == "partial"
+            assert cap_data["tabs"]["activity"]["status"] == "partial"
+            assert cap_data["tabs"]["activity"]["label"] == "部分实现 1/16"
+            assert cap_data["sections"]["activity:不差钱商人"] == "partial"
+            assert cap_data["demandSources"]["weekOrder"] == "connected"
 
             # 所有 unimplemented 日志卡片严格不含任何模块数据（零 Mock 模拟污染）；
-            # connected (登录与连接 / 贸易港口 2 张) 与 partial (14 张) 共 16 张卡片由真实引擎投射
+            # connected 与 partial 共 19 张卡片由真实引擎投射，剩余 6 张未实现
             unimplemented_cards = {
                 card for card, st in cap_data["logCards"].items() if st == "unimplemented"
             }
             active_real_cards = {
                 card for card, st in cap_data["logCards"].items() if st in ("connected", "partial")
             }
-            assert len(unimplemented_cards) == 7
-            assert len(active_real_cards) == 18
+            assert len(unimplemented_cards) == 6
+            assert len(active_real_cards) == 19
             for u_card in unimplemented_cards:
                 assert u_card not in real_state["modules"], f"未实现卡片 {u_card} 不应混入快照数据"
             for c_card in active_real_cards:

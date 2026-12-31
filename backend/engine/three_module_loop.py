@@ -113,11 +113,12 @@ STAGE_AFK_ALLOWED_TASK_IDS: tuple[str, ...] = ("welfare.daily:idle_chest",)
 # 试炼副本纯免费扫荡模块：受 `battle.trial.enabled` 与每日 `FinishScope.DAILY` 持久化门控
 TRIAL_ALLOWED_MODULE_IDS: tuple[str, ...] = ("battle.trial",)
 
-# 订单/消费类独立循环模块（贸易港口、居民订单、联盟募兵）：均受各自控制台开关门控，缺料时写模块需求表协同工厂/农田
+# 订单/消费类独立循环模块（贸易港口、居民订单、联盟募兵、不差钱商人）：均受各自控制台开关门控，缺料时写模块需求表协同工厂/农田
 ORDER_MODULES_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "island.cargo",
     "island.resident",
     "guild.order",
+    "activity.weekOrder",
 )
 
 # 基地设施经验气泡模块（任务级白名单）：受 `island.building.enabled` 门控（绝不连带放行硬编码坐标的 collector）

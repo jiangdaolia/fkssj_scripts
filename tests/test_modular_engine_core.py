@@ -1460,6 +1460,7 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
                 "museum",
                 "guild",
                 "resident",
+                "weekOrder",
                 "factory",
             ]
             save_res = await client.put(

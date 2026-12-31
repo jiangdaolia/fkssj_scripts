@@ -115,19 +115,18 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             assert real_cap["sections"]["island:家园"] == "partial"
             assert real_cap["sections"]["world:搁浅的货轮"] == "connected"
             assert real_cap["sections"]["welfare:福利"] == "partial"
-            # 12 类需求源中 4 类已实现、1 类部分实现（museum 仅探宝派遣，不含工厂需求源）、7 类尚未实现
+            # 12 类需求源中 5 类已实现、1 类部分实现（museum 仅探宝派遣，不含工厂需求源）、6 类尚未实现
             connected_demands = {
                 k for k, v in real_cap["demandSources"].items() if v == "connected"
             }
             unimplemented_demands = {
                 k for k, v in real_cap["demandSources"].items() if v == "unimplemented"
             }
-            assert connected_demands == {"trade", "guild", "resident", "factory"}
+            assert connected_demands == {"trade", "guild", "resident", "weekOrder", "factory"}
             assert real_cap["demandSources"]["museum"] == "partial"
             assert unimplemented_demands == {
                 "guildShip",
                 "heroRaid",
-                "weekOrder",
                 "building",
                 "refugee",
                 "petAdvance",
@@ -135,11 +134,14 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             # 页签顶栏聚合实现进度涵盖规范文案（福利页签含「福利」6/18 与「激励广告」8/8）
             assert real_cap["sections"]["welfare:激励广告"] == "connected"
             assert real_cap["logCards"]["福利"] == "partial"
+            assert real_cap["logCards"]["活动"] == "partial"
+            assert real_cap["sections"]["activity:不差钱商人"] == "partial"
             assert real_cap["tabs"]["welfare"]["status"] == "partial"
             assert real_cap["tabs"]["welfare"]["label"] == "部分实现 2/2"
             assert real_cap["tabs"]["island"]["label"] == "部分实现 11/17"
             assert real_cap["tabs"]["world"]["label"] == "部分实现 6/14"
-            assert real_cap["tabs"]["activity"]["label"] == "尚未实现"
+            assert real_cap["tabs"]["activity"]["status"] == "partial"
+            assert real_cap["tabs"]["activity"]["label"] == "部分实现 1/16"
 
 
 @pytest.mark.asyncio

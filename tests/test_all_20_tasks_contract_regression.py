@@ -83,6 +83,7 @@ EXPECTED_13_MODULE_IDS: frozenset[str] = frozenset(
         "island.cargo",
         "guild.order",
         "island.resident",
+        "activity.weekOrder",
         "island.museum",
         "island.equip",
         "island.pet.breed",
@@ -120,6 +121,7 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "island.cargo:berth_3",
         "guild.order:recruit",
         "island.resident:deliver",
+        "activity.weekOrder:deliver",
         "island.museum:explore",
         "island.equip:forge",
         "island.pet.breed:breed",
@@ -266,13 +268,13 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     reg = build_default_module_registry()
     expected_default_modules = EXPECTED_13_MODULE_IDS
     expected_default_tasks = EXPECTED_20_TASK_IDS
-    assert len(expected_default_modules) == 29
-    assert len(expected_default_tasks) == 37
+    assert len(expected_default_modules) == 30
+    assert len(expected_default_tasks) == 38
     assert frozenset(reg.module_ids) == expected_default_modules
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 37
-    assert len(all_units) == 37
+    assert len(all_descs) == 38
+    assert len(all_units) == 38
     assert {t.task_id for t in all_descs} == expected_default_tasks
     assert {u.descriptor.task_id for u in all_units} == expected_default_tasks
 
@@ -311,6 +313,7 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
 def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> None:
     """校验全部 20 个真实调度任务均已纳入批次 A/B/C 离线 6 项契约测试矩阵，零遗漏、零跳过、零豁免。"""
     from tests import (
+        test_activity_week_order_contract as week_order_contract,
         test_arena_9h_sweep as arena_contract,
         test_city_war_contract as city_war_contract,
         test_contract_batch_a_gather_and_basic as batch_a,
@@ -378,11 +381,13 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         # City War (城战自动出征与宝箱 + 19:45 城战前满血维修)
         city_war_contract._build_city_war_scenario(),
         city_war_contract._build_city_war_prewar_repair_scenario(),
+        # Activity Week Order (不差钱商人自动化闭环, #312 / #315)
+        week_order_contract._build_week_order_scenario(),
     ]
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
-    assert len(scenarios) == 37
+    assert len(scenarios) == 38
     assert len(scenarios) == len(EXPECTED_20_TASK_IDS)
     assert covered_ids == EXPECTED_20_TASK_IDS
 
@@ -390,6 +395,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
     for mod in (
         arena_contract,
         city_war_contract,
+        week_order_contract,
         batch_a,
         batch_b,
         batch_c,
