@@ -101,6 +101,12 @@ FREE_RECRUIT_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "antique.recruit",
 )
 
+# 藏品核心培养模块（零万能碎片升星/激活 + 周三小步迭代省券闭环，ADR-0037 / Issue #322）
+ANTIQUE_CORE_ALLOWED_MODULE_IDS: tuple[str, ...] = ("antique.core",)
+
+# 英雄自动升星与周日英雄培育模块：受 `hero.starUp` 与周活动日门控/持久化冷却门控（Issue #321）
+HERO_GROWTH_ALLOWED_MODULE_IDS: tuple[str, ...] = ("hero.growth",)
+
 # 竞技场定时扫荡（每 9 小时扫荡完所有挑战券）：受 `battle.arena.enabled && battle.arena.sweep` 门控
 ARENA_ALLOWED_MODULE_IDS: tuple[str, ...] = ("battle.arena",)
 
@@ -522,7 +528,7 @@ def resolve_earliest_equip_due_ms(
     desired_config: Mapping[str, Any] | None = None,
     now_ms: int | None = None,
 ) -> int | None:
-    """读取装备厂（`island.equip:forge`）下一次计划唤醒时间戳（含锻造完工倒计时与缺料复检；仅在开关开启时生效）。"""
+    """读取装备厂（`island.equip:forge`）下一次计划唤醒时间戳（含周活动日门控对齐、锻造完工倒计时与缺料复检；仅在开关开启时生效）。"""
     cfg = desired_config
     if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
         cfg = ctx.desired_config
@@ -539,7 +545,25 @@ def resolve_earliest_equip_due_ms(
         ):
             return None
 
-    return _resolve_module_cooldown_due_ms(
+    weekly_decision = None
+    if now_ms is not None and (isinstance(cfg, Mapping) or ctx is not None):
+        from backend.engine.modules.activity.weekly_policy import evaluate_weekly_gating
+
+        weekly_decision = evaluate_weekly_gating(
+            "equipment",
+            now_ms=int(now_ms),
+            desired_config=cfg if isinstance(cfg, Mapping) else None,
+            ctx=ctx,
+        )
+        if weekly_decision.gating_active and weekly_decision.suppressed:
+            return (
+                int(weekly_decision.wake_at_ms)
+                if weekly_decision.wake_at_ms is not None
+                and int(weekly_decision.wake_at_ms) > int(now_ms)
+                else None
+            )
+
+    raw_due = _resolve_module_cooldown_due_ms(
         ctx,
         module_id="island.equip",
         output_key="island.equip:forge",
@@ -547,6 +571,29 @@ def resolve_earliest_equip_due_ms(
         runtime_state=runtime_state,
         now_ms=now_ms,
     )
+    if raw_due is not None:
+        rt_map = runtime_state
+        if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+            rt_map = ctx.runtime_state
+        aligned_due = _resolve_module_cooldown_due_ms(
+            ctx,
+            module_id="island.equip",
+            output_key="",
+            cooldown_key="weekly_aligned_due_at",
+            runtime_state=rt_map,
+            now_ms=None,
+        )
+        if aligned_due is not None and raw_due == aligned_due:
+            return None
+        if (
+            weekly_decision is not None
+            and weekly_decision.gating_active
+            and weekly_decision.window_end_ms is not None
+            and weekly_decision.next_window_start_ms is not None
+            and raw_due >= int(weekly_decision.window_end_ms)
+        ):
+            return int(weekly_decision.next_window_start_ms)
+    return raw_due
 
 
 def resolve_earliest_pet_breed_due_ms(
@@ -556,15 +603,17 @@ def resolve_earliest_pet_breed_due_ms(
     desired_config: Mapping[str, Any] | None = None,
     now_ms: int | None = None,
 ) -> int | None:
-    """读取海兽培育室（`island.pet.breed:breed`）下一次计划唤醒时间戳（最短成熟倒计时或复检冷却）。"""
+    """读取海兽培育室（`island.pet.breed:breed`）下一次计划唤醒时间戳（含周活动日门控、每日养一只跨日唤醒与最短成熟倒计时）。"""
     cfg = desired_config
     if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
         cfg = ctx.desired_config
+    pet_cfg: Mapping[str, Any] | None = None
     if isinstance(cfg, Mapping):
         island_cfg = cfg.get("island")
-        pet_cfg = island_cfg.get("pet") if isinstance(island_cfg, Mapping) else None
+        raw_pet = island_cfg.get("pet") if isinstance(island_cfg, Mapping) else None
+        pet_cfg = raw_pet if isinstance(raw_pet, Mapping) else None
         if not (
-            isinstance(pet_cfg, Mapping)
+            pet_cfg is not None
             and bool(pet_cfg.get("enabled", False))
             and (
                 bool(pet_cfg.get("claim", True))
@@ -574,14 +623,123 @@ def resolve_earliest_pet_breed_due_ms(
         ):
             return None
 
-    return _resolve_module_cooldown_due_ms(
+    rt_map = runtime_state
+    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+        rt_map = ctx.runtime_state
+
+    weekly_decision = None
+    daily_breed_enabled = bool(pet_cfg.get("dailyBreed", False)) if pet_cfg is not None else False
+    daily_done = False
+
+    if now_ms is not None and (isinstance(cfg, Mapping) or ctx is not None):
+        from backend.engine.modules.activity.weekly_policy import evaluate_weekly_gating
+        from backend.engine.modules.island._pet_breed_state import (
+            compute_pet_post_window_wake_ms,
+            compute_pet_weekly_suppressed_wake_ms,
+            is_pet_daily_breed_done_today,
+        )
+
+        weekly_decision = evaluate_weekly_gating(
+            "pet",
+            now_ms=int(now_ms),
+            desired_config=cfg if isinstance(cfg, Mapping) else None,
+            ctx=ctx,
+        )
+        daily_done = is_pet_daily_breed_done_today(
+            rt_map,
+            "island.pet.breed",
+            int(now_ms),
+            daily_ledger=getattr(ctx, "daily_ledger", None) if ctx is not None else None,
+            ctx=ctx,
+        )
+        if weekly_decision.gating_active and weekly_decision.suppressed:
+            suppressed_wake = compute_pet_weekly_suppressed_wake_ms(
+                now_ms=int(now_ms),
+                weekly_decision=weekly_decision,
+                daily_breed_enabled=daily_breed_enabled,
+            )
+            if (
+                not daily_breed_enabled
+                or daily_done
+                or weekly_decision.phase == "score_reached"
+            ):
+                return suppressed_wake if suppressed_wake > int(now_ms) else None
+
+            raw_sup_due = _resolve_module_cooldown_due_ms(
+                ctx,
+                module_id="island.pet.breed",
+                output_key="island.pet.breed:breed",
+                cooldown_key="breed_next_due_at",
+                runtime_state=rt_map,
+                now_ms=now_ms,
+            )
+            if raw_sup_due is None:
+                return None
+            aligned_due = _resolve_module_cooldown_due_ms(
+                ctx,
+                module_id="island.pet.breed",
+                output_key="",
+                cooldown_key="weekly_aligned_due_at",
+                runtime_state=rt_map,
+                now_ms=None,
+            )
+            snap = (
+                rt_map.get("petBreedSnapshot")
+                if isinstance(rt_map, Mapping)
+                else None
+            )
+            aligned_mode = (
+                str(snap.get("weeklyAlignedMode") or "").strip()
+                if isinstance(snap, Mapping)
+                else ""
+            )
+            if (
+                aligned_due is not None
+                and raw_sup_due == aligned_due
+                and aligned_mode == "suppressed_idle"
+            ):
+                return None
+            return min(raw_sup_due, suppressed_wake)
+
+    raw_due = _resolve_module_cooldown_due_ms(
         ctx,
         module_id="island.pet.breed",
         output_key="island.pet.breed:breed",
         cooldown_key="breed_next_due_at",
-        runtime_state=runtime_state,
+        runtime_state=rt_map,
         now_ms=now_ms,
     )
+    if raw_due is not None:
+        aligned_due = _resolve_module_cooldown_due_ms(
+            ctx,
+            module_id="island.pet.breed",
+            output_key="",
+            cooldown_key="weekly_aligned_due_at",
+            runtime_state=rt_map,
+            now_ms=None,
+        )
+        if aligned_due is not None and raw_due == aligned_due:
+            return None
+        if (
+            weekly_decision is not None
+            and now_ms is not None
+            and weekly_decision.gating_active
+            and not (daily_breed_enabled and not daily_done)
+            and weekly_decision.window_end_ms is not None
+            and raw_due >= int(weekly_decision.window_end_ms)
+        ):
+            from backend.engine.modules.island._pet_breed_state import (
+                compute_pet_post_window_wake_ms,
+            )
+
+            post_wake = compute_pet_post_window_wake_ms(
+                now_ms=int(now_ms),
+                weekly_decision=weekly_decision,
+                daily_breed_enabled=daily_breed_enabled,
+            )
+            if post_wake is not None:
+                return post_wake
+    return raw_due
 
 
 def resolve_earliest_treasure_loot_due_ms(
@@ -651,70 +809,58 @@ def resolve_earliest_free_recruit_due_ms(
     now_ms: int | None = None,
     allowed_module_ids: Sequence[str] | None = None,
 ) -> int | None:
-    """读取英雄/藏品纯免费倒计时下一次最早计划唤醒时间戳（仅计入已启用且被白名单放行的模块）。"""
-    from backend.engine.modules.antique.free_recruit import (
-        ANTIQUE_FREE_RECRUIT_MODULE_ID,
-        ANTIQUE_FREE_RECRUIT_TASK_ID,
-        is_antique_free_recruit_enabled,
-    )
-    from backend.engine.modules.hero.free_recruit import (
-        HERO_FREE_RECRUIT_MODULE_ID,
-        HERO_FREE_RECRUIT_TASK_ID,
-        is_hero_free_recruit_enabled,
-        read_free_recruit_next_due_ms,
+    """读取英雄/藏品纯免费与付费批量招募下一次最早计划唤醒时间戳（薄转发至 `hero._batch_recruit_card`）。"""
+    from backend.engine.modules.hero._batch_recruit_card import (
+        resolve_free_and_paid_recruit_due_ms,
     )
 
-    cfg = desired_config
-    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
-        cfg = ctx.desired_config
-    rt_map = runtime_state
-    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
-        rt_map = ctx.runtime_state
-
-    allowed_set = (
-        {str(m).strip() for m in allowed_module_ids if str(m).strip()}
-        if allowed_module_ids is not None
-        else None
+    return resolve_free_and_paid_recruit_due_ms(
+        ctx,
+        runtime_state=runtime_state,
+        desired_config=desired_config,
+        now_ms=now_ms,
+        allowed_module_ids=allowed_module_ids,
     )
 
-    module_specs = (
-        (
-            HERO_FREE_RECRUIT_MODULE_ID,
-            HERO_FREE_RECRUIT_TASK_ID,
-            is_hero_free_recruit_enabled,
-        ),
-        (
-            ANTIQUE_FREE_RECRUIT_MODULE_ID,
-            ANTIQUE_FREE_RECRUIT_TASK_ID,
-            is_antique_free_recruit_enabled,
-        ),
+
+def resolve_earliest_antique_cultivation_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取藏品培养与周三藏品活动（`antique.core:cultivate`）下一次最早唤醒时间戳。"""
+    from backend.engine.modules.antique._cultivation_policy import (
+        resolve_antique_cultivation_due_ms,
     )
-    candidates: list[int] = []
 
-    for mod_id, task_id, is_enabled_fn in module_specs:
-        if allowed_set is not None and mod_id not in allowed_set:
-            continue
-        if isinstance(cfg, Mapping) and not is_enabled_fn(cfg):
-            continue
+    return resolve_antique_cultivation_due_ms(
+        ctx,
+        runtime_state=runtime_state,
+        desired_config=desired_config,
+        now_ms=now_ms,
+    )
 
-        if ctx is not None:
-            raw_out = ctx.get_module_output(task_id)
-            due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
-            if due_out is not None:
-                candidates.append(due_out)
 
-        stored_due = read_free_recruit_next_due_ms(rt_map, mod_id)
-        if stored_due is not None:
-            candidates.append(stored_due)
+def resolve_earliest_hero_growth_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取英雄自动升星（`hero.growth:star_up`）下一次计划唤醒时间戳（薄转发至 `hero._hero_growth_policy`）。"""
+    from backend.engine.modules.hero._hero_growth_policy import (
+        resolve_hero_growth_due_ms,
+    )
 
-    if not candidates:
-        return None
-    if now_ms is not None:
-        future = [ts for ts in candidates if ts > int(now_ms)]
-        if future:
-            return min(future)
-        return None
-    return min(candidates)
+    return resolve_hero_growth_due_ms(
+        ctx,
+        runtime_state=runtime_state,
+        desired_config=desired_config,
+        now_ms=now_ms,
+    )
 
 
 def resolve_earliest_idle_chest_due_ms(
@@ -1044,6 +1190,8 @@ def compute_shortest_production_wake_at_ms(
     earliest_pet_breed_ms: int | None = None,
     earliest_treasure_loot_ms: int | None = None,
     earliest_free_recruit_ms: int | None = None,
+    earliest_antique_cultivation_ms: int | None = None,
+    earliest_hero_growth_ms: int | None = None,
     earliest_idle_chest_ms: int | None = None,
     earliest_league_hangup_ms: int | None = None,
     earliest_league_challenge_ms: int | None = None,
@@ -1126,6 +1274,20 @@ def compute_shortest_production_wake_at_ms(
         recruit_target_ms = int(earliest_free_recruit_ms)
         if recruit_target_ms > now_i:
             candidates.append((recruit_target_ms, "free_recruit_due"))
+
+    if earliest_antique_cultivation_ms is not None and not isinstance(
+        earliest_antique_cultivation_ms, bool
+    ):
+        antique_cult_target_ms = int(earliest_antique_cultivation_ms)
+        if antique_cult_target_ms > now_i:
+            candidates.append((antique_cult_target_ms, "antique_cultivation_due"))
+
+    if earliest_hero_growth_ms is not None and not isinstance(
+        earliest_hero_growth_ms, bool
+    ):
+        hero_growth_target_ms = int(earliest_hero_growth_ms)
+        if hero_growth_target_ms > now_i:
+            candidates.append((hero_growth_target_ms, "hero_growth_due"))
 
     if earliest_idle_chest_ms is not None and not isinstance(
         earliest_idle_chest_ms, bool
@@ -1275,6 +1437,7 @@ def resolve_default_independent_group_wake_ms(
 
 
 __all__ = [
+    "ANTIQUE_CORE_ALLOWED_MODULE_IDS",
     "ARENA_ALLOWED_MODULE_IDS",
     "BUILDING_BUBBLES_ALLOWED_TASK_IDS",
     "CITY_WAR_ALLOWED_MODULE_IDS",
@@ -1291,6 +1454,7 @@ __all__ = [
     "FARM_LOOP_GROUP_ID",
     "FLOATER_ALLOWED_MODULE_IDS",
     "FREE_RECRUIT_ALLOWED_MODULE_IDS",
+    "HERO_GROWTH_ALLOWED_MODULE_IDS",
     "HOMELAND_ALLOWED_MODULE_IDS",
     "LEAGUE_ALLOWED_MODULE_IDS",
     "MUSEUM_ALLOWED_MODULE_IDS",
@@ -1310,6 +1474,7 @@ __all__ = [
     "compute_farm_wakeup_at_ms",
     "compute_shortest_production_wake_at_ms",
     "resolve_default_independent_group_wake_ms",
+    "resolve_earliest_antique_cultivation_due_ms",
     "resolve_earliest_arena_sweep_due_ms",
     "resolve_earliest_equip_due_ms",
     "resolve_earliest_pet_breed_due_ms",
@@ -1319,6 +1484,7 @@ __all__ = [
     "resolve_earliest_farm_mature_ms",
     "resolve_earliest_floater_due_ms",
     "resolve_earliest_free_recruit_due_ms",
+    "resolve_earliest_hero_growth_due_ms",
     "resolve_earliest_homeland_workshop_due_ms",
     "resolve_earliest_idle_chest_due_ms",
     "resolve_earliest_league_challenge_due_ms",

@@ -21,6 +21,12 @@ from backend.engine.core.contracts import (
     TaskRole,
 )
 from backend.engine.modules.hero.ad_recruit import ANTIQUE_TAB_SAFE_PT, RecruitTarget
+from backend.engine.modules.hero.batch_recruit import (
+    ANTIQUE_BATCH_RECRUIT_TASK_ID,
+    AntiqueBatchRecruitTask,
+    is_antique_paid_recruit_enabled,
+    merge_batch_recruit_into_card,
+)
 from backend.engine.modules.hero.free_recruit import (
     _BaseFreeRecruitTask,
     build_free_recruit_card,
@@ -90,17 +96,21 @@ class AntiqueFreeRecruitModule(BaseGameplayModule):
         target_card="藏品",
         priority=57,
     )
-    tasks: tuple[TaskDescriptor, ...] = (AntiqueFreeRecruitTask.descriptor,)
+    tasks: tuple[TaskDescriptor, ...] = (
+        AntiqueFreeRecruitTask.descriptor,
+        AntiqueBatchRecruitTask.descriptor,
+    )
 
     def __init__(self) -> None:
         self._free_unit = AntiqueFreeRecruitTask(module_id=self.descriptor.module_id)
-        self.units: tuple[AutonomousTaskUnit, ...] = (self._free_unit,)
+        self._batch_unit = AntiqueBatchRecruitTask(module_id=self.descriptor.module_id)
+        self.units: tuple[AutonomousTaskUnit, ...] = (self._free_unit, self._batch_unit)
 
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return self.units
 
     def build_card(self, ctx: CycleContext) -> CardContribution | None:
-        return build_free_recruit_card(
+        base_card = build_free_recruit_card(
             ctx,
             module_id=self.descriptor.module_id,
             task_id=self._free_unit.descriptor.task_id,
@@ -108,6 +118,14 @@ class AntiqueFreeRecruitModule(BaseGameplayModule):
             target_label="藏品免费搜集",
             switch_hint="藏品 › 藏品 › 自动搜集",
             enabled=is_antique_free_recruit_enabled(ctx),
+        )
+        return merge_batch_recruit_into_card(
+            base_card,
+            ctx,
+            target="antique",
+            module_id=self.descriptor.module_id,
+            task_id=ANTIQUE_BATCH_RECRUIT_TASK_ID,
+            paid_enabled=is_antique_paid_recruit_enabled(ctx),
         )
 
 

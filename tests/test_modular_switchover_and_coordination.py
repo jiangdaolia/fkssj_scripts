@@ -88,8 +88,10 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "island.equip",
         "island.pet.breed",
         "island.homeland",
+        "hero.growth",
         "hero.recruit",
         "antique.recruit",
+        "antique.core",
         "welfare.daily",
         "welfare.adShop",
         "hero.adRecruit",
@@ -125,6 +127,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "island.resident",
         "guild.order",
         "activity.weekOrder",
+        "hero.growth",
         "hero.recruit",
         "antique.recruit",
         "welfare.daily",
@@ -143,6 +146,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "island.equip",
         "island.pet.breed",
         "island.homeland",
+        "antique.core",
         "battle.arena",
         "battle.league",
         "world.treasureLoot",
@@ -151,7 +155,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         v == "unimplemented"
         for k, v in caps.items()
         if k not in expected_connected
-        and k not in {"island.museum", "island.equip", "island.pet.breed", "island.homeland", "battle.arena", "battle.league", "world.treasureLoot"}
+        and k not in {"island.museum", "island.equip", "island.pet.breed", "island.homeland", "antique.core", "battle.arena", "battle.league", "world.treasureLoot"}
     )
 
     # build_default_capabilities("wechat_vision") 也与注册表完全一致

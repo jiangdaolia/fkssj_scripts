@@ -531,6 +531,7 @@ def build_default_module_registry(
     else:
         from backend.engine.modules.activity.week_order import ActivityWeekOrderModule
         from backend.engine.modules.antique.ad_recruit import AntiqueAdRecruitModule
+        from backend.engine.modules.antique.cultivation import AntiqueCoreModule
         from backend.engine.modules.antique.free_recruit import AntiqueFreeRecruitModule
         from backend.engine.modules.battle.arena import BattleArenaModule
         from backend.engine.modules.battle.league import BattleLeagueModule
@@ -541,6 +542,7 @@ def build_default_module_registry(
         from backend.engine.modules.guild.order import GuildOrderModule
         from backend.engine.modules.hero.ad_recruit import HeroAdRecruitModule
         from backend.engine.modules.hero.free_recruit import HeroFreeRecruitModule
+        from backend.engine.modules.hero.star_up import HeroGrowthModule
         from backend.engine.modules.island.basic import IslandBasicModule
         from backend.engine.modules.island.building import IslandBuildingModule
         from backend.engine.modules.island.cargo import IslandCargoModule
@@ -580,8 +582,10 @@ def build_default_module_registry(
                 IslandEquipModule(),
                 IslandPetBreedModule(),
                 IslandHomelandModule(),
+                HeroGrowthModule(),
                 HeroFreeRecruitModule(),
                 AntiqueFreeRecruitModule(),
+                AntiqueCoreModule(),
                 WelfareDailyModule(),
                 WelfareAdShopModule(),
                 HeroAdRecruitModule(),

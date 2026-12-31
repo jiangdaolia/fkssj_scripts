@@ -49,6 +49,12 @@ from backend.engine.modules.hero.ad_recruit import (
     verify_recruit_panel_context,
     withdraw_recruit_panel,
 )
+from backend.engine.modules.hero.batch_recruit import (
+    HERO_BATCH_RECRUIT_TASK_ID,
+    HeroBatchRecruitTask,
+    is_hero_paid_recruit_enabled,
+    merge_batch_recruit_into_card,
+)
 from backend.engine.modules.island._vision_helpers import (
     capture_frame,
     is_clean_hud_frame as _is_clean_hud,
@@ -923,17 +929,21 @@ class HeroFreeRecruitModule(BaseGameplayModule):
         target_card="英雄",
         priority=56,
     )
-    tasks: tuple[TaskDescriptor, ...] = (HeroFreeRecruitTask.descriptor,)
+    tasks: tuple[TaskDescriptor, ...] = (
+        HeroFreeRecruitTask.descriptor,
+        HeroBatchRecruitTask.descriptor,
+    )
 
     def __init__(self) -> None:
         self._free_unit = HeroFreeRecruitTask(module_id=self.descriptor.module_id)
-        self.units: tuple[AutonomousTaskUnit, ...] = (self._free_unit,)
+        self._batch_unit = HeroBatchRecruitTask(module_id=self.descriptor.module_id)
+        self.units: tuple[AutonomousTaskUnit, ...] = (self._free_unit, self._batch_unit)
 
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return self.units
 
     def build_card(self, ctx: CycleContext) -> CardContribution | None:
-        return build_free_recruit_card(
+        base_card = build_free_recruit_card(
             ctx,
             module_id=self.descriptor.module_id,
             task_id=self._free_unit.descriptor.task_id,
@@ -941,6 +951,14 @@ class HeroFreeRecruitModule(BaseGameplayModule):
             target_label="英雄免费招募",
             switch_hint="英雄 › 英雄 › 免费招募",
             enabled=is_hero_free_recruit_enabled(ctx),
+        )
+        return merge_batch_recruit_into_card(
+            base_card,
+            ctx,
+            target="hero",
+            module_id=self.descriptor.module_id,
+            task_id=HERO_BATCH_RECRUIT_TASK_ID,
+            paid_enabled=is_hero_paid_recruit_enabled(ctx),
         )
 
 

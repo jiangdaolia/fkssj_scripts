@@ -720,9 +720,9 @@ def test_registry_capabilities_and_scheduler_wakeup_integration() -> None:
     caps = reg.derive_capabilities()
     assert caps[HERO_FREE_RECRUIT_MODULE_ID] == "connected"
     assert caps[ANTIQUE_FREE_RECRUIT_MODULE_ID] == "connected"
-    # 其余英雄/藏品子功能未实现，保持 unimplemented，组合卡片与分组聚合为 partial
-    assert caps["hero.growth"] == "unimplemented"
-    assert caps["antique.core"] == "unimplemented"
+    # hero.growth 已在 Issue #321 接入零万能碎片自动升星；antique.core 已在 Issue #322 接入零万能碎片升星/激活（不含套装），组合卡片与分组均诚实保持 partial
+    assert caps["hero.growth"] == "connected"
+    assert caps["antique.core"] == "partial"
 
     resolved_caps = resolve_account_capabilities(load_static_asset_bundle(), caps, "wechat_vision")
     sec_caps = resolved_caps["sections"]

@@ -102,13 +102,20 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "island.museum.enabled",
         "island.museum.factor",
         "island.museum.maps",
-        # island.equip (6，装备厂自动领取与自动打造核心闭环)
+        # island.equip (6，装备厂自动领取与自动打造核心闭环 + ADR-0035 周五周活动门控 7 项)
         "island.equip.enabled",
         "island.equip.collect",
         "island.equip.make",
         "island.equip.makeTypes",
         "island.equip.makeQualities",
         "island.equip.universal",
+        "activity.weekly.enabled",
+        "activity.weekly.equipment.enabled",
+        "activity.weekly.equipment.qualityOrder",
+        "activity.weekly.equipment.timeRange",
+        "activity.weekly.equipment.stopCondition",
+        "activity.weekly.equipment.scoreTarget",
+        "activity.weekly.equipment.customScore",
         # island.homeland (10，ADR-0032 家园工坊无钻闭环)
         "island.homeland.enabled",
         "island.homeland.workshop.enabled",
@@ -120,7 +127,7 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "island.homeland.workshop.useCoins",
         "island.homeland.workshop.coinLevel",
         "island.homeland.workshop.buyFree",
-        # island.pet.breed (7)
+        # island.pet.breed (7，海兽培育室核心闭环 + ADR-0035 周二周活动门控 6 项)
         "island.pet.enabled",
         "island.pet.claim",
         "island.pet.breed",
@@ -128,11 +135,36 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "island.pet.breedMinQuality",
         "island.pet.universal",
         "island.pet.dailyBreed",
-        # hero.recruit (1)
+        "activity.weekly.pet.enabled",
+        "activity.weekly.pet.qualityOrder",
+        "activity.weekly.pet.timeRange",
+        "activity.weekly.pet.stopCondition",
+        "activity.weekly.pet.scoreTarget",
+        "activity.weekly.pet.customScore",
+        # hero.growth (2 + ADR-0036 周日英雄培育门控 5 项，含 Issue #321 零万能碎片自动升星与白名单)
+        "hero.heroes",
+        "hero.starUp",
+        "activity.weekly.hero.enabled",
+        "activity.weekly.hero.timeRange",
+        "activity.weekly.hero.stopCondition",
+        "activity.weekly.hero.scoreTarget",
+        "activity.weekly.hero.customScore",
+        # hero.recruit (3，含 Issue #320 招募卡批量招募与积分宝箱)
         "hero.recruit.enabled",
-        # antique.recruit (2)
+        "hero.recruit.paid",
+        "hero.recruit.task",
+        # antique.recruit (3，含 Issue #320 藏品券批量搜集)
         "antique.enabled",
         "antique.recruit.enabled",
+        "antique.recruit.paid",
+        # antique.core (7，含 Issue #322 零万能碎片升星/激活与周三藏品培养门控；绝不启用 antique.suit.*)
+        "antique.upgrade",
+        "antique.activate",
+        "activity.weekly.antique.enabled",
+        "activity.weekly.antique.timeRange",
+        "activity.weekly.antique.stopCondition",
+        "activity.weekly.antique.scoreTarget",
+        "activity.weekly.antique.customScore",
         # battle.arena (3)
         "battle.arena.enabled",
         "battle.arena.sweep",
@@ -244,7 +276,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
                     visible_regular_fields[fpath] = fld
 
     reg = build_default_module_registry()
-    assert len(reg) == 30
+    assert len(reg) == 32
 
     for mod in reg:
         mod_id = mod.descriptor.module_id
@@ -262,11 +294,25 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     derived = reg.derive_implemented_config_paths()
     assert derived == EXPECTED_IMPLEMENTED_CONFIG_PATHS
 
-    # 精确校验开关数量（66 个真实生效开关，含 battle.arena 2 项 + battle.league.challenge 1 项 + resident.orderReward 1 项 + homeland 7 项 + cityWar 5 项）
+    # 精确校验开关数量（98 个真实生效开关，含 #318/#319/#320/#321/#322 周活动、英雄自动升星与藏品升星/激活）
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 87
+    assert len(implemented_switches) == 98
+
+    # ADR-0035：4 组历史隐藏 .weekly 字段严禁启用或进入已实现路径
+    for legacy_hidden_weekly in (
+        "island.pet.breedWeekly.enabled",
+        "island.pet.breedWeekly.targetScore",
+        "island.equip.weekly.enabled",
+        "island.equip.weekly.targetScore",
+        "hero.recruit.weekly.enabled",
+        "hero.recruit.weekly.targetScore",
+        "antique.weekly.enabled",
+        "antique.weekly.targetScore",
+    ):
+        assert legacy_hidden_weekly in hidden_fields
+        assert legacy_hidden_weekly not in derived
 
     # 契约反例校验：禁止元组前缀、虚拟开关与非法空白/点分路径
     with pytest.raises(TypeError):
@@ -386,6 +432,28 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
         "label": "部分实现 1/2",
     }
     assert sections["activity:不差钱商人"] == "partial"
+    assert section_progress["activity:周（每日）活动"] == {
+        "status": "partial",
+        "implementedCount": 23,
+        "totalCount": 35,
+        "label": "部分实现 23/35",
+    }
+    assert sections["activity:周（每日）活动"] == "partial"
+    assert section_progress["antique:藏品"] == {
+        "status": "partial",
+        "implementedCount": 5,
+        "totalCount": 10,
+        "label": "部分实现 5/10",
+    }
+    assert sections["antique:藏品"] == "partial"
+    for suit_path in (
+        "antique.suit.enabled",
+        "antique.suit.activate",
+        "antique.suit.levelUp",
+        "antique.suit.priority",
+        "antique.suit.targetLevel",
+    ):
+        assert fields[suit_path] == "unimplemented"
     assert resolved["demandSources"]["weekOrder"] == "connected"
     assert resolved["logCards"]["活动"] == "partial"
 
@@ -479,8 +547,8 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
     assert tabs["battle"]["label"] == "部分实现 4/9"
     assert tabs["activity"] == {
         "status": "partial",
-        "label": "部分实现 1/16",
-        "connectedCount": 1,
+        "label": "部分实现 2/16",
+        "connectedCount": 2,
         "totalCount": 16,
     }
     assert tabs["cityWar"]["status"] == "partial"

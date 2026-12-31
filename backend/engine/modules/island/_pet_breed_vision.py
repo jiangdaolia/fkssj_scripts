@@ -147,6 +147,7 @@ PET_ACTIVE_TAB_MIN_WHITE_RATIO = 0.20
 PET_ACTIVE_TAB_MIN_MARGIN = 0.15
 
 PET_BREED_COOLDOWN_KEY = "breed_next_due_at"
+PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY = "weekly_aligned_due_at"
 PET_BREED_DEFAULT_RETRY_COOLDOWN_S = 1800
 PET_BREED_FINISH_BUFFER_MS = 3_000
 
@@ -330,6 +331,9 @@ class PetBreedResult:
     skipped_reason: str = ""
     reward_text: str = ""
     recent_ops: tuple[dict[str, Any], ...] = ()
+    weekly_score_delta: int = 0
+    weekly_suppressed: bool = False
+    weekly_summary: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -386,13 +390,20 @@ def normalize_pet_species_list(raw: Sequence[Any] | None) -> tuple[str, ...]:
     return tuple(out)
 
 
-def resolve_allowed_pet_qualities(breed_min_quality: Any) -> tuple[str, ...]:
-    """按 schema 语义解析「最低品质」：培育该品质及以下的海兽，按蓝→紫→橙→红由低到高；不选则不培育。"""
+def resolve_allowed_pet_qualities(
+    breed_min_quality: Any,
+    *,
+    quality_order: str | None = None,
+) -> tuple[str, ...]:
+    """按 schema 语义解析「最低品质」：培育该品质及以下的海兽；默认蓝→紫→橙→红，支持 `desc` 高阶优先；不选则不培育。"""
     cap_code = normalize_pet_quality_code(breed_min_quality)
     if cap_code is None:
         return ()
     cap_idx = PET_QUALITIES_ASC.index(cap_code)
-    return PET_QUALITIES_ASC[: cap_idx + 1]
+    base = PET_QUALITIES_ASC[: cap_idx + 1]
+    if str(quality_order or "asc").strip().lower() == "desc":
+        return tuple(reversed(base))
+    return base
 
 
 def parse_pet_gold(text: str | None) -> int | None:
@@ -859,24 +870,27 @@ def choose_pet_breed_candidate(
     current_gold: int | None,
     last_bred_species: str | None = None,
     daily_only: bool = False,
+    quality_order: str | None = None,
 ) -> PetBreedCandidate | None:
     """从已扫描的基因矩阵中选出首个可培育目标。
 
-    规则（严格对齐 `schema.json`）：
+    规则（严格对齐 `schema.json` 与 ADR-0035）：
     - `configured_species` 为空或 `breed_min_quality` 未选时，返回 `None`（不培育）；
-    - 外层按允许品质由低到高（蓝→紫→橙→红）；
-    - `daily_only=True`（每日养一只）仅尝试最低品质（蓝档），材料或金币不足直接返回 `None`，不升档；
+    - 外层按允许品质顺序遍历（默认 `asc` 蓝→紫→橙→红；周二窗口可按 `quality_order="desc"` 覆盖为高阶优先）；
+    - `daily_only=True`（每日养一只）始终锁定最低品质（蓝档），即使传入 `quality_order="desc"` 也绝不升档；
     - 内层按 `configured_species` 轮换顺序尝试；
     - 优先使用纯专属基因（`dedicated >= need`），不足时仅在 `allow_universal=True` 且
       `dedicated + universal >= need` 时启用快速兑换；
     - 若当前金币已知且低于该档 `gold_cost` 则跳过。
     """
     ordered_species = resolve_rotated_pet_species(configured_species, last_bred_species)
-    allowed_qualities = resolve_allowed_pet_qualities(breed_min_quality)
+    allowed_qualities = resolve_allowed_pet_qualities(
+        breed_min_quality, quality_order=quality_order
+    )
     if not ordered_species or not allowed_qualities:
         return None
 
-    qualities_to_try = (allowed_qualities[0],) if daily_only else allowed_qualities
+    qualities_to_try = (PET_QUALITIES_ASC[0],) if daily_only else allowed_qualities
 
     for quality_code in qualities_to_try:
         qspec = PET_QUALITY_BY_CODE[quality_code]

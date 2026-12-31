@@ -729,6 +729,8 @@ def test_create_app_defaults_to_three_module_loop_while_preserving_full_capabili
         "world.treasureLoot",
         "hero.recruit",
         "antique.recruit",
+        "antique.core",
+        "hero.growth",
         "battle.league",
         "battle.arena",
         "island.homeland",
