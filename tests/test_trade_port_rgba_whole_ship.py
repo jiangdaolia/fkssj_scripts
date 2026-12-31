@@ -45,7 +45,10 @@ from tests.helpers.task_contract_matrix import (
     synthesize_clean_hud_frame,
     synthesize_non_hud_frame,
 )
-from tests.helpers.trade_port_fixtures import paste_ui_anchor
+from tests.helpers.trade_port_fixtures import (
+    paste_trade_crate_checked,
+    paste_ui_anchor,
+)
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -698,3 +701,161 @@ def test_real_trade_port_snapshot_pill_digits_and_rgba_match_if_present() -> Non
     assert matched is not None
     assert matched.item_name == "吊灯"
     assert matched.similarity >= 0.90
+
+
+@pytest.mark.asyncio
+async def test_trade_port_plan_b_refreshes_checked_crates_on_settled_frame_preventing_false_degrade(
+    tmp_path: Path,
+) -> None:
+    """回归：若首帧进港未落稳导致旧 before_checked 漏判绿勾，兄弟泊位刷新 port_frame 后必须实时重扫大绿勾，绝不把已勾箱误当未知箱降级。"""
+    from backend.engine.modules.island._cargo_whole_ship import evaluate_whole_ship_pre_submit
+
+    store = VisionTemplateStore()
+    f_port_settled = _make_rendered_port_frame(
+        store,
+        berth_idx=1,
+        crate_items={0: "躺椅", 1: "吊灯", 2: "预制板", 3: "晾衣架"},
+    )
+    # 模拟 0, 2, 3 号槽位已盖大绿勾（遮挡物品图标），仅 1 号槽位吊灯未打勾
+    for checked_idx in (0, 2, 3):
+        paste_trade_crate_checked(f_port_settled, berth_idx=1, crate_idx=checked_idx)
+
+    cfg = {"island": {"cargo": True, "cargoDailyLoadLimit": 10}}
+    _db, sink, acc_id = _create_sink(tmp_path, db_name="plan_b_checked_refresh.db", desired_config=cfg)
+    mod = IslandCargoModule()
+    harness = build_contract_offline_context(
+        frames=[("port_settled", f_port_settled)],
+        registry=ModuleRegistry([mod]),
+        template_store=store,
+        desired_config=cfg,
+        sink=sink,
+        account_id=acc_id,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    harness.ledger.set_inventory_snapshot(stock={"吊灯": 2})
+    harness.bundle.ocr.register("port_settled", "trade_crate_qty_b1_c1", [OcrLine("4", 1.0)])
+
+    res = evaluate_whole_ship_pre_submit(
+        harness.ctx,
+        berth_idx=1,
+        berth_tid="island.cargo:berth_1",
+        spec=TRADE_BERTH_SPECS[0],
+        port_frame=CapturedFrame(frame_bgr=f_port_settled, timestamp_s=1.0, frame_id="port_settled"),
+        panel_state={},
+        before_checked=set(),  # 故意传入首帧漏判的陈旧空集合
+        daily_limit=10,
+        daily_loads_used=0,
+        prior_evidences=(),
+        claimed_reward_now=False,
+    )
+    assert res.handled is True
+    assert res.can_submit_whole_ship is False
+    assert res.draft is not None
+    assert res.draft.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert harness.ctx.demand_table is not None
+    assert harness.ctx.demand_table.get_demands("island.cargo:berth_1") == {"吊灯": 4}
+    assert not any("open_crate" in c.label for c in harness.bundle.raw_input.clicks)
+
+
+@pytest.mark.asyncio
+async def test_trade_port_plan_b_waits_out_mid_animation_checkmarks_for_full_depart(
+    tmp_path: Path,
+) -> None:
+    """回归：方案 B 放行整船「全部交货」后，若首拍仍在逐箱打勾动画（仅 2/4 绿勾），等待发船落稳重扫后须正确归口满载发船并挂返航倒计时。"""
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    f_port = _make_rendered_port_frame(
+        store,
+        berth_idx=2,
+        crate_items={0: "鱼胶", 1: "渔夫帽", 2: "刺身拼盘", 3: "马克杯"},
+    )
+    # 模拟点击全部交货后 1.2s 仅完成前 2 箱打勾动画，仍显示「全部交货」
+    f_mid_anim = _make_rendered_port_frame(
+        store,
+        berth_idx=2,
+        crate_items={0: "鱼胶", 1: "渔夫帽", 2: "刺身拼盘", 3: "马克杯"},
+    )
+    paste_trade_crate_checked(f_mid_anim, berth_idx=2, crate_idx=0)
+    paste_trade_crate_checked(f_mid_anim, berth_idx=2, crate_idx=1)
+
+    f_departed = synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(218, 214, 206))
+    paste_ui_anchor(f_departed, store, "trade_close_x")
+
+    cfg = {"island": {"cargo": True, "cargoDailyLoadLimit": 10}}
+    _db, sink, acc_id = _create_sink(tmp_path, db_name="plan_b_mid_anim.db", desired_config=cfg)
+    mod = IslandCargoModule()
+    harness = build_contract_offline_context(
+        frames=[("hud", f_hud)],
+        registry=ModuleRegistry([mod]),
+        template_store=store,
+        desired_config=cfg,
+        sink=sink,
+        account_id=acc_id,
+        start_wall_ms=_shanghai_ms(2026, 12, 31, 13, 52),
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    harness.ctx.ship_depart_settle_s = 0.01  # 开启发船落稳等待复核分支
+    harness.ledger.set_inventory_snapshot(
+        stock={"鱼胶": 10, "渔夫帽": 10, "刺身拼盘": 10, "马克杯": 10}
+    )
+
+    state = {"screen": "hud", "post_captures": 0}
+
+    def _ocr(_img: Any, fid: str | None, rname: str | None, _bb: Any) -> list[OcrLine]:
+        if fid == "port":
+            if rname == "trade_port_title":
+                return [OcrLine("贸易港口", 1.0)]
+            if rname == "trade_berth_2_btn":
+                return [OcrLine("全部交货", 1.0)]
+            if rname and rname.startswith("trade_crate_qty_b2_c"):
+                return [OcrLine("3", 1.0)]
+        if fid == "mid_anim" and rname == "trade_berth_2_btn":
+            return [OcrLine("全部交货", 1.0)]
+        if fid == "departed" and rname == "trade_berth_2_band":
+            return [OcrLine("返回时间:01:20:00", 1.0)]
+        return []
+
+    harness.bundle.ocr._resolver = _ocr
+    orig_cap = harness.bundle.window.capture_frame
+    orig_clk = harness.bundle.raw_input.click
+
+    def _cap() -> CapturedFrame:
+        base = orig_cap()
+        if state["screen"] == "mid_anim":
+            state["post_captures"] += 1
+            if state["post_captures"] >= 2:
+                state["screen"] = "departed"
+        mapping: dict[str, Callable[[], np.ndarray]] = {
+            "hud": lambda: f_hud,
+            "port": lambda: f_port,
+            "mid_anim": lambda: f_mid_anim,
+            "departed": lambda: f_departed,
+        }
+        return CapturedFrame(
+            frame_bgr=mapping[state["screen"]](),
+            timestamp_s=base.timestamp_s,
+            frame_id=state["screen"],
+            geometry=base.geometry,
+        )
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_clk(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_port" in label:
+            state["screen"] = "port"
+        elif "load_all_b2" in label:
+            state["screen"] = "mid_anim"
+        elif "close_port" in label:
+            state["screen"] = "hud"
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _clk  # type: ignore[method-assign]
+
+    rep = await TaskPipelineExecutor().run_task_unit(mod.task_units()[1], harness.ctx)
+    assert rep.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.outcome.made_progress is True
+    assert rep.outcome.wake_at_ms is not None
+    # 严禁误判局部装船后再补点第二次全部交货
+    assert not any("probe_shortage_b2" in c.label for c in harness.bundle.raw_input.clicks)
+    assert harness.ledger.stock["鱼胶"] == 7
+    assert harness.ledger.stock["马克杯"] == 7
+

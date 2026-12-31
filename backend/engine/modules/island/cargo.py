@@ -424,7 +424,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             )
 
         wait_s = _settle_s(ctx)
-        open_settle_s = max(wait_s, 0.45) if wait_s > 0.0 else 0.0
+        open_settle_s = max(wait_s, 0.75) if wait_s > 0.0 else 0.0
         port_frame: CapturedFrame | None = None
         # 实机上若窗口刚失焦或镜头不在码头，首次点击 GO! 可能仅激活窗口或平移镜头；
         # 仍停留在干净主界面时当步安全重试 1 次（总计最多 2 次）。
@@ -572,6 +572,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
         prev_known_demands: Mapping[str, int],
         prior_evidences: list[ActionEvidence],
         claimed_reward_now: bool,
+        whole_ship_expected_depart: bool = False,
     ) -> tuple[TradeBerthSnapshot, TaskExecutionDraft, int, int, int, int, CapturedFrame]:
         """主路径：两段式「全部交货」（1 键装船 + 「所需产品不足」一屏净缺口读报，ADR-0022）。
 
@@ -726,8 +727,12 @@ class IslandCargoBerthTask(BaseAutonomousTask):
 
         departed_confirmed = post_state == "returning" or len(after_checked) >= 4
         depart_rem_secs = 0
-        if not departed_confirmed and post_state == "unknown":
-            # OCR 抖动得到 unknown 时，原地重扫复核是否已出现明确返航倒计时或 4 箱全绿勾
+        if not departed_confirmed and (
+            post_state == "unknown"
+            or (whole_ship_expected_depart and _ship_depart_settle_s(ctx) > 0.0)
+        ):
+            # OCR 抖动得到 unknown，或方案 B 全齐发船尚在 4 箱逐一打勾起航动画中：
+            # 等待起航动画落稳后原地重扫复核是否已进入返航倒计时或 4 箱全绿勾
             probe_rem, probe_frame = self._read_departed_return_countdown(
                 ctx, post_frame, spec, panel_state
             )
@@ -1246,6 +1251,10 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             ) in docked_candidates:
                 berth_tid = f"island.cargo:berth_{berth_idx}"
                 try:
+                    # 兄弟泊位收货/发船可能已刷新 port_frame，进入本泊位前实时合并最新大绿勾集合
+                    before_checked = set(before_checked) | count_checked_crates(
+                        port_frame.frame_bgr, spec[1]
+                    )
                     prev_known_demands = (
                         demand_table.get_demands(berth_tid) if demand_table is not None else {}
                     )
@@ -1297,6 +1306,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                             prev_known_demands=whole_ship.ship_needs or prev_known_demands,
                             prior_evidences=prior_evidences,
                             claimed_reward_now=claimed_now,
+                            whole_ship_expected_depart=True,
                         )
                         berth_results[berth_idx] = snap
                         berth_drafts[berth_tid] = draft

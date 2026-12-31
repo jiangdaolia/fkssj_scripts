@@ -30,6 +30,7 @@ from backend.engine.modules.island._cargo_vision import (
     _dismiss_shortage_modal,
     _parse_trade_crate_card,
     _save_unknown_item_crop_best_effort,
+    count_checked_crates,
 )
 from backend.engine.modules.island._fulfillment_helpers import (
     build_demand_recheck_waiting_draft,
@@ -347,7 +348,9 @@ def evaluate_whole_ship_pre_submit(
     latest_frame = port_frame
     shortage_dismissed = 0
 
-    unloaded_indices = [c_idx for c_idx in range(4) if c_idx not in before_checked]
+    # 实时复核当前帧大绿勾，防止开窗动画未落稳或兄弟泊位收货更新 port_frame 后把已打勾货箱误当未装货箱
+    effective_checked = set(before_checked) | count_checked_crates(port_frame.frame_bgr, icon_cy)
+    unloaded_indices = [c_idx for c_idx in range(4) if c_idx not in effective_checked]
     if not unloaded_indices:
         return WholeShipGateResult(
             handled=False,
@@ -463,7 +466,7 @@ def evaluate_whole_ship_pre_submit(
             berth_index=berth_idx,
             state="docked",
             missing_crates=len(unloaded_indices),
-            crates=_build_crate_snapshots(before_checked, observations, known_stock_now),
+            crates=_build_crate_snapshots(effective_checked, observations, known_stock_now),
             claimed_reward=claimed_reward_now,
         )
         slot_str = ",".join(str(s + 1) for s in unresolved_slots)
@@ -517,7 +520,7 @@ def evaluate_whole_ship_pre_submit(
             berth_index=berth_idx,
             state="docked",
             missing_crates=len(unloaded_indices),
-            crates=_build_crate_snapshots(before_checked, observations, known_stock),
+            crates=_build_crate_snapshots(effective_checked, observations, known_stock),
             claimed_reward=claimed_reward_now,
             net_deficits=net_deficits,
         )
@@ -600,7 +603,7 @@ def evaluate_whole_ship_pre_submit(
             berth_index=berth_idx,
             state="docked",
             missing_crates=len(unloaded_indices),
-            crates=_build_crate_snapshots(before_checked, observations, known_stock),
+            crates=_build_crate_snapshots(effective_checked, observations, known_stock),
             claimed_reward=claimed_reward_now,
             net_deficits=net_deficits,
         )
