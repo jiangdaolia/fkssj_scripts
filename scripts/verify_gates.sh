@@ -44,8 +44,12 @@ npm --prefix frontend test
 echo "[gates] 3/5 vite build (frontend)"
 npm --prefix frontend run build
 
-echo "[gates] syncing backend dependencies (uv sync --frozen)..."
-uv sync --frozen --offline 2>/dev/null || uv sync --frozen
+UV_SYNC_EXTRA_ARGS=()
+if [ "$(uname -s)" = "Darwin" ]; then
+  UV_SYNC_EXTRA_ARGS=(--extra macos)
+fi
+echo "[gates] syncing backend dependencies (uv sync --frozen ${UV_SYNC_EXTRA_ARGS[*]})..."
+uv sync --frozen "${UV_SYNC_EXTRA_ARGS[@]}" --offline 2>/dev/null || uv sync --frozen "${UV_SYNC_EXTRA_ARGS[@]}"
 
 echo "[gates] 4/5 ruff check (backend + tests)"
 uv run ruff check backend tests

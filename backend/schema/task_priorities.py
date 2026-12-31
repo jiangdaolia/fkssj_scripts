@@ -38,6 +38,13 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
         "demandSource": "resident",
     },
     {
+        "id": "activity.weekOrder:deliver",
+        "label": "不差钱商人",
+        "defaultTier": "P1",
+        "defaultOrder": 40,
+        "demandSource": "weekOrder",
+    },
+    {
         "id": "world.treasureLoot:loot",
         "label": "搁浅的货轮抢船",
         "defaultTier": "P0",

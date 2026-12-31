@@ -47,6 +47,7 @@ from backend.engine.core.contracts import (
 from backend.engine.modules.island._fulfillment_helpers import (
     RED_BACK_PT,
     build_demand_recheck_waiting_draft,
+    build_modal_table_demands,
     clear_consumer_demands,
     compute_consumer_forbidden_items,
     record_consumer_stock_spent,
@@ -349,21 +350,7 @@ def _find_recommended_city(
     return False, first_card_pt, badge_ocr
 
 
-def _build_guild_modal_table_demands(
-    ctx: TaskExecutionContext | CycleContext,
-    deficits: Mapping[str, int],
-) -> dict[str, int]:
-    """将「所需产品不足」弹窗净缺口转为 ADR-0027 模块需求表总需量口径（与贸易/居民一致）。"""
-    stock_map = ctx.ledger.stock if ctx.ledger is not None else {}
-    totals: dict[str, int] = {}
-    for raw_item, raw_def in deficits.items():
-        item = str(raw_item or "").strip()
-        deficit_qty = max(0, int(raw_def))
-        if not item or deficit_qty <= 0:
-            continue
-        known_stock = max(0, int(stock_map.get(item, 0) or 0))
-        totals[item] = known_stock + deficit_qty if known_stock > 0 else deficit_qty
-    return totals
+_build_guild_modal_table_demands = build_modal_table_demands
 
 
 def _parse_and_close_shortage_modal(

@@ -290,6 +290,7 @@ async def test_task_priorities_bidirectional_slot_swap_demotion_and_conflict_res
             assert saved2["basic"]["taskPriorities"]["P1"] == [
                 "island.resident:deliver",
                 "guild.order:recruit",
+                "activity.weekOrder:deliver",
             ]
 
             # 3. 单边从 demandPriority 移除活跃消费源 resident -> 自动落入 P2 末尾，保留其余槽位顺序
@@ -310,7 +311,10 @@ async def test_task_priorities_bidirectional_slot_swap_demotion_and_conflict_res
                 "island.cargo",
                 "cityWar.core:battle",
             ]
-            assert saved3["basic"]["taskPriorities"]["P1"] == ["guild.order:recruit"]
+            assert saved3["basic"]["taskPriorities"]["P1"] == [
+                "guild.order:recruit",
+                "activity.weekOrder:deliver",
+            ]
             assert saved3["basic"]["taskPriorities"]["P2"][-1] == "island.resident:deliver"
             assert "island.farm:replant" in saved3["basic"]["taskPriorities"]["P2"]
             assert "island.factory:produce" in saved3["basic"]["taskPriorities"]["P2"]
@@ -451,7 +455,10 @@ def test_demand_priority_write_and_speedup_clipping_consistency() -> None:
     assert normalized["island"]["farm"]["demandPriority"] == ["guild", "trade", "factory"]
     assert normalized["island"]["factory"]["demandSpeedUpSources"] == ["trade"]
     assert normalized["island"]["farm"]["demandSpeedUpSources"] == ["guild"]
-    assert normalized["basic"]["taskPriorities"]["P2"][-1] == "island.resident:deliver"
+    assert normalized["basic"]["taskPriorities"]["P2"][-2:] == [
+        "island.resident:deliver",
+        "activity.weekOrder:deliver",
+    ]
 
 
 @pytest.mark.asyncio

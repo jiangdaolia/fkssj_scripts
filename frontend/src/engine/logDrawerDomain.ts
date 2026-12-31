@@ -115,6 +115,7 @@ const MODULE_ALIASES: Record<string, string> = {
   搁浅的货轮: '世界',
   世界BOSS: '世界',
   采集: '资源',
+  不差钱商人: '活动',
 }
 
 export function normalizeModuleCategory(rawModule: string): string {

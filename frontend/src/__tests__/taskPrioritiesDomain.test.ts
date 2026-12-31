@@ -42,9 +42,10 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(hits.some((h) => h.field.path === 'basic.taskPriorities')).toBe(true)
   })
 
-  it('默认 31 项可排档分组（覆盖全部已实现非 bootstrap 自治任务、贸易 3 泊位折叠、2 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
+  it('默认 32 项可排档分组（覆盖全部已实现非 bootstrap 自治任务、贸易 3 泊位折叠、2 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
     expect(TASK_PRIORITY_TIERS).toEqual(['P0', 'P1', 'P2', 'P3'])
-    expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(31)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(32)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'activity.weekOrder:deliver')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'island.equip:forge')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'island.pet.breed:breed')).toBe(true)
     expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'world.treasureLoot:loot')).toBe(true)
@@ -76,6 +77,7 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
       'island.cargo',
       'guild.order:recruit',
       'island.resident:deliver',
+      'activity.weekOrder:deliver',
     ])
     expect(defaultView.tiers.P2.map((x) => x.id)).toEqual([
       'island.factory:produce',
@@ -165,6 +167,7 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(view.tiers.P1.map((x) => x.id)).toEqual([
       'guild.order:recruit',
       'island.resident:deliver',
+      'activity.weekOrder:deliver',
     ])
   })
 
@@ -215,6 +218,7 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(getByPath(draft, 'basic.taskPriorities').P1).toEqual([
       'island.resident:deliver',
       'guild.order:recruit',
+      'activity.weekOrder:deliver',
     ])
 
     // 3. 从 demandPriority 移除 resident -> island.resident:deliver 自动落入 P2 末尾
@@ -223,7 +227,10 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
       'island.farm.demandPriority',
       getByPath(draft, 'island.factory.demandPriority').filter((s: string) => s !== 'resident')
     )
-    expect(getByPath(draft, 'basic.taskPriorities').P1).toEqual(['guild.order:recruit'])
+    expect(getByPath(draft, 'basic.taskPriorities').P1).toEqual([
+      'guild.order:recruit',
+      'activity.weekOrder:deliver',
+    ])
     expect(getByPath(draft, 'basic.taskPriorities').P2.at(-1)).toBe('island.resident:deliver')
 
     // 4. 一键恢复默认回 {} -> demandPriority 共有源复位为 trade > guild

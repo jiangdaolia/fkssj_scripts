@@ -491,6 +491,7 @@ describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (lo
     expect(normalizeModuleCategory('兑换码领取')).toBe('福利')
     expect(normalizeModuleCategory('英雄经验副本')).toBe('试炼副本')
     expect(normalizeModuleCategory('主线闯关')).toBe('闯关')
+    expect(normalizeModuleCategory('不差钱商人')).toBe('活动')
 
     const headResp: EvtHistoryResponse = {
       success: true,

@@ -223,6 +223,8 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "world.cityWar.fleets.0.enabled",
         "world.cityWar.fleets.1.enabled",
         "world.cityWar.fleets.2.enabled",
+        # activity.weekOrder (1，严守零钻石红线不声明 buyMissing)
+        "world.weekOrder.enabled",
     }
 )
 
@@ -242,7 +244,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
                     visible_regular_fields[fpath] = fld
 
     reg = build_default_module_registry()
-    assert len(reg) == 29
+    assert len(reg) == 30
 
     for mod in reg:
         mod_id = mod.descriptor.module_id
@@ -264,7 +266,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 86
+    assert len(implemented_switches) == 87
 
     # 契约反例校验：禁止元组前缀、虚拟开关与非法空白/点分路径
     with pytest.raises(TypeError):
@@ -371,8 +373,21 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
         "welfare.monthCard",
         "welfare.seasonCard",
         "welfare.email",
+        "world.weekOrder.buyMissing",
     ):
         assert fields[unimpl_path] == "unimplemented"
+
+    assert fields["world.weekOrder.enabled"] == "connected"
+    assert fields["world.weekOrder.buyMissing"] == "unimplemented"
+    assert section_progress["activity:不差钱商人"] == {
+        "status": "partial",
+        "implementedCount": 1,
+        "totalCount": 2,
+        "label": "部分实现 1/2",
+    }
+    assert sections["activity:不差钱商人"] == "partial"
+    assert resolved["demandSources"]["weekOrder"] == "connected"
+    assert resolved["logCards"]["活动"] == "partial"
 
     assert section_progress["island:建筑"] == {
         "status": "partial",
@@ -462,7 +477,12 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
     }
     assert tabs["world"]["label"] == "部分实现 6/14"
     assert tabs["battle"]["label"] == "部分实现 4/9"
-    assert tabs["activity"]["status"] == "unimplemented"
+    assert tabs["activity"] == {
+        "status": "partial",
+        "label": "部分实现 1/16",
+        "connectedCount": 1,
+        "totalCount": 16,
+    }
     assert tabs["cityWar"]["status"] == "partial"
 
 
@@ -556,13 +576,13 @@ async def test_mock_and_real_capabilities_http_api_truth_source_and_log_cards_al
                 "藏品",
                 "竞技场",
                 "积分赛",
+                "活动",
             ):
                 assert real_cap["logCards"][partial_card] == "partial", (
                     f"真实引擎下卡片「{partial_card}」存在未实现字段，必须为 partial"
                 )
             for unimpl_card in (
                 "聊天",
-                "活动",
                 "海商王",
                 "联盟商船",
                 "闯关",

@@ -103,16 +103,20 @@ async def test_config_hot_reload_disable_module_clears_demand_table_rows(tmp_pat
         table.set_demands("island.cargo:berth_1", {"木板": 5}, demand_source="trade")
         table.set_demands("guild.order:recruit", {"烤鱼": 4}, demand_source="guild")
         table.set_demands("island.resident:deliver", {"面包": 3}, demand_source="resident")
+        table.set_demands("activity.weekOrder:deliver", {"铁钉": 6}, demand_source="weekOrder")
         table.set_demands("island.farm:replant", {"小麦种子": 2}, demand_source="farm")
 
-        # 热更新关闭联盟募兵与农田播种
+        # 热更新关闭联盟募兵、农田播种与不差钱商人（即使 weekOrder 已移出 demandPriority 亦须立刻剪枝）
         next_cfg = copy.deepcopy(cfg)
         next_cfg["guild"]["enabled"] = False
         next_cfg["island"]["farm"]["plantingEnabled"] = False
+        next_cfg["world"]["weekOrder"]["enabled"] = False
+        assert "weekOrder" not in next_cfg["island"]["factory"]["demandPriority"]
         await engine.on_config_updated(account_id, next_cfg, config_revision=2)
 
         assert not table.has_source("guild.order:recruit")
         assert not table.has_source("island.farm:replant")
+        assert not table.has_source("activity.weekOrder:deliver")
         assert table.get_demands("island.cargo:berth_1") == {"木板": 5}
         assert table.get_demands("island.resident:deliver") == {"面包": 3}
     finally:

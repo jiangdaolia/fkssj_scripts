@@ -830,4 +830,32 @@ describe('日志卡片与卡片管理弹窗能力口径核对 (#222)', () => {
     )!
     expect(String(mockBadge.props.title || '')).toContain('内置模拟运行')
   })
+
+  it('不差钱商人 (activity.weekOrder) 精准聚合活动页签、分组 1/2、demandSources.weekOrder、活动卡片与零钻石红线', () => {
+    const caps = deriveAccountCapabilitiesFromModules(
+      'wechat_vision',
+      { 'activity.weekOrder': 'connected' },
+      ['world.weekOrder.enabled']
+    )
+    expect(caps.fields?.['world.weekOrder.enabled']).toBe('connected')
+    expect(caps.fields?.['world.weekOrder.buyMissing']).toBe('unimplemented')
+    expect(isZeroDiamondRedlineField('world.weekOrder.buyMissing')).toBe(true)
+    expect(getFieldCapabilityTooltip('world.weekOrder.buyMissing', 'unimplemented')).toContain(
+      '零钻石/零付费红线'
+    )
+    expect(caps.sectionProgress?.['activity:不差钱商人']).toEqual({
+      status: 'partial',
+      implementedCount: 1,
+      totalCount: 2,
+      label: '部分实现 1/2',
+    })
+    expect(caps.demandSources.weekOrder).toBe('connected')
+    expect(caps.logCards['活动']).toBe('partial')
+    expect(caps.tabs.activity).toEqual({
+      status: 'partial',
+      label: '部分实现 1/16',
+      connectedCount: 1,
+      totalCount: 16,
+    })
+  })
 })

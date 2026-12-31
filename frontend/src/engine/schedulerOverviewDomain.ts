@@ -147,6 +147,9 @@ function resolveDemandRowDisplayName(
   if (sourceId === 'island.resident:deliver' || sourceId === 'island.resident') {
     return '居民订单'
   }
+  if (sourceId === 'activity.weekOrder:deliver' || sourceId === 'activity.weekOrder') {
+    return '不差钱商人'
+  }
   if (sourceId === 'island.factory:produce' || sourceId === 'island.factory') {
     return '生产建筑排产'
   }

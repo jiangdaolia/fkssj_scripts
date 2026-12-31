@@ -122,9 +122,10 @@ def build_demand_recheck_waiting_draft(
     )
 
 
-def _resolve_consumer_demand_priority(
+def resolve_consumer_demand_priority(
     ctx: TaskExecutionContext | CycleContext,
 ) -> tuple[str, ...] | None:
+    """解析消费模块生效的 `demandPriority` 顺位（优先读投影，次读 `desired_config`）。"""
     proj = getattr(ctx, "projection", None)
     if proj is not None:
         fac_pri = getattr(getattr(proj, "factory", None), "active_demand_priority", None)
@@ -148,6 +149,64 @@ def _resolve_consumer_demand_priority(
     return None
 
 
+# 向后兼容旧私有函数名
+_resolve_consumer_demand_priority = resolve_consumer_demand_priority
+
+
+def find_higher_priority_active_demand_sources(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    demand_source: str,
+    source_id: str | None = None,
+) -> tuple[str, ...]:
+    """查询 `ModuleDemandTable` 中严格高于 `demand_source` 优先级的活跃需求源标签列表。"""
+    demand_table = resolve_demand_table(ctx)
+    if demand_table is None:
+        return ()
+    proj = getattr(ctx, "projection", None)
+    degradation = getattr(ctx, "degradation", None)
+    demand_priority = resolve_consumer_demand_priority(ctx)
+    active_rows = resolve_active_demand_rows(
+        ctx,
+        demand_priority=demand_priority,
+        projection=proj,
+        degradation=degradation,
+    )
+    if not active_rows:
+        return ()
+    caller_rank = demand_table.rank_for_source(
+        demand_source,
+        demand_priority=demand_priority,
+        projection=proj,
+    )
+    higher_sources: list[str] = []
+    for row in active_rows:
+        if source_id is not None and row.source_id == source_id:
+            continue
+        if row.priority_rank < caller_rank and row.demands:
+            label = str(row.demand_source or row.source_id).strip()
+            if label and label not in higher_sources:
+                higher_sources.append(label)
+    return tuple(higher_sources)
+
+
+def build_modal_table_demands(
+    ctx: TaskExecutionContext | CycleContext,
+    deficits: Mapping[str, int],
+) -> dict[str, int]:
+    """将通用「所需产品不足」弹窗净缺口转换为 ADR-0027 模块需求表总需量口径。"""
+    stock_map = ctx.ledger.stock if ctx.ledger is not None else {}
+    totals: dict[str, int] = {}
+    for raw_item, raw_def in deficits.items():
+        item = str(raw_item or "").strip()
+        deficit_qty = max(0, int(raw_def))
+        if not item or deficit_qty <= 0:
+            continue
+        known_stock = max(0, int(stock_map.get(item, 0) or 0))
+        totals[item] = known_stock + deficit_qty if known_stock > 0 else deficit_qty
+    return totals
+
+
 def compute_consumer_forbidden_items(
     ctx: TaskExecutionContext | CycleContext,
     *,
@@ -166,7 +225,7 @@ def compute_consumer_forbidden_items(
         return frozenset()
     proj = getattr(ctx, "projection", None)
     degradation = getattr(ctx, "degradation", None)
-    demand_priority = _resolve_consumer_demand_priority(ctx)
+    demand_priority = resolve_consumer_demand_priority(ctx)
     active_rows = resolve_active_demand_rows(
         ctx,
         demand_priority=demand_priority,
@@ -250,12 +309,14 @@ __all__ = [
     "SHORTAGE_MODAL_CLOSE_EXPECTED_PT",
     "SHORTAGE_MODAL_CLOSE_X_PT",
     "build_demand_recheck_waiting_draft",
+    "build_modal_table_demands",
     "capture_frame",
     "clear_consumer_demands",
     "click_point",
     "click_verified_modal_control",
     "compute_consumer_forbidden_items",
     "dismiss_shortage_modal_if_present",
+    "find_higher_priority_active_demand_sources",
     "frame_mad",
     "is_clean_hud_frame",
     "match_ui_anchor",
@@ -264,6 +325,7 @@ __all__ = [
     "raise_if_interrupted",
     "record_consumer_stock_spent",
     "require_ports",
+    "resolve_consumer_demand_priority",
     "resolve_demand_recheck_cooldown_ms",
     "resolve_demand_table",
     "safe_click",

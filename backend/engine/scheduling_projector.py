@@ -251,6 +251,7 @@ class SchedulingProjection:
     connected_modules: tuple[str, ...]
     registered_demand_sources: tuple[tuple[str, str], ...] = ()
     reservation_demand_sources: tuple[str, ...] | None = None
+    disabled_demand_sources: tuple[str, ...] = ()
 
     def to_summary_dict(self) -> dict[str, Any]:
         """导出供运行快照或调试接口展示的结构化 JSON 摘要。"""
@@ -911,7 +912,19 @@ def project_scheduling_config(
     reservation_sources = tuple(
         src for src in factory_active_priority if src not in registry_non_reservation
     )
-
+    # 汇总所有已接入但开关关闭的需求源（含用户已将其移出 demandPriority 后再关开关的兜底剪枝）
+    disabled_sources = tuple(
+        sorted(
+            src
+            for src, cap_mod in demand_map.items()
+            if str(resolved_caps.get(cap_mod, "unimplemented")) == "connected"
+            and not is_demand_source_switch_enabled(
+                src,
+                desired_config,
+                custom_resolvers=registry_switch_resolvers or None,
+            )
+        )
+    )
     return SchedulingProjection(
         native_stock_cap=cap_ceiling,
         factory=factory_projection,
@@ -923,6 +936,7 @@ def project_scheduling_config(
         connected_modules=connected_mods,
         registered_demand_sources=tuple(sorted(demand_map.items())),
         reservation_demand_sources=reservation_sources,
+        disabled_demand_sources=disabled_sources,
     )
 
 

@@ -50,6 +50,7 @@ def test_default_capability_mappings_cover_all_sections_demands_cards_and_compos
         ),
     }
     assert COMPOSITE_LOG_CARD_CAPABILITY_MODULES == {
+        "活动": ("activity.general", "activity.weekOrder"),
         "联盟": ("guild.order", "guild.aidAndTech", "guild.fortification"),
         "海兽": ("island.pet.breed", "island.pet.combat"),
         "资源": (

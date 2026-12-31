@@ -650,6 +650,14 @@
           "description": "基地订单板交付居民订单，缺料时覆盖登记模块需求表并按表礼让更高优先级模块所需物资"
         },
         {
+          "id": "activity.weekOrder:deliver",
+          "label": "不差钱商人",
+          "defaultTier": "P1",
+          "defaultOrder": 40,
+          "demandSource": "weekOrder",
+          "description": "活动期交付不差钱商人外圈 32 格订单并领取中心大奖，缺料时覆盖登记模块需求表并按表礼让更高优先级模块所需物资（严守零钻石红线）"
+        },
+        {
           "id": "world.treasureLoot:loot",
           "label": "搁浅的货轮抢船",
           "defaultTier": "P0",
@@ -852,7 +860,7 @@
         "默认值 {} 代表全量采用各模块声明的默认档位与顺位；点击「一键恢复默认」可清空回 {}。",
         "仅允许键 P0、P1、P2、P3（P0 最高 -> P3 最低），值为去重字符串数组；贸易订单 3 个泊位折叠为 island.cargo，2 项 bootstrap 前置建账任务绝不入表。",
         "未来新模块上线时，未出现在用户定制列表中的任务按其声明的默认档位与顺位自动补位，不覆盖既有定制。",
-        "与 island.factory.demandPriority / island.farm.demandPriority 对共有活跃消费源（trade / guild / resident）执行双向槽位原地置换；移出 demandPriority 的消费源落入 P2 末尾；同次导入双边冲突以上层 basic.taskPriorities 为准静默对齐。"
+        "与 island.factory.demandPriority / island.farm.demandPriority 对共有活跃消费源（trade / guild / resident / weekOrder）执行双向槽位原地置换；移出 demandPriority 的消费源落入 P2 末尾；同次导入双边冲突以上层 basic.taskPriorities 为准静默对齐。"
       ],
       "default": {},
       "example": {
@@ -863,7 +871,8 @@
         "P1": [
           "island.cargo",
           "guild.order:recruit",
-          "island.resident:deliver"
+          "island.resident:deliver",
+          "activity.weekOrder:deliver"
         ],
         "P2": [
           "island.factory:produce",
