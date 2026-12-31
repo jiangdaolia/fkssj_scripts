@@ -38,11 +38,14 @@ from backend.engine.modules.island._fulfillment_helpers import (
     compute_consumer_forbidden_items,
     set_consumer_demands,
 )
+from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island._vision_helpers import (
     capture_frame,
+    match_ui_anchor as _match_anchor,
     ocr_roi,
     post_click_settle_s as _settle_s,
     safe_click,
+    sleep_interruptible,
 )
 from backend.engine.pipeline_types import TradeBerthSnapshot, TradeCrateSnapshot
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
@@ -59,6 +62,33 @@ _CRATE_QTY_MIN_SCORE: float = 0.72
 _CRATE_QTY_MIN_MARGIN: float = 0.05
 _CRATE_QTY_SCALES: tuple[float, ...] = (0.95, 1.0, 1.05, 1.10, 1.15)
 _INT_ONLY_RE = re.compile(r"(\d+)")
+# 首帧被飞动特效/动画短暂遮挡时的同波次重拍等待（实机 0.65s；离线 wait_s==0 不休眠）
+_OCCLUSION_RESCAN_SETTLE_S: float = 0.65
+# 纯瞬态不可识（未见非法新物品名）首次挂 2 分钟短冷却自动重检，连续达上限才升级局部降级
+_TRANSIENT_UNRESOLVED_RETRY_COOLDOWN_MS: int = 120_000
+_TRANSIENT_UNRESOLVED_MAX_STREAK: int = 2
+_TRANSIENT_STREAK_OUTPUT_PREFIX: str = "_trade_berth_transient_unresolved_streak:"
+
+
+def _get_transient_streak(ctx: TaskExecutionContext, berth_tid: str) -> int:
+    getter = getattr(ctx, "get_output", None)
+    if not callable(getter):
+        return 0
+    try:
+        return max(0, int(getter(f"{_TRANSIENT_STREAK_OUTPUT_PREFIX}{berth_tid}") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def has_pending_transient_unresolved_retry(ctx: TaskExecutionContext, berth_tid: str) -> bool:
+    """判断指定泊位是否存在尚未清零的瞬态不可识短冷却重检标记（存在时禁止 0 点击短路）。"""
+    return _get_transient_streak(ctx, berth_tid) > 0
+
+
+def _set_transient_streak(ctx: TaskExecutionContext, berth_tid: str, value: int) -> None:
+    setter = getattr(ctx, "set_output", None)
+    if callable(setter):
+        setter(f"{_TRANSIENT_STREAK_OUTPUT_PREFIX}{berth_tid}", max(0, int(value)))
 
 
 @dataclass
@@ -244,27 +274,48 @@ def _probe_crate_detail_readonly(
     click_y: float,
     panel_state: dict[str, Any],
     wait_s: float,
-) -> tuple[str | None, int | None, int | None, bool, CapturedFrame]:
-    """只读点开单箱详情卡获取 `(item_name, owned, need)` 并立即安全关闭卡片（绝不点装货）。"""
-    safe_click(
-        ctx,
-        float(cx),
-        click_y,
-        label=f"task:trade:open_crate_b{berth_idx}_c{crate_idx}",
-        safe_radius_px=4.0,
-        settle_s=wait_s,
-    )
-    panel_state["card_open"] = True
-    card_frame = capture_frame(ctx)
-    if _dismiss_shortage_modal(ctx, card_frame):
-        panel_state["card_open"] = False
-        after = capture_frame(ctx)
-        panel_state["latest_port_frame"] = after
-        return None, None, None, True, after
+) -> tuple[str | None, int | None, int | None, bool, bool, CapturedFrame]:
+    """只读点开单箱详情卡获取 `(item_name, owned, need, dismissed_shortage, saw_unrecognized_name, after_frame)`。"""
+    max_open_attempts = 2 if wait_s > 0.0 else 1
+    card_frame: CapturedFrame | None = None
+    raw_name = ""
+    owned: int | None = None
+    need: int | None = None
+    for attempt in range(max_open_attempts):
+        safe_click(
+            ctx,
+            float(cx),
+            click_y,
+            label=(
+                f"task:trade:open_crate_b{berth_idx}_c{crate_idx}"
+                if attempt == 0
+                else f"task:trade:open_crate_retry_b{berth_idx}_c{crate_idx}"
+            ),
+            safe_radius_px=4.0,
+            settle_s=wait_s,
+        )
+        panel_state["card_open"] = True
+        card_frame = capture_frame(ctx)
+        if _dismiss_shortage_modal(ctx, card_frame):
+            panel_state["card_open"] = False
+            after = capture_frame(ctx)
+            panel_state["latest_port_frame"] = after
+            return None, None, None, True, False, after
 
-    raw_name, owned, need = _parse_trade_crate_card(ctx, card_frame)
+        raw_name, owned, need = _parse_trade_crate_card(ctx, card_frame)
+        if raw_name or need is not None:
+            break
+        # 实机偶发点击被残余领奖/入港特效吞掉而未弹开详情卡：若仍停留在港口面板则等待后补点 1 次
+        if attempt + 1 < max_open_attempts and _match_anchor(ctx, card_frame, "trade_close_x"):
+            panel_state["card_open"] = False
+            sleep_interruptible(ctx, max(wait_s, 0.35))
+            continue
+        break
+
+    assert card_frame is not None
     valid_name = raw_name if raw_name in DEFAULT_RECIPE_CATALOG else None
-    if valid_name is None and raw_name:
+    saw_unrecognized_name = bool(raw_name and valid_name is None)
+    if saw_unrecognized_name:
         _save_unknown_item_crop_best_effort(
             card_frame.frame_bgr,
             TRADE_CRATE_DETAIL_ROI,
@@ -284,7 +335,7 @@ def _probe_crate_detail_readonly(
     panel_state["card_open"] = False
     after_close = capture_frame(ctx)
     panel_state["latest_port_frame"] = after_close
-    return valid_name, owned, need, False, after_close
+    return valid_name, owned, need, False, saw_unrecognized_name, after_close
 
 
 def _build_crate_snapshots(
@@ -372,43 +423,72 @@ def evaluate_whole_ship_pre_submit(
     ports = getattr(ctx, "ports", None)
     vision = getattr(ports, "vision", None) if ports is not None else None
 
-    observations: dict[int, VisualCrateObservation] = {}
+    observations: dict[int, VisualCrateObservation] = {
+        c_idx: VisualCrateObservation(crate_index=c_idx) for c_idx in unloaded_indices
+    }
     any_visual_signal = False
-    for c_idx in unloaded_indices:
-        cx = TRADE_CRATE_XS[c_idx]
-        obs = VisualCrateObservation(crate_index=c_idx)
-        if rendered and vision is not None and hasattr(vision, "identify_item_in_roi"):
-            icon_roi = (cx - 58, icon_cy - 58, cx + 58, icon_cy + 58)
-            match = vision.identify_item_in_roi(
-                port_frame.frame_bgr,
-                icon_roi,
-                panel="cargo",
-                threshold=TRADE_RGBA_MIN_SIMILARITY,
-                min_margin=TRADE_RGBA_MIN_MARGIN,
-            )
+
+    def _scan_unloaded_on_frame(frame_to_scan: CapturedFrame) -> None:
+        nonlocal effective_checked, unloaded_indices, any_visual_signal, rendered
+        effective_checked = set(effective_checked) | count_checked_crates(
+            frame_to_scan.frame_bgr, icon_cy
+        )
+        unloaded_indices = [c_idx for c_idx in range(4) if c_idx not in effective_checked]
+        if not unloaded_indices:
+            return
+        frame_rendered = has_rendered_trade_crate_icons(
+            frame_to_scan.frame_bgr, icon_cy, unloaded_indices
+        )
+        rendered = rendered or frame_rendered
+        for c_idx in unloaded_indices:
+            obs = observations.setdefault(c_idx, VisualCrateObservation(crate_index=c_idx))
+            cx = TRADE_CRATE_XS[c_idx]
             if (
-                match is not None
-                and getattr(match, "matched", False)
-                and match.item_name in DEFAULT_RECIPE_CATALOG
+                obs.item_name is None
+                and frame_rendered
+                and vision is not None
+                and hasattr(vision, "identify_item_in_roi")
             ):
-                obs.item_name = str(match.item_name)
-                obs.icon_similarity = float(getattr(match, "similarity", 0.0) or 0.0)
-                obs.source = "rgba_icon"
-                any_visual_signal = True
-        if rendered or any_visual_signal:
-            qty = read_trade_crate_quantity(
-                ctx,
-                port_frame,
-                berth_idx=berth_idx,
-                crate_idx=c_idx,
-                cx=cx,
-                ny1=ny1,
-                ny2=ny2,
-            )
-            if qty is not None and qty > 0:
-                obs.need = qty
-                any_visual_signal = True
-        observations[c_idx] = obs
+                icon_roi = (cx - 58, icon_cy - 58, cx + 58, icon_cy + 58)
+                match = vision.identify_item_in_roi(
+                    frame_to_scan.frame_bgr,
+                    icon_roi,
+                    panel="cargo",
+                    threshold=TRADE_RGBA_MIN_SIMILARITY,
+                    min_margin=TRADE_RGBA_MIN_MARGIN,
+                )
+                if (
+                    match is not None
+                    and getattr(match, "matched", False)
+                    and match.item_name in DEFAULT_RECIPE_CATALOG
+                ):
+                    obs.item_name = str(match.item_name)
+                    obs.icon_similarity = float(getattr(match, "similarity", 0.0) or 0.0)
+                    obs.source = "rgba_icon"
+                    any_visual_signal = True
+            if (obs.need is None or obs.need <= 0) and (rendered or any_visual_signal):
+                qty = read_trade_crate_quantity(
+                    ctx,
+                    frame_to_scan,
+                    berth_idx=berth_idx,
+                    crate_idx=c_idx,
+                    cx=cx,
+                    ny1=ny1,
+                    ny2=ny2,
+                )
+                if qty is not None and qty > 0:
+                    obs.need = qty
+                    any_visual_signal = True
+
+    _scan_unloaded_on_frame(port_frame)
+    if not unloaded_indices:
+        _set_transient_streak(ctx, berth_tid, 0)
+        return WholeShipGateResult(
+            handled=False,
+            can_submit_whole_ship=True,
+            ship_needs={},
+            latest_frame=latest_frame,
+        )
 
     # 纯空白合成测试帧（无渲染货箱图标且无视觉信号）：交由既有兼容路径处理
     if not rendered and not any_visual_signal:
@@ -419,13 +499,45 @@ def evaluate_whole_ship_pre_submit(
             latest_frame=latest_frame,
         )
 
+    # 0.5. 零点击重拍复扫：若首帧存在任意槽位缺品名或数量（例如收货领奖图标飞过遮挡胶囊数字），
+    # 先等待动画落稳并重拍 1 帧复扫，1 秒内零点击原地自愈，避免无谓点卡或误降级
+    if any(
+        observations[c_idx].item_name is None
+        or observations[c_idx].need is None
+        or (observations[c_idx].need or 0) <= 0
+        for c_idx in unloaded_indices
+    ):
+        if wait_s > 0.0:
+            sleep_interruptible(ctx, max(wait_s, _OCCLUSION_RESCAN_SETTLE_S))
+        rescan_frame = capture_frame(ctx)
+        latest_frame = rescan_frame
+        panel_state["latest_port_frame"] = rescan_frame
+        _scan_unloaded_on_frame(rescan_frame)
+        if not unloaded_indices:
+            _set_transient_streak(ctx, berth_tid, 0)
+            return WholeShipGateResult(
+                handled=False,
+                can_submit_whole_ship=True,
+                ship_needs={},
+                latest_frame=latest_frame,
+            )
+
     # 1. 对视觉未完全识出的未装货箱（例如农作物或尚未收录的新解锁产物），只读点开单箱详情卡补齐品名/数量/库存
-    for c_idx in unloaded_indices:
+    unrecognized_card_slots: set[int] = set()
+    probed_any_detail = False
+    for c_idx in list(unloaded_indices):
         obs = observations[c_idx]
         if obs.item_name is not None and obs.need is not None and obs.need > 0:
             continue
         cx = TRADE_CRATE_XS[c_idx]
-        p_name, p_owned, p_need, dismissed_now, latest_frame = _probe_crate_detail_readonly(
+        (
+            p_name,
+            p_owned,
+            p_need,
+            dismissed_now,
+            saw_unrecognized_name,
+            latest_frame,
+        ) = _probe_crate_detail_readonly(
             ctx,
             berth_idx=berth_idx,
             crate_idx=c_idx,
@@ -434,8 +546,11 @@ def evaluate_whole_ship_pre_submit(
             panel_state=panel_state,
             wait_s=wait_s,
         )
+        probed_any_detail = True
         if dismissed_now:
             shortage_dismissed += 1
+        if saw_unrecognized_name:
+            unrecognized_card_slots.add(c_idx)
         if p_name is not None:
             obs.item_name = p_name
             obs.source = "detail_card"
@@ -444,7 +559,27 @@ def evaluate_whole_ship_pre_submit(
         if p_owned is not None:
             obs.owned = p_owned
 
-    # 仍有任一未装货箱无法确认官方品名或需求量：严禁盲交，单泊位局部降级并留证
+    # 1.5. 关窗后最新帧兜底复扫：若详情卡未成功补全但关窗后的最新港口帧已无特效遮挡，用 latest_frame 再补扫一次
+    if probed_any_detail and any(
+        observations[c_idx].item_name is None
+        or observations[c_idx].need is None
+        or (observations[c_idx].need or 0) <= 0
+        for c_idx in unloaded_indices
+    ):
+        _scan_unloaded_on_frame(latest_frame)
+        if not unloaded_indices:
+            _set_transient_streak(ctx, berth_tid, 0)
+            return WholeShipGateResult(
+                handled=False,
+                can_submit_whole_ship=True,
+                ship_needs={},
+                latest_frame=latest_frame,
+                shortage_dismissed=shortage_dismissed,
+            )
+
+    # 仍有任一未装货箱无法确认官方品名或需求量：严禁盲交；
+    # 区分「真未收录未知品（详情卡明确读出非官方名）」与「瞬态遮挡/未弹卡」：
+    # 前者立即局部降级，后者首次挂 2 分钟短冷却自动重试，连续失败达上限再升级局部降级。
     unresolved_slots = [
         c_idx
         for c_idx in unloaded_indices
@@ -453,10 +588,15 @@ def evaluate_whole_ship_pre_submit(
         or (observations[c_idx].need or 0) <= 0
     ]
     if unresolved_slots:
+        crop_source_bgr = (
+            latest_frame.frame_bgr
+            if latest_frame is not None and latest_frame.frame_bgr is not None
+            else port_frame.frame_bgr
+        )
         for c_idx in unresolved_slots:
             cx = TRADE_CRATE_XS[c_idx]
             _save_unknown_item_crop_best_effort(
-                port_frame.frame_bgr,
+                crop_source_bgr,
                 (cx - 60, icon_cy - 60, cx + 60, ny2 + 8),
                 tag=f"trade_unknown_crate_b{berth_idx}_c{c_idx}",
             )
@@ -470,6 +610,29 @@ def evaluate_whole_ship_pre_submit(
             claimed_reward=claimed_reward_now,
         )
         slot_str = ",".join(str(s + 1) for s in unresolved_slots)
+        has_confirmed_unknown_item = any(s in unrecognized_card_slots for s in unresolved_slots)
+        next_streak = _get_transient_streak(ctx, berth_tid) + 1
+        if not has_confirmed_unknown_item and next_streak < _TRANSIENT_UNRESOLVED_MAX_STREAK:
+            _set_transient_streak(ctx, berth_tid, next_streak)
+            wake_ms = live_now_ms(ctx) + _TRANSIENT_UNRESOLVED_RETRY_COOLDOWN_MS
+            return WholeShipGateResult(
+                handled=True,
+                can_submit_whole_ship=False,
+                ship_needs={},
+                latest_frame=latest_frame,
+                shortage_dismissed=shortage_dismissed,
+                snapshot=snap,
+                draft=TaskExecutionDraft.waiting_schedule(
+                    wake_ms,
+                    persistent=False,
+                    wait_summary=(
+                        f"{berth_idx}号泊位货箱（槽位 {slot_str}）疑似被瞬时特效遮挡暂未读清，不盲交，约 2 分钟后自动重检"
+                    ),
+                    claimed_made_progress=claimed_reward_now,
+                    action_evidences=tuple(prior_evidences),
+                ),
+            )
+        _set_transient_streak(ctx, berth_tid, 0)
         return WholeShipGateResult(
             handled=True,
             can_submit_whole_ship=False,
@@ -481,6 +644,9 @@ def evaluate_whole_ship_pre_submit(
                 f"{berth_idx}号泊位货箱（槽位 {slot_str}）未识别出有效官方物品名或数量，为防盲交已局部降级"
             ),
         )
+
+    # 整船所有未装货箱均已完整识出，清零连续瞬态未解计数
+    _set_transient_streak(ctx, berth_tid, 0)
 
     # 2. 汇总整船所有未装货箱的精确总需量（支持同船多箱需求同物品累加）
     ship_needs: dict[str, int] = {}
@@ -562,7 +728,14 @@ def evaluate_whole_ship_pre_submit(
                 continue
             probed_items.add(obs.item_name)
             cx = TRADE_CRATE_XS[c_idx]
-            p_name, p_owned, p_need, dismissed_now, latest_frame = _probe_crate_detail_readonly(
+            (
+                p_name,
+                p_owned,
+                p_need,
+                dismissed_now,
+                _saw_unrecognized,
+                latest_frame,
+            ) = _probe_crate_detail_readonly(
                 ctx,
                 berth_idx=berth_idx,
                 crate_idx=c_idx,
@@ -644,6 +817,7 @@ __all__ = [
     "VisualCrateObservation",
     "WholeShipGateResult",
     "evaluate_whole_ship_pre_submit",
+    "has_pending_transient_unresolved_retry",
     "has_rendered_trade_crate_icons",
     "read_trade_crate_quantity",
     "read_trade_crate_quantity_from_pill",

@@ -49,6 +49,7 @@ from backend.engine.modules.island._cargo_card import (
 from backend.engine.modules.island._cargo_fallback import execute_single_crate_fallback
 from backend.engine.modules.island._cargo_whole_ship import (
     evaluate_whole_ship_pre_submit,
+    has_pending_transient_unresolved_retry,
 )
 from backend.engine.modules.island._cargo_vision import (
     TRADE_BERTH_BAND_ROIS,
@@ -366,6 +367,9 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                     return False, ""
             elif berth.state == "docked":
                 btid = f"island.cargo:berth_{idx}"
+                if has_pending_transient_unresolved_retry(ctx, btid):
+                    # 上轮因瞬态特效遮挡暂未读清而挂短冷却：必须强制进港重检，绝不 0 点击短路
+                    return False, ""
                 recorded_demands = (
                     demand_table.get_demands(btid) if demand_table is not None else {}
                 )
@@ -1059,6 +1063,15 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 state, combined_text, rem_or_urg = _classify_berth_state(
                     ctx, port_frame, spec, cached_btn_text=cached_btn
                 )
+                if state == "unknown" and wait_s > 0.0:
+                    # 进港或兄弟泊位动画过渡态偶发 OCR 抖动得到 unknown 时，落稳重拍 1 帧复核，避免误降级
+                    sleep_interruptible(ctx, max(wait_s, 0.65))
+                    retry_port = capture_frame(ctx)
+                    panel_state["latest_port_frame"] = retry_port
+                    port_frame = retry_port
+                    state, combined_text, rem_or_urg = _classify_berth_state(
+                        ctx, port_frame, spec
+                    )
 
                 if state == "returning":
                     cur_ts = live_now_ms(ctx)
@@ -1131,12 +1144,26 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                         post_claim_raw,
                         label_prefix=f"task:trade:dismiss_congrats_b{berth_idx}",
                     )
+                    # 实机收货关闭「恭喜获得」后，领奖道具飞动与新船滑入特效仍可持续 ~0.5–0.8s，
+                    # 若立即拿首帧做方案 B 识图易被飞动图标遮挡胶囊数字（2026-12-31 18:28 事故）；
+                    # 等待动画落稳后重拍一帧再接管新船（离线测试 wait_s==0 不等待、不额外耗帧）。
+                    if wait_s > 0.0:
+                        sleep_interruptible(ctx, max(wait_s, 0.85))
+                        post_claim = capture_frame(ctx)
                     panel_state["latest_port_frame"] = post_claim
                     port_frame = post_claim
 
                     after_state, after_text, after_urg = _classify_berth_state(
                         ctx, post_claim, spec
                     )
+                    if after_state == "unknown" and wait_s > 0.0:
+                        sleep_interruptible(ctx, max(wait_s, 0.65))
+                        post_claim = capture_frame(ctx)
+                        panel_state["latest_port_frame"] = post_claim
+                        port_frame = post_claim
+                        after_state, after_text, after_urg = _classify_berth_state(
+                            ctx, post_claim, spec
+                        )
                     after_btn_crop = crop_ref(post_claim.frame_bgr, *btn_roi)
                     btn_mad = _frame_mad(before_btn_crop, after_btn_crop)
                     claim_verified = bool(

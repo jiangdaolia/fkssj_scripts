@@ -859,3 +859,177 @@ async def test_trade_port_plan_b_waits_out_mid_animation_checkmarks_for_full_dep
     assert harness.ledger.stock["鱼胶"] == 7
     assert harness.ledger.stock["马克杯"] == 7
 
+
+@pytest.mark.asyncio
+async def test_plan_b_transient_occlusion_recovers_on_rescan_without_clicking_detail_card(
+    tmp_path: Path,
+) -> None:
+    """实机事故回归（2026-12-31 18:28）：2号泊位收货后飞动特效短暂遮挡槽位 2 数量胶囊，
+    导致首帧认出「彩陶黏土」但数量为 None；重拍一帧遮挡散去后应零点击直接补齐 4 箱，零降级、零点详情卡。"""
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    f_port_occluded = _make_rendered_port_frame(
+        store,
+        berth_idx=2,
+        crate_items={0: "粗纸", 1: "彩陶黏土", 2: "吊床", 3: "鱼胶汤"},
+    )
+    f_port_clean = f_port_occluded.copy()
+
+    cfg = {"island": {"cargo": True, "cargoDailyLoadLimit": 10}}
+    _db, sink, acc_id = _create_sink(tmp_path, db_name="plan_b_occluded_rescan.db", desired_config=cfg)
+    mod = IslandCargoModule()
+    harness = build_contract_offline_context(
+        frames=[("hud", f_hud)],
+        registry=ModuleRegistry([mod]),
+        template_store=store,
+        desired_config=cfg,
+        sink=sink,
+        account_id=acc_id,
+        start_wall_ms=_shanghai_ms(2026, 12, 31, 18, 28),
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    harness.ledger.set_inventory_snapshot(
+        stock={"粗纸": 10, "彩陶黏土": 1, "吊床": 10, "鱼胶汤": 10}
+    )
+
+    state = {"screen": "hud", "port_captures": 0}
+
+    def _ocr(_img: Any, fid: str | None, rname: str | None, _bb: Any) -> list[OcrLine]:
+        if fid in ("port_occluded", "port_clean"):
+            if rname == "trade_port_title":
+                return [OcrLine("贸易港口", 1.0)]
+            if rname == "trade_berth_2_btn":
+                return [OcrLine("全部交货", 1.0)]
+            if rname == "trade_crate_qty_b2_c0":
+                return [OcrLine("3", 1.0)]
+            if rname == "trade_crate_qty_b2_c1":
+                # 首帧被遮挡读不出数字，重拍第 2 帧清晰读出 4
+                return [] if fid == "port_occluded" else [OcrLine("4", 1.0)]
+            if rname == "trade_crate_qty_b2_c2":
+                return [OcrLine("4", 1.0)]
+            if rname == "trade_crate_qty_b2_c3":
+                return [OcrLine("3", 1.0)]
+        return []
+
+    harness.bundle.ocr._resolver = _ocr
+    orig_cap = harness.bundle.window.capture_frame
+    orig_clk = harness.bundle.raw_input.click
+
+    def _cap() -> CapturedFrame:
+        base = orig_cap()
+        if state["screen"] == "port":
+            state["port_captures"] += 1
+            fid = "port_occluded" if state["port_captures"] == 1 else "port_clean"
+            img = f_port_occluded if fid == "port_occluded" else f_port_clean
+            return CapturedFrame(
+                frame_bgr=img, timestamp_s=base.timestamp_s, frame_id=fid, geometry=base.geometry
+            )
+        return CapturedFrame(
+            frame_bgr=f_hud, timestamp_s=base.timestamp_s, frame_id="hud", geometry=base.geometry
+        )
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_clk(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_port" in label:
+            state["screen"] = "port"
+        elif "close_port" in label:
+            state["screen"] = "hud"
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _clk  # type: ignore[method-assign]
+
+    rep = await TaskPipelineExecutor().run_task_unit(mod.task_units()[1], harness.ctx)
+    assert rep.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert harness.ctx.demand_table is not None
+    assert harness.ctx.demand_table.get_demands("island.cargo:berth_2") == {
+        "粗纸": 3,
+        "彩陶黏土": 4,
+        "吊床": 4,
+        "鱼胶汤": 3,
+    }
+    # 重拍复扫即自愈，无需点击单箱详情卡，也严禁盲点全部交货
+    assert not any("open_crate" in c.label for c in harness.bundle.raw_input.clicks)
+    assert not any("load_all" in c.label for c in harness.bundle.raw_input.clicks)
+
+
+@pytest.mark.asyncio
+async def test_plan_b_transient_unresolved_retries_once_before_degrading_and_blocks_short_circuit(
+    tmp_path: Path,
+) -> None:
+    """纯瞬态遮挡/未弹开详情卡（无非官方新物品名）首次仅挂 2 分钟短冷却且禁止 0 点击短路，
+    连续第 2 次仍未读清才升级局部降级；严禁盲交。"""
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    f_port = _make_rendered_port_frame(
+        store,
+        berth_idx=2,
+        crate_items={0: "粗纸", 1: "彩陶黏土", 2: "吊床", 3: "鱼胶汤"},
+    )
+
+    cfg = {"island": {"cargo": True, "cargoDailyLoadLimit": 10}}
+    _db, sink, acc_id = _create_sink(tmp_path, db_name="plan_b_transient_streak.db", desired_config=cfg)
+    mod = IslandCargoModule()
+    harness = build_contract_offline_context(
+        frames=[("hud", f_hud)],
+        registry=ModuleRegistry([mod]),
+        template_store=store,
+        desired_config=cfg,
+        sink=sink,
+        account_id=acc_id,
+        start_wall_ms=_shanghai_ms(2026, 12, 31, 18, 28),
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    harness.ledger.set_inventory_snapshot(
+        stock={"粗纸": 10, "彩陶黏土": 10, "吊床": 10, "鱼胶汤": 10}
+    )
+
+    state = {"screen": "hud"}
+
+    def _ocr(_img: Any, fid: str | None, rname: str | None, _bb: Any) -> list[OcrLine]:
+        if fid == "port":
+            if rname == "trade_port_title":
+                return [OcrLine("贸易港口", 1.0)]
+            if rname == "trade_berth_2_btn":
+                return [OcrLine("全部交货", 1.0)]
+            if rname in ("trade_crate_qty_b2_c0", "trade_crate_qty_b2_c2", "trade_crate_qty_b2_c3"):
+                return [OcrLine("3", 1.0)]
+            # 模拟槽位 2 数量持续被遮挡，且点击后未弹开详情卡（trade_crate_detail OCR 为空）
+        return []
+
+    harness.bundle.ocr._resolver = _ocr
+    orig_cap = harness.bundle.window.capture_frame
+    orig_clk = harness.bundle.raw_input.click
+
+    def _cap() -> CapturedFrame:
+        base = orig_cap()
+        img = f_port if state["screen"] == "port" else f_hud
+        return CapturedFrame(
+            frame_bgr=img, timestamp_s=base.timestamp_s, frame_id=state["screen"], geometry=base.geometry
+        )
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_clk(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_port" in label:
+            state["screen"] = "port"
+        elif "close_port" in label:
+            state["screen"] = "hud"
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _clk  # type: ignore[method-assign]
+
+    # 第 1 次：不立刻降级，挂 2 分钟短冷却自动重试，且绝不盲点全部交货
+    rep1 = await TaskPipelineExecutor().run_task_unit(mod.task_units()[1], harness.ctx)
+    assert rep1.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep1.outcome.wake_at_ms is not None
+    assert "瞬时特效遮挡" in (rep1.outcome.wait_summary or "")
+    assert not any("load_all" in c.label for c in harness.bundle.raw_input.clicks)
+
+    # 第 2 次（注意不再手动清校准位，验证不会误触 0 点击短路）：连续第 2 次仍未读清 -> 升级局部降级
+    state["screen"] = "hud"
+    clicks_before = len(harness.bundle.raw_input.clicks)
+    rep2 = await TaskPipelineExecutor().run_task_unit(mod.task_units()[1], harness.ctx)
+    assert rep2.outcome.status is TaskOutcomeStatus.DEGRADED
+    assert any("open_port" in c.label for c in harness.bundle.raw_input.clicks[clicks_before:])
+    assert not any("load_all" in c.label for c in harness.bundle.raw_input.clicks)
+
+

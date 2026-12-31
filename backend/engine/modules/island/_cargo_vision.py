@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
@@ -17,6 +18,7 @@ from backend.engine.modules.island._shortage_modal import (
     CONGRATS_HINT_ROI as TRADE_CONGRATS_HINT_ROI,
     CONGRATS_TITLE_ROI as TRADE_CONGRATS_TITLE_ROI,
     SHORTAGE_LIST_ROI as TRADE_SHORTAGE_LIST_ROI,
+    _SHORTAGE_TRAD_TO_SIMP,
     close_shortage_modal_verified as _shared_close_shortage_modal_verified,
     dismiss_congrats_modal_if_present as _shared_dismiss_congrats_modal_if_present,
     is_congrats_modal as _shared_is_congrats_modal,
@@ -255,7 +257,7 @@ def _parse_trade_crate_card(
         if frac is not None:
             owned, need = frac
         elif not item_name and "需要" not in txt:
-            item_name = txt
+            item_name = re.sub(r"[\s:：]+", "", txt).translate(_SHORTAGE_TRAD_TO_SIMP)
     return item_name, owned, need
 
 
