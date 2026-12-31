@@ -30,8 +30,11 @@ from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.vision.calibration import crop_ref
 from backend.vision.ports import CapturedFrame, OcrLine
 
-# 「所需产品不足」缺口清单解析区（严格位于底部黄色购买按钮 y1=1215 上方）
+# 「所需产品不足」缺口清单完整裁图区（严格位于底部黄色购买按钮 y1=1215 上方，用于留证）
 SHORTAGE_LIST_ROI: tuple[int, int, int, int] = (80, 460, 820, 1180)
+# 「所需产品不足」纯文本 OCR 列（剔除左侧物品图标 x=80..210 与右侧「获取」按钮 x=620..820，
+# 杜绝吊灯等图标边缘笔画与红色净缺口数字粘连误识为 `、2`）
+SHORTAGE_TEXT_ROI: tuple[int, int, int, int] = (210, 460, 620, 1180)
 
 # 「恭喜获得」领奖全屏遮罩判定与安全空白关闭位（规避 factory_auto_produce_vip y=1515..1620）
 CONGRATS_TITLE_ROI: tuple[int, int, int, int] = (200, 220, 700, 420)
@@ -42,7 +45,8 @@ _UNKNOWN_ITEM_ARTIFACT_DIR: Path = Path("data/runtime-artifacts/unknown-items")
 
 _SHORTAGE_INLINE_RE = re.compile(r"^([^\d:：]+?)\s*还需\s*[:：]?\s*(\d+)\s*$")
 _SHORTAGE_HEADER_RE = re.compile(r"^([^\d:：]+?)\s*还需\s*[:：]?\s*$")
-_SHORTAGE_INT_RE = re.compile(r"^(\d+)$")
+# 兼容换行纯数字行首尾偶发标点杂点（如图标粘连产生的 `、2` / `·2`），严拒含字母/汉字/多段数字的异常行
+_SHORTAGE_INT_RE = re.compile(r"^[^\w\u4e00-\u9fff]*(\d+)[^\w\u4e00-\u9fff]*$")
 _SHORTAGE_NOISE_TOKENS: frozenset[str] = frozenset({"所需产品不足", "获取", "购买"})
 # 常见 OCR 繁体字形到官方简体物品名归一化映射（如实机「鱼皮风箏」->「鱼皮风筝」）
 _SHORTAGE_TRAD_TO_SIMP = str.maketrans(
@@ -167,6 +171,32 @@ def parse_shortage_modal_deficits(
     return deficits, invalid_entries
 
 
+def read_shortage_modal_deficits(
+    ctx: TaskExecutionContext | CycleContext,
+    frame: CapturedFrame,
+    *,
+    roi_name: str,
+    save_crop_tag: str | None = None,
+    valid_items: Collection[str] | None = None,
+) -> tuple[dict[str, int], list[str]]:
+    """对「所需产品不足」弹窗纯文本列执行 OCR 并按 179 词典解析净缺口（异常自动留存完整裁图）。"""
+    lines = ocr_roi(ctx, frame, SHORTAGE_TEXT_ROI, roi_name=roi_name)
+    deficits, invalid_rows = parse_shortage_modal_deficits(lines, valid_items=valid_items)
+    if not deficits and not lines:
+        fallback_lines = ocr_roi(ctx, frame, SHORTAGE_LIST_ROI, roi_name=f"{roi_name}_full")
+        if fallback_lines:
+            deficits, invalid_rows = parse_shortage_modal_deficits(
+                fallback_lines, valid_items=valid_items
+            )
+    if invalid_rows and save_crop_tag:
+        save_unknown_item_crop_best_effort(
+            frame.frame_bgr,
+            SHORTAGE_LIST_ROI,
+            tag=save_crop_tag,
+        )
+    return deficits, invalid_rows
+
+
 def save_unknown_item_crop_best_effort(
     frame_bgr: np.ndarray,
     roi: tuple[int, int, int, int],
@@ -285,10 +315,12 @@ __all__ = [
     "CONGRATS_HINT_ROI",
     "CONGRATS_TITLE_ROI",
     "SHORTAGE_LIST_ROI",
+    "SHORTAGE_TEXT_ROI",
     "close_shortage_modal_verified",
     "dismiss_congrats_modal_if_present",
     "is_congrats_modal",
     "is_shortage_modal_open",
     "parse_shortage_modal_deficits",
+    "read_shortage_modal_deficits",
     "save_unknown_item_crop_best_effort",
 ]

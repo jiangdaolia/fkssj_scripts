@@ -578,5 +578,9 @@ def test_guild_live_fixture_no_false_clothes_match_and_4_slot_fraction_alignment
         (3, 7, False, True),
         (46, 15, True, False),
     ]
-    assert all(s.item_name is None for s in slots)
+    if fixture_dir is not None:
+        # 实机 4 槽分别为「玉米（未入库）」「桌子」「躺椅」「吊床」：RGBA 图标库应零误判精准识别后三者
+        assert [s.item_name for s in slots] == [None, "桌子", "躺椅", "吊床"]
+    else:
+        assert all(s.item_name is None for s in slots)
     assert GUILD_FRACTION_ROW_ROI == (70, 1070, 825, 1140)

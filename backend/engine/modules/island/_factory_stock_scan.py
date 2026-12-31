@@ -26,6 +26,11 @@ from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
     apply_detail_card_truth_sync,
 )
+from backend.engine.modules.island._factory_icon_learner import (
+    extract_factory_preview_rgba,
+    is_item_icon_missing,
+    maybe_learn_factory_item_icon,
+)
 from backend.engine.modules.island._supply_helpers import capture_frame, ocr_roi
 from backend.engine.recipe_dag import RecipeNode
 from backend.vision.factory_badge_digits import (
@@ -291,6 +296,7 @@ def scan_factory_green_cells_with_badge_digits(
             label=f"{label_prefix}:inspect_recipe:{official_name}:{rec_node.item}",
         )
         latest_frame = capture_frame(ctx)  # type: ignore[arg-type]
+        maybe_learn_factory_item_icon(ctx, latest_frame.frame_bgr, rec_node.item)
         if official_name == "选种厂" and oasis_seed_observed is not None:
             # 选种厂全部种子共用「绿洲原种」，首帧已读出时免去逐格重复 OCR 原料区
             det_lines = read_detail_roi_lines(ctx, latest_frame)
@@ -383,6 +389,32 @@ def scan_factory_green_cells_with_badge_digits(
                 )
                 bldg_stock[rec_node.item] = clean_qty
                 badge_hit_items.append(rec_node.item)
+                # 若本实机建筑存在刚解锁且尚未入库的新物品，顺手点选一次从左下角高清预览框自动增量采图（全生命周期仅采 1 次）
+                if is_item_icon_missing(ctx, rec_node.item):
+                    ports_obj = getattr(ctx, "ports", None)
+                    is_live_real = bool(
+                        ports_obj is not None
+                        and not hasattr(ports_obj.window, "_frames")
+                        and not bool(getattr(getattr(ports_obj, "clock", None), "is_virtual", False))
+                    )
+                    if slot_idx == 0 and record_first_cell:
+                        maybe_learn_factory_item_icon(
+                            ctx, screen_frame.frame_bgr, rec_node.item
+                        )
+                    elif (
+                        is_live_real
+                        and extract_factory_preview_rgba(screen_frame.frame_bgr) is not None
+                    ):
+                        fac.click_factory_recipe_slot(
+                            ctx,
+                            c,
+                            r,
+                            label=f"{label_prefix}:learn_icon:{official_name}:{rec_node.item}",
+                        )
+                        learn_frame = capture_frame(ctx)  # type: ignore[arg-type]
+                        maybe_learn_factory_item_icon(
+                            ctx, learn_frame.frame_bgr, rec_node.item
+                        )
                 continue
 
             # 低置信/存疑或离线纯色合成帧：仅对该格点击读取左下角印刷体详情卡兜底

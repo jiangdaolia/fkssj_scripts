@@ -1232,6 +1232,84 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             action_word="关闭货轮列表",
         )
 
+    def _match_rgba_item_multiscale(
+        self,
+        roi_img: np.ndarray,
+        item: Any,
+        *,
+        scales: Sequence[float],
+    ) -> dict[str, Any]:
+        """对 4 通道透明底物品模板执行 Alpha 掩码多尺度 `TM_CCOEFF_NORMED` 跨底色匹配。"""
+        t0 = time.perf_counter()
+        sh, sw = roi_img.shape[:2]
+        full_h, full_w = item.image_bgr.shape[:2]
+        tbgr = item.tight_bgr if item.tight_bgr is not None else item.image_bgr
+        tmask = item.tight_alpha if item.tight_alpha is not None else item.alpha_mask
+        fx1, fy1 = getattr(item, "tight_offset", (0, 0))
+        th, tw = tbgr.shape[:2]
+
+        cache = getattr(self, "_rgba_scale_cache", None)
+        if cache is None:
+            cache = {}
+            self._rgba_scale_cache = cache
+
+        best_sim = -1.0
+        best_scale = float(scales[0]) if scales else 1.0
+        best_center = (sw / 2.0, sh / 2.0)
+        best_bbox = (0, 0, sw, sh)
+        erode_kernel = np.ones((3, 3), np.uint8)
+
+        for sc in scales:
+            scf = float(sc)
+            nh = max(8, int(round(th * scf)))
+            nw = max(8, int(round(tw * scf)))
+            if nh > sh or nw > sw:
+                continue
+            ckey = (id(item), nw, nh)
+            cached = cache.get(ckey)
+            if cached is None:
+                r_bgr = cv2.resize(tbgr, (nw, nh), interpolation=cv2.INTER_AREA)
+                r_mask = cv2.resize(tmask, (nw, nh), interpolation=cv2.INTER_NEAREST)
+                er = cv2.erode(r_mask, erode_kernel, iterations=1)
+                if int(cv2.countNonZero(er)) >= 25:
+                    r_mask = er
+                if len(cache) >= 2048:
+                    cache.clear()
+                cache[ckey] = (r_bgr, r_mask)
+            else:
+                r_bgr, r_mask = cached
+
+            res = cv2.matchTemplate(roi_img, r_bgr, cv2.TM_CCOEFF_NORMED, mask=r_mask)
+            finite = np.isfinite(res) & (res <= 1.0001)
+            if not bool(finite.any()):
+                continue
+            masked_res = np.where(finite, res, -1.0)
+            _, mx, _, max_loc = cv2.minMaxLoc(masked_res)
+            sim = float(min(1.0, mx))
+            if sim > best_sim:
+                best_sim = sim
+                best_scale = scf
+                mx_x, mx_y = int(max_loc[0]), int(max_loc[1])
+                cx = mx_x - fx1 * scf + (full_w * scf) / 2.0
+                cy = mx_y - fy1 * scf + (full_h * scf) / 2.0
+                bx1 = int(round(mx_x - fx1 * scf))
+                by1 = int(round(mx_y - fy1 * scf))
+                bx2 = int(round(bx1 + full_w * scf))
+                by2 = int(round(by1 + full_h * scf))
+                best_center = (float(cx), float(cy))
+                best_bbox = (bx1, by1, bx2, by2)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        clamped_sim = max(0.0, best_sim) if best_sim > 0.0 else 0.0
+        return {
+            "similarity": clamped_sim,
+            "sqdiff": max(0.0, 1.0 - clamped_sim),
+            "scale": best_scale,
+            "center": best_center,
+            "bbox": best_bbox,
+            "elapsed_ms": elapsed_ms,
+        }
+
     def match_item_in_roi(
         self,
         frame_ref: np.ndarray,
@@ -1250,17 +1328,21 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         base_scale = self.calibration.get_panel_scale(
             panel
         ) / self.calibration.get_panel_scale(item.reference_panel)
-        scales = tuple(round(base_scale * factor, 4) for factor in (0.97, 1.0, 1.03))
         rx1, ry1, rx2, ry2 = roi
         roi_img = crop_ref(frame_ref, rx1, ry1, rx2, ry2)
 
-        match = match_template_multiscale_core(
-            roi_img,
-            item.image_bgr,
-            scales=scales,
-            coarse_factor=1.0,
-            shrink_ratio=self.template_store.core_mask_shrink_ratio,
-        )
+        if item.alpha_mask is not None:
+            scales = tuple(round(base_scale * factor, 4) for factor in (0.94, 0.98, 1.0, 1.03, 1.06))
+            match = self._match_rgba_item_multiscale(roi_img, item, scales=scales)
+        else:
+            scales = tuple(round(base_scale * factor, 4) for factor in (0.97, 1.0, 1.03))
+            match = match_template_multiscale_core(
+                roi_img,
+                item.image_bgr,
+                scales=scales,
+                coarse_factor=1.0,
+                shrink_ratio=self.template_store.core_mask_shrink_ratio,
+            )
         lx, ly = match["center"]
         bx1, by1, bx2, by2 = match["bbox"]
         sim = float(match["similarity"])
@@ -1284,6 +1366,7 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         panel: str = "factory",
         candidate_names: Sequence[str] | None = None,
         threshold: float | None = None,
+        min_margin: float = 0.0,
     ) -> ItemMatchResult | None:
         candidates = (
             self.template_store.list_item_names()
@@ -1291,6 +1374,7 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
             else tuple(candidate_names)
         )
         best: ItemMatchResult | None = None
+        second_sim = -1.0
         for name in candidates:
             result = self.match_item_in_roi(
                 frame_ref,
@@ -1300,10 +1384,16 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
                 threshold=threshold,
             )
             if best is None or result.similarity > best.similarity:
+                if best is not None:
+                    second_sim = max(second_sim, best.similarity)
                 best = result
-        if best is not None and best.matched:
-            return best
-        return None
+            else:
+                second_sim = max(second_sim, result.similarity)
+        if best is None or not best.matched:
+            return None
+        if min_margin > 0.0 and second_sim >= 0.0 and (best.similarity - second_sim) < min_margin:
+            return None
+        return best
 
     def match_bubble(
         self,

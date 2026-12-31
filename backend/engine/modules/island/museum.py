@@ -44,9 +44,8 @@ from backend.engine.modules.island._fulfillment_helpers import (
     set_consumer_demands,
 )
 from backend.engine.modules.island._shortage_modal import (
-    SHORTAGE_LIST_ROI,
     close_shortage_modal_verified,
-    parse_shortage_modal_deficits,
+    read_shortage_modal_deficits,
 )
 from backend.engine.modules.island._museum_vision import (
     MUSEUM_COMPLETE_CLAIM_BTN_PT,
@@ -770,14 +769,10 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                         settle_s=max(0.6, wait_s) if wait_s > 0.0 else 0.0,
                     )
                     probe_frame = capture_frame(ctx)
-                    shortage_lines = ocr_roi(
+                    parsed_deficits, _invalid = read_shortage_modal_deficits(
                         ctx,
                         probe_frame,
-                        SHORTAGE_LIST_ROI,
                         roi_name="shortage_modal_list",
-                    )
-                    parsed_deficits, _invalid = parse_shortage_modal_deficits(
-                        shortage_lines
                     )
                     if parsed_deficits:
                         for item_name, qty in parsed_deficits.items():
@@ -920,14 +915,10 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         )
         if any(kw in after_text for kw in _SHORTAGE_MODAL_KEYWORDS):
             if collected_deficits is not None:
-                shortage_lines = ocr_roi(
+                parsed_deficits, _invalid = read_shortage_modal_deficits(
                     ctx,
                     after_dispatch,
-                    SHORTAGE_LIST_ROI,
                     roi_name="shortage_modal_list",
-                )
-                parsed_deficits, _invalid = parse_shortage_modal_deficits(
-                    shortage_lines
                 )
                 for item_name, qty in parsed_deficits.items():
                     collected_deficits[item_name] = (

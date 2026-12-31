@@ -70,12 +70,10 @@ from backend.engine.modules.island._resident_vision import (
     resident_submit_settle_s,
 )
 from backend.engine.modules.island._shortage_modal import (
-    SHORTAGE_LIST_ROI,
     close_shortage_modal_verified,
     dismiss_congrats_modal_if_present,
     is_shortage_modal_open,
-    parse_shortage_modal_deficits,
-    save_unknown_item_crop_best_effort,
+    read_shortage_modal_deficits,
 )
 from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island._vision_helpers import (
@@ -651,13 +649,11 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
 
             if is_shortage_modal_open(ctx, next_frame):
                 shortage_dismissed += 1
-                m_lines = ocr_roi(
+                parsed_deficits, _invalid = read_shortage_modal_deficits(
                     ctx,
                     next_frame,
-                    SHORTAGE_LIST_ROI,
                     roi_name=f"resident_unexpected_shortage_t{cur_tab}",
                 )
-                parsed_deficits, _invalid = parse_shortage_modal_deficits(m_lines)
                 if not close_shortage_modal_verified(
                     ctx, next_frame, label=f"task:resident:shortage_close_t{cur_tab}"
                 ):
@@ -833,19 +829,12 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                     modal_frame = capture_frame(ctx)
                     if is_shortage_modal_open(ctx, modal_frame):
                         probed_ok = True
-                        m_lines = ocr_roi(
+                        deficits_map, invalid_entries = read_shortage_modal_deficits(
                             ctx,
                             modal_frame,
-                            SHORTAGE_LIST_ROI,
                             roi_name=f"resident_shortage_list_t{tab_idx}",
+                            save_crop_tag=f"resident_shortage_t{tab_idx}",
                         )
-                        deficits_map, invalid_entries = parse_shortage_modal_deficits(m_lines)
-                        if invalid_entries:
-                            save_unknown_item_crop_best_effort(
-                                modal_frame.frame_bgr,
-                                SHORTAGE_LIST_ROI,
-                                tag=f"resident_shortage_t{tab_idx}",
-                            )
                         if not close_shortage_modal_verified(
                             ctx,
                             modal_frame,

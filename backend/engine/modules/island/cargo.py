@@ -47,6 +47,9 @@ from backend.engine.modules.island._cargo_card import (
     build_trade_port_card,
 )
 from backend.engine.modules.island._cargo_fallback import execute_single_crate_fallback
+from backend.engine.modules.island._cargo_whole_ship import (
+    evaluate_whole_ship_pre_submit,
+)
 from backend.engine.modules.island._cargo_vision import (
     TRADE_BERTH_BAND_ROIS,
     TRADE_BERTH_SPECS,
@@ -73,13 +76,13 @@ from backend.engine.modules.island._cargo_vision import (
     _load_all_settle_s,
     _parse_berth_idx,
     _resolve_daily_load_limit,
-    _save_unknown_item_crop_best_effort,
     _ship_depart_settle_s,
     count_checked_crates,
     has_trade_port_go_badge,
     is_trade_crate_checked,
     parse_shortage_modal_deficits,
 )
+from backend.engine.modules.island._shortage_modal import read_shortage_modal_deficits
 from backend.engine.modules.island._fulfillment_helpers import (
     build_demand_recheck_waiting_draft,
     clear_consumer_demands,
@@ -605,19 +608,12 @@ class IslandCargoBerthTask(BaseAutonomousTask):
 
         def _parse_and_close_shortage(modal_frame: CapturedFrame, phase_tag: str) -> tuple[dict[str, int], list[str], CapturedFrame]:
             nonlocal shortage_dismissed
-            list_lines = ocr_roi(
+            deficits, invalid_rows = read_shortage_modal_deficits(
                 ctx,
                 modal_frame,
-                TRADE_SHORTAGE_LIST_ROI,
                 roi_name=f"trade_shortage_list_b{berth_idx}_{phase_tag}",
+                save_crop_tag=f"trade_shortage_b{berth_idx}",
             )
-            deficits, invalid_rows = parse_shortage_modal_deficits(list_lines)
-            if invalid_rows:
-                _save_unknown_item_crop_best_effort(
-                    modal_frame.frame_bgr,
-                    TRADE_SHORTAGE_LIST_ROI,
-                    tag=f"trade_shortage_b{berth_idx}",
-                )
             closed = _close_shortage_modal_verified(
                 ctx,
                 modal_frame,
@@ -1253,6 +1249,65 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                     prev_known_demands = (
                         demand_table.get_demands(berth_tid) if demand_table is not None else {}
                     )
+                    whole_ship = evaluate_whole_ship_pre_submit(
+                        ctx,
+                        berth_idx=berth_idx,
+                        berth_tid=berth_tid,
+                        spec=spec,
+                        port_frame=port_frame,
+                        panel_state=panel_state,
+                        before_checked=before_checked,
+                        daily_limit=daily_limit,
+                        daily_loads_used=daily_loads_used,
+                        prior_evidences=prior_evidences,
+                        claimed_reward_now=claimed_now,
+                    )
+                    port_frame = whole_ship.latest_frame
+                    shortage_dismissed += whole_ship.shortage_dismissed
+
+                    if whole_ship.handled and not whole_ship.can_submit_whole_ship:
+                        assert whole_ship.snapshot is not None and whole_ship.draft is not None
+                        berth_results[berth_idx] = whole_ship.snapshot
+                        berth_drafts[berth_tid] = whole_ship.draft
+                        if ctx.should_preempt():
+                            preempted_now = True
+                            break
+                        continue
+
+                    if whole_ship.handled and whole_ship.can_submit_whole_ship:
+                        (
+                            snap,
+                            draft,
+                            loaded_now,
+                            batch_delta,
+                            daily_loads_used,
+                            s_dismissed,
+                            port_frame,
+                        ) = await self._execute_two_phase_load_all(
+                            ctx,
+                            berth_idx=berth_idx,
+                            berth_tid=berth_tid,
+                            spec=spec,
+                            port_frame=port_frame,
+                            panel_state=panel_state,
+                            before_checked=before_checked,
+                            urgency_secs=urgency_secs,
+                            daily_limit=daily_limit,
+                            daily_loads_used=daily_loads_used,
+                            prev_known_demands=whole_ship.ship_needs or prev_known_demands,
+                            prior_evidences=prior_evidences,
+                            claimed_reward_now=claimed_now,
+                        )
+                        berth_results[berth_idx] = snap
+                        berth_drafts[berth_tid] = draft
+                        crates_loaded_this_visit += loaded_now
+                        batch_loads_this_visit += batch_delta
+                        shortage_dismissed += s_dismissed
+                        if ctx.should_preempt():
+                            preempted_now = True
+                            break
+                        continue
+
                     forbidden_items = compute_consumer_forbidden_items(
                         ctx,
                         demand_source="trade",

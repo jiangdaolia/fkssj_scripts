@@ -15,3 +15,8 @@
   - ADR-0012 / [ADR-0014](./0014-autonomous-gameplay-task-contract-and-evidence-gates.md)：保留 3 泊位独立任务、`panel_group` 合并进港与 `require_full_completion=True`；新增 `island.factory:snapshot` 软依赖解耦、`GO!` 绿勾稳态零点击短路与 `SharedResourceLedger` 未观测净缺口首次回写基线自动校准。
   - [ADR-0016](./0016-low-click-factory-progress-ledger-and-in-place-instant-loop.md) / [ADR-0020](./0020-unified-factory-production-algorithm-and-duration-guided-queuing.md)：保持**工厂进度账本**三层生命周期与低点击契约不被贸易港口新船秒装打断。
 - **领域术语与视觉资产同步**：[GLOSSARY.md](../../GLOSSARY.md) 已在**贸易订单**的 `_Avoid_` 增补「搁浅的货轮」以彻底隔离跨模块语义；新增标准化实机前景模板 `backend/assets/vision/ui_anchors/trade_crate_checked.png` 供双判已装船货箱复用，并修正首页角色卡 [`HomeView.vue`](../../frontend/src/views/HomeView.vue) 将贸易装货计数误标为「搁浅货轮」的文案错配。
+
+## 2026-12-31 演进修订：RGBA 跨底色图标库、方案 B 整船全齐再交货与缺货弹窗文本列防粘连
+
+- **交前零点击识物与整船全齐门禁（方案 B，局部演进本 ADR 第 (1) 项）**：随着 `backend/assets/vision/items/` 升级为 66 项工厂透明底 4 通道 RGBA 物品图标（配合 `VisionTemplateStore` Alpha 掩码跨底色 `TM_CCOEFF_NORMED` 多尺度匹配、货箱紫色胶囊字模读数与工厂新解锁产物自动增量采图 `_factory_icon_learner.py`），贸易港口在港泊位不再在未识别货箱前盲点「全部交货」提前装入部分货箱；改为在 `_cargo_whole_ship.py` 中先识别整船全部未装货箱的品名与需求量（未入库图标只读点开单箱详情卡补齐，仍不可识则单泊位局部降级防盲交），随后执行双门禁：(1) 只要任意 1 箱命中 `ModuleDemandTable` 严格更高优先级禁耗品，整船 1 箱都不交，写完整总需量进表礼让；(2) 只要任意 1 箱已知库存不足或无法确认齐备，整船 1 箱都不提前交，直接写入完整总需量驱动工厂排产；仅当整船未装货箱全部识别清楚、零高优冲突且全部确认库存充足时，才放行一次「全部交货」满载发船。
+- **「所需产品不足」弹窗纯文本列防粘连**：`_shortage_modal.py` 新增 `SHORTAGE_TEXT_ROI (210, 460, 620, 1180)` 与 `read_shortage_modal_deficits` 供贸易港口、居民订单、联盟募兵、博物馆四模块复用，剔除左侧物品图标与右侧「获取」按钮列，并放宽换行纯数字行首尾标点杂点清洗，杜绝「吊灯」等图标边缘笔画与红色数字粘连误识为 `、2` 引发局部降级。

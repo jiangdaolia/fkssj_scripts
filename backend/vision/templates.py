@@ -54,6 +54,10 @@ TemplateSource = Literal["seed", "override"]
 _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _BGR_IMAGE_CACHE: dict[tuple[Path, int, int, int], np.ndarray] = {}
 _BGR_IMAGE_CACHE_MAX_ENTRIES = 512
+_ITEM_IMAGE_CACHE: dict[
+    tuple[Path, int, int, int], tuple[np.ndarray, np.ndarray | None]
+] = {}
+_ITEM_IMAGE_CACHE_MAX_ENTRIES = 512
 
 DEFAULT_SEED_DIR = Path(__file__).resolve().parents[1] / "assets" / "vision"
 DEFAULT_OVERRIDE_DIR = Path(__file__).resolve().parents[2] / "data" / "vision-overrides"
@@ -74,13 +78,17 @@ class UiAnchorTemplate:
 
 @dataclass(frozen=True)
 class ItemTemplate:
-    """单个官方中文物品中心核模板。"""
+    """单个官方中文物品模板（支持 4 通道 RGBA 透明底前景掩码及旧 3 通道中心核回退）。"""
 
     name: str
     image_bgr: np.ndarray
     source: TemplateSource
     file_path: Path
     reference_panel: str = "factory"
+    alpha_mask: np.ndarray | None = None
+    tight_bgr: np.ndarray | None = None
+    tight_alpha: np.ndarray | None = None
+    tight_offset: tuple[int, int] = (0, 0)
 
 
 @dataclass(frozen=True)
@@ -123,6 +131,58 @@ def _read_bgr_image(path: Path) -> np.ndarray:
         _BGR_IMAGE_CACHE.clear()
     _BGR_IMAGE_CACHE[cache_key] = img
     return img.copy()
+
+
+def _extract_tight_foreground(
+    bgr: np.ndarray,
+    alpha_mask: np.ndarray | None,
+) -> tuple[np.ndarray | None, np.ndarray | None, tuple[int, int]]:
+    if alpha_mask is None or alpha_mask.size == 0:
+        return None, None, (0, 0)
+    ys, xs = np.where(alpha_mask > 0)
+    if ys.size < 20:
+        return None, None, (0, 0)
+    y1, y2 = int(ys.min()), int(ys.max()) + 1
+    x1, x2 = int(xs.min()), int(xs.max()) + 1
+    return (
+        np.ascontiguousarray(bgr[y1:y2, x1:x2]),
+        np.ascontiguousarray(alpha_mask[y1:y2, x1:x2]),
+        (x1, y1),
+    )
+
+
+def _read_item_image(path: Path) -> tuple[np.ndarray, np.ndarray | None]:
+    """读取物品图标 PNG：4 通道透明底返回 `(bgr, binary_alpha_mask)`，3 通道或全不透明返回 `(bgr, None)`。"""
+    st = path.stat()
+    cache_key = (path.resolve(), st.st_ino, st.st_mtime_ns, st.st_size)
+    cached = _ITEM_IMAGE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached[0].copy(), (cached[1].copy() if cached[1] is not None else None)
+
+    raw_bytes = path.read_bytes()
+    if not raw_bytes:
+        raise ValueError(f"Empty image file: {path}")
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    raw = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
+    if raw is None or raw.ndim != 3 or raw.shape[0] == 0 or raw.shape[1] == 0:
+        raise ValueError(f"Failed to decode item image: {path}")
+    alpha_mask: np.ndarray | None = None
+    if raw.shape[2] == 4:
+        bgr = np.ascontiguousarray(raw[:, :, :3])
+        alpha_raw = raw[:, :, 3]
+        binary = np.where(alpha_raw >= 128, 255, 0).astype(np.uint8)
+        nz = int(cv2.countNonZero(binary))
+        if 20 <= nz < binary.size:
+            alpha_mask = np.ascontiguousarray(binary)
+    elif raw.shape[2] == 3:
+        bgr = np.ascontiguousarray(raw)
+    else:
+        raise ValueError(f"Unsupported channel count {raw.shape[2]} in {path}")
+
+    if len(_ITEM_IMAGE_CACHE) >= _ITEM_IMAGE_CACHE_MAX_ENTRIES:
+        _ITEM_IMAGE_CACHE.clear()
+    _ITEM_IMAGE_CACHE[cache_key] = (bgr, alpha_mask)
+    return bgr.copy(), (alpha_mask.copy() if alpha_mask is not None else None)
 
 
 def _parse_rect(raw: Any, *, field_name: str) -> Rect:
@@ -226,6 +286,66 @@ class VisionTemplateStore:
         if item_name not in self._items:
             raise KeyError(f"Unknown item template: {item_name!r}")
         return self._items[item_name]
+
+    def has_item_template(self, item_name: str) -> bool:
+        return item_name in self._items
+
+    def register_learned_item_template(
+        self,
+        item_name: str,
+        rgba_bgra: np.ndarray,
+        *,
+        reference_panel: str = "factory",
+        persist: bool = True,
+    ) -> ItemTemplate:
+        """将新解锁物品的 4 通道 BGRA 透明底图标写入本机热覆盖目录并即时注册入内存。"""
+        clean_name = str(item_name or "").strip()
+        if not clean_name:
+            raise ValueError("item_name must be non-empty")
+        if (
+            rgba_bgra is None
+            or rgba_bgra.ndim != 3
+            or rgba_bgra.shape[2] != 4
+            or rgba_bgra.shape[0] < 16
+            or rgba_bgra.shape[1] < 16
+        ):
+            raise ValueError("rgba_bgra must be a valid 4-channel BGRA image")
+        if reference_panel not in self._calibration.panel_item_scales:
+            raise ValueError(f"Unknown reference_panel: {reference_panel!r}")
+
+        bgr = np.ascontiguousarray(rgba_bgra[:, :, :3])
+        binary = np.where(rgba_bgra[:, :, 3] >= 128, 255, 0).astype(np.uint8)
+        alpha_mask: np.ndarray | None = (
+            np.ascontiguousarray(binary)
+            if 20 <= int(cv2.countNonZero(binary)) < binary.size
+            else None
+        )
+        tight_bgr, tight_alpha, tight_offset = _extract_tight_foreground(bgr, alpha_mask)
+
+        target_dir = self.override_dir / "items"
+        target_path = _resolve_safe_child(target_dir, f"{clean_name}.png")
+        if persist:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            ok, encoded = cv2.imencode(".png", rgba_bgra)
+            if not ok:
+                raise RuntimeError(f"Failed to encode RGBA item template for {clean_name!r}")
+            tmp_path = target_path.with_suffix(".png.tmp")
+            tmp_path.write_bytes(encoded.tobytes())
+            tmp_path.replace(target_path)
+
+        tpl = ItemTemplate(
+            name=clean_name,
+            image_bgr=bgr,
+            source="override",
+            file_path=target_path,
+            reference_panel=reference_panel,
+            alpha_mask=alpha_mask,
+            tight_bgr=tight_bgr,
+            tight_alpha=tight_alpha,
+            tight_offset=tight_offset,
+        )
+        self._items[clean_name] = tpl
+        return tpl
 
     def get_bubble_template(self, name: str = "building_bubble") -> BubbleTemplate:
         if name not in self._bubbles:
@@ -486,13 +606,18 @@ class VisionTemplateStore:
                     f"Item {item_name!r} references unknown panel {ref_panel!r}"
                 )
             file_path, source = _resolve_dual_file(seed_subdir, override_subdir, filename)
-            img = _read_bgr_image(file_path)
+            img, alpha_mask = _read_item_image(file_path)
+            tight_bgr, tight_alpha, tight_offset = _extract_tight_foreground(img, alpha_mask)
             loaded[item_name] = ItemTemplate(
                 name=item_name,
                 image_bgr=img,
                 source=source,
                 file_path=file_path,
                 reference_panel=ref_panel,
+                alpha_mask=alpha_mask,
+                tight_bgr=tight_bgr,
+                tight_alpha=tight_alpha,
+                tight_offset=tight_offset,
             )
 
         return loaded

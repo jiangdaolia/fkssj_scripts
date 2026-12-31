@@ -53,11 +53,9 @@ from backend.engine.modules.island._fulfillment_helpers import (
     set_consumer_demands,
 )
 from backend.engine.modules.island._shortage_modal import (
-    SHORTAGE_LIST_ROI,
     close_shortage_modal_verified,
     is_shortage_modal_open,
-    parse_shortage_modal_deficits,
-    save_unknown_item_crop_best_effort,
+    read_shortage_modal_deficits,
 )
 from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island._vision_helpers import (
@@ -180,7 +178,9 @@ def _identify_verified_guild_item(
     vision = getattr(ports, "vision", None)
     if vision is None:
         return None
-    match = vision.identify_item_in_roi(frame_bgr, icon_roi, panel="guild")
+    match = vision.identify_item_in_roi(
+        frame_bgr, icon_roi, panel="guild", min_margin=0.06
+    )
     if match is None or not getattr(match, "matched", True) or not match.item_name:
         return None
     store = getattr(vision, "template_store", None)
@@ -189,6 +189,8 @@ def _identify_verified_guild_item(
     try:
         tpl_entry = store.get_item_template(match.item_name)
     except Exception:
+        return match.item_name
+    if getattr(tpl_entry, "alpha_mask", None) is not None:
         return match.item_name
     tpl_bgr = getattr(tpl_entry, "image_bgr", None)
     if tpl_bgr is None or tpl_bgr.size == 0 or tpl_bgr.ndim != 3:
@@ -371,19 +373,15 @@ def _parse_and_close_shortage_modal(
     close_label: str,
 ) -> tuple[dict[str, int], list[str], bool]:
     """解析「所需产品不足」弹窗全部缺口官方物品名并安全关闭弹窗。"""
-    list_lines = ocr_roi(
-        ctx, modal_frame, SHORTAGE_LIST_ROI, roi_name="guild_shortage_list"
+    deficits, invalid_entries = read_shortage_modal_deficits(
+        ctx,
+        modal_frame,
+        roi_name="guild_shortage_list",
+        save_crop_tag="guild_shortage",
     )
-    deficits, invalid_entries = parse_shortage_modal_deficits(list_lines)
     closed = close_shortage_modal_verified(ctx, modal_frame, label=close_label)
     if not closed:
         closed = _dismiss_shortage_modal(ctx, modal_frame, label=close_label)
-    if not deficits and invalid_entries:
-        save_unknown_item_crop_best_effort(
-            modal_frame.frame_bgr,
-            SHORTAGE_LIST_ROI,
-            tag="guild_shortage",
-        )
     return deficits, invalid_entries, closed
 
 

@@ -2,15 +2,201 @@ schemaVersion: 1
 core_mask_shrink_ratio: 0.72
 default_similarity_threshold: 0.72
 items:
-  衣服:
-    file: 衣服.png
+  仰望星空:
+    file: 仰望星空.png
     reference_panel: factory
-  酒精:
-    file: 酒精.png
+  冲浪板:
+    file: 冲浪板.png
+    reference_panel: factory
+  刺身拼盘:
+    file: 刺身拼盘.png
+    reference_panel: factory
+  卷心菜种子:
+    file: 卷心菜种子.png
+    reference_panel: factory
+  卷纸:
+    file: 卷纸.png
+    reference_panel: factory
+  吊床:
+    file: 吊床.png
+    reference_panel: factory
+  吊灯:
+    file: 吊灯.png
+    reference_panel: factory
+  土豆种子:
+    file: 土豆种子.png
+    reference_panel: factory
+  墙纸:
+    file: 墙纸.png
+    reference_panel: factory
+  大豆种子:
+    file: 大豆种子.png
+    reference_panel: factory
+  小麦种子:
+    file: 小麦种子.png
+    reference_panel: factory
+  布匹:
+    file: 布匹.png
+    reference_panel: factory
+  彩陶黏土:
+    file: 彩陶黏土.png
+    reference_panel: factory
+  急救包:
+    file: 急救包.png
+    reference_panel: factory
+  救生衣:
+    file: 救生衣.png
+    reference_panel: factory
+  日用品:
+    file: 日用品.png
+    reference_panel: factory
+  晾衣架:
+    file: 晾衣架.png
+    reference_panel: factory
+  木板:
+    file: 木板.png
+    reference_panel: factory
+  桌子:
+    file: 桌子.png
+    reference_panel: factory
+  橱柜:
+    file: 橱柜.png
+    reference_panel: factory
+  海藻汁:
+    file: 海藻汁.png
+    reference_panel: factory
+  海藻泥:
+    file: 海藻泥.png
     reference_panel: factory
   海藻酒:
     file: 海藻酒.png
     reference_panel: factory
-  小麦种子:
-    file: 小麦种子.png
+  淡水:
+    file: 淡水.png
+    reference_panel: factory
+  清洁刷:
+    file: 清洁刷.png
+    reference_panel: factory
+  渔夫帽:
+    file: 渔夫帽.png
+    reference_panel: factory
+  漂流瓶:
+    file: 漂流瓶.png
+    reference_panel: factory
+  烤鱼:
+    file: 烤鱼.png
+    reference_panel: factory
+  煎锅:
+    file: 煎锅.png
+    reference_panel: factory
+  爆米花:
+    file: 爆米花.png
+    reference_panel: factory
+  玉米种子:
+    file: 玉米种子.png
+    reference_panel: factory
+  珍珠:
+    file: 珍珠.png
+    reference_panel: factory
+  珍珠手环:
+    file: 珍珠手环.png
+    reference_panel: factory
+  生鱼片:
+    file: 生鱼片.png
+    reference_panel: factory
+  电线:
+    file: 电线.png
+    reference_panel: factory
+  番茄种子:
+    file: 番茄种子.png
+    reference_panel: factory
+  睡袋:
+    file: 睡袋.png
+    reference_panel: factory
+  粗纸:
+    file: 粗纸.png
+    reference_panel: factory
+  粗铁:
+    file: 粗铁.png
+    reference_panel: factory
+  胡萝卜种子:
+    file: 胡萝卜种子.png
+    reference_panel: factory
+  螺丝:
+    file: 螺丝.png
+    reference_panel: factory
+  衣服:
+    file: 衣服.png
+    reference_panel: factory
+  躺椅:
+    file: 躺椅.png
+    reference_panel: factory
+  酒精:
+    file: 酒精.png
+    reference_panel: factory
+  钙片:
+    file: 钙片.png
+    reference_panel: factory
+  铜锭:
+    file: 铜锭.png
+    reference_panel: factory
+  长绳:
+    file: 长绳.png
+    reference_panel: factory
+  防风门窗:
+    file: 防风门窗.png
+    reference_panel: factory
+  隔热棉:
+    file: 隔热棉.png
+    reference_panel: factory
+  面包:
+    file: 面包.png
+    reference_panel: factory
+  预制板:
+    file: 预制板.png
+    reference_panel: factory
+  食盐:
+    file: 食盐.png
+    reference_panel: factory
+  香煎鱼排:
+    file: 香煎鱼排.png
+    reference_panel: factory
+  马克杯:
+    file: 马克杯.png
+    reference_panel: factory
+  鱼油:
+    file: 鱼油.png
+    reference_panel: factory
+  鱼油胶囊:
+    file: 鱼油胶囊.png
+    reference_panel: factory
+  鱼皮:
+    file: 鱼皮.png
+    reference_panel: factory
+  鱼皮鞋:
+    file: 鱼皮鞋.png
+    reference_panel: factory
+  鱼皮风筝:
+    file: 鱼皮风筝.png
+    reference_panel: factory
+  鱼皮风衣:
+    file: 鱼皮风衣.png
+    reference_panel: factory
+  鱼肠线:
+    file: 鱼肠线.png
+    reference_panel: factory
+  鱼胶:
+    file: 鱼胶.png
+    reference_panel: factory
+  鱼胶汤:
+    file: 鱼胶汤.png
+    reference_panel: factory
+  鱼骨:
+    file: 鱼骨.png
+    reference_panel: factory
+  鱼骨象棋:
+    file: 鱼骨象棋.png
+    reference_panel: factory
+  黏土:
+    file: 黏土.png
     reference_panel: factory

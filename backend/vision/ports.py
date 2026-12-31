@@ -682,6 +682,7 @@ class VisionPipeline(Protocol):
         panel: str = "factory",
         candidate_names: Sequence[str] | None = None,
         threshold: float | None = None,
+        min_margin: float = 0.0,
     ) -> ItemMatchResult | None: ...
 
     def match_bubble(
