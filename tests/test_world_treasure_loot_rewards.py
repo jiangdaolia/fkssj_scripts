@@ -368,6 +368,63 @@ def test_builtin_reward_templates_loaded_and_self_learning_loop(
     assert val_reloaded == "橙技能书"
 
 
+def test_reward_slot_4_clamps_left_of_right_shop_and_skips_forbidden_overlap() -> None:
+    """回归：槽位 4 (709..797) 点击点必须左偏至 <=738 避免抖动压到 right_shop_and_packs_col(x1=755)；
+    完全落入 shortage_modal_buy_diamond 的行 3 槽位应零点击安全跳过，绝不触发安全熔断。"""
+    from backend.engine.modules.world.treasure_loot_rewards import (
+        REWARD_SLOT_CLICK_SAFE_RADIUS_PX,
+        resolve_safe_reward_slot_click_pt,
+    )
+    from backend.vision.calibration import DEFAULT_CALIBRATION
+
+    # 1. 行 0 第 5 个奖励槽 (709, 519, 797, 607)：原中点 753 距 x1=755 仅 2px，修正后须左偏且抖动包络全安全
+    pt_slot4 = resolve_safe_reward_slot_click_pt((709, 519, 797, 607))
+    assert pt_slot4 is not None
+    assert 709.0 <= pt_slot4[0] <= 738.0
+    assert pt_slot4[1] == pytest.approx(563.0)
+    for dx in (-REWARD_SLOT_CLICK_SAFE_RADIUS_PX, 0.0, REWARD_SLOT_CLICK_SAFE_RADIUS_PX):
+        for dy in (-REWARD_SLOT_CLICK_SAFE_RADIUS_PX, 0.0, REWARD_SLOT_CLICK_SAFE_RADIUS_PX):
+            assert DEFAULT_CALIBRATION.check_forbidden_click(pt_slot4[0] + dx, pt_slot4[1] + dy) is None
+
+    # 2. 行 3 槽位 1 (409, 1255, 497, 1343) 完全落入 shortage_modal_buy_diamond (315..585, 1215..1350)
+    assert resolve_safe_reward_slot_click_pt((409, 1255, 497, 1343)) is None
+
+    clicks: list[tuple[float, float, str]] = []
+
+    class _NoClickDriver:
+        def click(self, x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+            clicks.append((x, y, label))
+
+    class _StubPorts:
+        input_driver = _NoClickDriver()
+        clock = None
+        window = None
+        vision = None
+
+    ctx = TaskExecutionContext(
+        account_id=1,
+        epoch="e1",
+        day_key="2026-12-31",
+        desired_config={},
+        ports=_StubPorts(),
+    )
+    blocked_slot = RewardSlotMatch(
+        slot_index=1,
+        bbox=(409, 1255, 497, 1343),
+        click_pt=(453.0, 1299.0),
+        recognized=False,
+    )
+    res = inspect_unknown_reward_slot(
+        ctx,
+        slot=blocked_slot,
+        patch_bgr=None,
+        matcher=TreasureLootRewardMatcher(),
+        settle_s=0.0,
+    )
+    assert res is None
+    assert clicks == []
+
+
 # ---------------------------------------------------------------------------
 # 3. 实机夹具跨 worktree 回归测试（本地必跑 0 skipped）
 # ---------------------------------------------------------------------------

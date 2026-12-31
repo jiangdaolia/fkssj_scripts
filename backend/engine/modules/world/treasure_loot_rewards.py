@@ -20,6 +20,7 @@ from backend.engine.modules.island._vision_helpers import (
     ocr_roi,
     safe_click,
 )
+from backend.vision.calibration import DEFAULT_CALIBRATION, VisionCalibration
 from backend.vision.ports import CapturedFrame
 
 _LOGGER = logging.getLogger(__name__)
@@ -49,6 +50,72 @@ TARGET_POPUP_REWARD_ROI: tuple[int, int, int, int] = (160, 540, 735, 665)
 ITEM_TOOLTIP_OCR_ROI: tuple[int, int, int, int] = (120, 260, 780, 1260)
 # 关闭物品说明浮层的安全空白区（复用左侧零黑名单点）
 REWARD_TOOLTIP_DISMISS_PT: tuple[float, float] = (32.0, 800.0)
+# 未知奖励图标点击安全半径与右栏禁区安全上界（避开 right_shop_and_packs_col x1=755）
+REWARD_SLOT_CLICK_SAFE_RADIUS_PX: float = 4.0
+REWARD_SLOT_SAFE_MAX_X: float = 738.0
+
+
+def _is_jitter_envelope_safe(
+    x: float,
+    y: float,
+    *,
+    radius_px: float,
+    calibration: VisionCalibration,
+) -> bool:
+    """校验中心点及截断抖动包络（中心 + 8 方向外缘）全部零命中硬黑名单。"""
+    r = max(0.0, float(radius_px))
+    diag = r * 0.75
+    probe_pts = (
+        (x, y),
+        (x - r, y),
+        (x + r, y),
+        (x, y - r),
+        (x, y + r),
+        (x - diag, y - diag),
+        (x + diag, y - diag),
+        (x - diag, y + diag),
+        (x + diag, y + diag),
+    )
+    for px, py in probe_pts:
+        if calibration.check_forbidden_click(px, py) is not None:
+            return False
+    return True
+
+
+def resolve_safe_reward_slot_click_pt(
+    bbox: tuple[int, int, int, int],
+    *,
+    safe_radius_px: float = REWARD_SLOT_CLICK_SAFE_RADIUS_PX,
+    calibration: VisionCalibration = DEFAULT_CALIBRATION,
+) -> tuple[float, float] | None:
+    """在奖励图标框内计算抖动后仍 100% 避开全部硬黑名单的安全点击点（无安全点返回 `None`）。"""
+    x1, y1, x2, y2 = bbox
+    cx_raw = (x1 + x2) / 2.0
+    cy_raw = (y1 + y2) / 2.0
+    # 槽位 4（x=709..797）中点 753 紧贴 right_shop_and_packs_col (x1=755)，优先左偏至安全左半区
+    min_x = float(x1) + 12.0
+    max_x = min(float(x2) - 12.0, REWARD_SLOT_SAFE_MAX_X)
+    preferred_x = max(min_x, min(cx_raw, max_x)) if max_x >= min_x else cx_raw
+    min_y = float(y1) + 12.0
+    max_y = float(y2) - 12.0
+    envelope_r = max(float(safe_radius_px), 4.0) + 2.0
+
+    candidates = [
+        (preferred_x, cy_raw),
+        (min_x, cy_raw),
+        (preferred_x, min_y),
+        (preferred_x, max_y),
+        (min_x, min_y),
+        (min_x, max_y),
+    ]
+    for cand_x, cand_y in candidates:
+        if not (x1 <= cand_x <= x2 and y1 <= cand_y <= y2):
+            continue
+        if _is_jitter_envelope_safe(
+            cand_x, cand_y, radius_px=envelope_r, calibration=calibration
+        ):
+            return (round(cand_x, 1), round(cand_y, 1))
+    return None
 
 # 模板匹配参数（经 13 艘实机货轮 44 槽位 + LOO 负样本标定）
 _MATCH_SIZE = 64
@@ -469,7 +536,8 @@ class TreasureLootRewardMatcher:
         patches: dict[int, np.ndarray] = {}
         for s_idx, bbox, patch in extracted:
             x1, y1, x2, y2 = bbox
-            click_pt = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+            safe_pt = resolve_safe_reward_slot_click_pt(bbox)
+            click_pt = safe_pt if safe_pt is not None else ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
             val, lbl, sc, margin = self.match_patch(patch)
             matches.append(
                 RewardSlotMatch(
@@ -578,12 +646,39 @@ def inspect_unknown_reward_slot(
     settle_s: float = 0.35,
 ) -> str | None:
     """点击未知奖励图标弹出物品说明浮层，OCR 名称映射后自动沉淀为本地学习模板。"""
+    ports = getattr(ctx, "ports", None)
+    vision = getattr(ports, "vision", None) if ports is not None else None
+    store = getattr(vision, "template_store", None) if vision is not None else None
+    calibration = getattr(store, "calibration", None) or DEFAULT_CALIBRATION
+
+    click_pt = resolve_safe_reward_slot_click_pt(
+        slot.bbox,
+        safe_radius_px=REWARD_SLOT_CLICK_SAFE_RADIUS_PX,
+        calibration=calibration,
+    )
+    if click_pt is None:
+        if _is_jitter_envelope_safe(
+            slot.click_pt[0],
+            slot.click_pt[1],
+            radius_px=REWARD_SLOT_CLICK_SAFE_RADIUS_PX + 2.0,
+            calibration=calibration,
+        ):
+            click_pt = slot.click_pt
+        else:
+            _LOGGER.info(
+                "跳过位于禁区重叠范围内的未知奖励槽位点击 (slot=%s, bbox=%s)",
+                slot.slot_index,
+                slot.bbox,
+            )
+            return None
+
     cat = catalog or default_cargo_reward_catalog()
     safe_click(
         ctx,
-        slot.click_pt[0],
-        slot.click_pt[1],
+        click_pt[0],
+        click_pt[1],
         label=f"treasure_loot:inspect_reward_slot_{slot.slot_index}",
+        safe_radius_px=REWARD_SLOT_CLICK_SAFE_RADIUS_PX,
         settle_s=settle_s,
     )
     after_frame: CapturedFrame = capture_frame(ctx)
