@@ -141,11 +141,14 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "activity.weekly.pet.stopCondition",
         "activity.weekly.pet.scoreTarget",
         "activity.weekly.pet.customScore",
-        # hero.recruit (1)
+        # hero.recruit (3，含 Issue #320 招募卡批量招募与积分宝箱)
         "hero.recruit.enabled",
-        # antique.recruit (2)
+        "hero.recruit.paid",
+        "hero.recruit.task",
+        # antique.recruit (3，含 Issue #320 藏品券批量搜集)
         "antique.enabled",
         "antique.recruit.enabled",
+        "antique.recruit.paid",
         # battle.arena (3)
         "battle.arena.enabled",
         "battle.arena.sweep",
@@ -275,11 +278,11 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     derived = reg.derive_implemented_config_paths()
     assert derived == EXPECTED_IMPLEMENTED_CONFIG_PATHS
 
-    # 精确校验开关数量（90 个真实生效开关，含 activity.weekly.enabled、equipment.enabled 与 pet.enabled）
+    # 精确校验开关数量（93 个真实生效开关，含 #318/#319 周活动与 #320 英雄/藏品批量抽与积分宝箱 3 项开关）
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 90
+    assert len(implemented_switches) == 93
 
     # ADR-0035：4 组历史隐藏 .weekly 字段严禁启用或进入已实现路径
     for legacy_hidden_weekly in (

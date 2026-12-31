@@ -800,10 +800,19 @@ def resolve_earliest_free_recruit_due_ms(
     allowed_module_ids: Sequence[str] | None = None,
 ) -> int | None:
     """读取英雄/藏品纯免费倒计时下一次最早计划唤醒时间戳（仅计入已启用且被白名单放行的模块）。"""
+    from backend.engine.modules.activity.weekly_policy import evaluate_weekly_gating
     from backend.engine.modules.antique.free_recruit import (
         ANTIQUE_FREE_RECRUIT_MODULE_ID,
         ANTIQUE_FREE_RECRUIT_TASK_ID,
         is_antique_free_recruit_enabled,
+    )
+    from backend.engine.modules.hero.batch_recruit import (
+        ANTIQUE_BATCH_RECRUIT_TASK_ID,
+        HERO_BATCH_RECRUIT_TASK_ID,
+        is_antique_paid_recruit_enabled,
+        is_hero_paid_recruit_enabled,
+        read_batch_recruit_next_due_ms,
+        read_batch_recruit_weekly_aligned_due_ms,
     )
     from backend.engine.modules.hero.free_recruit import (
         HERO_FREE_RECRUIT_MODULE_ID,
@@ -830,30 +839,71 @@ def resolve_earliest_free_recruit_due_ms(
             HERO_FREE_RECRUIT_MODULE_ID,
             HERO_FREE_RECRUIT_TASK_ID,
             is_hero_free_recruit_enabled,
+            HERO_BATCH_RECRUIT_TASK_ID,
+            is_hero_paid_recruit_enabled,
+            "hero",
         ),
         (
             ANTIQUE_FREE_RECRUIT_MODULE_ID,
             ANTIQUE_FREE_RECRUIT_TASK_ID,
             is_antique_free_recruit_enabled,
+            ANTIQUE_BATCH_RECRUIT_TASK_ID,
+            is_antique_paid_recruit_enabled,
+            "antique",
         ),
     )
     candidates: list[int] = []
 
-    for mod_id, task_id, is_enabled_fn in module_specs:
+    for (
+        mod_id,
+        task_id,
+        is_enabled_fn,
+        paid_task_id,
+        is_paid_enabled_fn,
+        weekly_sub_key,
+    ) in module_specs:
         if allowed_set is not None and mod_id not in allowed_set:
             continue
-        if isinstance(cfg, Mapping) and not is_enabled_fn(cfg):
-            continue
+        if not isinstance(cfg, Mapping) or is_enabled_fn(cfg):
+            if ctx is not None:
+                raw_out = ctx.get_module_output(task_id)
+                due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
+                if due_out is not None:
+                    candidates.append(due_out)
 
-        if ctx is not None:
-            raw_out = ctx.get_module_output(task_id)
-            due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
-            if due_out is not None:
-                candidates.append(due_out)
+            stored_due = read_free_recruit_next_due_ms(rt_map, mod_id)
+            if stored_due is not None:
+                candidates.append(stored_due)
 
-        stored_due = read_free_recruit_next_due_ms(rt_map, mod_id)
-        if stored_due is not None:
-            candidates.append(stored_due)
+        if isinstance(cfg, Mapping) and is_paid_enabled_fn(cfg):
+            weekly_suppressed = False
+            if now_ms is not None:
+                weekly_decision = evaluate_weekly_gating(
+                    weekly_sub_key,
+                    now_ms=int(now_ms),
+                    desired_config=cfg,
+                    ctx=ctx,
+                )
+                if weekly_decision.gating_active and weekly_decision.suppressed:
+                    weekly_suppressed = True
+                    if weekly_decision.wake_at_ms is not None:
+                        candidates.append(int(weekly_decision.wake_at_ms))
+
+            if not weekly_suppressed:
+                if ctx is not None:
+                    raw_paid_out = ctx.get_module_output(paid_task_id)
+                    paid_due_out = _extract_positive_int(
+                        getattr(raw_paid_out, "next_due_at_ms", None)
+                    )
+                    if paid_due_out is not None:
+                        candidates.append(paid_due_out)
+                stored_paid_due = read_batch_recruit_next_due_ms(rt_map, mod_id)
+                if stored_paid_due is not None:
+                    aligned_paid_due = read_batch_recruit_weekly_aligned_due_ms(
+                        rt_map, mod_id
+                    )
+                    if aligned_paid_due is None or stored_paid_due != aligned_paid_due:
+                        candidates.append(stored_paid_due)
 
     if not candidates:
         return None
