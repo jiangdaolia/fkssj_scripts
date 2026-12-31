@@ -275,7 +275,7 @@ def _install_museum_screen_driver(
             return "hud", hud_frame
         if scr == "panned_hud":
             return "panned_hud", panned_hud_frame
-        if scr == "equip":
+        if scr in ("equip", "cargo_port"):
             return "equip", equip_panel_frame
         if scr == "hall":
             return "hall", hall_frame
@@ -372,13 +372,28 @@ def _install_museum_screen_driver(
         return []
 
     orig_click = harness.bundle.ports.input_driver.click
+    orig_verified_click = harness.bundle.ports.input_driver.click_verified_anchor
     orig_drag = harness.bundle.ports.input_driver.drag
+
+    def _wrapped_verified_click(proof: Any, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        state["clicks"].append((round(float(proof.x), 1), round(float(proof.y), 1), label))
+        res = orig_verified_click(proof, **kwargs)
+        if label.startswith("museum:cargo_camera_close"):
+            state["screen"] = "hud"
+        return res
+
+    harness.bundle.ports.input_driver.click_verified_anchor = _wrapped_verified_click  # type: ignore[method-assign]
 
     def _wrapped_click(x: float, y: float, **kwargs: Any) -> Any:
         label = str(kwargs.get("label") or "")
         state["clicks"].append((round(x, 1), round(y, 1), label))
         res = orig_click(x, y, **kwargs)
-        if label.startswith("stage1:equip_camera_reset"):
+        if label.startswith("museum:cargo_camera_reset"):
+            state["screen"] = "cargo_port"
+        elif label.startswith("museum:cargo_camera_close"):
+            state["screen"] = "hud"
+        elif label.startswith("stage1:equip_camera_reset"):
             state["screen"] = "equip"
         elif label.startswith("stage1:equip_reset_back"):
             state["screen"] = "hud"
@@ -806,6 +821,9 @@ async def test_museum_explore_live_two_step_complete_overlay_and_form_team_flow(
         "equip": synthesize_non_hud_frame(
             store, with_red_back=True, bg_color_bgr=(60, 50, 75)
         ),
+        "cargo_port": synthesize_non_hud_frame(
+            store, with_red_back=False, bg_color_bgr=(60, 50, 75)
+        ),
         "hall": synthesize_non_hud_frame(
             store, with_red_back=True, bg_color_bgr=(70, 80, 105)
         ),
@@ -909,13 +927,28 @@ async def test_museum_explore_live_two_step_complete_overlay_and_form_team_flow(
         return []
 
     orig_click = harness.bundle.ports.input_driver.click
+    orig_verified_click = harness.bundle.ports.input_driver.click_verified_anchor
     orig_drag = harness.bundle.ports.input_driver.drag
+
+    def _wrapped_verified_click(proof: Any, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        st["clicks"].append((round(float(proof.x), 1), round(float(proof.y), 1), label))
+        res = orig_verified_click(proof, **kwargs)
+        if label.startswith("museum:cargo_camera_close"):
+            st["screen"] = "hud"
+        return res
+
+    harness.bundle.ports.input_driver.click_verified_anchor = _wrapped_verified_click  # type: ignore[method-assign]
 
     def _clk(x: float, y: float, **kwargs: Any) -> Any:
         lbl = str(kwargs.get("label") or "")
         st["clicks"].append((round(x, 1), round(y, 1), lbl))
         res = orig_click(x, y, **kwargs)
-        if lbl.startswith("stage1:equip_camera_reset"):
+        if lbl.startswith("museum:cargo_camera_reset"):
+            st["screen"] = "cargo_port"
+        elif lbl.startswith("museum:cargo_camera_close"):
+            st["screen"] = "hud"
+        elif lbl.startswith("stage1:equip_camera_reset"):
             st["screen"] = "equip"
         elif lbl.startswith("stage1:equip_reset_back"):
             st["screen"] = "hud"
@@ -1698,6 +1731,67 @@ async def test_museum_failed_claim_does_not_misclassify_as_slots_unrecognized() 
     assert out.slots_unrecognized is False
 
 
+def test_reset_cargo_camera_for_museum_zero_drag_and_invalidates_stage1_cache() -> None:
+    """博物馆经贸易港口快捷入口复位后直点左上角进馆：全程零拖拽，且正常/异常均清零阶段 1 镜头缓存。"""
+    from backend.engine.modules.island._cargo_vision import TRADE_PORT_SHORTCUT_PT
+    from backend.engine.modules.island._museum_vision import (
+        MUSEUM_FROM_CARGO_DEFAULT_PT,
+        MUSEUM_FROM_CARGO_FALLBACK_PTS,
+        reset_cargo_camera_for_museum,
+    )
+    from backend.engine.modules.island._resident_vision import RESIDENT_SHORTCUT_PT
+    from backend.vision.templates import VisionTemplateStore
+
+    zones = VisionTemplateStore().calibration.forbidden_zones
+
+    # 1. 所有贸易港口退出后博物馆点击点零重叠 10 类黑名单，且严格落在基础材料栏下方与装备厂快捷栏上方安全带
+    for cand in (MUSEUM_FROM_CARGO_DEFAULT_PT, *MUSEUM_FROM_CARGO_FALLBACK_PTS):
+        assert 60.0 <= cand[0] <= 190.0
+        assert 515.0 <= cand[1] <= 670.0
+        for z in zones:
+            in_zone = z.x1 <= cand[0] <= z.x2 and z.y1 <= cand[1] <= z.y2
+            assert not in_zone, f"博物馆点击点 {cand} 落入黑名单 {z.name} ({z})"
+    # 与家园工坊居民需求入口保持独立
+    assert abs(TRADE_PORT_SHORTCUT_PT[1] - RESIDENT_SHORTCUT_PT[1]) >= 100.0
+
+    # 2. 正常复位清零 stage1 镜头缓存且零拖拽
+    unit, _reg, harness, state = _build_museum_harness(mode="all_exploring")
+    drag_calls: list[Any] = []
+    harness.bundle.ports.input_driver.drag = lambda *a, **kw: drag_calls.append((a, kw))  # type: ignore[method-assign]
+    harness.ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
+    harness.ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, True)
+
+    reset_cargo_camera_for_museum(harness.ctx, settle_s=0.0)
+    assert drag_calls == []
+    assert harness.ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is False
+    assert harness.ctx.get_module_output(_FARM_CAMERA_PAN_DONE_KEY) is False
+
+    # 3. 完整进馆流程全程零拖拽，点击贸易港口入口后直点左上角博物馆
+    import asyncio
+
+    state["clicks"].clear()
+    entry = asyncio.run(unit.enter(harness.ctx))
+    assert entry.verified is True
+    assert drag_calls == []
+    click_labels = [lbl for _, _, lbl in state["clicks"]]
+    assert "museum:cargo_camera_reset" in click_labels
+    assert "museum:cargo_camera_close" in click_labels
+    assert "museum:open_building" in click_labels
+
+    # 4. 中途点击抛异常时 finally 仍清零缓存
+    harness.ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
+    harness.ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, True)
+
+    def _boom_click(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("interrupted mid cargo reset")
+
+    harness.bundle.ports.input_driver.click = _boom_click  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="interrupted mid cargo reset"):
+        reset_cargo_camera_for_museum(harness.ctx, settle_s=0.0)
+    assert harness.ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is False
+    assert harness.ctx.get_module_output(_FARM_CAMERA_PAN_DONE_KEY) is False
+
+
 def test_pan_to_museum_building_invalidates_stage1_camera_reset_cache() -> None:
     """博物馆平移偏离装备厂视口后（含中途异常中断），必须清零阶段 1 镜头复位与农田平移缓存标记。"""
     _unit, _reg, harness, _state = _build_museum_harness(mode="all_exploring")
@@ -2093,6 +2187,9 @@ def _run_form_team_factor_scenario(
         "equip": synthesize_non_hud_frame(
             store, with_red_back=True, bg_color_bgr=(60, 50, 75)
         ),
+        "cargo_port": synthesize_non_hud_frame(
+            store, with_red_back=False, bg_color_bgr=(60, 50, 75)
+        ),
         "hall": synthesize_non_hud_frame(
             store, with_red_back=True, bg_color_bgr=(70, 80, 105)
         ),
@@ -2210,7 +2307,11 @@ def _run_form_team_factor_scenario(
         lbl = str(kwargs.get("label") or "")
         st["clicks"].append((round(x, 1), round(y, 1), lbl))
         res = orig_click(x, y, **kwargs)
-        if lbl.startswith("stage1:equip_camera_reset"):
+        if lbl.startswith("museum:cargo_camera_reset"):
+            st["screen"] = "cargo_port"
+        elif lbl.startswith("museum:cargo_camera_close"):
+            st["screen"] = "hud"
+        elif lbl.startswith("stage1:equip_camera_reset"):
             st["screen"] = "equip"
         elif lbl.startswith("stage1:equip_reset_back"):
             st["screen"] = "hud"

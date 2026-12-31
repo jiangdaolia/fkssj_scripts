@@ -5,7 +5,7 @@
   暴露一等自治任务单元 `island.museum:explore`（`P3` / `CYCLE` / `preemptible=True` / `leaves_clean_hud=True`）；
 - 冷却门禁：从 `runtime_state["cooldowns"]["island.museum:explore_next_due_at"]` 读取下次到期时间，
   未到期返回 `waiting_schedule(persistent=True)` 零点击跳过；
-- 到期进馆流程：复归基地中心视口 → 向南偏东平移两次使博物馆居中安全区 → 进馆验真 → 进入「寻宝」大地图验真；
+- 到期进馆流程：点击贸易港口快捷入口定位码头并退出回到主界面（零拖拽）→ 直点左侧基础材料栏下方露出的博物馆主体进馆验真 → 进入「寻宝」大地图验真；
 - 单轮动作：① 收一遍已完成的探宝队伍并消解「恭喜获得」；② 为空闲队伍打开已解锁地图重新委派空闲英雄出发；
   ③ 采集所有在途队伍最短剩余时间（无精确倒计时时按 4 小时整周期兜底）并持久化写入下一次唤醒冷却；
 - 严守零付费红线：绝不点击「加速」按钮、解锁锁位、钻石补料或 10 类高危付费硬黑名单。
@@ -49,7 +49,6 @@ from backend.engine.modules.island._shortage_modal import (
     parse_shortage_modal_deficits,
 )
 from backend.engine.modules.island._museum_vision import (
-    MUSEUM_BUILDING_FALLBACK_PTS,
     MUSEUM_COMPLETE_CLAIM_BTN_PT,
     MUSEUM_COOLDOWN_KEY,
     MUSEUM_DETAIL_PRIMARY_BTN_PT,
@@ -61,6 +60,8 @@ from backend.engine.modules.island._museum_vision import (
     MUSEUM_FORM_TEAM_START_BTN_ROI,
     MUSEUM_FORM_TEAM_SUPPLIES_ROI,
     MUSEUM_FORM_TEAM_TITLE_ROI,
+    MUSEUM_FROM_CARGO_DEFAULT_PT,
+    MUSEUM_FROM_CARGO_FALLBACK_PTS,
     MUSEUM_HALL_EXPLORE_BTN_PT,
     MUSEUM_MAP_DETAIL_ACTION_ROI,
     MUSEUM_MAP_DETAIL_TITLE_ROI,
@@ -77,21 +78,17 @@ from backend.engine.modules.island._museum_vision import (
     is_explore_complete_overlay_frame,
     is_museum_explore_panel_frame,
     is_museum_hall_frame,
-    locate_museum_building_click_point,
     museum_cycle_ms_for_factor,
     normalize_museum_factor,
     observe_form_team_selected_factor,
     observe_map_nodes,
     observe_team_slots,
-    pan_to_museum_building,
     parse_countdown_seconds,
     parse_form_team_supplies_sufficient,
     read_museum_retry_interval_ms,
+    reset_cargo_camera_for_museum,
 )
-from backend.engine.modules.island._supply_helpers import (
-    live_now_ms,
-    reset_stage1_equip_camera,
-)
+from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island._vision_helpers import (
     capture_frame,
     frame_mad,
@@ -292,29 +289,19 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         raise_if_interrupted(ctx)
         wait_s = post_click_settle_s(ctx)
 
-        # 1–3. 复归装备厂标准视口（与家园工坊居民需求入口严格隔离）→ 东南平移定位博物馆 → 点建筑进展厅
-        # 实机若遇拖移惯性漂移或误触气泡，先清理异常面板并在首轮未进馆时自动重新复位重拖 1 次。
+        # 1–3. 经贸易港口快捷入口定位码头并退出（零拖拽、与家园工坊居民需求入口严格隔离）→ 直点左侧基础材料栏下方露出的博物馆主体进展厅
+        # 实机若遇窗口失焦或误触浮层，先清理异常面板并在首轮未进馆时自动重新复位港口视角重试 1 次。
         hall_frame: CapturedFrame | None = None
         hall_verified = False
         hall_text = ""
         max_pan_rounds = 2 if wait_s > 0.0 else 1
+        candidate_pts: tuple[tuple[float, float], ...] = (
+            MUSEUM_FROM_CARGO_DEFAULT_PT,
+            *MUSEUM_FROM_CARGO_FALLBACK_PTS,
+        )
         for pan_round in range(max_pan_rounds):
             raise_if_interrupted(ctx)
-            reset_stage1_equip_camera(
-                ctx,
-                click_fn=safe_click,
-                base_settle=wait_s,
-            )
-            map_frame = pan_to_museum_building(ctx, settle_s=wait_s)
-            building_pt = locate_museum_building_click_point(ctx, map_frame)
-
-            candidate_pts: list[tuple[float, float]] = [building_pt]
-            for fb_pt in MUSEUM_BUILDING_FALLBACK_PTS:
-                if all(
-                    abs(fb_pt[0] - ex[0]) > 14.0 or abs(fb_pt[1] - ex[1]) > 14.0
-                    for ex in candidate_pts
-                ):
-                    candidate_pts.append(fb_pt)
+            reset_cargo_camera_for_museum(ctx, settle_s=wait_s)
 
             for attempt, click_pt in enumerate(candidate_pts):
                 raise_if_interrupted(ctx)
