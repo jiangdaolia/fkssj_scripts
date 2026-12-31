@@ -252,7 +252,6 @@ class SchedulingProjection:
     registered_demand_sources: tuple[tuple[str, str], ...] = ()
     reservation_demand_sources: tuple[str, ...] | None = None
     disabled_demand_sources: tuple[str, ...] = ()
-    week_order_enabled: bool | None = None
 
     def to_summary_dict(self) -> dict[str, Any]:
         """导出供运行快照或调试接口展示的结构化 JSON 摘要。"""
@@ -926,20 +925,6 @@ def project_scheduling_config(
             )
         )
     )
-    week_order_mod = demand_map.get("weekOrder")
-    week_order_connected = bool(
-        week_order_mod
-        and str(resolved_caps.get(week_order_mod, "unimplemented")) == "connected"
-    )
-    week_order_enabled = bool(
-        week_order_connected
-        and is_demand_source_switch_enabled(
-            "weekOrder",
-            desired_config,
-            custom_resolvers=registry_switch_resolvers or None,
-        )
-    )
-
     return SchedulingProjection(
         native_stock_cap=cap_ceiling,
         factory=factory_projection,
@@ -952,7 +937,6 @@ def project_scheduling_config(
         registered_demand_sources=tuple(sorted(demand_map.items())),
         reservation_demand_sources=reservation_sources,
         disabled_demand_sources=disabled_sources,
-        week_order_enabled=week_order_enabled,
     )
 
 

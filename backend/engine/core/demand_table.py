@@ -62,11 +62,6 @@ def _disabled_demand_sources_from_projection(
         disabled.add("resident")
     if (not connected or "guild.order" in connected) and not projection.guild_recruitment.enabled:
         disabled.add("guild")
-    if (
-        (not connected or "activity.weekOrder" in connected)
-        and getattr(projection, "week_order_enabled", None) is False
-    ):
-        disabled.add("weekOrder")
     if (not connected or "island.farm" in connected) and not (
         projection.farm.enabled and projection.farm.planting_enabled
     ):

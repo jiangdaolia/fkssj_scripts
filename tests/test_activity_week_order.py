@@ -161,9 +161,10 @@ def _make_panel_frame(
 
 @dataclass
 class _SceneSpec:
-    kind: str  # "hud" | "panel" | "congrats" | "shortage"
+    kind: str  # "hud" | "panel" | "congrats" | "shortage" | "unknown"
     frame_bgr: np.ndarray
     entry_visible: bool = False
+    entry_diag_reason: str = ""
     orders_done: int = 12
     orders_total: int = 32
     remaining_text: str = "5天"
@@ -200,12 +201,14 @@ def _panel_scene(
 def _hud_scene(
     *,
     entry_visible: bool = False,
+    entry_diag_reason: str = "",
     right_col_stripe_y: int | None = None,
 ) -> _SceneSpec:
     return _SceneSpec(
         kind="hud",
         frame_bgr=_make_blank_frame((70, 90, 120), right_col_stripe_y=right_col_stripe_y),
         entry_visible=entry_visible,
+        entry_diag_reason=entry_diag_reason,
         red_back_visible=False,
     )
 
@@ -260,11 +263,13 @@ class _StubWorld:
         on_click: Callable[[float, float, str], _SceneSpec | None] | None = None,
         on_context_click: Callable[[StrongContextProof, str], _SceneSpec | None] | None = None,
         on_context_drag: Callable[[StrongContextProof, str], _SceneSpec | None] | None = None,
+        on_capture: Callable[[int, _SceneSpec], _SceneSpec | None] | None = None,
     ) -> None:
         self.scene = initial_scene
         self._on_click = on_click
         self._on_context_click = on_context_click
         self._on_context_drag = on_context_drag
+        self._on_capture = on_capture
         self.clicks: list[tuple[float, float, str]] = []
         self.context_clicks: list[tuple[str, float, float, str]] = []
         self.context_drags: list[tuple[float, float, str]] = []
@@ -272,6 +277,7 @@ class _StubWorld:
         self._frame_seq = 0
         self.frame_scene_map: dict[str, _SceneSpec] = {}
         self.clock = _StubClock()
+        self._last_week_order_entry_diag: dict[str, Any] = {}
 
     def _assert_not_forbidden(
         self,
@@ -290,6 +296,10 @@ class _StubWorld:
 
     def capture_frame(self) -> CapturedFrame:
         self._frame_seq += 1
+        if self._on_capture is not None:
+            nxt = self._on_capture(self._frame_seq, self.scene)
+            if nxt is not None:
+                self.scene = nxt
         fid = f"f_{self._frame_seq}"
         self.frame_scene_map[fid] = self.scene
         return CapturedFrame(
@@ -378,12 +388,20 @@ class _StubWorld:
             )
         return None
 
+    def get_last_week_order_entry_diagnostics(self) -> dict[str, Any]:
+        return dict(self._last_week_order_entry_diag)
+
     def verify_activity_week_order_entry(
         self, frame_bgr: np.ndarray, *, frame_id: str | None = None
     ) -> StrongContextProof | None:
         _ = frame_bgr
         sc = self._scene_for(frame_id or "")
         if sc.kind == "hud" and sc.entry_visible:
+            self._last_week_order_entry_diag = {
+                "frame_id": str(frame_id or "entry"),
+                "reason": "ok",
+                "matched_key": "week_order_entry_icon",
+            }
             return _issue_strong_context_proof(
                 context_kind="activity_week_order_entry",
                 frame_id=str(frame_id or "entry"),
@@ -392,6 +410,16 @@ class _StubWorld:
                 anchor_scores={"week_order_entry_icon": 0.96},
                 exempted_zones=frozenset({"right_shop_and_packs_col"}),
             )
+        reason = sc.entry_diag_reason or (
+            "shortage_modal"
+            if sc.kind == "shortage"
+            else ("bottom_nav_missing" if sc.kind != "hud" else "no_match")
+        )
+        self._last_week_order_entry_diag = {
+            "frame_id": str(frame_id or "entry"),
+            "reason": reason,
+            "matched_key": "",
+        }
         return None
 
     def verify_world_right_col_scroll(
@@ -758,6 +786,294 @@ async def test_entry_click_panel_not_verified_degrades() -> None:
     report = await executor.run_task_unit(task, ctx, module_card=ACTIVITY_CARD_NAME)
     assert report.outcome.status is TaskOutcomeStatus.DEGRADED
     assert ctx.degradation.is_task_degraded(WEEK_ORDER_TASK_ID) is True
+
+
+@pytest.mark.asyncio
+async def test_enter_non_clean_hud_or_scroll_proof_none_never_marks_event_inactive() -> None:
+    # Case A: 首帧即为缺货弹窗/非干净 HUD（scroll_proof is None）-> 绝不判 event_inactive=True，不清表，不写 6h 冷却
+    shortage_world = _StubWorld(
+        _shortage_scene((OcrLine("桌子还需: 1", 0.99, SHORTAGE_TEXT_ROI),))
+    )
+    demand_table_a = ModuleDemandTable()
+    demand_table_a.set_demands(
+        WEEK_ORDER_TASK_ID,
+        {"桌子": 3},
+        demand_source="weekOrder",
+        module_id=WEEK_ORDER_MODULE_ID,
+    )
+    ctx_a = _make_ctx(shortage_world, demand_table=demand_table_a, now_ms=BASE_NOW_MS)
+    task = ActivityWeekOrderDeliverTask()
+
+    entry_a = await task.enter(ctx_a)
+    assert entry_a.verified is False
+    assert not (entry_a.panel_session or {}).get("event_inactive")
+    assert demand_table_a.get_demands(WEEK_ORDER_TASK_ID) == {"桌子": 3}
+    assert not ctx_a.runtime_state.get("cooldowns")
+
+    # 经执行器验证：同样不得误判非活动期休眠，不得清除需求表或落盘 6h 冷却
+    executor = TaskPipelineExecutor(config=TaskPipelineConfig(enforce_hud_gates=False))
+    report_a = await executor.run_task_unit(task, ctx_a, module_card=ACTIVITY_CARD_NAME)
+    assert report_a.outcome.status is TaskOutcomeStatus.DEGRADED
+    assert demand_table_a.get_demands(WEEK_ORDER_TASK_ID) == {"桌子": 3}
+    assert not ctx_a.runtime_state.get("cooldowns")
+
+    # Case B: 首帧是干净 HUD，上滑 1 次后被弹窗打断（后续帧 scroll_proof is None）-> 绝不判非活动期
+    def _on_drag_interrupt(_proof: StrongContextProof, _lbl: str) -> _SceneSpec:
+        return _shortage_scene((OcrLine("面包还需: 2", 0.99, SHORTAGE_TEXT_ROI),))
+
+    world_b = _StubWorld(
+        _hud_scene(entry_visible=False, right_col_stripe_y=400),
+        on_context_drag=_on_drag_interrupt,
+    )
+    demand_table_b = ModuleDemandTable()
+    demand_table_b.set_demands(
+        WEEK_ORDER_TASK_ID,
+        {"木板": 4},
+        demand_source="weekOrder",
+        module_id=WEEK_ORDER_MODULE_ID,
+    )
+    ctx_b = _make_ctx(world_b, demand_table=demand_table_b, now_ms=BASE_NOW_MS)
+    entry_b = await task.enter(ctx_b)
+    assert entry_b.verified is False
+    assert not (entry_b.panel_session or {}).get("event_inactive")
+    assert demand_table_b.get_demands(WEEK_ORDER_TASK_ID) == {"木板": 4}
+    assert not ctx_b.runtime_state.get("cooldowns")
+
+    # Case C: 缺失 dragger 或 entry_verifier -> 绝不判非活动期
+    world_c = _StubWorld(_hud_scene(entry_visible=False, right_col_stripe_y=400))
+    ctx_c = _make_ctx(world_c, now_ms=BASE_NOW_MS)
+    assert ctx_c.ports is not None
+    ctx_c.ports.input_driver = SimpleNamespace(click=world_c.click)
+    entry_c = await task.enter(ctx_c)
+    assert entry_c.verified is False
+    assert not (entry_c.panel_session or {}).get("event_inactive")
+
+
+@pytest.mark.asyncio
+async def test_enter_zone_rejected_nudges_right_col_and_opens_panel() -> None:
+    nudged = {"count": 0}
+
+    def _on_drag(proof: StrongContextProof, label: str) -> _SceneSpec | None:
+        if "nudge_right_col" in label:
+            nudged["count"] += 1
+            assert proof.end_y is not None
+            assert 80.0 <= abs(proof.y - proof.end_y) <= 180.0
+            return _hud_scene(entry_visible=True, right_col_stripe_y=520)
+        return _hud_scene(entry_visible=False, right_col_stripe_y=640)
+
+    def _on_ctx_click(proof: StrongContextProof, _label: str) -> _SceneSpec:
+        assert proof.context_kind == "activity_week_order_entry"
+        return _panel_scene(orders_done=12, skip_checked=True)
+
+    world = _StubWorld(
+        _hud_scene(entry_visible=False, entry_diag_reason="zone_rejected", right_col_stripe_y=400),
+        on_context_drag=_on_drag,
+        on_context_click=_on_ctx_click,
+    )
+    ctx = _make_ctx(world, now_ms=BASE_NOW_MS)
+    task = ActivityWeekOrderDeliverTask()
+
+    entry = await task.enter(ctx)
+    assert entry.verified is True
+    assert entry.panel_session is not None
+    assert entry.panel_session["event_inactive"] is False
+    assert nudged["count"] == 1
+    assert any("nudge_right_col" in lbl for _, _, lbl in world.context_drags)
+    assert len(world.context_clicks) == 1
+
+
+@pytest.mark.asyncio
+async def test_inactive_event_scrolls_4_steps_and_restores_all_4_steps() -> None:
+    # 上滑 4 次后触底（第 4 次上滑结果与第 3 次相同），向下回滑每次都有变化 -> 必须完整回滑 4 次
+    up_stripes = [380, 500, 620, 740, 740]
+    restore_stripes = [620, 500, 380, 260]
+    up_idx = 0
+    restore_idx = 0
+
+    def _on_drag(proof: StrongContextProof, label: str) -> _SceneSpec:
+        nonlocal up_idx, restore_idx
+        assert proof.end_y is not None
+        step_px = abs(proof.y - proof.end_y)
+        assert step_px <= 260.0, f"单次滑动步长过大: {step_px}px"
+        if "scroll_right_col" in label:
+            up_idx += 1
+            return _hud_scene(
+                entry_visible=False,
+                right_col_stripe_y=up_stripes[min(up_idx, len(up_stripes) - 1)],
+            )
+        if "restore_right_col" in label:
+            sy = restore_stripes[min(restore_idx, len(restore_stripes) - 1)]
+            restore_idx += 1
+            return _hud_scene(entry_visible=False, right_col_stripe_y=sy)
+        return _hud_scene(entry_visible=False, right_col_stripe_y=380)
+
+    world = _StubWorld(
+        _hud_scene(entry_visible=False, right_col_stripe_y=up_stripes[0]),
+        on_context_drag=_on_drag,
+    )
+    ctx = _make_ctx(world, now_ms=BASE_NOW_MS)
+    task = ActivityWeekOrderDeliverTask()
+
+    entry = await task.enter(ctx)
+    assert entry.verified is True
+    assert entry.panel_session is not None
+    assert entry.panel_session["event_inactive"] is True
+    assert entry.panel_session["scrolled_steps"] == 4
+
+    up_drags = [d for d in world.context_drags if "scroll_right_col" in d[2]]
+    restore_drags = [d for d in world.context_drags if "restore_right_col" in d[2]]
+    assert len(up_drags) == 4
+    assert len(restore_drags) == 4
+
+    # 附加验证：回滑若已触顶（连续两帧 MAD < 1.5），应提前结束避免多余回滑
+    top_up_idx = 0
+
+    def _on_drag_early_top(proof: StrongContextProof, label: str) -> _SceneSpec:
+        nonlocal top_up_idx
+        _ = proof
+        if "scroll_right_col" in label:
+            top_up_idx += 1
+            return _hud_scene(
+                entry_visible=False,
+                right_col_stripe_y=up_stripes[min(top_up_idx, len(up_stripes) - 1)],
+            )
+        # 每次回滑都停在顶部同一画面 -> 第 1 次回滑有变化，第 2 次回滑前后无变化立即触顶停止
+        return _hud_scene(entry_visible=False, right_col_stripe_y=380)
+
+    world_top = _StubWorld(
+        _hud_scene(entry_visible=False, right_col_stripe_y=up_stripes[0]),
+        on_context_drag=_on_drag_early_top,
+    )
+    entry_top = await task.enter(_make_ctx(world_top, now_ms=BASE_NOW_MS))
+    assert entry_top.verified is True
+    assert entry_top.panel_session is not None
+    assert entry_top.panel_session["event_inactive"] is True
+    restore_drags_top = [d for d in world_top.context_drags if "restore_right_col" in d[2]]
+    assert 1 <= len(restore_drags_top) < 4
+
+
+@pytest.mark.asyncio
+async def test_shortage_branch_retries_before_degrading_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved_crops: list[tuple[tuple[int, int, int, int], str]] = []
+    monkeypatch.setattr(
+        "backend.engine.modules.activity.week_order.save_unknown_item_crop_best_effort",
+        lambda _bgr, roi, *, tag: saved_crops.append((tuple(roi), tag)),
+    )
+
+    missing_panel = _panel_scene(
+        orders_done=12,
+        slot_states=("green", "white", "green", "green", "green"),
+        submit_badge=False,
+        skip_checked=True,
+    )
+    shortage_scene = _shortage_scene((OcrLine("桌子还需: 2", 0.99, SHORTAGE_TEXT_ROI),))
+
+    # Case A: 首次点击后首帧仍停在主面板（过渡态延迟），复拍 1 次即捕获到缺货弹窗 -> 零降级、零留证
+    cap_state_a = {"clicked": False, "after_click_caps": 0}
+
+    def _on_click_a(x: float, y: float, label: str) -> _SceneSpec | None:
+        if (x, y) == WEEK_ORDER_SUBMIT_BTN_PT:
+            cap_state_a["clicked"] = True
+            return missing_panel
+        if "close_shortage_modal" in label:
+            return missing_panel
+        return None
+
+    def _on_capture_a(_seq: int, cur: _SceneSpec) -> _SceneSpec | None:
+        if cap_state_a["clicked"] and cur.kind == "panel":
+            cap_state_a["after_click_caps"] += 1
+            if cap_state_a["after_click_caps"] == 2:
+                return shortage_scene
+        return None
+
+    world_a = _StubWorld(missing_panel, on_click=_on_click_a, on_capture=_on_capture_a)
+    table_a = ModuleDemandTable()
+    ctx_a = _make_ctx(world_a, demand_table=table_a, ledger_stock={"桌子": 1})
+    task = ActivityWeekOrderDeliverTask()
+    entry_a = EntryVerificationResult.ok(
+        target_name="不差钱商人",
+        panel_session={"panel_frame": world_a.capture_frame(), "event_inactive": False},
+    )
+    draft_a = await task.execute(ctx_a, entry=entry_a)
+    assert draft_a.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert draft_a.persistent_schedule is False
+    assert table_a.get_demands(WEEK_ORDER_TASK_ID) == {"桌子": 3}
+    assert saved_crops == []
+    assert len([c for c in world_a.clicks if c[:2] == WEEK_ORDER_SUBMIT_BTN_PT]) == 1
+
+    # Case B: 首次点击及复拍均未弹出，当步重试点击第 2 次后弹开缺货弹窗 -> 零降级、零留证
+    click_count_b = {"n": 0}
+
+    def _on_click_b(x: float, y: float, label: str) -> _SceneSpec | None:
+        if (x, y) == WEEK_ORDER_SUBMIT_BTN_PT:
+            click_count_b["n"] += 1
+            if click_count_b["n"] >= 2:
+                return shortage_scene
+            return missing_panel
+        if "close_shortage_modal" in label:
+            return missing_panel
+        return None
+
+    world_b = _StubWorld(missing_panel, on_click=_on_click_b)
+    table_b = ModuleDemandTable()
+    ctx_b = _make_ctx(world_b, demand_table=table_b, ledger_stock={"桌子": 0})
+    entry_b = EntryVerificationResult.ok(
+        target_name="不差钱商人",
+        panel_session={"panel_frame": world_b.capture_frame(), "event_inactive": False},
+    )
+    draft_b = await task.execute(ctx_b, entry=entry_b)
+    assert draft_b.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert table_b.get_demands(WEEK_ORDER_TASK_ID) == {"桌子": 2}
+    assert saved_crops == []
+    assert len([c for c in world_b.clicks if c[:2] == WEEK_ORDER_SUBMIT_BTN_PT]) == 2
+
+    # Case C: 重试后仍始终不弹缺货弹窗 -> 此时才留证并返回 DEGRADED
+    world_c = _StubWorld(missing_panel)
+    ctx_c = _make_ctx(world_c)
+    entry_c = EntryVerificationResult.ok(
+        target_name="不差钱商人",
+        panel_session={"panel_frame": world_c.capture_frame(), "event_inactive": False},
+    )
+    draft_c = await task.execute(ctx_c, entry=entry_c)
+    assert draft_c.status is TaskOutcomeStatus.DEGRADED
+    assert len([c for c in world_c.clicks if c[:2] == WEEK_ORDER_SUBMIT_BTN_PT]) == 2
+    assert any(tag == "week_order_shortage_not_opened" for _, tag in saved_crops)
+
+
+@pytest.mark.asyncio
+async def test_no_active_slots_diagnostic_crop_roi_covers_bottom_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved_crops: list[tuple[tuple[int, int, int, int], str]] = []
+    monkeypatch.setattr(
+        "backend.engine.modules.activity.week_order.save_unknown_item_crop_best_effort",
+        lambda _bgr, roi, *, tag: saved_crops.append((tuple(roi), tag)),
+    )
+
+    world = _StubWorld(
+        _panel_scene(
+            orders_done=12,
+            orders_total=32,
+            slot_states=("empty",) * 5,
+            submit_badge=False,
+            skip_checked=True,
+        )
+    )
+    ctx = _make_ctx(world)
+    task = ActivityWeekOrderDeliverTask()
+    entry = EntryVerificationResult.ok(
+        target_name="不差钱商人",
+        panel_session={"panel_frame": world.capture_frame(), "event_inactive": False},
+    )
+    draft = await task.execute(ctx, entry=entry)
+    assert draft.status is TaskOutcomeStatus.DEGRADED
+    matching = [roi for roi, tag in saved_crops if tag == "week_order_no_active_slots"]
+    assert len(matching) == 1
+    x1, y1, x2, y2 = matching[0]
+    assert x1 <= 66 and x2 >= 835
+    assert y1 <= 1324 and y2 >= 1485
 
 
 # ---------------------------------------------------------------------------

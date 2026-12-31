@@ -63,6 +63,8 @@ WEEK_ORDER_SLOT_COUNT_ROIS: tuple[tuple[int, int, int, int], ...] = tuple(
     (x1, WEEK_ORDER_SLOT_COUNT_Y_RANGE[0], x2, WEEK_ORDER_SLOT_COUNT_Y_RANGE[1])
     for x1, _y1, x2, _y2 in WEEK_ORDER_SLOT_CARD_ROIS
 )
+# 槽位状态异常留证诊断 ROI：完整覆盖下方提示栏、5 槽卡片/数字条 (y=1324..1485) 与底部按钮区
+WEEK_ORDER_SLOTS_DIAGNOSTIC_ROI: tuple[int, int, int, int] = (40, 1230, 860, 1630)
 WEEK_ORDER_TOTAL_ORDERS_DEFAULT: int = 32
 
 # 像素统计阈值（实机：够交 green_px 101~146 / white_px 0；缺料 white_px 89 / green_px 0；
@@ -421,6 +423,7 @@ __all__ = [
     "WEEK_ORDER_SLOT_CARD_ROIS",
     "WEEK_ORDER_SLOT_COUNT_ROIS",
     "WEEK_ORDER_SLOT_COUNT_Y_RANGE",
+    "WEEK_ORDER_SLOTS_DIAGNOSTIC_ROI",
     "WEEK_ORDER_SUBMIT_BADGE_ROI",
     "WEEK_ORDER_SUBMIT_BTN_BBOX",
     "WEEK_ORDER_SUBMIT_BTN_PT",

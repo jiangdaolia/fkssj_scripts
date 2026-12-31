@@ -8,10 +8,8 @@
   preemptible=True, leaves_clean_hud=True, implemented_config_paths=("world.weekOrder.enabled",))`；
 - 严守零钻石/零付费红线：绝不声明或执行 `world.weekOrder.buyMissing` / `world.weekOrder.speedUp`，
   绝不点击任何钻石购买按钮；
-- 基地右侧活动栏安全进场（不切世界大地图）：优先直检当前干净 HUD，未命中则经
-  `verify_world_right_col_scroll` + `drag_with_context_proof` 有界上滑最多 5 次查找（连续两帧右侧栏
-  MAD 极小表明触底即提前终止），命中后经 `verify_activity_week_order_entry` + `click_with_context_proof`
-  安全进场并正交验真面板；滚到底未找到则判定不在活动期，轻滑还原右侧栏、清需求表并进入 6 小时持久化休眠（零降级）；
+- 基地右侧活动栏安全进场（不切世界大地图）：进入前先核验干净 HUD/有效右侧栏能力，优先直检当前帧，未命中则经
+  `verify_world_right_col_scroll` + `drag_with_context_proof` 以安全步长（<=260px，最多 7 次）有界上滑查找（命中禁区带 `zone_rejected` 时自动小步微滑 140px 移出复检；连续两帧右侧栏 MAD 极小表明触底即提前终止），命中后经 `verify_activity_week_order_entry` + `click_with_context_proof` 安全进场并正交验真面板；非干净主界面或滚动验真失败直接返回进场失败（绝不误判非活动期）；仅确认处于干净主界面且完整触底仍未命中时，按实际 `scrolled_steps` 完整回滑还原右侧栏（触顶早停）、清需求表并进入 6 小时持久化休眠（零降级）；
 - 主执行闭环：
   1. 自动勾选「跳过动画」`(675, 1572)`；
   2. 32/32 外圈完成分支：未领中心大奖时点击 `(447, 795)` 并消解「恭喜获得」，确认完成后清需求表并持久化休眠至本轮结束（+5 分钟缓冲，无倒计时兜底 12 小时）；
@@ -47,10 +45,6 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.core.demand_table import (
-    resolve_active_demand_rows,
-    resolve_demand_table,
-)
 from backend.engine.modules.activity._week_order_card import (
     ACTIVITY_CARD_NAME,
     WEEK_ORDER_COMPLETED_BUFFER_MS,
@@ -70,6 +64,7 @@ from backend.engine.modules.activity._week_order_card import (
 from backend.engine.modules.activity._week_order_vision import (
     WEEK_ORDER_GRAND_PRIZE_PT,
     WEEK_ORDER_SKIP_ANIM_PT,
+    WEEK_ORDER_SLOTS_DIAGNOSTIC_ROI,
     WEEK_ORDER_SUBMIT_BTN_PT,
     WEEK_ORDER_TOTAL_ORDERS_DEFAULT,
     WeekOrderPanelSnapshot,
@@ -77,9 +72,10 @@ from backend.engine.modules.activity._week_order_vision import (
 )
 from backend.engine.modules.island._fulfillment_helpers import (
     RED_BACK_PT,
-    _resolve_consumer_demand_priority,
     build_demand_recheck_waiting_draft,
+    build_modal_table_demands,
     clear_consumer_demands,
+    find_higher_priority_active_demand_sources,
     set_consumer_demands,
 )
 from backend.engine.modules.island._shortage_modal import (
@@ -103,15 +99,27 @@ from backend.engine.modules.island._vision_helpers import (
 from backend.vision.ports import CapturedFrame
 
 FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
-MAX_RIGHT_COL_SCROLLS: int = 5
+MAX_RIGHT_COL_SCROLLS: int = 7
 MAX_WEEK_ORDER_SUBMISSIONS_PER_VISIT: int = 32
 MAX_WEEK_ORDER_LOOP_ITERATIONS: int = 38
 _RIGHT_COL_DIFF_ROI: tuple[int, int, int, int] = (770, 350, 888, 1070)
 _RIGHT_COL_BOTTOM_MAD_THRESHOLD: float = 1.5
-_RIGHT_COL_SCROLL_START_Y: float = 960.0
-_RIGHT_COL_SCROLL_END_Y: float = 520.0
+_RIGHT_COL_SCROLL_START_Y: float = 980.0
+_RIGHT_COL_SCROLL_END_Y: float = 720.0
+_RIGHT_COL_NUDGE_START_Y: float = 900.0
+_RIGHT_COL_NUDGE_END_Y: float = 760.0
 _RIGHT_COL_SCROLL_DURATION_S: float = 0.45
 _RIGHT_COL_SCROLL_MAX_BEND_PX: float = 6.0
+_ENTRY_DIAG_HARD_FAIL_REASONS: frozenset[str] = frozenset(
+    {
+        "empty_frame",
+        "shortage_modal",
+        "bottom_nav_missing",
+        "ocr_unavailable",
+        "template_missing",
+        "roi_too_small",
+    }
+)
 
 
 def is_week_order_enabled(cfg_or_ctx: Any) -> bool:
@@ -153,60 +161,6 @@ def _right_col_mad(prev_bgr: Any, cur_bgr: Any) -> float:
         - prev_arr[iy1:iy2, ix1:ix2].astype(np.float32)
     )
     return float(diff.mean())
-
-
-def _build_week_order_modal_table_demands(
-    ctx: TaskExecutionContext | CycleContext,
-    deficits: Mapping[str, int],
-) -> dict[str, int]:
-    """将通用「所需产品不足」弹窗净缺口转换为 ADR-0027 模块需求表总需量口径（与居民订单/贸易港口一致）。"""
-    stock_map = ctx.ledger.stock if ctx.ledger is not None else {}
-    totals: dict[str, int] = {}
-    for raw_item, raw_def in deficits.items():
-        item = str(raw_item or "").strip()
-        deficit_qty = max(0, int(raw_def))
-        if not item or deficit_qty <= 0:
-            continue
-        known_stock = max(0, int(stock_map.get(item, 0) or 0))
-        totals[item] = known_stock + deficit_qty if known_stock > 0 else deficit_qty
-    return totals
-
-
-def _find_higher_priority_active_demand_sources(
-    ctx: TaskExecutionContext | CycleContext,
-    *,
-    demand_source: str = "weekOrder",
-    source_id: str = WEEK_ORDER_TASK_ID,
-) -> tuple[str, ...]:
-    """策略 A 保守礼让判定：查询 `ModuleDemandTable` 中严格高于 `weekOrder` 优先级的活跃需求行。"""
-    demand_table = resolve_demand_table(ctx)
-    if demand_table is None:
-        return ()
-    proj = getattr(ctx, "projection", None)
-    degradation = getattr(ctx, "degradation", None)
-    demand_priority = _resolve_consumer_demand_priority(ctx)
-    active_rows = resolve_active_demand_rows(
-        ctx,
-        demand_priority=demand_priority,
-        projection=proj,
-        degradation=degradation,
-    )
-    if not active_rows:
-        return ()
-    caller_rank = demand_table.rank_for_source(
-        demand_source,
-        demand_priority=demand_priority,
-        projection=proj,
-    )
-    higher_sources: list[str] = []
-    for row in active_rows:
-        if row.source_id == source_id:
-            continue
-        if row.priority_rank < caller_rank and row.demands:
-            label = str(row.demand_source or row.source_id).strip()
-            if label and label not in higher_sources:
-                higher_sources.append(label)
-    return tuple(higher_sources)
 
 
 def _should_preempt(ctx: TaskExecutionContext) -> bool:
@@ -437,79 +391,200 @@ class ActivityWeekOrderDeliverTask(BaseAutonomousTask):
 
         entry_verifier = getattr(ports.vision, "verify_activity_week_order_entry", None)
         scroll_verifier = getattr(ports.vision, "verify_world_right_col_scroll", None)
+        diag_getter = getattr(
+            ports.vision, "get_last_week_order_entry_diagnostics", None
+        )
         clicker = getattr(ports.input_driver, "click_with_context_proof", None)
         dragger = getattr(ports.input_driver, "drag_with_context_proof", None)
 
+        if (
+            not callable(entry_verifier)
+            or not callable(scroll_verifier)
+            or not callable(dragger)
+        ):
+            return EntryVerificationResult.failed(
+                "右侧活动栏入口验真或滚动能力缺失，无法确认活动状态",
+                target_name="不差钱商人",
+                frame_id=frame.frame_id,
+            )
+
+        def _read_entry_diag_reason() -> str:
+            if not callable(diag_getter):
+                return ""
+            diag = diag_getter()
+            if isinstance(diag, Mapping):
+                return str(diag.get("reason") or "").strip()
+            return ""
+
+        def _open_verified_entry(
+            entry_proof: Any,
+            *,
+            label_suffix: str,
+            cur_scrolled_steps: int,
+        ) -> EntryVerificationResult:
+            if not callable(clicker):
+                return EntryVerificationResult.failed(
+                    "context_proof_clicker_unavailable",
+                    target_name="不差钱商人",
+                    frame_id=frame.frame_id,
+                )
+            clicker(
+                entry_proof,
+                label=f"activity.weekOrder:open_entry_{label_suffix}",
+            )
+            if scroll_settle_s > 0.0:
+                ports.clock.sleep_interruptible(scroll_settle_s)
+            post_frame = capture_frame(ctx)
+            panel_snap = observe_week_order_panel(ctx, post_frame)
+            if not panel_snap.is_panel and scroll_settle_s > 0.0:
+                ports.clock.sleep_interruptible(0.4)
+                post_frame = capture_frame(ctx)
+                panel_snap = observe_week_order_panel(ctx, post_frame)
+            if panel_snap.is_panel:
+                return EntryVerificationResult.ok(
+                    target_name="不差钱商人",
+                    matched_anchors=("activity_week_order_entry",),
+                    ocr_summary=f"{panel_snap.title_text} {panel_snap.progress_text}".strip(),
+                    frame_id=post_frame.frame_id,
+                    panel_session={
+                        "panel_frame": post_frame,
+                        "panel_snap": panel_snap,
+                        "event_inactive": False,
+                        "scrolled_steps": cur_scrolled_steps,
+                    },
+                )
+            return EntryVerificationResult.failed(
+                "点击「不差钱商人」入口后未能正交验真面板",
+                target_name="不差钱商人",
+                frame_id=post_frame.frame_id,
+            )
+
+        # 首帧准入校验：必须处于干净 HUD 或有效右侧活动栏上下文，严禁在弹窗/异常界面下误判非活动期
+        prefetched_scroll_proof: Any = None
+        if not _is_clean_hud(ctx, frame):
+            prefetched_scroll_proof = scroll_verifier(
+                frame.frame_bgr,
+                start_y=_RIGHT_COL_SCROLL_START_Y,
+                end_y=_RIGHT_COL_SCROLL_END_Y,
+                frame_id=frame.frame_id or "week_order_preflight_scroll",
+            )
+            if prefetched_scroll_proof is None:
+                return EntryVerificationResult.failed(
+                    "当前非干净主界面且右侧活动栏滚动验真失败，禁止误判非活动期",
+                    target_name="不差钱商人",
+                    frame_id=frame.frame_id,
+                )
+
         prev_bgr: Any = None
         scrolled_steps = 0
+        confirmed_bottom = False
+        completed_all_scrolls = False
 
         for scroll_step in range(MAX_RIGHT_COL_SCROLLS + 1):
             raise_if_interrupted(ctx)
-            entry_proof = (
-                entry_verifier(
-                    frame.frame_bgr,
-                    frame_id=frame.frame_id or f"week_order_entry_{scroll_step}",
-                )
-                if callable(entry_verifier)
-                else None
+            entry_proof = entry_verifier(
+                frame.frame_bgr,
+                frame_id=frame.frame_id or f"week_order_entry_{scroll_step}",
             )
             if entry_proof is not None:
-                if not callable(clicker):
-                    return EntryVerificationResult.failed(
-                        "context_proof_clicker_unavailable",
-                        target_name="不差钱商人",
-                        frame_id=frame.frame_id,
-                    )
-                clicker(
+                return _open_verified_entry(
                     entry_proof,
-                    label=f"activity.weekOrder:open_entry_{scroll_step + 1}",
+                    label_suffix=str(scroll_step + 1),
+                    cur_scrolled_steps=scrolled_steps,
                 )
-                if scroll_settle_s > 0.0:
-                    ports.clock.sleep_interruptible(scroll_settle_s)
-                post_frame = capture_frame(ctx)
-                panel_snap = observe_week_order_panel(ctx, post_frame)
-                if not panel_snap.is_panel and scroll_settle_s > 0.0:
-                    ports.clock.sleep_interruptible(0.4)
-                    post_frame = capture_frame(ctx)
-                    panel_snap = observe_week_order_panel(ctx, post_frame)
-                if panel_snap.is_panel:
-                    return EntryVerificationResult.ok(
-                        target_name="不差钱商人",
-                        matched_anchors=("activity_week_order_entry",),
-                        ocr_summary=f"{panel_snap.title_text} {panel_snap.progress_text}".strip(),
-                        frame_id=post_frame.frame_id,
-                        panel_session={
-                            "panel_frame": post_frame,
-                            "panel_snap": panel_snap,
-                            "event_inactive": False,
-                            "scrolled_steps": scrolled_steps,
-                        },
-                    )
+
+            diag_reason = _read_entry_diag_reason()
+            if diag_reason in _ENTRY_DIAG_HARD_FAIL_REASONS:
                 return EntryVerificationResult.failed(
-                    "点击「不差钱商人」入口后未能正交验真面板",
+                    f"右侧活动栏入口验真前置门禁失败（{diag_reason}）",
                     target_name="不差钱商人",
-                    frame_id=post_frame.frame_id,
+                    frame_id=frame.frame_id,
                 )
 
-            if prev_bgr is not None:
-                mad = _right_col_mad(prev_bgr, frame.frame_bgr)
-                if mad < _RIGHT_COL_BOTTOM_MAD_THRESHOLD:
-                    break
+            # 图标已命中但中心恰好落在 trial_sweep_diamond_btn (y∈[595,705]) 禁区带 -> 小步微滑移出后复检
+            if diag_reason == "zone_rejected":
+                prefetched_scroll_proof = None
+                for nudge_idx, (ny_start, ny_end) in enumerate(
+                    (
+                        (_RIGHT_COL_NUDGE_START_Y, _RIGHT_COL_NUDGE_END_Y),
+                        (_RIGHT_COL_NUDGE_END_Y, _RIGHT_COL_NUDGE_START_Y),
+                    )
+                ):
+                    nudge_proof = scroll_verifier(
+                        frame.frame_bgr,
+                        start_y=ny_start,
+                        end_y=ny_end,
+                        frame_id=frame.frame_id
+                        or f"week_order_nudge_{scroll_step}_{nudge_idx}",
+                    )
+                    if nudge_proof is None:
+                        return EntryVerificationResult.failed(
+                            "禁区带微滑时右侧活动栏滚动验真失败",
+                            target_name="不差钱商人",
+                            frame_id=frame.frame_id,
+                        )
+                    before_nudge_bgr = frame.frame_bgr
+                    dragger(
+                        nudge_proof,
+                        duration_s=_RIGHT_COL_SCROLL_DURATION_S,
+                        max_bend_px=_RIGHT_COL_SCROLL_MAX_BEND_PX,
+                        label=f"activity.weekOrder:nudge_right_col_{scroll_step + 1}_{nudge_idx + 1}",
+                    )
+                    scrolled_steps += 1
+                    if scroll_settle_s > 0.0:
+                        ports.clock.sleep_interruptible(scroll_settle_s)
+                    frame = capture_frame(ctx)
+                    nudge_entry_proof = entry_verifier(
+                        frame.frame_bgr,
+                        frame_id=frame.frame_id
+                        or f"week_order_entry_nudge_{scroll_step}_{nudge_idx}",
+                    )
+                    if nudge_entry_proof is not None:
+                        return _open_verified_entry(
+                            nudge_entry_proof,
+                            label_suffix=f"nudge_{scroll_step + 1}_{nudge_idx + 1}",
+                            cur_scrolled_steps=scrolled_steps,
+                        )
+                    nudge_reason = _read_entry_diag_reason()
+                    if nudge_reason in _ENTRY_DIAG_HARD_FAIL_REASONS:
+                        return EntryVerificationResult.failed(
+                            f"微滑后右侧活动栏入口验真前置门禁失败（{nudge_reason}）",
+                            target_name="不差钱商人",
+                            frame_id=frame.frame_id,
+                        )
+                    # 若首次向上微滑已经移动了列表（非触底顶死）或不再是 zone_rejected，结束微滑复检
+                    if (
+                        nudge_reason != "zone_rejected"
+                        or _right_col_mad(before_nudge_bgr, frame.frame_bgr)
+                        >= _RIGHT_COL_BOTTOM_MAD_THRESHOLD
+                    ):
+                        break
 
-            if scroll_step >= MAX_RIGHT_COL_SCROLLS:
-                break
-
-            scroll_proof = (
-                scroll_verifier(
+            # 在判定触底或执行下一步滚动前，再次验明当前帧仍处于有效主界面/右侧栏上下文
+            scroll_proof = prefetched_scroll_proof
+            prefetched_scroll_proof = None
+            if scroll_proof is None:
+                scroll_proof = scroll_verifier(
                     frame.frame_bgr,
                     start_y=_RIGHT_COL_SCROLL_START_Y,
                     end_y=_RIGHT_COL_SCROLL_END_Y,
                     frame_id=frame.frame_id or f"week_order_scroll_{scroll_step}",
                 )
-                if callable(scroll_verifier)
-                else None
-            )
-            if scroll_proof is None or not callable(dragger):
+            if scroll_proof is None:
+                return EntryVerificationResult.failed(
+                    "右侧活动栏滚动上下文验真失败（当前非干净主界面或存在阻挡弹窗）",
+                    target_name="不差钱商人",
+                    frame_id=frame.frame_id,
+                )
+
+            if prev_bgr is not None:
+                mad = _right_col_mad(prev_bgr, frame.frame_bgr)
+                if mad < _RIGHT_COL_BOTTOM_MAD_THRESHOLD:
+                    confirmed_bottom = True
+                    break
+
+            if scroll_step >= MAX_RIGHT_COL_SCROLLS:
+                completed_all_scrolls = True
                 break
 
             prev_bgr = frame.frame_bgr
@@ -524,9 +599,17 @@ class ActivityWeekOrderDeliverTask(BaseAutonomousTask):
                 ports.clock.sleep_interruptible(scroll_settle_s)
             frame = capture_frame(ctx)
 
-        # 未找到入口 -> 判定当前不在活动期：先轻滑还原基地右侧栏，再由 execute 落盘 6 小时休眠且零降级
-        if scrolled_steps > 0 and callable(scroll_verifier) and callable(dragger):
-            restore_swipes = min(scrolled_steps, 2)
+        if not (confirmed_bottom or completed_all_scrolls):
+            return EntryVerificationResult.failed(
+                "右侧活动栏未能完成完整触底验真，禁止归类为非活动期",
+                target_name="不差钱商人",
+                frame_id=frame.frame_id,
+            )
+
+        # 已确认处于干净主界面且完整上滑触底未找到入口 -> 判定当前不在活动期：
+        # 按实际 scrolled_steps 完整回滑还原右侧栏（触顶时提前终止），再由 execute 落盘 6 小时休眠且零降级
+        if scrolled_steps > 0:
+            restore_swipes = scrolled_steps
             cur_restore_frame = frame
             for r_idx in range(restore_swipes):
                 raise_if_interrupted(ctx)
@@ -547,7 +630,16 @@ class ActivityWeekOrderDeliverTask(BaseAutonomousTask):
                 if scroll_settle_s > 0.0:
                     ports.clock.sleep_interruptible(scroll_settle_s)
                 if r_idx + 1 < restore_swipes:
-                    cur_restore_frame = capture_frame(ctx)
+                    next_restore_frame = capture_frame(ctx)
+                    if (
+                        _right_col_mad(
+                            cur_restore_frame.frame_bgr,
+                            next_restore_frame.frame_bgr,
+                        )
+                        < _RIGHT_COL_BOTTOM_MAD_THRESHOLD
+                    ):
+                        break
+                    cur_restore_frame = next_restore_frame
 
         return EntryVerificationResult.ok(
             target_name="不差钱商人(未开放)",
@@ -715,7 +807,7 @@ class ActivityWeekOrderDeliverTask(BaseAutonomousTask):
                     ),
                 )
 
-            table_demands = _build_week_order_modal_table_demands(ctx, deficits)
+            table_demands = build_modal_table_demands(ctx, deficits)
             set_consumer_demands(
                 ctx,
                 task_id,
@@ -918,7 +1010,7 @@ class ActivityWeekOrderDeliverTask(BaseAutonomousTask):
             # --------------------------------------------------------------
             if snap.all_slots_sufficient and not snap.missing_slot_indices:
                 # 策略 A 严格高优按表礼让：存在任何严格高于 weekOrder 优先级的活跃需求行则保守不交
-                higher_sources = _find_higher_priority_active_demand_sources(
+                higher_sources = find_higher_priority_active_demand_sources(
                     ctx,
                     demand_source="weekOrder",
                     source_id=task_id,
@@ -1132,64 +1224,139 @@ class ActivityWeekOrderDeliverTask(BaseAutonomousTask):
 
             # --------------------------------------------------------------
             # 分支 3：缺料订单 -> 零消耗点击「全部交货」唤起通用缺货弹窗解析写表
+            # （遵守 CODING_STANDARDS 规则 1：首帧未打开须过渡态复拍并当步重试 1 次，严禁首帧未验真即降级留证）
             # --------------------------------------------------------------
             if snap.missing_slot_indices:
                 prev_done = snap.orders_done
-                safe_click(
-                    ctx,
-                    WEEK_ORDER_SUBMIT_BTN_PT[0],
-                    WEEK_ORDER_SUBMIT_BTN_PT[1],
-                    label="task:weekOrder:open_shortage_modal",
-                    safe_radius_px=6.0,
-                    settle_s=submit_wait_s,
-                )
-                modal_frame = capture_frame(ctx)
-                if is_shortage_modal_open(ctx, modal_frame):
-                    return _handle_shortage_modal(modal_frame, snap)
+                last_modal_frame = current_frame
+                recovered_to_panel = False
 
-                # 极低概率竞态：点击瞬间恰好够交并弹出了「恭喜获得」
-                if is_congrats_modal(
-                    ctx,
-                    modal_frame,
-                    title_roi_name="week_order_congrats_title",
-                    hint_roi_name="week_order_congrats_hint",
-                ):
-                    _d, settled = _dismiss_week_order_congrats_if_needed(
+                for open_attempt in range(2):
+                    raise_if_interrupted(ctx)
+                    safe_click(
                         ctx,
-                        modal_frame,
-                        label_prefix="task:weekOrder:dismiss_unexpected_congrats",
+                        WEEK_ORDER_SUBMIT_BTN_PT[0],
+                        WEEK_ORDER_SUBMIT_BTN_PT[1],
+                        label=(
+                            "task:weekOrder:open_shortage_modal"
+                            if open_attempt == 0
+                            else "task:weekOrder:open_shortage_modal_retry"
+                        ),
+                        safe_radius_px=6.0,
+                        settle_s=submit_wait_s,
                     )
-                    re_snap = observe_week_order_panel(ctx, settled)
-                    if (
-                        re_snap.is_panel
-                        and prev_done is not None
-                        and re_snap.orders_done is not None
-                        and re_snap.orders_done > prev_done
-                    ):
-                        delta = int(re_snap.orders_done - prev_done)
-                        submitted_count += delta
-                        clear_consumer_demands(ctx, task_id)
-                        action_evidences.append(
-                            ActionEvidence(
-                                kind="week_order_submitted",
-                                summary=(
-                                    f"不差钱商人交付订单"
-                                    f"（{prev_done} -> {re_snap.orders_done}/"
-                                    f"{re_snap.orders_total or WEEK_ORDER_TOTAL_ORDERS_DEFAULT}）"
+                    for probe_idx in range(2):
+                        if probe_idx == 1 and submit_wait_s > 0.0 and ctx.ports is not None:
+                            ctx.ports.clock.sleep_interruptible(0.5)
+                        modal_frame = capture_frame(ctx)
+                        last_modal_frame = modal_frame
+
+                        if is_shortage_modal_open(ctx, modal_frame):
+                            return _handle_shortage_modal(modal_frame, snap)
+
+                        # 极低概率竞态：点击瞬间恰好够交并弹出了「恭喜获得」
+                        if is_congrats_modal(
+                            ctx,
+                            modal_frame,
+                            title_roi_name="week_order_congrats_title",
+                            hint_roi_name="week_order_congrats_hint",
+                        ):
+                            _d, settled = _dismiss_week_order_congrats_if_needed(
+                                ctx,
+                                modal_frame,
+                                label_prefix=(
+                                    f"task:weekOrder:dismiss_unexpected_congrats_{open_attempt + 1}"
                                 ),
-                                before=prev_done,
-                                after=re_snap.orders_done,
-                                delta=delta,
-                                verified=True,
-                                frame_id=settled.frame_id,
                             )
-                        )
-                        current_frame = settled
-                        snap = re_snap
-                        continue
+                            re_snap = observe_week_order_panel(ctx, settled)
+                            if (
+                                re_snap.is_panel
+                                and prev_done is not None
+                                and re_snap.orders_done is not None
+                                and re_snap.orders_done > prev_done
+                            ):
+                                delta = int(re_snap.orders_done - prev_done)
+                                submitted_count += delta
+                                clear_consumer_demands(ctx, task_id)
+                                action_evidences.append(
+                                    ActionEvidence(
+                                        kind="week_order_submitted",
+                                        summary=(
+                                            f"不差钱商人交付订单"
+                                            f"（{prev_done} -> {re_snap.orders_done}/"
+                                            f"{re_snap.orders_total or WEEK_ORDER_TOTAL_ORDERS_DEFAULT}）"
+                                        ),
+                                        before=prev_done,
+                                        after=re_snap.orders_done,
+                                        delta=delta,
+                                        verified=True,
+                                        frame_id=settled.frame_id,
+                                    )
+                                )
+                                current_frame = settled
+                                snap = re_snap
+                                recovered_to_panel = True
+                                break
+                            if re_snap.is_panel:
+                                current_frame = settled
+                                snap = re_snap
+                                if (
+                                    re_snap.is_all_orders_done
+                                    or (
+                                        re_snap.all_slots_sufficient
+                                        and not re_snap.missing_slot_indices
+                                    )
+                                ):
+                                    recovered_to_panel = True
+                                    break
+
+                        # 复拍核验：若面板已推进进度、变为全绿可交或外圈全部完成，则直接切回正常主循环流转
+                        re_snap = observe_week_order_panel(ctx, modal_frame)
+                        if re_snap.is_panel:
+                            if (
+                                prev_done is not None
+                                and re_snap.orders_done is not None
+                                and re_snap.orders_done > prev_done
+                            ):
+                                delta = int(re_snap.orders_done - prev_done)
+                                submitted_count += delta
+                                clear_consumer_demands(ctx, task_id)
+                                action_evidences.append(
+                                    ActionEvidence(
+                                        kind="week_order_submitted",
+                                        summary=(
+                                            f"不差钱商人交付订单"
+                                            f"（{prev_done} -> {re_snap.orders_done}/"
+                                            f"{re_snap.orders_total or WEEK_ORDER_TOTAL_ORDERS_DEFAULT}）"
+                                        ),
+                                        before=prev_done,
+                                        after=re_snap.orders_done,
+                                        delta=delta,
+                                        verified=True,
+                                        frame_id=modal_frame.frame_id,
+                                    )
+                                )
+                                current_frame = modal_frame
+                                snap = re_snap
+                                recovered_to_panel = True
+                                break
+                            if re_snap.is_all_orders_done or (
+                                re_snap.all_slots_sufficient
+                                and not re_snap.missing_slot_indices
+                            ):
+                                current_frame = modal_frame
+                                snap = re_snap
+                                recovered_to_panel = True
+                                break
+
+                    if recovered_to_panel:
+                        break
+
+                if recovered_to_panel:
+                    continue
 
                 save_unknown_item_crop_best_effort(
-                    modal_frame.frame_bgr,
+                    last_modal_frame.frame_bgr,
                     SHORTAGE_LIST_ROI,
                     tag="week_order_shortage_not_opened",
                 )
@@ -1222,10 +1389,10 @@ class ActivityWeekOrderDeliverTask(BaseAutonomousTask):
                     ),
                 )
 
-            # 既未达 32/32，又无有效活跃槽位 -> 面板状态异常降级留证
+            # 既未达 32/32，又无有效活跃槽位 -> 面板状态异常降级留证（裁图覆盖底部 5 槽与按钮区）
             save_unknown_item_crop_best_effort(
                 current_frame.frame_bgr,
-                SHORTAGE_LIST_ROI,
+                WEEK_ORDER_SLOTS_DIAGNOSTIC_ROI,
                 tag="week_order_no_active_slots",
             )
             reason = "未识别到有效的「不差钱商人」订单槽位状态"
