@@ -47,7 +47,9 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
 # ROI（894×1674 基准，实测自 world_radar_probe_85/86）
 # ---------------------------------------------------------------------------
 
-RADAR_TITLE_ROI: tuple[int, int, int, int] = (10, 118, 252, 178)
+# 实测 12 级两位数标题「联盟情报 12级」含黑描边右缘至 x=266，进度条左框始于 x=274；
+# 右缘取 272 可完整容纳两位数等级，同时避开进度条左边框避免 OCR 产生多余 `/` 伪影。
+RADAR_TITLE_ROI: tuple[int, int, int, int] = (10, 118, 272, 178)
 RADAR_TITLE_BAND_ROI: tuple[int, int, int, int] = (300, 95, 880, 120)
 RADAR_REFRESH_TOP_ROI: tuple[int, int, int, int] = (290, 250, 612, 296)
 RADAR_REFRESH_CENTER_ROI: tuple[int, int, int, int] = (195, 790, 700, 880)

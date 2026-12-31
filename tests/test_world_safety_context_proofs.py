@@ -604,3 +604,26 @@ def test_world_cta_tight_button_ocr_recovers_garbled_full_scan_and_rejects_paid(
     )
     assert bundle_paid.vision.issue_world_target_cta_proof(frame, frame_id="salvage_paid_btn") is None
     assert bundle_paid.vision.classify_world_overlay(frame, frame_id="salvage_paid_btn") is None
+
+
+def test_radar_title_roi_covers_two_digit_level_without_clipping_progress_bar(tmp_path: Path) -> None:
+    """实机事故回归（2026-12-31 16:22）：联盟情报升至两位数等级（如 12 级）时，
+    标题「联盟情报 12级」含描边右缘延伸至 x=266（进度条左边框始于 x=274）。
+    `RADAR_TITLE_ROI` 右边界须完整覆盖两位数等级且不切入进度条边框，避免末尾「级」字被裁断误识为「包」触发 title_missing。"""
+    from backend.vision.world_safety import RADAR_TITLE_ROI
+
+    x1, y1, x2, y2 = RADAR_TITLE_ROI
+    assert x1 <= 12
+    assert y1 <= 120 and y2 >= 175
+    assert 268 <= x2 <= 273
+
+    bundle, frame_id = _radar_bundle(tmp_path)
+    bundle.ocr.register(None, "radar_title", [OcrLine("联盟情报12级", 0.5)])
+    frame = bundle.window.capture_frame().frame_bgr
+
+    ver = bundle.vision.verify_radar_fullscreen_map(frame, frame_id=frame_id)
+    assert ver.verified is True
+    assert ver.level == 12
+    assert ver.reasons == ()
+    proof = bundle.vision.issue_radar_fullscreen_map_proof(frame, frame_id=frame_id, target=(420.0, 620.0))
+    assert proof is not None
