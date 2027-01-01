@@ -12,15 +12,14 @@
 
 from __future__ import annotations
 
-import ast
 from typing import Any, Mapping
 
 import numpy as np
 
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
-    module_name_for_path as _module_name_for_path,
-    resolve_import_from_target as _resolve_import_from_target,
+    find_prefix_import_violations,
+    scan_directory_prefix_violations,
 )
 
 CORE_ROOT = REPO_ROOT / "backend" / "engine" / "core"
@@ -31,12 +30,6 @@ FORBIDDEN_MODULE_PREFIX = "backend.engine.modules"
 CORE_MODULES_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
 
-def _matches_forbidden_modules(target: str) -> bool:
-    return target == FORBIDDEN_MODULE_PREFIX or target.startswith(
-        f"{FORBIDDEN_MODULE_PREFIX}."
-    )
-
-
 def find_forbidden_core_module_imports_in_source(
     source: str,
     *,
@@ -45,71 +38,15 @@ def find_forbidden_core_module_imports_in_source(
     filename: str = "<memory>",
     allowlist: frozenset[tuple[str, str]] = CORE_MODULES_IMPORT_ALLOWLIST,
 ) -> list[str]:
-    """静态 AST 扫描单份 core 源码，检出非白名单对 `backend.engine.modules.*` 的任何导入。"""
-    tree = ast.parse(source, filename=filename)
-    violations: list[str] = []
-
-    class _Visitor(ast.NodeVisitor):
-        def __init__(self) -> None:
-            self._scope_stack: list[str] = []
-
-        def _is_allowlisted(self) -> bool:
-            if not self._scope_stack:
-                return False
-            # 仅精确匹配顶层函数（不放行类方法或嵌套未声明作用域之外的任意位置）
-            return (filename, self._scope_stack[0]) in allowlist
-
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self._scope_stack.append(node.name)
-            self.generic_visit(node)
-            self._scope_stack.pop()
-
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self._scope_stack.append(node.name)
-            self.generic_visit(node)
-            self._scope_stack.pop()
-
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            self._scope_stack.append(f"class:{node.name}")
-            self.generic_visit(node)
-            self._scope_stack.pop()
-
-        def visit_Import(self, node: ast.Import) -> None:
-            if self._is_allowlisted():
-                return
-            for alias in node.names:
-                if _matches_forbidden_modules(alias.name):
-                    scope = ".".join(self._scope_stack) or "<module>"
-                    violations.append(
-                        f"{filename}:{node.lineno} ({scope}): import {alias.name}"
-                    )
-
-        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-            if self._is_allowlisted():
-                return
-            resolved = _resolve_import_from_target(
-                module_name,
-                is_package_init=is_package_init,
-                module=node.module,
-                level=node.level,
-            )
-            scope = ".".join(self._scope_stack) or "<module>"
-            if _matches_forbidden_modules(resolved):
-                violations.append(
-                    f"{filename}:{node.lineno} ({scope}): from {resolved} import ..."
-                )
-            else:
-                for alias in node.names:
-                    if alias.name == "*":
-                        continue
-                    candidate = f"{resolved}.{alias.name}" if resolved else alias.name
-                    if _matches_forbidden_modules(candidate):
-                        violations.append(
-                            f"{filename}:{node.lineno} ({scope}): from {resolved} import {alias.name}"
-                        )
-
-    _Visitor().visit(tree)
-    return violations
+    """静态 AST 扫描单份 core 源码，检出非白名单对 `backend.engine.modules.*` 的任何导入（复用统一 AST 守护辅助模块）。"""
+    return find_prefix_import_violations(
+        source,
+        module_name=module_name,
+        forbidden_prefixes=(FORBIDDEN_MODULE_PREFIX,),
+        is_package_init=is_package_init,
+        filename=filename,
+        allowlist=allowlist,
+    )
 
 
 def test_core_ast_guard_catches_top_level_lazy_and_relative_imports() -> None:
@@ -144,17 +81,11 @@ def test_core_layer_has_zero_reverse_imports_of_gameplay_modules() -> None:
     py_files = sorted(CORE_ROOT.rglob("*.py"))
     assert len(py_files) >= 10, f"Unexpectedly few files under {CORE_ROOT}"
 
-    violations: list[str] = []
-    for py_path in py_files:
-        rel_str = py_path.relative_to(REPO_ROOT).as_posix()
-        violations.extend(
-            find_forbidden_core_module_imports_in_source(
-                py_path.read_text(encoding="utf-8"),
-                module_name=_module_name_for_path(py_path),
-                is_package_init=(py_path.name == "__init__.py"),
-                filename=rel_str,
-            )
-        )
+    violations = scan_directory_prefix_violations(
+        CORE_ROOT,
+        forbidden_prefixes=(FORBIDDEN_MODULE_PREFIX,),
+        allowlist=CORE_MODULES_IMPORT_ALLOWLIST,
+    )
     assert violations == [], (
         "backend/engine/core/ 禁止直接或延迟导入 backend.engine.modules.*（零白名单）：\n"
         + "\n".join(violations)

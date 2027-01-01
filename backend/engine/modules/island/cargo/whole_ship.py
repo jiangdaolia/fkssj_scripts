@@ -52,7 +52,7 @@ from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.vision.calibration import crop_ref
 from backend.vision.factory_badge_digits import (
     DEFAULT_FACTORY_DIGIT_ASSET_DIR,
-    _load_templates_cached,
+    load_factory_digit_templates,
 )
 from backend.vision.ports import CapturedFrame
 
@@ -163,7 +163,7 @@ def read_trade_crate_quantity_from_pill(
     norm[is_fill] = 255
 
     try:
-        tpls = _load_templates_cached(DEFAULT_FACTORY_DIGIT_ASSET_DIR.resolve())
+        tpls = load_factory_digit_templates(DEFAULT_FACTORY_DIGIT_ASSET_DIR)
     except Exception:
         return None
 

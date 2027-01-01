@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from functools import lru_cache
 
-from backend.engine.capabilities import CapabilityStatus
 from backend.engine.core.contracts import GameplayModule
 from backend.engine.core.fact_store import (
     BUILTIN_HUD_BASELINE_PROVIDER_ID,
@@ -17,6 +16,7 @@ from backend.engine.core.fact_store import (
     FactStore,
 )
 from backend.engine.core.registry import ModuleRegistry
+from backend.schema.card_prefs import CapabilityStatus
 
 
 def build_default_module_registry(

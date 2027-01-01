@@ -8,11 +8,10 @@ import numpy as np
 
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
-    find_graph_cycles,
+    analyze_subpackage_dag,
+    find_retired_module_import_violations,
     has_retired_python_source,
-    iter_import_records as _iter_imports,
     load_package_sources as _load_package_sources,
-    module_name_for_path as _module_name_for_path,
 )
 
 ISLAND_ROOT = REPO_ROOT / "backend" / "engine" / "modules" / "island"
@@ -25,41 +24,15 @@ def find_subpackage_cycles_and_lazy_imports(
     *,
     package_prefix: str,
 ) -> tuple[list[list[str]], list[str]]:
-    """对子包内模块依赖图执行三色 DFS 环检测，并检出全部函数级子包内延迟导入。"""
-    known = set(module_sources.keys())
-    graph: dict[str, set[str]] = {mod: set() for mod in known}
-    lazy_violations: list[str] = []
-
-    for mod, (src, is_init) in module_sources.items():
-        for lineno, scope, target, sym in _iter_imports(
-            src,
-            module_name=mod,
-            is_package_init=is_init,
-            filename=mod,
-        ):
-            dep: str | None = None
-            if sym and sym != "*":
-                cand = f"{target}.{sym}" if target else sym
-                if cand in known:
-                    dep = cand
-            if dep is None and target in known:
-                dep = target
-            if dep is not None:
-                graph[mod].add(dep)
-                if scope:
-                    detail = f"from {target} import {sym}" if sym else f"import {target}"
-                    lazy_violations.append(
-                        f"{mod}:{lineno} ({'.'.join(scope)}): {detail}"
-                    )
-            elif scope and (
-                target == package_prefix or target.startswith(f"{package_prefix}.")
-            ):
-                detail = f"from {target} import {sym}" if sym else f"import {target}"
-                lazy_violations.append(
-                    f"{mod}:{lineno} ({'.'.join(scope)}): {detail}"
-                )
-
-    cycles = find_graph_cycles(graph)
+    """对子包内模块依赖图执行三色 DFS 环检测，并检出全部函数级子包内延迟导入（复用统一 AST 守护辅助模块）。"""
+    cycles, _layer_violations, lazy_violations = analyze_subpackage_dag(
+        package_prefix,
+        module_sources,
+        layer_rank=None,
+        short_names=False,
+        forbid_init_reverse_import=False,
+        allow_class_scope_imports=False,
+    )
     return cycles, lazy_violations
 
 
@@ -354,25 +327,10 @@ def test_homeland_subpackage_strict_dag_zero_lazy_and_flat_files_retired() -> No
     assert lazy == [], "island/homeland/ 存在子包内函数级延迟导入：" + "\n".join(lazy)
 
     # 校验全仓（backend + tests）零旧 `_homeland_*` 导入残留
-    residual_imports: list[str] = []
-    for scan_root in (REPO_ROOT / "backend", REPO_ROOT / "tests"):
-        for py_path in sorted(scan_root.rglob("*.py")):
-            rel = py_path.relative_to(REPO_ROOT).as_posix()
-            mod_name = _module_name_for_path(py_path)
-            is_init = py_path.name == "__init__.py"
-            for lineno, _scope, target, sym in _iter_imports(
-                py_path.read_text(encoding="utf-8"),
-                module_name=mod_name,
-                is_package_init=is_init,
-                filename=rel,
-            ):
-                cand = f"{target}.{sym}" if (sym and sym != "*") else target
-                if (
-                    target in RETIRED_FLAT_HOMELAND_MODULES
-                    or cand in RETIRED_FLAT_HOMELAND_MODULES
-                ):
-                    detail = f"from {target} import {sym}" if sym else f"import {target}"
-                    residual_imports.append(f"{rel}:{lineno}: {detail}")
+    residual_imports = find_retired_module_import_violations(
+        (REPO_ROOT / "backend", REPO_ROOT / "tests"),
+        retired_module_names=RETIRED_FLAT_HOMELAND_MODULES,
+    )
     assert residual_imports == [], (
         "全仓仍残留对旧平铺 `_homeland_*` 模块的导入：\n" + "\n".join(residual_imports)
     )
