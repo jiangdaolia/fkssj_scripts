@@ -16,7 +16,7 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
-from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.shared.time_utils import SHANGHAI_TZ, format_shanghai_hhmmss
 
 ACTIVITY_CARD_NAME: str = "活动"
 WEEK_ORDER_MODULE_ID: str = "activity.weekOrder"
@@ -149,7 +149,7 @@ def _format_wake_time(ts_ms: int | None, *, now_ms: int) -> str:
     dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
     now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
     if dt.date() == now_dt.date():
-        return dt.strftime("%H:%M:%S")
+        return format_shanghai_hhmmss(ts_ms)
     return dt.strftime("%m-%d %H:%M")
 
 

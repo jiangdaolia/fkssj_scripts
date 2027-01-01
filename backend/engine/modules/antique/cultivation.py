@@ -40,14 +40,6 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.modules.activity.weekly_policy import (
-    align_due_with_weekly_window,
-    evaluate_weekly_gating,
-    get_antique_starup_score,
-    record_weekly_estimated_score,
-    weekly_implemented_config_paths,
-    weekly_watched_config_paths,
-)
 from backend.engine.modules.antique._cultivation_card import (
     ANTIQUE_CARD_NAME,
     AntiqueCultivationOutcomeSnapshot,
@@ -76,17 +68,16 @@ from backend.engine.modules.antique._cultivation_vision import (
     probe_detail_next_page_arrow,
     scan_antique_list_ready_cards,
 )
-from backend.engine.modules.hero._batch_recruit_vision import probe_ticket_balance
-from backend.engine.modules.hero.ad_recruit import (
+from backend.engine.shared.navigation import COLLECTION_BOTTOM_TAB_PT
+from backend.engine.shared.recruit import (
     ANTIQUE_TAB_SAFE_PT,
     enter_recruit_panel,
+    is_antique_paid_recruit_enabled,
+    probe_ticket_balance,
+    run_shared_batch_recruit,
     withdraw_recruit_panel,
 )
-from backend.engine.modules.hero.batch_recruit import (
-    is_antique_paid_recruit_enabled,
-    run_shared_batch_recruit,
-)
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     capture_frame,
     is_clean_hud_frame as _is_clean_hud,
@@ -95,7 +86,14 @@ from backend.engine.modules.island._vision_helpers import (
     require_ports,
     safe_click,
 )
-from backend.engine.modules.island.basic import COLLECTION_BOTTOM_TAB_PT
+from backend.engine.shared.weekly_policy import (
+    align_due_with_weekly_window,
+    evaluate_weekly_gating,
+    get_antique_starup_score,
+    record_weekly_estimated_score,
+    weekly_implemented_config_paths,
+    weekly_watched_config_paths,
+)
 from backend.vision.ports import CapturedFrame
 from backend.vision.rewarded_ad import CONGRATS_SAFE_BLANK_PT, probe_ad_frame
 

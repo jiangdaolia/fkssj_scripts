@@ -65,7 +65,7 @@ from backend.engine.modules.city_war.vision import (
     parse_city_war_chest_modal,
     parse_city_war_fleet_bar,
 )
-from backend.engine.modules.world._io import WorldOcrLine
+from backend.engine.shared.vision_io import WorldOcrLine
 from backend.engine.modules.world.layout import (
     FLEET_SELECT_DEPART_PT,
     FLEET_SELECT_SAFE_CLOSE_PT,
@@ -918,8 +918,8 @@ def test_city_war_withdraw_dismisses_lingering_congrats_and_chest_modal(
 
     task = cw_task_mod.CityWarTask()
     monkeypatch.setattr(
-        cw_task_mod._io,
-        "capture",
+        cw_task_mod,
+        "capture_frame",
         lambda ctx: SimpleNamespace(frame_id=stage["screen"], frame_bgr=None),
     )
     monkeypatch.setattr(
@@ -928,12 +928,12 @@ def test_city_war_withdraw_dismisses_lingering_congrats_and_chest_modal(
         lambda ctx, frame: stage["screen"] == "congrats",
     )
 
-    def _fake_click(ctx, pt, *, label=""):
+    def _fake_click(ctx, pt, *, label="", **_kwargs):
         actions.append(label)
         if label == "city_war:dismiss_chest_reward":
             stage["screen"] = "chest_modal"
 
-    monkeypatch.setattr(cw_task_mod._io, "click", _fake_click)
+    monkeypatch.setattr(cw_task_mod, "safe_click_pt", _fake_click)
     monkeypatch.setattr(
         cw_task_mod.CityWarTask,
         "_scan_chest_modal",
@@ -980,7 +980,7 @@ def test_city_war_window_ends_sharply_at_2100_and_broadcast_banner_filtered() ->
         is_within_city_war_window,
         is_within_prewar_repair_window,
     )
-    from backend.engine.modules.world._io import WorldOcrLine
+    from backend.engine.shared.vision_io import WorldOcrLine
 
     # 1. 20:59:59 仍在城战窗内；21:00:00 准时退出释放独占权
     assert is_within_city_war_window(_shanghai_ms(2026, 12, 26, 20, 59, 59)) is True

@@ -47,10 +47,15 @@ from backend.engine.modules.antique.cultivation import (
     AntiqueCoreModule,
     AntiqueCultivationTask,
 )
-from backend.engine.modules.antique.free_recruit import AntiqueFreeRecruitTask
-from backend.engine.modules.hero._batch_recruit_vision import RECRUIT_RIGHT_BTN_SAFE_PT
-from backend.engine.modules.hero.ad_recruit import ANTIQUE_TAB_ROI, HERO_TAB_ROI
-from backend.engine.modules.hero.batch_recruit import AntiqueBatchRecruitTask
+from backend.engine.modules.antique.free_recruit import (
+    AntiqueBatchRecruitTask,
+    AntiqueFreeRecruitTask,
+)
+from backend.engine.shared.recruit import (
+    ANTIQUE_TAB_ROI,
+    HERO_TAB_ROI,
+    RECRUIT_RIGHT_BTN_SAFE_PT,
+)
 from backend.vision.calibration import DEFAULT_CALIBRATION, REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore

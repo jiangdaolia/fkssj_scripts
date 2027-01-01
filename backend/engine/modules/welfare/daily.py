@@ -41,8 +41,16 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.mock_engine import SHANGHAI_TZ, format_shanghai_day
-from backend.engine.modules.battle._stage_afk_common import (
+from backend.engine.pipeline_types import (
+    EveningTasksResult,
+    FacilityBubbleResult,
+    IdleChestResult,
+    RedeemCodeAttempt,
+    RedeemCodesResult,
+)
+from backend.engine.shared.stage_afk import (
+    FIVE_HOUR_BASE_MS,
+    FIVE_HOUR_JITTER_RATIO,
     HANGUP_CLOSE_X_PT,
     HANGUP_CONGRATS_DISMISS_PT as CONGRATS_DISMISS_PT,
     HANGUP_CONGRATS_KEYWORDS as _STAGE_AFK_CONGRATS_KEYWORDS,
@@ -55,11 +63,17 @@ from backend.engine.modules.battle._stage_afk_common import (
     STAGE_HANGUP_TV_PT as IDLE_CHEST_TV_PT,
     is_hangup_title_verified as _is_hangup_title_verified,
     parse_hangup_timer_seconds as _parse_hangup_timer_seconds,
+    sample_5h_cooldown_ms as _sample_5h_cooldown_ms,
     strip_hangup_timer_text as _strip_hangup_timer_text,
     wait_for_hangup_modal as _wait_for_hangup_modal,
     withdraw_from_stage_hangup_modal as _withdraw_from_stage_hangup_modal,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.time_utils import (
+    SHANGHAI_TZ,
+    format_shanghai_day,
+    format_shanghai_hhmmss as _format_shanghai_hhmmss,
+)
+from backend.engine.shared.vision_io import (
     capture_frame,
     frame_mad as _frame_mad,
     is_clean_hud_frame as _is_clean_hud,
@@ -72,21 +86,12 @@ from backend.engine.modules.island._vision_helpers import (
     sleep_interruptible,
     sync_daily_ledger_to_ctx as _sync_daily_ledger,
 )
-from backend.engine.pipeline_types import (
-    EveningTasksResult,
-    FacilityBubbleResult,
-    IdleChestResult,
-    RedeemCodeAttempt,
-    RedeemCodesResult,
-)
 from backend.vision.ports import CapturedFrame
 
 # ---------------------------------------------------------------------------
 # 每日福利专属冷却常量与安全交互坐标（894×1674 基准，直接点击点零命中付费黑名单）
 # ---------------------------------------------------------------------------
 
-FIVE_HOUR_BASE_MS = 5 * 3600 * 1000
-FIVE_HOUR_JITTER_RATIO = 0.20
 EVENING_TASKS_HOUR_SHANGHAI = 21
 
 BASE_BOTTOM_TAB_PT: tuple[float, float] = (220.0, 1610.0)
@@ -150,13 +155,6 @@ _CONGRATS_KEYWORDS: tuple[str, ...] = (
 )
 
 
-def _format_shanghai_hhmmss(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
-
-
 def classify_redeem_feedback(
     text: str,
 ) -> tuple[Literal["redeemed", "skipped_claimed", "skipped_expired", "failed"], bool]:
@@ -202,11 +200,6 @@ def _redeem_codes_enabled(cfg_source: Any) -> bool:
     if not isinstance(welfare_cfg, Mapping):
         return False
     return bool(welfare_cfg.get("redeemCode", True))
-
-
-def _sample_5h_cooldown_ms(ctx: TaskExecutionContext | CycleContext) -> int:
-    factor = ctx.rng.uniform(1.0 - FIVE_HOUR_JITTER_RATIO, 1.0 + FIVE_HOUR_JITTER_RATIO)
-    return int(round(FIVE_HOUR_BASE_MS * factor))
 
 
 def _sync_runtime_state(ctx: TaskExecutionContext | CycleContext, updated: Mapping[str, Any]) -> None:

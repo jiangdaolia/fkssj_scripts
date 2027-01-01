@@ -5,15 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
-from zoneinfo import ZoneInfo
 
 from backend.engine.modules.city_war.vision import (
     CityWarFleetSlot,
     CityWarFleetState,
     CityWarShortcut,
 )
-
-SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+from backend.engine.shared.time_utils import SHANGHAI_TZ
 
 # 城战开放时间窗（北京时间 19:58–21:00 准时结束，避免耽误 21:00 整点抢货轮）
 CITY_WAR_WINDOW_START_MIN: int = 19 * 60 + 58

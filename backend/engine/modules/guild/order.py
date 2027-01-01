@@ -44,8 +44,7 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.modules.island._fulfillment_helpers import (
-    RED_BACK_PT,
+from backend.engine.shared.fulfillment import (
     build_demand_recheck_waiting_draft,
     build_modal_table_demands,
     clear_consumer_demands,
@@ -53,16 +52,17 @@ from backend.engine.modules.island._fulfillment_helpers import (
     record_consumer_stock_spent,
     set_consumer_demands,
 )
-from backend.engine.modules.island._shortage_modal import (
+from backend.engine.shared.modals import (
     close_shortage_modal_verified,
+    dismiss_shortage_modal_if_present,
     is_shortage_modal_open,
     read_shortage_modal_deficits,
 )
-from backend.engine.modules.island._supply_helpers import live_now_ms
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.time_utils import live_now_ms
+from backend.engine.shared.vision_io import (
+    RED_BACK_PT,
     capture_frame,
     click_verified_modal_control,
-    dismiss_shortage_modal_if_present,
     frame_mad as _frame_mad,
     is_clean_hud_frame as _is_clean_hud,
     match_ui_anchor as _match_anchor,

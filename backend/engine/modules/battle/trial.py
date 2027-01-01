@@ -38,7 +38,7 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.shared.time_utils import format_shanghai_day
 from backend.engine.modules.battle._trial_layout import (
     CHALLENGE_BOTTOM_TAB_PT,
     CONGRATS_DISMISS_PT,
@@ -60,7 +60,7 @@ from backend.engine.modules.battle._trial_layout import (
     select_trial_tab,
     withdraw_from_trial_panel,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     capture_frame,
     frame_mad as _frame_mad,
     is_clean_hud_frame as _is_clean_hud_frame,
