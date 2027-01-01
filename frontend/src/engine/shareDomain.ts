@@ -1,5 +1,6 @@
 import rawShareSchema from '@assets/share-schema.json'
 import type { UnknownCatalogRef } from '../types/desiredConfig'
+import { deepClone } from '../utils/shared'
 
 export interface ShareSectionDefinition {
   key: string
@@ -174,7 +175,7 @@ export function applySharePreviewToDraft(
   unknownCatalogRefs: UnknownCatalogRef[]
 } {
   return {
-    nextDraft: JSON.parse(JSON.stringify(preview.mergedConfig)) as Record<string, any>,
+    nextDraft: deepClone(preview.mergedConfig) as Record<string, any>,
     unknownCatalogRefs: Array.isArray(preview.unknownCatalogRefs)
       ? preview.unknownCatalogRefs.map((ref) => ({ ...ref }))
       : [],

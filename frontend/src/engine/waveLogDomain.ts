@@ -1,4 +1,5 @@
 import { normalizeModuleCategory } from './logDrawerDomain'
+import { formatLocalDateTime } from '../utils/shared'
 import type {
   WaveInterruptItem,
   WaveIssueItem,
@@ -555,10 +556,7 @@ export function formatWaveDiagnosticText(wave: WaveLogItem): string {
   const lines: string[] = []
   const statusBadge = formatWaveStatusBadge(wave.status)
   const wakeLabel = formatWakeKindLabel(wave.wakeKind)
-  const startedStr =
-    wave.startedAt > 0
-      ? new Date(wave.startedAt).toLocaleString('zh-CN', { hour12: false })
-      : '--'
+  const startedStr = formatLocalDateTime(wave.startedAt)
   const waveTitle = wave.wakeKind === 'incident' ? '突发异常' : `第 ${wave.waveNo} 波`
   lines.push(
     `【${waveTitle}】${startedStr} | ${statusBadge.label}${wakeLabel ? ` | ${wakeLabel}` : ''} | 会话 ${wave.epoch}`

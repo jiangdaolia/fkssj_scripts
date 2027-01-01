@@ -1,4 +1,12 @@
 import type { CapabilityStatus, EngineType, RoleRunStatus } from '../types/console'
+import {
+  CAPSULE_SHORT_LABELS,
+  DEFAULT_LOG_CARD_MODULES,
+  EXCLUDED_LEGACY_CARD_NAMES,
+  LOG_CARD_DISPLAY_ALIASES,
+  WORLD_SECTION_DEFINITIONS,
+  formatCapabilityBadgeText,
+} from './capabilities'
 import { formatHumanYieldStatus, isStartupGraceWaiting } from './roleProfileDomain'
 import type {
   CardPreferences,
@@ -13,122 +21,34 @@ import type {
   RawChatDeltaPayload,
   RawModuleState,
   RuntimeProjectionState,
-  WorldSectionDefinition,
 } from '../types/logDrawer'
+import {
+  formatLocalDateTime,
+  readLocalStorageItem,
+  writeLocalStorageItem,
+} from '../utils/shared'
+
+export {
+  CAPSULE_SHORT_LABELS,
+  DEFAULT_LOG_CARD_MODULES,
+  EXCLUDED_LEGACY_CARD_NAMES,
+  WORLD_SECTION_DEFINITIONS,
+  formatCapabilityBadgeText,
+}
 
 export const LOG_POLL_INTERVAL_MS = 60_000
 
-export const DEFAULT_LOG_CARD_MODULES: readonly string[] = [
-  '登录与连接',
-  '资源',
-  '世界',
-  '聊天',
-  '活动',
-  '海商王',
-  '联盟商船',
-  '工厂',
-  '农田',
-  '居民需求',
-  '联盟',
-  '建筑',
-  '贸易港口',
-  '博物馆探宝',
-  '闯关',
-  '装备厂',
-  '海兽',
-  '英雄',
-  '藏品',
-  '试炼副本',
-  '福利',
-  '钻石统计',
-  '竞技场',
-  '积分赛',
-  '远征副本',
-] as const
-
-export const WORLD_SECTION_DEFINITIONS: readonly WorldSectionDefinition[] = [
-  { key: 'fleet', name: '舰队' },
-  { key: 'reports', name: '战报奖励' },
-  { key: 'cargo', name: '搁浅的货轮' },
-  { key: 'chipMine', name: '硅矿' },
-  { key: 'boss', name: '世界 BOSS' },
-  { key: 'pirate', name: '海盗' },
-  { key: 'radar', name: '联盟情报' },
-  { key: 'resField', name: '资源地' },
-  { key: 'cityWar', name: '城战' },
-] as const
-
-export const CAPSULE_SHORT_LABELS: Record<string, string> = {
-  登录与连接: '连接',
-  资源: '资源',
-  世界: '世界',
-  聊天: '聊天',
-  活动: '活动',
-  海商王: '海商王',
-  联盟商船: '商船',
-  工厂: '工厂',
-  农田: '农田',
-  居民需求: '居民',
-  联盟: '联盟',
-  建筑: '建筑',
-  贸易港口: '港口',
-  博物馆探宝: '博物馆',
-  闯关: '闯关',
-  装备厂: '装备厂',
-  海兽: '海兽',
-  英雄: '英雄',
-  藏品: '藏品',
-  试炼副本: '试炼',
-  福利: '福利',
-  钻石统计: '钻石',
-  竞技场: '竞技场',
-  积分赛: '积分赛',
-  远征副本: '远征',
-}
-
-export const EXCLUDED_LEGACY_CARD_NAMES = new Set<string>([
-  '全部',
-  '城战',
-  '硅矿',
-  '远古邪龟',
-  '走江踏浪',
-])
-
-const MODULE_ALIASES: Record<string, string> = {
-  登录: '登录与连接',
-  连接: '登录与连接',
-  重连: '登录与连接',
-  商船: '联盟商船',
-  博物馆: '博物馆探宝',
-  主线闯关: '闯关',
-  挂机收益: '闯关',
-  海兽培育室: '海兽',
-  海兽战备室: '海兽',
-  英雄经验副本: '试炼副本',
-  强化石副本: '试炼副本',
-  海兽经验副本: '试炼副本',
-  兑换码: '福利',
-  兑换码领取: '福利',
-  跨服积分赛: '积分赛',
-  远征: '远征副本',
-  舰队设置: '世界',
-  搁浅的货轮: '世界',
-  世界BOSS: '世界',
-  采集: '资源',
-  不差钱商人: '活动',
+const CANONICAL_TO_DISPLAY_ALIASES = new Map<string, string[]>()
+for (const [alias, canonical] of Object.entries(LOG_CARD_DISPLAY_ALIASES)) {
+  const bucket = CANONICAL_TO_DISPLAY_ALIASES.get(canonical) ?? []
+  if (!bucket.includes(alias)) bucket.push(alias)
+  CANONICAL_TO_DISPLAY_ALIASES.set(canonical, bucket)
 }
 
 export function normalizeModuleCategory(rawModule: string): string {
   const trimmed = (rawModule || '').trim()
   if (!trimmed) return '登录与连接'
-  return MODULE_ALIASES[trimmed] ?? trimmed
-}
-
-export function formatCapabilityBadgeText(status: CapabilityStatus): string {
-  if (status === 'connected') return '已实现'
-  if (status === 'partial') return '部分实现'
-  if (status === 'mock') return '尚未实现（当前为模拟数据）'
-  return '尚未实现'
+  return LOG_CARD_DISPLAY_ALIASES[trimmed] ?? trimmed
 }
 
 export function getCardPrefsStorageKey(accountId: number): string {
@@ -234,16 +154,9 @@ export function loadCardPrefsFromLocalCache(
   accountId: number,
   storage?: Pick<Storage, 'getItem'> | null
 ): CardPreferences | null {
-  const store =
-    storage !== undefined
-      ? storage
-      : typeof globalThis.localStorage !== 'undefined'
-        ? globalThis.localStorage
-        : null
-  if (!store) return null
+  const raw = readLocalStorageItem(getCardPrefsStorageKey(accountId), storage)
+  if (!raw) return null
   try {
-    const raw = store.getItem(getCardPrefsStorageKey(accountId))
-    if (!raw) return null
     return sanitizeCardPreferences(JSON.parse(raw))
   } catch {
     return null
@@ -255,21 +168,11 @@ export function writeCardPrefsToLocalCache(
   prefs: CardPreferences,
   storage?: Pick<Storage, 'setItem'> | null
 ): void {
-  const store =
-    storage !== undefined
-      ? storage
-      : typeof globalThis.localStorage !== 'undefined'
-        ? globalThis.localStorage
-        : null
-  if (!store) return
-  try {
-    store.setItem(
-      getCardPrefsStorageKey(accountId),
-      JSON.stringify(sanitizeCardPreferences(prefs))
-    )
-  } catch {
-    // 忽略浏览器隐私模式配额限制
-  }
+  writeLocalStorageItem(
+    getCardPrefsStorageKey(accountId),
+    JSON.stringify(sanitizeCardPreferences(prefs)),
+    storage
+  )
 }
 
 export function createEmptyChatProjection(): ChatStateProjection {
@@ -464,26 +367,8 @@ function resolveRawModuleEntry(
   canonicalName: string
 ): RawModuleState | undefined {
   if (modules[canonicalName]) return modules[canonicalName]
-  if (canonicalName === '登录与连接') {
-    return modules['登录'] ?? modules['连接'] ?? modules['重连']
-  }
-  if (canonicalName === '联盟商船') {
-    return modules['商船']
-  }
-  if (canonicalName === '博物馆探宝') {
-    return modules['博物馆']
-  }
-  if (canonicalName === '闯关') {
-    return modules['主线闯关']
-  }
-  if (canonicalName === '福利') {
-    return modules['兑换码领取']
-  }
-  if (canonicalName === '积分赛') {
-    return modules['跨服积分赛']
-  }
-  if (canonicalName === '远征副本') {
-    return modules['远征']
+  for (const alias of CANONICAL_TO_DISPLAY_ALIASES.get(canonicalName) ?? []) {
+    if (modules[alias]) return modules[alias]
   }
   return undefined
 }
@@ -793,10 +678,7 @@ export function deriveOfflineBannerState(params: {
   startupGraceWaiting?: boolean
   yieldReason?: string | null
 }): OfflineBannerState {
-  const timeText =
-    params.updatedAt > 0
-      ? new Date(params.updatedAt).toLocaleString('zh-CN', { hour12: false })
-      : '尚未生成快照'
+  const timeText = formatLocalDateTime(params.updatedAt, '尚未生成快照')
 
   if (params.runStatus === 'error') {
     return {

@@ -6,6 +6,14 @@ import json
 import sqlite3
 from typing import Any, Mapping
 
+from backend.store.cursor_pagination import (
+    DEFAULT_DISPLAY_WINDOW_MS,
+    DEFAULT_RETENTION_MS,
+    CompositeCursorSpec,
+    prune_account_records_from_latest_in_tx,
+    prune_account_records_in_tx,
+    query_composite_cursor_page_in_tx,
+)
 from backend.store.redeem_codes import sync_eligible_redeem_ledgers_in_tx
 from backend.store.session import (
     ACTIVE_RUN_STATUSES,
@@ -16,6 +24,21 @@ from backend.store.session import (
     default_role_card,
     merge_circuit_breaker_meta,
     verify_or_bind_epoch_in_tx,
+)
+
+EVENT_HISTORY_PAGINATION_SPEC = CompositeCursorSpec(
+    table="evt_history",
+    ts_column="ts",
+    cursor_prefix="v2",
+    entity_label="事件",
+    missing_anchor_message="事件游标指向的历史记录已被清理或不存在",
+    select_columns="seq, event_id, epoch, ts, module, status, title, desc, payload_json",
+    max_retained_rows=10_000,
+    max_limit=500,
+    retention_ms=DEFAULT_RETENTION_MS,
+    display_window_ms=DEFAULT_DISPLAY_WINDOW_MS,
+    include_retained_bounds=True,
+    epoch_fallback_from_retained=True,
 )
 
 
@@ -33,30 +56,7 @@ class RuntimeSnapshotEventRepository:
     def _prune_account_events_in_tx(
         conn: sqlite3.Connection, account_id: int, cutoff_ts: int
     ) -> None:
-        conn.execute(
-            "DELETE FROM evt_history WHERE account_id = ? AND ts < ?;",
-            (account_id, cutoff_ts),
-        )
-        boundary = conn.execute(
-            """
-            SELECT ts, seq FROM evt_history
-            WHERE account_id = ?
-            ORDER BY ts DESC, seq DESC
-            LIMIT 1 OFFSET 9999;
-            """,
-            (account_id,),
-        ).fetchone()
-        if boundary is not None:
-            b_ts = int(boundary["ts"])
-            b_seq = int(boundary["seq"])
-            conn.execute(
-                """
-                DELETE FROM evt_history
-                WHERE account_id = ?
-                  AND (ts < ? OR (ts = ? AND seq < ?));
-                """,
-                (account_id, b_ts, b_ts, b_seq),
-            )
+        prune_account_records_in_tx(conn, EVENT_HISTORY_PAGINATION_SPEC, account_id, cutoff_ts)
 
     def upsert_runtime_snapshot(
         self,
@@ -500,14 +500,9 @@ class RuntimeSnapshotEventRepository:
                 "UPDATE evt_history SET event_id = ? WHERE seq = ?;",
                 (f"evt-{evt_seq}", evt_seq),
             )
-            max_ts_row = conn.execute(
-                "SELECT MAX(ts) AS max_ts FROM evt_history WHERE account_id = ?;",
-                (account_id,),
-            ).fetchone()
-            max_ts = (
-                int(max_ts_row["max_ts"]) if max_ts_row and max_ts_row["max_ts"] else now_ms
+            prune_account_records_from_latest_in_tx(
+                conn, EVENT_HISTORY_PAGINATION_SPEC, account_id, now_ms
             )
-            self._prune_account_events_in_tx(conn, account_id, max_ts - 72 * 3600 * 1000)
 
         return {
             "accountId": account_id,
@@ -525,147 +520,22 @@ class RuntimeSnapshotEventRepository:
         cursor: str | None = None,
         module: str | None = None,
     ) -> dict[str, Any] | None:
+        extra_where = ["module = ?"] if module else []
+        extra_params = [module] if module else []
         with self._session.transaction() as conn:
-            acc = conn.execute(
-                "SELECT id, active_epoch FROM game_accounts WHERE id = ?;",
-                (account_id,),
-            ).fetchone()
-            if acc is None:
+            page = query_composite_cursor_page_in_tx(
+                conn,
+                EVENT_HISTORY_PAGINATION_SPEC,
+                account_id=account_id,
+                now_ms=self._session.now_ms(),
+                direction=direction,
+                limit=limit,
+                cursor=cursor,
+                extra_where=extra_where,
+                extra_params=extra_params,
+            )
+            if page is None:
                 return None
-
-            max_ts_row = conn.execute(
-                "SELECT MAX(ts) AS max_ts FROM evt_history WHERE account_id = ?;",
-                (account_id,),
-            ).fetchone()
-            max_evt_ts = (
-                int(max_ts_row["max_ts"])
-                if max_ts_row and max_ts_row["max_ts"] is not None
-                else 0
-            )
-            anchor_now_ms = max(max_evt_ts, self._session.now_ms())
-            gc_cutoff_ts = anchor_now_ms - (72 * 3600 * 1000)
-            window_cutoff_ts = anchor_now_ms - (24 * 3600 * 1000)
-
-            # 1. 状态仓存储层保持 72h / 10,000 条惰性 GC 裁剪不变
-            self._prune_account_events_in_tx(conn, account_id, gc_cutoff_ts)
-
-            snap_row = conn.execute(
-                "SELECT epoch FROM runtime_snapshots WHERE account_id = ?;",
-                (account_id,),
-            ).fetchone()
-            retained_latest_row = conn.execute(
-                """
-                SELECT epoch, ts, seq FROM evt_history
-                WHERE account_id = ?
-                ORDER BY ts DESC, seq DESC
-                LIMIT 1;
-                """,
-                (account_id,),
-            ).fetchone()
-            retained_oldest_row = conn.execute(
-                """
-                SELECT ts, seq FROM evt_history
-                WHERE account_id = ?
-                ORDER BY ts ASC, seq ASC
-                LIMIT 1;
-                """,
-                (account_id,),
-            ).fetchone()
-
-            # 2. 抽屉展示层（首屏、游标回翻与模块计数）统一限制在近 24 小时展示窗口内
-            window_latest_row = conn.execute(
-                """
-                SELECT epoch, ts, seq FROM evt_history
-                WHERE account_id = ? AND ts >= ?
-                ORDER BY ts DESC, seq DESC
-                LIMIT 1;
-                """,
-                (account_id, window_cutoff_ts),
-            ).fetchone()
-            window_oldest_row = conn.execute(
-                """
-                SELECT ts, seq FROM evt_history
-                WHERE account_id = ? AND ts >= ?
-                ORDER BY ts ASC, seq ASC
-                LIMIT 1;
-                """,
-                (account_id, window_cutoff_ts),
-            ).fetchone()
-
-            acc_active_ep = str(acc["active_epoch"] or "ep-0")
-            active_epoch = (
-                str(snap_row["epoch"])
-                if snap_row is not None
-                else (
-                    acc_active_ep
-                    if acc_active_ep != "ep-0"
-                    else (
-                        str(retained_latest_row["epoch"])
-                        if retained_latest_row is not None
-                        else "ep-0"
-                    )
-                )
-            )
-
-            cursor_ts: int | None = None
-            cursor_seq: int | None = None
-            if cursor:
-                parts = cursor.split(":")
-                if len(parts) < 4 or parts[0] != "v2":
-                    raise LookupError("非法的 v2 事件游标格式")
-                try:
-                    cur_seq = int(parts[-1])
-                    cur_ts = int(parts[-2])
-                    cur_epoch = ":".join(parts[1:-2])
-                except ValueError as exc:
-                    raise LookupError("非法的 v2 事件游标数值") from exc
-
-                if cur_epoch != active_epoch:
-                    raise LookupError("事件游标所属 epoch 已失效")
-                if cur_ts < window_cutoff_ts:
-                    raise LookupError("事件游标已超出近 24 小时展示窗口")
-
-                anchor = conn.execute(
-                    "SELECT seq FROM evt_history WHERE account_id = ? AND seq = ? AND ts = ? AND ts >= ?;",
-                    (account_id, cur_seq, cur_ts, window_cutoff_ts),
-                ).fetchone()
-                if anchor is None:
-                    raise LookupError("事件游标指向的历史记录已被清理或不存在")
-
-                cursor_ts = cur_ts
-                cursor_seq = cur_seq
-
-            where_clauses = ["account_id = ?", "ts >= ?"]
-            params: list[Any] = [account_id, window_cutoff_ts]
-            if module:
-                where_clauses.append("module = ?")
-                params.append(module)
-
-            if cursor_ts is not None and cursor_seq is not None:
-                if direction == "newer":
-                    where_clauses.append("(ts > ? OR (ts = ? AND seq > ?))")
-                    params.extend([cursor_ts, cursor_ts, cursor_seq])
-                else:
-                    where_clauses.append("(ts < ? OR (ts = ? AND seq < ?))")
-                    params.extend([cursor_ts, cursor_ts, cursor_seq])
-
-            order_sql = "ASC" if direction == "newer" else "DESC"
-            fetch_limit = max(1, min(int(limit), 500))
-            rows = conn.execute(
-                f"""
-                SELECT seq, event_id, epoch, ts, module, status, title, desc, payload_json
-                FROM evt_history
-                WHERE {' AND '.join(where_clauses)}
-                ORDER BY ts {order_sql}, seq {order_sql}
-                LIMIT ?;
-                """,
-                [*params, fetch_limit + 1],
-            ).fetchall()
-
-            has_more = len(rows) > fetch_limit
-            page_rows = rows[:fetch_limit]
-            if direction == "newer":
-                page_rows = list(reversed(page_rows))
 
             module_counts_rows = conn.execute(
                 """
@@ -675,11 +545,11 @@ class RuntimeSnapshotEventRepository:
                 GROUP BY module
                 ORDER BY cnt DESC, module ASC;
                 """,
-                (account_id, window_cutoff_ts),
+                (account_id, page.window_cutoff_ts),
             ).fetchall()
 
         events: list[dict[str, Any]] = []
-        for r in page_rows:
+        for r in page.rows:
             payload = json.loads(r["payload_json"])
             events.append(
                 {
@@ -699,38 +569,17 @@ class RuntimeSnapshotEventRepository:
                 }
             )
 
-        next_cursor: str | None = None
-        if page_rows:
-            tail = page_rows[0] if direction == "newer" else page_rows[-1]
-            next_cursor = f"v2:{active_epoch}:{int(tail['ts'])}:{int(tail['seq'])}"
-        elif direction == "newer" and cursor:
-            next_cursor = cursor
-
-        live_cursor: str | None = None
-        if window_latest_row is not None:
-            live_cursor = (
-                f"v2:{active_epoch}:{int(window_latest_row['ts'])}:{int(window_latest_row['seq'])}"
-            )
-
-        available_from_ts = int(window_oldest_row["ts"]) if window_oldest_row is not None else None
-        retained_oldest_ts = (
-            int(retained_oldest_row["ts"]) if retained_oldest_row is not None else None
-        )
-        retained_latest_ts = (
-            int(retained_latest_row["ts"]) if retained_latest_row is not None else None
-        )
-
         return {
             "success": True,
             "protocol": 2,
-            "epoch": active_epoch,
+            "epoch": page.epoch,
             "events": events,
-            "nextCursor": next_cursor,
-            "liveCursor": live_cursor,
-            "hasMore": has_more,
-            "availableFrom": available_from_ts,
-            "retainedFrom": retained_oldest_ts,
-            "retainedTo": retained_latest_ts,
+            "nextCursor": page.next_cursor,
+            "liveCursor": page.live_cursor,
+            "hasMore": page.has_more,
+            "availableFrom": page.available_from,
+            "retainedFrom": page.retained_from,
+            "retainedTo": page.retained_to,
             "modules": [
                 {"module": str(m["module"]), "count": int(m["cnt"])} for m in module_counts_rows
             ],
@@ -804,16 +653,9 @@ class RuntimeSnapshotEventRepository:
                     "UPDATE evt_history SET event_id = ? WHERE seq = ?;",
                     (f"evt-{seq}", seq),
                 )
-            max_ts_row = conn.execute(
-                "SELECT MAX(ts) AS max_ts FROM evt_history WHERE account_id = ?;",
-                (account_id,),
-            ).fetchone()
-            anchor_ts = (
-                int(max_ts_row["max_ts"])
-                if max_ts_row and max_ts_row["max_ts"] is not None
-                else ts
+            prune_account_records_from_latest_in_tx(
+                conn, EVENT_HISTORY_PAGINATION_SPEC, account_id, ts
             )
-            self._prune_account_events_in_tx(conn, account_id, anchor_ts - (72 * 3600 * 1000))
         return seq
 
     def insert_events_batch(
@@ -861,14 +703,10 @@ class RuntimeSnapshotEventRepository:
                 seqs.append(seq)
             if not seqs:
                 return []
-            max_ts_row = conn.execute(
-                "SELECT MAX(ts) AS max_ts FROM evt_history WHERE account_id = ?;",
-                (account_id,),
-            ).fetchone()
-            anchor_ts = (
-                int(max_ts_row["max_ts"])
-                if max_ts_row and max_ts_row["max_ts"] is not None
-                else max(int(item["ts"]) for item in events)
+            prune_account_records_from_latest_in_tx(
+                conn,
+                EVENT_HISTORY_PAGINATION_SPEC,
+                account_id,
+                max(int(item["ts"]) for item in events),
             )
-            self._prune_account_events_in_tx(conn, account_id, anchor_ts - (72 * 3600 * 1000))
         return seqs

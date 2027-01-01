@@ -1,4 +1,5 @@
 import type { CatalogPayload } from '../../types/desiredConfig'
+import { deepClone } from '../../utils/shared'
 import { getByPath, setByPath } from '../schemaEngine'
 
 export type CityWarOrderRole = 'attack' | 'defend' | 'assemble'
@@ -49,10 +50,6 @@ export interface CityWarCityOption {
   value: number
   label: string
   name: string
-}
-
-function cloneJson<T>(val: T): T {
-  return JSON.parse(JSON.stringify(val)) as T
 }
 
 function dedupPositiveInts(raw: unknown): number[] {
@@ -149,7 +146,7 @@ export function upgradeLegacyFleetOrders(
   fleet: Record<string, any>,
   globalReattack = true
 ): Record<string, any> {
-  const next = cloneJson(fleet || {})
+  const next = deepClone(fleet || {})
   const legacyRoles: string[] = Array.isArray(next.roles) ? next.roles.map(String) : []
   const gotoCityId = Math.trunc(Number(next.gotoCityId || 0))
 
@@ -176,7 +173,7 @@ export function upgradeLegacyFleetOrders(
 }
 
 export function setFleetOrdersExplicitEmpty(fleet: Record<string, any>): Record<string, any> {
-  const next = cloneJson(fleet || {})
+  const next = deepClone(fleet || {})
   next.orders = []
   return next
 }
@@ -252,7 +249,7 @@ export function applyCityWarMapScenarioSwitch(
 
   const fleets = getByPath(draftConfig, 'world.cityWar.fleets')
   if (!Array.isArray(fleets)) return
-  const nextFleets = cloneJson(fleets)
+  const nextFleets = deepClone(fleets)
   for (const fl of nextFleets) {
     if (!fl || typeof fl !== 'object') continue
     if (Number(fl.gotoCityId || 0) > 0) {

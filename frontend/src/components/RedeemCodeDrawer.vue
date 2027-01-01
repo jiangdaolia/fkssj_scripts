@@ -14,6 +14,7 @@ import {
   retrySingleRoleRedeem,
 } from '../stores/consoleStore'
 import type { RedeemCodeEntry } from '../types/console'
+import { formatLocalDateTime } from '../utils/shared'
 
 const props = defineProps<{
   open: boolean
@@ -47,10 +48,7 @@ watch(
   }
 )
 
-function formatTime(tsMs: number): string {
-  if (!tsMs) return '--'
-  return new Date(tsMs).toLocaleString('zh-CN', { hour12: false })
-}
+const formatTime = formatLocalDateTime
 
 async function handleBatchSubmit() {
   if (!rawCodesInput.value.trim()) {
