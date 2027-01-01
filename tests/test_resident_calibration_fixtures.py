@@ -375,3 +375,99 @@ def test_redaction_verifier_rejects_unredacted_privacy_pixels_and_ci_fallback_ru
     test_cross_worktree_live_resident_fixtures_integrity_and_visual_replay()
 
 
+def test_resident_progress_fraction_parsing_and_snapshot_replay_zero_skipped() -> None:
+    """#327：多阶段进度 X/M 解析（含脱敏实机 OCR 转录、全角斜杠、噪点拒识与快照填充，本地与 CI 均 0 skipped）。"""
+    from backend.engine.core.context import CycleContext
+    from backend.engine.modules.island._resident_vision import (
+        RESIDENT_PROGRESS_TITLE_ROI,
+        parse_resident_progress_from_lines,
+        read_resident_order_snapshot,
+    )
+    from backend.engine.scheduling_projector import project_scheduling_config
+    from backend.schema.assets import load_static_asset_bundle
+    from backend.vision.ports import CapturedFrame, OcrLine
+    from backend.vision.templates import VisionTemplateStore
+    from backend.vision.testing import build_offline_platform_ports
+
+    # 1. 多形态合法进度解析与噪点过滤
+    assert parse_resident_progress_from_lines([OcrLine("今日满足需求: 5/5", 0.99)]) == (5, 5)
+    assert parse_resident_progress_from_lines(
+        [OcrLine("今日满足需求", 0.5), OcrLine("30/40", 0.5)]
+    ) == (30, 40)
+    assert parse_resident_progress_from_lines([OcrLine("今日满足需求 12／20", 0.95)]) == (12, 20)
+    assert parse_resident_progress_from_lines([OcrLine("40/40", 0.99)]) == (40, 40)
+    assert parse_resident_progress_from_lines([OcrLine("2027/01", 0.99)]) is None
+    assert parse_resident_progress_from_lines([OcrLine("10/0", 0.99)]) is None
+    assert parse_resident_progress_from_lines([OcrLine("今日满足需求", 0.99)]) is None
+
+    # 2. 入库脱敏转录全量校验
+    transcripts = load_resident_ocr_transcripts()["frames"]
+    for fid, expected in (
+        ("01_cooldown_tab0", (30, 40)),
+        ("05_normal_tab0_3item_shortage", (30, 40)),
+        ("17_progress_34_40_normal", (34, 40)),
+        ("18_all_cooldown_min_scan_tab0", (34, 40)),
+        ("11_popup_3item_slot2_2line", None),
+    ):
+        lines = [OcrLine(ln[0], float(ln[1])) for ln in transcripts[fid].get("progress_title", [])]
+        assert parse_resident_progress_from_lines(lines) == expected
+
+    # 3. 合成帧下 read_resident_order_snapshot 在正常态与冷却态均填充 progress
+    store = VisionTemplateStore()
+    f_norm = build_synthetic_resident_calibration_frame(mode="normal_green", active_tab=1)
+    f_cd = build_synthetic_resident_calibration_frame(mode="cooldown", active_tab=2)
+    bundle = build_offline_platform_ports(
+        frames=[("norm", f_norm), ("cd", f_cd)],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    bundle.ocr.register("norm", "resident_plaza_title", [OcrLine("今日满足需求: 5/5", 0.99)])
+    bundle.ocr.register("norm", "resident_fraction_row", [OcrLine("20/2", 0.99, bbox=(300, 15, 360, 45))])
+    bundle.ocr.register("cd", "resident_plaza_title", [OcrLine("今日满足需求", 0.95), OcrLine("34/40", 0.99)])
+    bundle.ocr.register("cd", "resident_cooldown_timer", [OcrLine("7分21秒", 0.99)])
+
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    ctx = CycleContext.for_snapshot(
+        account_id=1,
+        epoch="ep-prog",
+        desired_config=cfg,
+        projection=project_scheduling_config(cfg),
+        sink=None,  # type: ignore[arg-type]
+        ports=bundle.ports,
+        daily_ledger={},
+        runtime_state={},
+    )
+    geo = bundle.window.capture_frame().geometry
+    snap_norm = read_resident_order_snapshot(
+        ctx, CapturedFrame(f_norm, 0.0, "norm", geo, False)
+    )
+    assert snap_norm.in_cooldown is False
+    assert snap_norm.progress == (5, 5)
+
+    snap_cd = read_resident_order_snapshot(
+        ctx, CapturedFrame(f_cd, 0.0, "cd", geo, False)
+    )
+    assert snap_cd.in_cooldown is True
+    assert snap_cd.cooldown_remaining_s == 441
+    assert snap_cd.progress == (34, 40)
+
+    # 4. 本地 macOS 存在实机 PNG 夹具时顺带复核真实 Apple Vision OCR 读取顶部进度 X/M
+    fixture_dir = resolve_resident_live_fixture_dir()
+    if fixture_dir is not None and platform.system() == "Darwin":
+        from backend.vision.macos.ocr import AppleVisionOcrBackend
+
+        frames, _ = load_resident_live_fixtures()
+        ocr = AppleVisionOcrBackend()
+        for fid, expected_prog in (
+            ("01_cooldown_tab0", (30, 40)),
+            ("17_progress_34_40_normal", (34, 40)),
+        ):
+            lines = ocr.recognize(
+                crop_ref(frames[fid], *RESIDENT_PROGRESS_TITLE_ROI),
+                frame_id=fid,
+                roi_name="resident_plaza_title",
+                roi_bbox=RESIDENT_PROGRESS_TITLE_ROI,
+            )
+            assert parse_resident_progress_from_lines(lines) == expected_prog
+
+

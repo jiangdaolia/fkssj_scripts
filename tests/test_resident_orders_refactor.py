@@ -174,6 +174,50 @@ def test_schema_default_stock_threshold_is_10_and_post_submit_wording() -> None:
     assert "免费刷新" in field["tooltip"]
 
 
+def test_schema_and_projector_default_order_reward_true_and_native_daily_cap_40() -> None:
+    """ADR-0038 / #327：自动领取进度奖励默认开启，游戏原生默认每日上限为 40，更低正数 dailyCap 生效截断。"""
+    assets = load_static_asset_bundle()
+    cfg = assets.clone_default_desired_config()
+    assert cfg["island"]["resident"]["orderReward"] is True
+    assert cfg["island"]["resident"]["dailyCap"] == 0
+
+    proj = project_scheduling_config(cfg)
+    assert proj.resident.order_reward is True
+    assert proj.resident.daily_cap == 0
+    assert proj.resident.effective_daily_cap == 40
+
+    # 未显式传 orderReward 时投影器默认也应为 True；显式 False 时尊重关闭
+    cfg_omitted = assets.clone_default_desired_config()
+    cfg_omitted["island"]["resident"].pop("orderReward", None)
+    assert project_scheduling_config(cfg_omitted).resident.order_reward is True
+
+    cfg_off = assets.clone_default_desired_config()
+    cfg_off["island"]["resident"]["orderReward"] = False
+    assert project_scheduling_config(cfg_off).resident.order_reward is False
+
+    # 更低正数 dailyCap（如 15）生效截断；>= 40 或 0 均对齐游戏原生最高 40
+    for configured, expected_effective in ((0, 40), (15, 15), (40, 40), (60, 40)):
+        c = assets.clone_default_desired_config()
+        c["island"]["resident"]["dailyCap"] = configured
+        p = project_scheduling_config(c)
+        assert p.resident.daily_cap == configured
+        assert p.resident.effective_daily_cap == expected_effective
+
+    all_fields = [
+        f
+        for tab in assets.schema["tabs"]
+        for grp in tab["groups"]
+        for f in grp["fields"]
+    ]
+    reward_field = next(f for f in all_fields if f.get("path") == "island.resident.orderReward")
+    assert reward_field["default"] is True
+    assert reward_field["tooltip"]
+
+    cap_field = next(f for f in all_fields if f.get("path") == "island.resident.dailyCap")
+    assert cap_field["default"] == 0
+    assert "40" in cap_field["tooltip"]
+
+
 def test_resident_vision_detectors_active_tab_and_milestone_bag() -> None:
     store = VisionTemplateStore()
     for tab in range(4):
@@ -762,3 +806,752 @@ def test_resident_threshold_zero_crop_metal_filters_and_card_refreshed_state() -
     assert by_state["已刷新"]["refreshAt"] is None
     assert by_state["冷却中"]["refreshAt"] == now_ms + 140_000
     assert any(s["label"] == "下次唤醒" and s["value"] != "--" for s in card.header_stats)
+
+
+@pytest.mark.asyncio
+async def test_resident_multistage_progress_upward_calibration_and_intermediate_milestone_advance(
+    tmp_path: Path,
+) -> None:
+    """端到端主接缝（ADR-0038 / #327）：
+    1. 玩家手动先交 4 单（本地台账为 0，顶部显示 `4/5`），进场后本地每日台账按顶部 X 向上校准至 4；
+    2. 开启默认 `orderReward=True` 且 `dailyCap=0`（默认 40 上限），提交第 5 单达 `5/5`（M=5 < 40）时
+       绝不误判当日完成，自动点击亮红外卖袋领奖、幂等关闭「恭喜获得」推进至下一阶段 `5/10`；
+    3. 推进至 `5/10` 后继续循环交付第 6 单（`6/10`）并免费刷新其余槽位直至 4 槽冷却退出（`WAITING_SCHEDULE`）；
+    4. 「居民需求」卡片头部准确投射当前阶段进度 `6/10` 与今日累计 `6/40`。
+    """
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    f_congrats = _make_congrats_frame()
+
+    stage_targets = (5, 10, 20, 30, 40)
+    state: dict[str, Any] = {
+        "screen": "hud",
+        "active_tab": 0,
+        "panel_x": 4,  # 玩家手动先交 4 单，本地台账为 0
+        "stage_idx": 0,  # 当前阶段目标 M = 5
+        "bag_ready": False,
+        "bag_claimed": 0,
+        "submits": 0,
+        "tab_cooldown": {0: None, 1: None, 2: None, 3: None},
+        "seq": 0,
+    }
+
+    def _cur_stage_m() -> int:
+        return stage_targets[min(state["stage_idx"], len(stage_targets) - 1)]
+
+    start_ms = 1_765_630_000_000
+    bundle = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=store,
+        jitter_scale=0.0,
+        start_wall_ms=start_ms,
+        context_audit_sink=JsonlContextClickAuditLog(tmp_path / "audit_stage.jsonl"),
+    )
+    orig_capture = bundle.window.capture_frame
+    orig_click = bundle.raw_input.click
+
+    def _capture() -> CapturedFrame:
+        base = orig_capture()
+        state["seq"] += 1
+        seq = state["seq"]
+        if state["screen"] == "hud":
+            return CapturedFrame(f_hud, base.timestamp_s, f"hud_{seq}", base.geometry, False)
+        if state["screen"] == "congrats":
+            return CapturedFrame(
+                f_congrats, base.timestamp_s, f"congrats_{seq}", base.geometry, False
+            )
+        t = state["active_tab"]
+        if state["tab_cooldown"][t] is not None:
+            img = _make_resident_frame(
+                store, active_tab=t, btn_mode="cooldown", milestone_red=bool(state["bag_ready"])
+            )
+            return CapturedFrame(img, base.timestamp_s, f"cd_t{t}_{seq}", base.geometry, False)
+        # Tab 0 放 2 个可交单（第 5 单触达 5/5 亮红外卖袋，第 6 单推进 6/10 后第 3 笔低于阈值走刷新）；
+        # Tab 1..3 直接低于阈值走免费刷新进入冷却
+        can_pay = (t == 0 and state["submits"] < 2)
+        img = _make_resident_frame(
+            store,
+            active_tab=t,
+            btn_mode="green",
+            milestone_red=bool(state["bag_ready"]),
+            slot_count=1,
+            item_names=("衣服",),
+        )
+        tag = f"pay_{state['submits']}" if can_pay else f"low_t{t}"
+        return CapturedFrame(img, base.timestamp_s, f"{tag}_bag{int(state['bag_ready'])}_{seq}", base.geometry, False)
+
+    def _click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "resident:open_plaza" in label:
+            state["screen"] = "plaza"
+            state["active_tab"] = 0
+        elif "resident:select_tab_" in label or "resident:scan_cooldown_tab_" in label:
+            state["active_tab"] = int(label.rsplit("_", 1)[-1])
+            state["screen"] = "plaza"
+        elif "resident:submit_tab_" in label:
+            state["submits"] += 1
+            state["panel_x"] += 1
+            if state["panel_x"] >= _cur_stage_m():
+                state["bag_ready"] = True
+            state["screen"] = "plaza"
+        elif "resident:claim_milestone_" in label:
+            state["bag_claimed"] += 1
+            state["bag_ready"] = False
+            if state["stage_idx"] + 1 < len(stage_targets):
+                state["stage_idx"] += 1
+            state["screen"] = "congrats"
+        elif "resident:dismiss_milestone_congrats" in label:
+            state["screen"] = "plaza"
+        elif "resident:free_refresh_tab_" in label:
+            t = state["active_tab"]
+            state["tab_cooldown"][t] = f"{2 + t}分10秒"
+            nxt = next((i for i in range(4) if state["tab_cooldown"][i] is None), t)
+            state["active_tab"] = nxt
+            state["screen"] = "plaza"
+        elif "resident:close_plaza" in label:
+            state["screen"] = "hud"
+
+    bundle.window.capture_frame = _capture  # type: ignore[method-assign]
+    bundle.raw_input.click = _click  # type: ignore[method-assign]
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        if state["screen"] == "congrats":
+            return [OcrLine("恭喜获得", 0.99)] if roi_name == "resident_congrats_title" else []
+        if state["screen"] != "plaza":
+            return []
+        t = state["active_tab"]
+        if roi_name == "resident_plaza_title":
+            return [
+                OcrLine("今日满足需求:", 0.95),
+                OcrLine(f"{state['panel_x']}/{_cur_stage_m()}", 0.99),
+            ]
+        cd_text = state["tab_cooldown"][t]
+        if cd_text is not None:
+            if roi_name == "resident_cooldown_hint":
+                return [OcrLine("正在与居民协商改变需求,倒计时:", 0.99)]
+            if roi_name == "resident_cooldown_timer":
+                return [OcrLine(cd_text, 0.99)]
+            if roi_name == "resident_cooldown_speedup":
+                return [OcrLine("立即完成", 0.99)]
+            return []
+        if roi_name == "resident_order_header":
+            return [OcrLine("居民需求", 0.99)]
+        if roi_name == "resident_refresh_label":
+            return [OcrLine("刷新", 0.99)]
+        if roi_name == "resident_cooldown_speedup":
+            return [OcrLine("满足TA", 0.99)]
+        if roi_name == "resident_fraction_row":
+            if t == 0 and state["submits"] < 2:
+                return [OcrLine(f"{30 - state['submits'] * 2}/2", 0.99, bbox=(300, 18, 360, 46))]
+            return [OcrLine("11/2", 0.99, bbox=(300, 18, 360, 46))]
+        return []
+
+    bundle.ocr._resolver = _ocr
+
+    mod = IslandResidentModule()
+    reg = ModuleRegistry([mod])
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["island"]["resident"]["enabled"] = True
+    # 不显式设置 orderReward，验证默认开启 True 且 dailyCap=0 对齐默认 40 上限
+    assert cfg["island"]["resident"]["orderReward"] is True
+    assert cfg["island"]["resident"]["dailyCap"] == 0
+
+    db_store = StateStore(tmp_path / "resident_multistage.db")
+    acc = db_store.create_account(
+        nickname="多阶段推进测试号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="res-ms",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    sink = EngineSink(db_store)
+    ctx = CycleContext.for_snapshot(
+        account_id=int(acc["id"]),
+        epoch="ep-ms",
+        desired_config=cfg,
+        projection=project_scheduling_config(cfg, module_registry=reg),
+        sink=sink,
+        ports=bundle.ports,
+        ledger=SharedResourceLedger(),
+        demand_table=ModuleDemandTable(),
+    )
+    ctx.post_click_settle_s = 0.0
+
+    report = await StandaloneTaskRunner(registry=reg).run_task_unit(
+        mod.task_units()[0], ctx, no_deps=True
+    )
+    assert report.ok is True
+    assert report.pipeline_report is not None
+    outcome = report.pipeline_report.outcome
+    # 中间阶段 5/5 领奖推进至 5/10 后继续提交第 6 单并刷新，绝不误判为 FINISHED_DAILY
+    assert outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert state["submits"] == 2
+    assert state["bag_claimed"] == 1
+    assert (state["panel_x"], _cur_stage_m()) == (6, 10)
+    assert state["screen"] == "hud"
+
+    # 本地每日台账已从 0 校准至 4，再加 2 笔交付 = 6
+    persisted = db_store.get_real_engine_daily_ledger(int(acc["id"]), now_ms=start_ms)
+    assert persisted["residentOrdersCompleted"] == 6
+
+    # 「居民需求」卡片头部准确投射当前阶段进度 `6/10` 与今日累计 `6/40`
+    card = mod.build_card(ctx)
+    stats_by_label = {s["label"]: s["value"] for s in card.header_stats}
+    assert stats_by_label["今日已交"] == "6/40"
+    assert stats_by_label["阶段进度"] == "6/10"
+    assert stats_by_label["本轮交付"] == "2 单"
+    bundle.raw_input.assert_no_forbidden_clicks(store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_resident_40_40_claims_final_reward_then_finishes_daily_and_resets_next_day(
+    tmp_path: Path,
+) -> None:
+    """端到端主接缝（ADR-0038 / #327）：
+    1. `dailyCap=0`（默认 40 上限）+ 默认 `orderReward=True`：进场校准 `39/40`，交付第 40 单达 `40/40` 后，
+       先检测并领完 40 档亮红最终额外奖励、关闭「恭喜获得」，再返回 `FINISHED_DAILY`、清空残留需求行与冷却；
+    2. 当日重复 `evaluate_eligibility` 保持 `FINISHED_DAILY` 不再进场，跨自然日（次日 `Asia/Shanghai` 0 点后）恢复 `RUNNABLE`；
+    3. 负向边界：`orderReward=False` 时不点外卖袋仍正常 `FINISHED_DAILY`；`orderReward=True` 但 40 档外卖袋未消红时绝不误判 `FINISHED_DAILY`。
+    """
+    from backend.engine.core.contracts import EligibilityView, FinishScope
+    from backend.engine.mock_engine import format_shanghai_day
+
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    f_congrats = _make_congrats_frame()
+
+    # 2025-12-13 10:00:00 Asia/Shanghai
+    day1_ms = 1_765_591_200_000
+    day1_key = format_shanghai_day(day1_ms)
+    day2_ms = day1_ms + 86_400_000
+    day2_key = format_shanghai_day(day2_ms)
+    assert day1_key != day2_key
+
+    async def _run_case(
+        *,
+        case_name: str,
+        order_reward: bool,
+        bag_sticks_red: bool,
+    ) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "screen": "hud",
+            "panel_x": 39,
+            "bag_ready": False,
+            "bag_claimed": 0,
+            "submits": 0,
+            "seq": 0,
+        }
+        bundle = build_offline_platform_ports(
+            frames=[("hud", f_hud)],
+            template_store=store,
+            jitter_scale=0.0,
+            start_wall_ms=day1_ms,
+            context_audit_sink=JsonlContextClickAuditLog(tmp_path / f"audit_{case_name}.jsonl"),
+        )
+        orig_capture = bundle.window.capture_frame
+        orig_click = bundle.raw_input.click
+
+        def _capture() -> CapturedFrame:
+            base = orig_capture()
+            state["seq"] += 1
+            seq = state["seq"]
+            if state["screen"] == "hud":
+                return CapturedFrame(f_hud, base.timestamp_s, f"hud_{seq}", base.geometry, False)
+            if state["screen"] == "congrats":
+                return CapturedFrame(
+                    f_congrats, base.timestamp_s, f"congrats_{seq}", base.geometry, False
+                )
+            img = _make_resident_frame(
+                store,
+                active_tab=0,
+                btn_mode="green",
+                milestone_red=bool(state["bag_ready"]),
+                slot_count=1,
+                item_names=("衣服",),
+            )
+            return CapturedFrame(
+                img,
+                base.timestamp_s,
+                f"p40_{state['panel_x']}_bag{int(state['bag_ready'])}_{seq}",
+                base.geometry,
+                False,
+            )
+
+        def _click(
+            x: float, y: float, *, safe_radius_px: float | None = None, label: str = ""
+        ) -> None:
+            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+            if "resident:open_plaza" in label:
+                state["screen"] = "plaza"
+            elif "resident:submit_tab_" in label:
+                state["submits"] += 1
+                state["panel_x"] = 40
+                state["bag_ready"] = True
+                state["screen"] = "plaza"
+            elif "resident:claim_milestone_" in label:
+                state["bag_claimed"] += 1
+                if not bag_sticks_red:
+                    state["bag_ready"] = False
+                    state["screen"] = "congrats"
+                else:
+                    # 模拟点击无响应，外卖袋依旧亮红
+                    state["screen"] = "plaza"
+            elif "resident:dismiss_milestone_congrats" in label:
+                state["screen"] = "plaza"
+            elif "resident:close_plaza" in label:
+                state["screen"] = "hud"
+
+        bundle.window.capture_frame = _capture  # type: ignore[method-assign]
+        bundle.raw_input.click = _click  # type: ignore[method-assign]
+
+        def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+            if state["screen"] == "congrats":
+                return [OcrLine("恭喜获得", 0.99)] if roi_name == "resident_congrats_title" else []
+            if state["screen"] != "plaza":
+                return []
+            if roi_name == "resident_plaza_title":
+                return [OcrLine("今日满足需求:", 0.95), OcrLine(f"{state['panel_x']}/40", 0.99)]
+            if roi_name == "resident_order_header":
+                return [OcrLine("居民需求", 0.99)]
+            if roi_name == "resident_fraction_row":
+                return [OcrLine("40/2", 0.99, bbox=(300, 18, 360, 46))]
+            return []
+
+        bundle.ocr._resolver = _ocr
+
+        mod = IslandResidentModule()
+        reg = ModuleRegistry([mod])
+        cfg = load_static_asset_bundle().clone_default_desired_config()
+        cfg["island"]["resident"]["enabled"] = True
+        cfg["island"]["resident"]["dailyCap"] = 0
+        cfg["island"]["resident"]["orderReward"] = order_reward
+
+        db_store = StateStore(tmp_path / f"res_40_{case_name}.db")
+        acc = db_store.create_account(
+            nickname=f"满40停跑_{case_name}",
+            channel="wechat",
+            server_name="1区",
+            server_no="1",
+            account_code=f"res40-{case_name}",
+            sort_order=1,
+            engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+            default_desired_config=cfg,
+            default_card_prefs={},
+        )
+        aid = int(acc["id"])
+        db_store.update_module_cooldowns(
+            aid,
+            "island.resident",
+            {"refresh_next_due_at": day1_ms - 10_000},
+            now_ms=day1_ms,
+        )
+        demand_table = ModuleDemandTable()
+        demand_table.set_demands("island.resident:deliver", {"木板": 5}, demand_source="resident")
+        proj = project_scheduling_config(cfg, module_registry=reg)
+        ctx = CycleContext.for_snapshot(
+            account_id=aid,
+            epoch=f"ep-40-{case_name}",
+            desired_config=cfg,
+            projection=proj,
+            sink=EngineSink(db_store),
+            ports=bundle.ports,
+            ledger=SharedResourceLedger(),
+            demand_table=demand_table,
+        )
+        ctx.post_click_settle_s = 0.0
+        unit = mod.task_units()[0]
+        report = await StandaloneTaskRunner(registry=reg).run_task_unit(unit, ctx, no_deps=True)
+        bundle.raw_input.assert_no_forbidden_clicks(store.calibration)
+        return {
+            "state": state,
+            "report": report,
+            "db_store": db_store,
+            "aid": aid,
+            "cfg": cfg,
+            "proj": proj,
+            "ctx": ctx,
+            "unit": unit,
+            "mod": mod,
+            "demand_table": demand_table,
+        }
+
+    # Case 1：默认 orderReward=True，40/40 先领完终奖 -> FINISHED_DAILY -> 同日不重入 -> 次日重置 RUNNABLE
+    r_ok = await _run_case(case_name="default_reward", order_reward=True, bag_sticks_red=False)
+    assert r_ok["report"].ok is True
+    out_ok = r_ok["report"].pipeline_report.outcome
+    ev_ok = r_ok["report"].pipeline_report.evidence
+    assert out_ok.status is TaskOutcomeStatus.COMPLETED
+    assert out_ok.finish_scope is FinishScope.DAILY
+    assert ev_ok.daily_exhaustion is not None
+    assert ev_ok.daily_exhaustion.current_count == 40
+    assert ev_ok.daily_exhaustion.daily_cap == 40
+    assert r_ok["state"]["submits"] == 1
+    assert r_ok["state"]["bag_claimed"] == 1
+    assert r_ok["state"]["screen"] == "hud"
+    assert not r_ok["demand_table"].has_source("island.resident:deliver")
+    assert "refresh_next_due_at" not in r_ok["db_store"].get_module_cooldowns(
+        r_ok["aid"], "island.resident"
+    )
+
+    card_ok = r_ok["mod"].build_card(r_ok["ctx"])
+    stats_ok = {s["label"]: s["value"] for s in card_ok.header_stats}
+    assert stats_ok["今日已交"] == "40/40"
+    assert stats_ok["阶段进度"] == "40/40"
+    assert stats_ok["下次唤醒"] == "明日 0 点"
+
+    # 同日重复评估保持 FINISHED_DAILY，不再进场
+    dl_day1 = r_ok["db_store"].get_real_engine_daily_ledger(r_ok["aid"], now_ms=day1_ms + 60_000)
+    assert dl_day1["residentOrdersCompleted"] == 40
+    elig_same_day = r_ok["unit"].evaluate_eligibility(
+        EligibilityView(
+            account_id=r_ok["aid"],
+            epoch="ep-same-day",
+            now_ms=day1_ms + 60_000,
+            day_key=day1_key,
+            desired_config=r_ok["cfg"],
+            projection=r_ok["proj"],
+            daily_ledger=dl_day1,
+            runtime_state=r_ok["ctx"].runtime_state,
+        )
+    )
+    assert elig_same_day.status is TaskEligibilityStatus.FINISHED_DAILY
+
+    # 跨自然日后每日台账归零，评估恢复 RUNNABLE
+    dl_day2 = r_ok["db_store"].get_real_engine_daily_ledger(r_ok["aid"], now_ms=day2_ms)
+    assert dl_day2["residentOrdersCompleted"] == 0
+    elig_next_day = r_ok["unit"].evaluate_eligibility(
+        EligibilityView(
+            account_id=r_ok["aid"],
+            epoch="ep-next-day",
+            now_ms=day2_ms,
+            day_key=day2_key,
+            desired_config=r_ok["cfg"],
+            projection=r_ok["proj"],
+            daily_ledger=dl_day2,
+            runtime_state=r_ok["ctx"].runtime_state,
+        )
+    )
+    assert elig_next_day.status is TaskEligibilityStatus.RUNNABLE
+
+    # Case 2：用户显式关闭 orderReward=False，达 40/40 不点外卖袋仍直接 FINISHED_DAILY
+    r_off = await _run_case(case_name="reward_off", order_reward=False, bag_sticks_red=False)
+    assert r_off["report"].ok is True
+    assert r_off["report"].pipeline_report.outcome.finish_scope is FinishScope.DAILY
+    assert r_off["state"]["bag_claimed"] == 0
+
+    # Case 3：orderReward=True 且 40 档最终外卖袋点击后仍亮红未领走，绝不误判 FINISHED_DAILY
+    r_stuck = await _run_case(case_name="bag_stuck", order_reward=True, bag_sticks_red=True)
+    assert r_stuck["report"].ok is True
+    assert r_stuck["report"].pipeline_report.outcome.finish_scope is FinishScope.CYCLE
+    assert r_stuck["state"]["bag_claimed"] >= 1
+    elig_retry = r_stuck["unit"].evaluate_eligibility(
+        EligibilityView(
+            account_id=r_stuck["aid"],
+            epoch="ep-retry-bag",
+            now_ms=day1_ms + 10_000,
+            day_key=day1_key,
+            desired_config=r_stuck["cfg"],
+            projection=r_stuck["proj"],
+            daily_ledger=r_stuck["db_store"].get_real_engine_daily_ledger(
+                r_stuck["aid"], now_ms=day1_ms + 10_000
+            ),
+            runtime_state=r_stuck["ctx"].runtime_state,
+        )
+    )
+    assert elig_retry.status is TaskEligibilityStatus.RUNNABLE
+
+
+@pytest.mark.asyncio
+async def test_resident_custom_lower_daily_cap_stops_early_and_projects_card_header(
+    tmp_path: Path,
+) -> None:
+    """端到端主接缝（ADR-0038 / #327）：用户配置更低正数 `dailyCap=15`（< 40）时按 15 提前停跑，并准确投射卡片头部。"""
+    from backend.engine.core.contracts import EligibilityView, FinishScope
+    from backend.engine.mock_engine import format_shanghai_day
+
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    day1_ms = 1_765_591_200_000
+    day1_key = format_shanghai_day(day1_ms)
+    day2_ms = day1_ms + 86_400_000
+    day2_key = format_shanghai_day(day2_ms)
+
+    state: dict[str, Any] = {"screen": "hud", "panel_x": 14, "submits": 0, "seq": 0}
+    bundle = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=store,
+        jitter_scale=0.0,
+        start_wall_ms=day1_ms,
+        context_audit_sink=JsonlContextClickAuditLog(tmp_path / "audit_cap15.jsonl"),
+    )
+    orig_capture = bundle.window.capture_frame
+    orig_click = bundle.raw_input.click
+
+    def _capture() -> CapturedFrame:
+        base = orig_capture()
+        state["seq"] += 1
+        seq = state["seq"]
+        if state["screen"] == "hud":
+            return CapturedFrame(f_hud, base.timestamp_s, f"hud_{seq}", base.geometry, False)
+        img = _make_resident_frame(
+            store, active_tab=0, btn_mode="green", milestone_red=False, slot_count=1, item_names=("衣服",)
+        )
+        return CapturedFrame(
+            img, base.timestamp_s, f"cap15_{state['panel_x']}_{seq}", base.geometry, False
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "resident:open_plaza" in label:
+            state["screen"] = "plaza"
+        elif "resident:submit_tab_" in label:
+            state["submits"] += 1
+            state["panel_x"] += 1
+        elif "resident:close_plaza" in label:
+            state["screen"] = "hud"
+
+    bundle.window.capture_frame = _capture  # type: ignore[method-assign]
+    bundle.raw_input.click = _click  # type: ignore[method-assign]
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        if state["screen"] != "plaza":
+            return []
+        if roi_name == "resident_plaza_title":
+            return [OcrLine("今日满足需求:", 0.95), OcrLine(f"{state['panel_x']}/20", 0.99)]
+        if roi_name == "resident_order_header":
+            return [OcrLine("居民需求", 0.99)]
+        if roi_name == "resident_fraction_row":
+            return [OcrLine("40/2", 0.99, bbox=(300, 18, 360, 46))]
+        return []
+
+    bundle.ocr._resolver = _ocr
+
+    mod = IslandResidentModule()
+    reg = ModuleRegistry([mod])
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["island"]["resident"]["enabled"] = True
+    cfg["island"]["resident"]["dailyCap"] = 15
+
+    db_store = StateStore(tmp_path / "resident_cap15.db")
+    acc = db_store.create_account(
+        nickname="自定义上限15测试号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="res-cap15",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    aid = int(acc["id"])
+    demand_table = ModuleDemandTable()
+    demand_table.set_demands("island.resident:deliver", {"衣服": 3}, demand_source="resident")
+    proj = project_scheduling_config(cfg, module_registry=reg)
+    ctx = CycleContext.for_snapshot(
+        account_id=aid,
+        epoch="ep-cap15",
+        desired_config=cfg,
+        projection=proj,
+        sink=EngineSink(db_store),
+        ports=bundle.ports,
+        ledger=SharedResourceLedger(),
+        demand_table=demand_table,
+    )
+    ctx.post_click_settle_s = 0.0
+    unit = mod.task_units()[0]
+    report = await StandaloneTaskRunner(registry=reg).run_task_unit(unit, ctx, no_deps=True)
+
+    assert report.ok is True
+    out = report.pipeline_report.outcome
+    ev = report.pipeline_report.evidence
+    assert out.status is TaskOutcomeStatus.COMPLETED
+    assert out.finish_scope is FinishScope.DAILY
+    assert ev.daily_exhaustion is not None
+    assert ev.daily_exhaustion.current_count == 15
+    assert ev.daily_exhaustion.daily_cap == 15
+    assert state["submits"] == 1
+    assert state["screen"] == "hud"
+    assert not demand_table.has_source("island.resident:deliver")
+
+    card = mod.build_card(ctx)
+    stats = {s["label"]: s["value"] for s in card.header_stats}
+    assert stats["今日已交"] == "15/15"
+    assert stats["阶段进度"] == "15/20"
+    assert stats["下次唤醒"] == "明日 0 点"
+
+    # 同日复评保持 FINISHED_DAILY，跨日恢复 RUNNABLE
+    dl1 = db_store.get_real_engine_daily_ledger(aid, now_ms=day1_ms + 30_000)
+    assert dl1["residentOrdersCompleted"] == 15
+    assert (
+        unit.evaluate_eligibility(
+            EligibilityView(
+                account_id=aid,
+                epoch="ep-cap15-same",
+                now_ms=day1_ms + 30_000,
+                day_key=day1_key,
+                desired_config=cfg,
+                projection=proj,
+                daily_ledger=dl1,
+                runtime_state=ctx.runtime_state,
+            )
+        ).status
+        is TaskEligibilityStatus.FINISHED_DAILY
+    )
+    dl2 = db_store.get_real_engine_daily_ledger(aid, now_ms=day2_ms)
+    assert (
+        unit.evaluate_eligibility(
+            EligibilityView(
+                account_id=aid,
+                epoch="ep-cap15-next",
+                now_ms=day2_ms,
+                day_key=day2_key,
+                desired_config=cfg,
+                projection=proj,
+                daily_ledger=dl2,
+                runtime_state=ctx.runtime_state,
+            )
+        ).status
+        is TaskEligibilityStatus.RUNNABLE
+    )
+    bundle.raw_input.assert_no_forbidden_clicks(store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_resident_enter_already_40_40_calibrates_claims_final_bag_and_finishes_daily(
+    tmp_path: Path,
+) -> None:
+    """玩家手动已在游戏内打满 40/40 且留有未领亮红终奖（本地台账仍为 0）：进场向上校准至 40，先领完终奖再 FINISHED_DAILY。"""
+    from backend.engine.core.contracts import FinishScope
+
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    f_congrats = _make_congrats_frame()
+    start_ms = 1_765_591_200_000
+
+    state: dict[str, Any] = {
+        "screen": "hud",
+        "bag_ready": True,
+        "bag_claimed": 0,
+        "submits": 0,
+        "seq": 0,
+    }
+    bundle = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=store,
+        jitter_scale=0.0,
+        start_wall_ms=start_ms,
+        context_audit_sink=JsonlContextClickAuditLog(tmp_path / "audit_enter40.jsonl"),
+    )
+    orig_capture = bundle.window.capture_frame
+    orig_click = bundle.raw_input.click
+
+    def _capture() -> CapturedFrame:
+        base = orig_capture()
+        state["seq"] += 1
+        seq = state["seq"]
+        if state["screen"] == "hud":
+            return CapturedFrame(f_hud, base.timestamp_s, f"hud_{seq}", base.geometry, False)
+        if state["screen"] == "congrats":
+            return CapturedFrame(
+                f_congrats, base.timestamp_s, f"congrats_{seq}", base.geometry, False
+            )
+        img = _make_resident_frame(
+            store,
+            active_tab=0,
+            btn_mode="green",
+            milestone_red=bool(state["bag_ready"]),
+            slot_count=1,
+            item_names=("衣服",),
+        )
+        return CapturedFrame(
+            img, base.timestamp_s, f"e40_bag{int(state['bag_ready'])}_{seq}", base.geometry, False
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "resident:open_plaza" in label:
+            state["screen"] = "plaza"
+        elif "resident:submit_tab_" in label:
+            state["submits"] += 1
+        elif "resident:claim_milestone_" in label:
+            state["bag_claimed"] += 1
+            state["bag_ready"] = False
+            state["screen"] = "congrats"
+        elif "resident:dismiss_milestone_congrats" in label:
+            state["screen"] = "plaza"
+        elif "resident:close_plaza" in label:
+            state["screen"] = "hud"
+
+    bundle.window.capture_frame = _capture  # type: ignore[method-assign]
+    bundle.raw_input.click = _click  # type: ignore[method-assign]
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        if state["screen"] == "congrats":
+            return [OcrLine("恭喜获得", 0.99)] if roi_name == "resident_congrats_title" else []
+        if state["screen"] != "plaza":
+            return []
+        if roi_name == "resident_plaza_title":
+            return [OcrLine("今日满足需求:", 0.95), OcrLine("40/40", 0.99)]
+        if roi_name == "resident_order_header":
+            return [OcrLine("居民需求", 0.99)]
+        if roi_name == "resident_fraction_row":
+            return [OcrLine("40/2", 0.99, bbox=(300, 18, 360, 46))]
+        return []
+
+    bundle.ocr._resolver = _ocr
+
+    mod = IslandResidentModule()
+    reg = ModuleRegistry([mod])
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["island"]["resident"]["enabled"] = True
+
+    db_store = StateStore(tmp_path / "resident_enter40.db")
+    acc = db_store.create_account(
+        nickname="进场已40测试号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="res-e40",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    aid = int(acc["id"])
+    demand_table = ModuleDemandTable()
+    demand_table.set_demands("island.resident:deliver", {"木板": 2}, demand_source="resident")
+    ctx = CycleContext.for_snapshot(
+        account_id=aid,
+        epoch="ep-e40",
+        desired_config=cfg,
+        projection=project_scheduling_config(cfg, module_registry=reg),
+        sink=EngineSink(db_store),
+        ports=bundle.ports,
+        ledger=SharedResourceLedger(),
+        demand_table=demand_table,
+    )
+    ctx.post_click_settle_s = 0.0
+
+    report = await StandaloneTaskRunner(registry=reg).run_task_unit(
+        mod.task_units()[0], ctx, no_deps=True
+    )
+    assert report.ok is True
+    out = report.pipeline_report.outcome
+    assert out.status is TaskOutcomeStatus.COMPLETED
+    assert out.finish_scope is FinishScope.DAILY
+    assert out.made_progress is True
+    assert state["submits"] == 0
+    assert state["bag_claimed"] == 1
+    assert state["screen"] == "hud"
+    assert not demand_table.has_source("island.resident:deliver")
+    assert db_store.get_real_engine_daily_ledger(aid, now_ms=start_ms)["residentOrdersCompleted"] == 40
+    card = mod.build_card(ctx)
+    stats = {s["label"]: s["value"] for s in card.header_stats}
+    assert stats["今日已交"] == "40/40"
+    assert stats["阶段进度"] == "40/40"
+    bundle.raw_input.assert_no_forbidden_clicks(store.calibration)

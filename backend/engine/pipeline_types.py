@@ -195,7 +195,7 @@ class ResidentOrderRecord:
 
 @dataclass(frozen=True)
 class ResidentFulfillmentResult:
-    """居民订单四槽提交、免费刷新与最小冷却唤醒履约结果（ADR-0038）。"""
+    """居民订单四槽提交、免费刷新、多阶段领奖与最小冷却唤醒履约结果（ADR-0038）。"""
 
     enabled: bool
     submitted_count: int = 0
@@ -209,6 +209,8 @@ class ResidentFulfillmentResult:
     next_due_at_ms: int | None = None
     slot_refresh_at_ms: dict[int, int] = field(default_factory=dict)
     wake_fallback_used: bool = False
+    stage_progress: tuple[int, int] | None = None
+    milestones_claimed: int = 0
 
 
 @dataclass(frozen=True)

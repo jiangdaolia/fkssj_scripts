@@ -1,4 +1,4 @@
-"""居民订单持久化冷却读写与「居民需求」运行快照卡片构建器（ADR-0038 / #326）。"""
+"""居民订单持久化冷却读写与「居民需求」运行快照卡片构建器（ADR-0038 / #326 / #327）。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,10 @@ from backend.engine.core.contracts import CardContribution
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.activity.weekly_policy import read_module_cooldown_ms
 from backend.engine.pipeline_types import ResidentFulfillmentResult, ResidentOrderRecord
+from backend.engine.scheduling_projector import (
+    DEFAULT_RESIDENT_NATIVE_DAILY_CAP,
+    resolve_effective_resident_daily_cap,
+)
 
 RESIDENT_MODULE_ID = "island.resident"
 RESIDENT_DELIVER_TASK_ID = "island.resident:deliver"
@@ -25,12 +29,71 @@ def _format_hhmmss(ts_ms: int | None) -> str:
     return dt.strftime("%H:%M:%S")
 
 
+def _parse_stage_progress_pair(raw: Any) -> tuple[int, int] | None:
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            x, m = int(raw[0]), int(raw[1])
+        except (TypeError, ValueError):
+            return None
+        if x >= 0 and m > 0:
+            return x, m
+    return None
+
+
 def read_resident_stored_next_due_ms(
     runtime_state: Mapping[str, Any] | None,
     module_id: str = RESIDENT_MODULE_ID,
 ) -> int | None:
     """从 `runtime_state` 读取居民订单持久化的下一次最小冷却唤醒时间戳（毫秒）。"""
     return read_module_cooldown_ms(runtime_state, module_id, RESIDENT_COOLDOWN_KEY)
+
+
+def is_resident_final_reward_pending(
+    runtime_state: Mapping[str, Any] | None,
+    *,
+    day_key: str,
+    order_reward_enabled: bool,
+) -> bool:
+    """判断当日 40/40 最终里程碑外卖袋是否仍待补领（防止未领完终奖前误判 FINISHED_DAILY）。"""
+    if not order_reward_enabled or not isinstance(runtime_state, Mapping):
+        return False
+    snap = runtime_state.get(RESIDENT_RUNTIME_SNAPSHOT_KEY)
+    if not isinstance(snap, Mapping):
+        return False
+    return bool(snap.get("finalRewardPendingDay") == day_key)
+
+
+def set_resident_runtime_progress_meta(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    stage_progress: tuple[int, int] | None = None,
+    final_reward_pending_day: str | None = None,
+) -> None:
+    """更新 `runtime_state` 中居民订单的阶段进度与当日终奖待领标记（同步旧镜像上下文）。"""
+    rt = dict(ctx.runtime_state) if isinstance(ctx.runtime_state, Mapping) else {}
+    snap = (
+        dict(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY))
+        if isinstance(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY), Mapping)
+        else {}
+    )
+    if stage_progress is not None:
+        snap["stageProgress"] = [int(stage_progress[0]), int(stage_progress[1])]
+    if final_reward_pending_day:
+        snap["finalRewardPendingDay"] = str(final_reward_pending_day)
+    else:
+        snap.pop("finalRewardPendingDay", None)
+    if snap:
+        rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = snap
+    else:
+        rt.pop(RESIDENT_RUNTIME_SNAPSHOT_KEY, None)
+    ctx.runtime_state = rt
+    legacy = (
+        ctx.as_legacy_cycle_context()
+        if hasattr(ctx, "as_legacy_cycle_context")
+        else None
+    )
+    if legacy is not None:
+        legacy.runtime_state = dict(rt)
 
 
 async def persist_resident_cooldown(
@@ -40,6 +103,7 @@ async def persist_resident_cooldown(
     next_due_at_ms: int,
     now_ms: int,
     slot_refresh_at_ms: Mapping[int, int] | None = None,
+    stage_progress: tuple[int, int] | None = None,
 ) -> None:
     """将居民订单 4 槽最小冷却 + 10s 唤醒时间持久化写入 `cooldowns_json` 并同步运行时快照。"""
     _ = now_ms
@@ -63,12 +127,15 @@ async def persist_resident_cooldown(
     mod_cds[module_id] = mod_bucket
     rt["moduleCooldowns"] = mod_cds
 
-    rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = {
+    snap_payload: dict[str, Any] = {
         "nextWakeAt": due_i,
         "slotRefreshAt": {
             str(int(k)): int(v) for k, v in (slot_refresh_at_ms or {}).items()
         },
     }
+    if stage_progress is not None:
+        snap_payload["stageProgress"] = [int(stage_progress[0]), int(stage_progress[1])]
+    rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = snap_payload
     ctx.runtime_state = rt
     legacy = (
         ctx.as_legacy_cycle_context()
@@ -83,6 +150,7 @@ async def clear_resident_persisted_cooldown(
     ctx: TaskExecutionContext | CycleContext,
     *,
     module_id: str = RESIDENT_MODULE_ID,
+    keep_stage_progress: tuple[int, int] | None = None,
 ) -> None:
     """清除居民订单持久化刷新冷却（用于配置热更穿透、达当日上限或手动重算）。"""
     if hasattr(ctx, "update_module_cooldowns"):
@@ -105,7 +173,12 @@ async def clear_resident_persisted_cooldown(
         mod_cds[module_id] = mod_bucket
         rt["moduleCooldowns"] = mod_cds
 
-    rt.pop(RESIDENT_RUNTIME_SNAPSHOT_KEY, None)
+    if keep_stage_progress is not None:
+        rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = {
+            "stageProgress": [int(keep_stage_progress[0]), int(keep_stage_progress[1])]
+        }
+    else:
+        rt.pop(RESIDENT_RUNTIME_SNAPSHOT_KEY, None)
     ctx.runtime_state = rt
     legacy = (
         ctx.as_legacy_cycle_context()
@@ -155,19 +228,34 @@ def build_resident_card(
     *,
     module_id: str = RESIDENT_MODULE_ID,
 ) -> CardContribution:
-    """构建「居民需求」运行快照卡片（每槽写入实测真实 `refreshAt`，严禁伪造）。"""
+    """构建「居民需求」运行快照卡片（投射多阶段进度 `X/M`、今日累计与实测真实 `refreshAt`）。"""
     now_ms = ctx.now_ms()
     res_cfg = ctx.projection.resident
     res: ResidentFulfillmentResult | None = ctx.get_module_output(module_id)
 
     submitted_now = res.submitted_count if res is not None else 0
     refreshed_now = res.refreshed_count if res is not None else 0
+    milestones_now = res.milestones_claimed if res is not None else 0
     today_done = (
         res.orders_completed_today
         if res is not None
         else int(ctx.daily_ledger.get("residentOrdersCompleted", 0) or 0)
     )
-    daily_cap = res.daily_cap if res is not None else max(0, int(res_cfg.daily_cap))
+    configured_cap = max(0, int(res_cfg.daily_cap))
+    effective_daily_cap = resolve_effective_resident_daily_cap(
+        res.daily_cap if (res is not None and res.daily_cap > 0) else configured_cap
+    )
+
+    raw_snap = (
+        ctx.runtime_state.get(RESIDENT_RUNTIME_SNAPSHOT_KEY)
+        if isinstance(ctx.runtime_state, Mapping)
+        else None
+    )
+    stage_progress: tuple[int, int] | None = (
+        res.stage_progress if (res is not None and res.stage_progress is not None) else None
+    )
+    if stage_progress is None and isinstance(raw_snap, Mapping):
+        stage_progress = _parse_stage_progress_pair(raw_snap.get("stageProgress"))
 
     stored_due_ms = read_resident_stored_next_due_ms(ctx.runtime_state, module_id)
     next_wake_at_ms = (
@@ -180,27 +268,25 @@ def build_resident_card(
     if res is not None:
         for rec in res.records:
             orders_payload.append(_format_order_entry(rec))
-    else:
-        raw_snap = ctx.runtime_state.get(RESIDENT_RUNTIME_SNAPSHOT_KEY)
-        if isinstance(raw_snap, Mapping) and isinstance(
-            raw_snap.get("slotRefreshAt"), Mapping
-        ):
-            for slot_key, raw_ts in sorted(raw_snap["slotRefreshAt"].items()):
-                try:
-                    slot_idx = int(slot_key)
-                    ts_val = int(raw_ts)
-                except (TypeError, ValueError):
-                    continue
-                orders_payload.append(
-                    _format_order_entry(
-                        ResidentOrderRecord(
-                            slot_index=slot_idx,
-                            state="cooldown",
-                            skipped_reason="槽位刷新冷却中",
-                            refresh_at_ms=ts_val,
-                        )
+    elif isinstance(raw_snap, Mapping) and isinstance(
+        raw_snap.get("slotRefreshAt"), Mapping
+    ):
+        for slot_key, raw_ts in sorted(raw_snap["slotRefreshAt"].items()):
+            try:
+                slot_idx = int(slot_key)
+                ts_val = int(raw_ts)
+            except (TypeError, ValueError):
+                continue
+            orders_payload.append(
+                _format_order_entry(
+                    ResidentOrderRecord(
+                        slot_index=slot_idx,
+                        state="cooldown",
+                        skipped_reason="槽位刷新冷却中",
+                        refresh_at_ms=ts_val,
                     )
                 )
+            )
 
     thresh = max(0, int(res_cfg.stock_threshold))
     threshold_text = (
@@ -208,16 +294,36 @@ def build_resident_card(
         if thresh > 0
         else "够交即提交，缺货/过滤/礼让直接免费刷新（不写需求表）"
     )
-    next_wake_str = _format_hhmmss(next_wake_at_ms) if next_wake_at_ms else "--"
+    daily_finished = today_done >= effective_daily_cap
+    if next_wake_at_ms:
+        next_wake_str = _format_hhmmss(next_wake_at_ms)
+    elif daily_finished:
+        next_wake_str = "明日 0 点"
+    else:
+        next_wake_str = "--"
+
+    stage_progress_str = (
+        f"{stage_progress[0]}/{stage_progress[1]}" if stage_progress is not None else "--"
+    )
+    cap_desc = (
+        f"{effective_daily_cap} 单（自定义截断）"
+        if 0 < configured_cap < DEFAULT_RESIDENT_NATIVE_DAILY_CAP
+        else f"{effective_daily_cap} 单（游戏默认）"
+    )
     kv_list = [
         {"label": "库存保护策略", "value": threshold_text},
+        {"label": "当前阶段进度", "value": stage_progress_str},
+        {"label": "每日上限", "value": cap_desc},
         {"label": "本轮免费刷新", "value": f"{refreshed_now} 次"},
         {"label": "下次唤醒", "value": next_wake_str},
     ]
 
     if res is not None:
+        stage_part = f"阶段 {stage_progress_str} · " if stage_progress is not None else ""
+        reward_part = f" · 领奖 {milestones_now} 次" if milestones_now > 0 else ""
         title = (
-            f"本轮交付 {submitted_now} 单 · 免费刷新 {refreshed_now} 次（今日累计 {today_done} 单）"
+            f"本轮交付 {submitted_now} 单 · 免费刷新 {refreshed_now} 次{reward_part}"
+            f"（{stage_part}今日累计 {today_done}/{effective_daily_cap} 单）"
         )
     elif res_cfg.enabled:
         title = "居民订单已接入"
@@ -232,7 +338,7 @@ def build_resident_card(
             "ts": now_ms,
             "status": (
                 "success"
-                if (submitted_now > 0 or refreshed_now > 0)
+                if (submitted_now > 0 or refreshed_now > 0 or milestones_now > 0 or daily_finished)
                 else ("running" if res_cfg.enabled else "waiting")
             ),
             "title": title,
@@ -241,10 +347,19 @@ def build_resident_card(
         header_stats=[
             {
                 "label": "今日已交",
-                "value": f"{today_done}/{daily_cap}" if daily_cap > 0 else str(today_done),
+                "value": f"{today_done}/{effective_daily_cap}",
                 "color": "green" if today_done > 0 else "blue",
             },
             {"label": "本轮交付", "value": f"{submitted_now} 单"},
+            {
+                "label": "阶段进度",
+                "value": stage_progress_str,
+                "color": (
+                    "green"
+                    if (stage_progress is not None and stage_progress[0] >= stage_progress[1])
+                    else "blue"
+                ),
+            },
             {
                 "label": "保留阈值",
                 "value": f">={thresh}" if thresh > 0 else "不限",
@@ -271,6 +386,8 @@ __all__ = [
     "RESIDENT_RUNTIME_SNAPSHOT_KEY",
     "build_resident_card",
     "clear_resident_persisted_cooldown",
+    "is_resident_final_reward_pending",
     "persist_resident_cooldown",
     "read_resident_stored_next_due_ms",
+    "set_resident_runtime_progress_meta",
 ]

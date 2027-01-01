@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import cv2
@@ -21,7 +22,7 @@ from backend.vision.pipeline import (
     has_red_numerator,
     parse_fraction,
 )
-from backend.vision.ports import CapturedFrame
+from backend.vision.ports import CapturedFrame, OcrLine
 from backend.vision.resident_safety import (
     RESIDENT_COOLDOWN_HINT_ROI,
     RESIDENT_COOLDOWN_ORANGE_THRESHOLD,
@@ -242,19 +243,30 @@ def resident_submit_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
     return max(wait_s, 0.9)
 
 
+def parse_resident_progress_from_lines(
+    lines: Sequence[OcrLine],
+) -> tuple[int, int] | None:
+    """从顶部进度区 OCR 文本行中解析多阶段进度 `(X, M)`（兼容全角斜杠，过滤超范围噪点）。"""
+    for line in lines:
+        raw_text = str(getattr(line, "text", "") or "").replace("／", "/")
+        frac = parse_fraction(raw_text)
+        if frac is None:
+            continue
+        x, m = frac
+        if 0 <= x <= 200 and 1 <= m <= 200:
+            return x, m
+    return None
+
+
 def parse_resident_progress_fraction(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
 ) -> tuple[int, int] | None:
-    """从顶部「今日满足需求：X/Y」读取当前进度分数（OCR 模糊时安全返回 None）。"""
+    """从顶部「今日满足需求：X/M」读取当前进度分数（OCR 模糊时安全返回 None）。"""
     lines = ocr_roi(
         ctx, frame, RESIDENT_PROGRESS_TITLE_ROI, roi_name="resident_plaza_title"
     )
-    for line in lines:
-        frac = parse_fraction(line.text)
-        if frac is not None and frac[1] > 0:
-            return frac
-    return None
+    return parse_resident_progress_from_lines(lines)
 
 
 def _snap_slot_x(cx_ref: float, total_count: int, fallback_idx: int) -> int:
@@ -337,6 +349,7 @@ def read_resident_order_snapshot(
     green_btn = green_pixel_ratio(btn_roi) > 0.15
     blue_btn = blue_pixel_ratio(btn_roi) > 0.15
     active_tab = detect_active_resident_tab(frame.frame_bgr)
+    progress = parse_resident_progress_fraction(ctx, frame)
 
     in_cooldown, cooldown_remaining_s = detect_resident_cooldown_slot(
         ctx,
@@ -350,6 +363,7 @@ def read_resident_order_snapshot(
             green_btn=False,
             blue_btn=False,
             active_tab=active_tab,
+            progress=progress,
             in_cooldown=True,
             cooldown_remaining_s=cooldown_remaining_s,
         )
@@ -447,6 +461,7 @@ def read_resident_order_snapshot(
         green_btn=green_btn,
         blue_btn=blue_btn,
         active_tab=active_tab,
+        progress=progress,
     )
 
 
@@ -497,6 +512,7 @@ __all__ = [
     "is_milestone_bag_claimable",
     "orange_pixel_ratio",
     "parse_resident_progress_fraction",
+    "parse_resident_progress_from_lines",
     "read_resident_cooldown_remaining_s",
     "read_resident_order_snapshot",
     "red_pixel_ratio",

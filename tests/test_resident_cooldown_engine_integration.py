@@ -83,6 +83,29 @@ def test_resolve_earliest_resident_due_and_shortest_wakeup_min_selection() -> No
     assert wake_ms2 == earlier_factory
     assert source2 == "factory_shortest"
 
+    # dailyCap == 0 时默认有效上限为 40：当日已满 40 单后不再返回唤醒时间
+    from backend.engine.core.context import CycleContext
+    from backend.engine.scheduling_projector import project_scheduling_config
+
+    ctx_40 = CycleContext.for_snapshot(
+        account_id=1,
+        epoch="ep-res-40",
+        desired_config=cfg,
+        projection=project_scheduling_config(cfg),
+        sink=None,  # type: ignore[arg-type]
+        daily_ledger={"residentOrdersCompleted": 40},
+        runtime_state=rt_state,
+    )
+    assert (
+        resolve_earliest_resident_due_ms(
+            ctx_40,
+            runtime_state=rt_state,
+            desired_config=cfg,
+            now_ms=now_ms,
+        )
+        is None
+    )
+
 
 @pytest.mark.asyncio
 async def test_real_engine_resident_cooldown_cold_start_guard_retention_wakeup_hot_reload_and_manual_trigger(

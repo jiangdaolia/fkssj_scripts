@@ -26,6 +26,7 @@ from backend.engine.modules.island._supply_helpers import FARM_WAVE_STATE_KEY
 from backend.engine.modules.island.factory_unified.skip_gate import (
     compute_earliest_factory_wakeup_ms,
 )
+from backend.engine.scheduling_projector import resolve_effective_resident_daily_cap
 
 DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S: float = 300.0
 DEFAULT_FARM_WAKEUP_DELAY_S: float = 120.0  # 农田第 1 波成熟后再延迟 2 分钟启动
@@ -512,9 +513,10 @@ def resolve_earliest_resident_due_ms(
         except (TypeError, ValueError):
             daily_cap = 0
 
-    if ctx is not None and daily_cap > 0:
+    effective_daily_cap = resolve_effective_resident_daily_cap(daily_cap)
+    if ctx is not None:
         completed = int(ctx.daily_ledger.get("residentOrdersCompleted", 0) or 0)
-        if completed >= daily_cap:
+        if completed >= effective_daily_cap:
             return None
 
     return _resolve_module_cooldown_due_ms(

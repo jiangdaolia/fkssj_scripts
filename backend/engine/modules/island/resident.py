@@ -54,8 +54,10 @@ from backend.engine.modules.island._resident_card import (
     RESIDENT_MODULE_ID,
     build_resident_card,
     clear_resident_persisted_cooldown,
+    is_resident_final_reward_pending,
     persist_resident_cooldown,
     read_resident_stored_next_due_ms,
+    set_resident_runtime_progress_meta,
 )
 from backend.engine.modules.island._resident_vision import (
     RESIDENT_COOLDOWN_WAKE_BUFFER_MS,
@@ -75,6 +77,7 @@ from backend.engine.modules.island._resident_vision import (
     ResidentOrderSnapshot,
     detect_resident_cooldown_slot,
     is_milestone_bag_claimable,
+    parse_resident_progress_fraction,
     read_resident_cooldown_remaining_s,
     read_resident_order_snapshot,
     resident_submit_settle_s,
@@ -101,14 +104,19 @@ from backend.engine.pipeline_types import (
     ResidentFulfillmentResult,
     ResidentOrderRecord,
 )
+from backend.engine.scheduling_projector import (
+    DEFAULT_RESIDENT_NATIVE_DAILY_CAP,
+    resolve_effective_resident_daily_cap,
+)
 from backend.vision.calibration import ContextProofRejectedError
 from backend.vision.ports import CapturedFrame
 
-DEFAULT_RESIDENT_DAILY_CAP = 40
+DEFAULT_RESIDENT_DAILY_CAP = DEFAULT_RESIDENT_NATIVE_DAILY_CAP
 DEFAULT_RESIDENT_STOCK_THRESHOLD = 10
 MAX_RESIDENT_RESCAN_PER_TAB = 40
 MAX_RESIDENT_SUBMISSIONS_PER_VISIT = 80
 MAX_RESIDENT_LOOP_ITERATIONS = 160
+MAX_MILESTONE_CLAIMS_PER_CHECK = 6
 FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
 
 _FREE_REFRESHABLE_REASONS: frozenset[str] = frozenset(
@@ -137,10 +145,12 @@ def _resolve_resident_settings(view_or_ctx: Any) -> dict[str, Any]:
     proj = getattr(view_or_ctx, "projection", None)
     if proj is not None and getattr(proj, "resident", None) is not None:
         rc = proj.resident
+        configured_cap = max(0, int(rc.daily_cap))
         return {
             "enabled": bool(rc.enabled),
             "order_reward": bool(rc.order_reward),
-            "daily_cap": max(0, int(rc.daily_cap)),
+            "daily_cap": configured_cap,
+            "effective_daily_cap": resolve_effective_resident_daily_cap(configured_cap),
             "stock_threshold": max(0, int(rc.stock_threshold)),
             "blocked_materials": frozenset(rc.blocked_materials),
             "skip_crop_orders": bool(rc.skip_crop_orders),
@@ -151,8 +161,9 @@ def _resolve_resident_settings(view_or_ctx: Any) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         return {
             "enabled": False,
-            "order_reward": False,
+            "order_reward": True,
             "daily_cap": 0,
+            "effective_daily_cap": DEFAULT_RESIDENT_DAILY_CAP,
             "stock_threshold": DEFAULT_RESIDENT_STOCK_THRESHOLD,
             "blocked_materials": frozenset(),
             "skip_crop_orders": False,
@@ -174,8 +185,9 @@ def _resolve_resident_settings(view_or_ctx: Any) -> dict[str, Any]:
     blocked = frozenset(str(x).strip() for x in blocked_raw if str(x).strip())
     return {
         "enabled": bool(raw.get("enabled", False)),
-        "order_reward": bool(raw.get("orderReward", False)),
+        "order_reward": bool(raw.get("orderReward", True)),
         "daily_cap": raw_cap,
+        "effective_daily_cap": resolve_effective_resident_daily_cap(raw_cap),
         "stock_threshold": threshold,
         "blocked_materials": blocked,
         "skip_crop_orders": bool(raw.get("skipCropOrders", False)),
@@ -288,35 +300,117 @@ def _evaluate_order_snapshot(
     return True, "", False, known_needs
 
 
-def _claim_milestone_bag_if_ready(
+async def _calibrate_daily_ledger_from_progress(
+    ctx: TaskExecutionContext,
+    *,
+    progress: tuple[int, int] | None,
+    completed_today: int,
+    latest_progress: tuple[int, int] | None,
+) -> tuple[int, tuple[int, int] | None]:
+    """用顶部多阶段进度 `(X, M)` 向上校准本地每日台账至 `max(completed_today, X)`。"""
+    if progress is None:
+        return completed_today, latest_progress
+    panel_x, panel_m = int(progress[0]), int(progress[1])
+    next_progress = (panel_x, panel_m)
+    if panel_x > completed_today:
+        if ctx.sink is not None:
+            updated_ledger = await ctx.sink.update_daily_ledger(
+                ctx.account_id,
+                resident_orders_completed=panel_x,
+                now_ms=live_now_ms(ctx),
+            )
+            _sync_daily_ledger(ctx, updated_ledger)
+            completed_today = max(
+                panel_x,
+                int(updated_ledger.get("residentOrdersCompleted", panel_x) or panel_x),
+            )
+        else:
+            updated_dl = dict(ctx.daily_ledger)
+            updated_dl["residentOrdersCompleted"] = panel_x
+            _sync_daily_ledger(ctx, updated_dl)
+            completed_today = panel_x
+    return completed_today, next_progress
+
+
+async def _claim_ready_milestone_bags(
     ctx: TaskExecutionContext,
     frame: CapturedFrame,
     *,
     enabled: bool,
     label_suffix: str,
-) -> tuple[bool, CapturedFrame]:
-    """开启 `orderReward` 且顶部外卖袋呈红感叹号可领态时免费领奖并安全关闭「恭喜获得」。"""
-    if not enabled or not is_milestone_bag_claimable(frame.frame_bgr):
-        return False, frame
+    completed_today: int,
+    latest_progress: tuple[int, int] | None,
+    action_evidences: list[ActionEvidence],
+) -> tuple[int, CapturedFrame, int, tuple[int, int] | None]:
+    """开启 `orderReward` 且顶部外卖袋呈亮红可领态时有界连领全部就绪阶段奖励并幂等关闭「恭喜获得」。"""
+    if not enabled:
+        return 0, frame, completed_today, latest_progress
+
+    claimed_total = 0
     wait_s = _settle_s(ctx)
-    safe_click(
-        ctx,
-        RESIDENT_MILESTONE_BAG_PT[0],
-        RESIDENT_MILESTONE_BAG_PT[1],
-        label=f"task:resident:claim_milestone_{label_suffix}",
-        safe_radius_px=6.0,
-        settle_s=wait_s,
-    )
-    after_claim = capture_frame(ctx)
-    _dismissed, settled = dismiss_congrats_modal_if_present(
-        ctx,
-        after_claim,
-        return_anchor_name="red_back_btn",
-        label_prefix=f"task:resident:dismiss_milestone_congrats_{label_suffix}",
-        title_roi_name="resident_congrats_title",
-        hint_roi_name="resident_congrats_hint",
-    )
-    return True, settled
+    cur_frame = frame
+    cur_completed = completed_today
+    cur_progress = latest_progress
+
+    for claim_idx in range(MAX_MILESTONE_CLAIMS_PER_CHECK):
+        raise_if_interrupted(ctx)
+        if not is_milestone_bag_claimable(cur_frame.frame_bgr):
+            break
+        before_frame = cur_frame
+        before_progress = cur_progress
+        suffix = label_suffix if claim_idx == 0 else f"{label_suffix}_{claim_idx}"
+        safe_click(
+            ctx,
+            RESIDENT_MILESTONE_BAG_PT[0],
+            RESIDENT_MILESTONE_BAG_PT[1],
+            label=f"task:resident:claim_milestone_{suffix}",
+            safe_radius_px=6.0,
+            settle_s=wait_s,
+        )
+        after_claim = capture_frame(ctx)
+        dismissed, settled = dismiss_congrats_modal_if_present(
+            ctx,
+            after_claim,
+            return_anchor_name="red_back_btn",
+            label_prefix=f"task:resident:dismiss_milestone_congrats_{suffix}",
+            title_roi_name="resident_congrats_title",
+            hint_roi_name="resident_congrats_hint",
+        )
+        post_progress = parse_resident_progress_fraction(ctx, settled)
+        cur_completed, cur_progress = await _calibrate_daily_ledger_from_progress(
+            ctx,
+            progress=post_progress,
+            completed_today=cur_completed,
+            latest_progress=cur_progress,
+        )
+        still_red = is_milestone_bag_claimable(settled.frame_bgr)
+        prog_changed = post_progress is not None and post_progress != before_progress
+        mad = _frame_mad(before_frame.frame_bgr, settled.frame_bgr)
+        cur_frame = settled
+
+        if dismissed or not still_red or prog_changed or mad >= 3.0:
+            claimed_total += 1
+            before_label = (
+                f"{before_progress[0]}/{before_progress[1]}" if before_progress is not None else "unknown"
+            )
+            after_label = (
+                f"{cur_progress[0]}/{cur_progress[1]}" if cur_progress is not None else "unknown"
+            )
+            action_evidences.append(
+                ActionEvidence(
+                    kind="resident_milestone_claimed",
+                    summary=f"领取居民订单阶段里程碑外卖袋（{before_label} -> {after_label}）",
+                    before=before_progress,
+                    after=cur_progress,
+                    delta=1,
+                    verified=True,
+                    frame_id=settled.frame_id,
+                )
+            )
+        else:
+            break
+
+    return claimed_total, cur_frame, cur_completed, cur_progress
 
 
 def _select_resident_tab(
@@ -491,8 +585,16 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
         if not res_cfg["enabled"]:
             return TaskEligibility.disabled("网页配置开关未开启")
         completed_today = int(view.daily_ledger.get("residentOrdersCompleted", 0) or 0)
-        if res_cfg["daily_cap"] > 0 and completed_today >= res_cfg["daily_cap"]:
-            return TaskEligibility.finished_daily("今日居民订单已达上限")
+        effective_daily_cap = res_cfg["effective_daily_cap"]
+        final_reward_pending = is_resident_final_reward_pending(
+            view.runtime_state,
+            day_key=view.day_key,
+            order_reward_enabled=res_cfg["order_reward"],
+        )
+        if completed_today >= effective_daily_cap and not final_reward_pending:
+            return TaskEligibility.finished_daily(
+                f"今日居民订单已达上限（{completed_today}/{effective_daily_cap}）"
+            )
         next_due = read_resident_stored_next_due_ms(view.runtime_state, self._module_id)
         if next_due is not None and view.now_ms < next_due:
             return TaskEligibility.waiting_schedule(
@@ -608,32 +710,9 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             persisted_ledger = await ctx.sink.get_daily_ledger(ctx.account_id, now_ms=now_ms)
             _sync_daily_ledger(ctx, persisted_ledger)
         completed_today = int(ctx.daily_ledger.get("residentOrdersCompleted", 0) or 0)
-        daily_cap = res_cfg["daily_cap"]
-
-        if daily_cap > 0 and completed_today >= daily_cap:
-            ctx.set_module_output(
-                self._module_id,
-                ResidentFulfillmentResult(
-                    enabled=True,
-                    orders_completed_today=completed_today,
-                    daily_cap=daily_cap,
-                ),
-            )
-            clear_consumer_demands(ctx, task_id)
-            await clear_resident_persisted_cooldown(ctx, module_id=self._module_id)
-            return TaskExecutionDraft.completed(
-                finish_scope=FinishScope.DAILY,
-                claimed_made_progress=False,
-                verified_noop=True,
-                verified_noop_reason="今日居民订单台账已达上限",
-                daily_exhaustion=DailyExhaustionEvidence(
-                    kind="resident_daily_cap_reached",
-                    current_count=completed_today,
-                    daily_cap=daily_cap,
-                    verified_on_target=True,
-                    source="daily_ledger",
-                ),
-            )
+        configured_daily_cap = res_cfg["daily_cap"]
+        effective_daily_cap = res_cfg["effective_daily_cap"]
+        is_custom_lower_cap = 0 < configured_daily_cap < DEFAULT_RESIDENT_DAILY_CAP
 
         ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
         current_frame: CapturedFrame = (
@@ -647,16 +726,122 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             else None
         )
 
+        action_evidences: list[ActionEvidence] = []
         milestones_claimed = 0
-        claimed_init, current_frame = _claim_milestone_bag_if_ready(
-            ctx,
-            current_frame,
-            enabled=res_cfg["order_reward"],
-            label_suffix="enter",
+        latest_progress: tuple[int, int] | None = None
+
+        init_progress = (
+            cached_snap.progress
+            if cached_snap is not None and cached_snap.progress is not None
+            else parse_resident_progress_fraction(ctx, current_frame)
         )
-        if claimed_init:
-            milestones_claimed += 1
+        completed_today, latest_progress = await _calibrate_daily_ledger_from_progress(
+            ctx,
+            progress=init_progress,
+            completed_today=completed_today,
+            latest_progress=latest_progress,
+        )
+
+        claimed_init, current_frame, completed_today, latest_progress = (
+            await _claim_ready_milestone_bags(
+                ctx,
+                current_frame,
+                enabled=res_cfg["order_reward"],
+                label_suffix="enter",
+                completed_today=completed_today,
+                latest_progress=latest_progress,
+                action_evidences=action_evidences,
+            )
+        )
+        if claimed_init > 0:
+            milestones_claimed += claimed_init
             cached_snap = None
+
+        prev_res: ResidentFulfillmentResult | None = ctx.get_module_output(self._module_id)
+        consumed_inventory: dict[str, int] = (
+            dict(prev_res.consumed_inventory) if prev_res is not None else {}
+        )
+        prev_milestones_wave = prev_res.milestones_claimed if prev_res is not None else 0
+
+        if completed_today >= effective_daily_cap:
+            clear_consumer_demands(ctx, task_id)
+            final_reward_pending = bool(
+                not is_custom_lower_cap
+                and res_cfg["order_reward"]
+                and is_milestone_bag_claimable(current_frame.frame_bgr)
+            )
+            if not final_reward_pending:
+                await clear_resident_persisted_cooldown(
+                    ctx,
+                    module_id=self._module_id,
+                    keep_stage_progress=latest_progress,
+                )
+                ctx.set_module_output(
+                    self._module_id,
+                    ResidentFulfillmentResult(
+                        enabled=True,
+                        submitted_count=prev_res.submitted_count if prev_res is not None else 0,
+                        orders_completed_today=completed_today,
+                        daily_cap=effective_daily_cap,
+                        consumed_inventory=consumed_inventory,
+                        unmet_demands={},
+                        refreshed_count=prev_res.refreshed_count if prev_res is not None else 0,
+                        stage_progress=latest_progress,
+                        milestones_claimed=prev_milestones_wave + milestones_claimed,
+                    ),
+                )
+                obs_text = (
+                    f"今日满足需求 {latest_progress[0]}/{latest_progress[1]}（已达上限 {completed_today}/{effective_daily_cap}）"
+                    if latest_progress is not None
+                    else f"今日居民订单已达上限 {completed_today}/{effective_daily_cap}"
+                )
+                return TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.DAILY,
+                    claimed_made_progress=(milestones_claimed > 0),
+                    action_evidences=tuple(action_evidences),
+                    verified_noop=(milestones_claimed == 0),
+                    verified_noop_reason=(
+                        f"今日居民订单已达上限（{completed_today}/{effective_daily_cap}）"
+                        if milestones_claimed == 0
+                        else ""
+                    ),
+                    daily_exhaustion=DailyExhaustionEvidence(
+                        kind="resident_daily_cap_reached",
+                        observed_text=obs_text,
+                        current_count=completed_today,
+                        daily_cap=effective_daily_cap,
+                        verified_on_target=True,
+                        source="ui" if latest_progress is not None else "daily_ledger",
+                    ),
+                )
+
+            set_resident_runtime_progress_meta(
+                ctx,
+                stage_progress=latest_progress,
+                final_reward_pending_day=ctx.day_key,
+            )
+            ctx.set_module_output(
+                self._module_id,
+                ResidentFulfillmentResult(
+                    enabled=True,
+                    submitted_count=prev_res.submitted_count if prev_res is not None else 0,
+                    orders_completed_today=completed_today,
+                    daily_cap=effective_daily_cap,
+                    consumed_inventory=consumed_inventory,
+                    unmet_demands={},
+                    refreshed_count=prev_res.refreshed_count if prev_res is not None else 0,
+                    stage_progress=latest_progress,
+                    milestones_claimed=prev_milestones_wave + milestones_claimed,
+                ),
+            )
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=(milestones_claimed > 0),
+                action_evidences=tuple(action_evidences),
+                verified_noop=False,
+                unmet_goal_without_progress=(milestones_claimed == 0),
+                no_change_attempts=1 if milestones_claimed == 0 else 0,
+            )
 
         forbidden_items = compute_consumer_forbidden_items(
             ctx,
@@ -666,14 +851,9 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
 
         submitted_this_visit = 0
         refreshed_this_visit = 0
-        prev_res: ResidentFulfillmentResult | None = ctx.get_module_output(self._module_id)
-        consumed_inventory: dict[str, int] = (
-            dict(prev_res.consumed_inventory) if prev_res is not None else {}
-        )
         submitted_records: list[ResidentOrderRecord] = []
         refreshed_records: list[ResidentOrderRecord] = []
         tab_final_records: dict[int, ResidentOrderRecord] = {}
-        action_evidences: list[ActionEvidence] = []
         shortage_dismissed = 0
         preempted_now = False
         no_change_attempts = 0
@@ -697,7 +877,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             if (
                 not dirty_tabs
                 or preempted_now
-                or (daily_cap > 0 and completed_today >= daily_cap)
+                or completed_today >= effective_daily_cap
                 or submitted_this_visit >= MAX_RESIDENT_SUBMISSIONS_PER_VISIT
             ):
                 break
@@ -727,6 +907,41 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 cached_snap = None
             else:
                 snap = read_resident_order_snapshot(ctx, current_frame)
+
+            completed_today, latest_progress = await _calibrate_daily_ledger_from_progress(
+                ctx,
+                progress=snap.progress,
+                completed_today=completed_today,
+                latest_progress=latest_progress,
+            )
+
+            if res_cfg["order_reward"] and is_milestone_bag_claimable(current_frame.frame_bgr):
+                claimed_loop, current_frame, completed_today, latest_progress = (
+                    await _claim_ready_milestone_bags(
+                        ctx,
+                        current_frame,
+                        enabled=res_cfg["order_reward"],
+                        label_suffix=f"loop_{_loop_iter}",
+                        completed_today=completed_today,
+                        latest_progress=latest_progress,
+                        action_evidences=action_evidences,
+                    )
+                )
+                if claimed_loop > 0:
+                    milestones_claimed += claimed_loop
+                    snap = read_resident_order_snapshot(ctx, current_frame)
+                    completed_today, latest_progress = (
+                        await _calibrate_daily_ledger_from_progress(
+                            ctx,
+                            progress=snap.progress,
+                            completed_today=completed_today,
+                            latest_progress=latest_progress,
+                        )
+                    )
+
+            if completed_today >= effective_daily_cap:
+                cached_snap = snap
+                break
 
             if snap.active_tab is not None and snap.active_tab != cur_tab:
                 if snap.active_tab in dirty_tabs:
@@ -781,6 +996,14 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                     )
                     if ok_ref and next_frame is not None:
                         after_snap = read_resident_order_snapshot(ctx, next_frame)
+                        completed_today, latest_progress = (
+                            await _calibrate_daily_ledger_from_progress(
+                                ctx,
+                                progress=after_snap.progress,
+                                completed_today=completed_today,
+                                latest_progress=latest_progress,
+                            )
+                        )
                         after_sig = after_snap.signature()
                         ref_mad = _frame_mad(before_frame.frame_bgr, next_frame.frame_bgr)
                         if after_sig != before_sig or after_snap.in_cooldown or ref_mad >= 3.0:
@@ -885,7 +1108,14 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             after_snap = read_resident_order_snapshot(ctx, next_frame)
             after_sig = after_snap.signature()
             deliver_mad = _frame_mad(before_frame.frame_bgr, next_frame.frame_bgr)
-            transition_verified = bool(after_sig != before_sig or deliver_mad >= 3.0)
+            progress_advanced = bool(
+                snap.progress is not None
+                and after_snap.progress is not None
+                and after_snap.progress[0] > snap.progress[0]
+            )
+            transition_verified = bool(
+                after_sig != before_sig or deliver_mad >= 3.0 or progress_advanced
+            )
 
             if not transition_verified:
                 no_change_attempts += 1
@@ -927,7 +1157,14 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 updated_dl["residentOrdersCompleted"] = completed_today
                 _sync_daily_ledger(ctx, updated_dl)
 
-            cap_label = f"{completed_today}/{daily_cap}" if daily_cap > 0 else str(completed_today)
+            completed_today, latest_progress = await _calibrate_daily_ledger_from_progress(
+                ctx,
+                progress=after_snap.progress,
+                completed_today=completed_today,
+                latest_progress=latest_progress,
+            )
+
+            cap_label = f"{completed_today}/{effective_daily_cap}"
             action_evidences.append(
                 ActionEvidence(
                     kind="resident_order_delivered",
@@ -952,24 +1189,35 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             tab_final_records.pop(cur_tab, None)
             dirty_tabs.add(cur_tab)
 
-            claimed_mid, next_frame = _claim_milestone_bag_if_ready(
-                ctx,
-                next_frame,
-                enabled=res_cfg["order_reward"],
-                label_suffix=f"after_{submitted_this_visit}",
+            claimed_mid, next_frame, completed_today, latest_progress = (
+                await _claim_ready_milestone_bags(
+                    ctx,
+                    next_frame,
+                    enabled=res_cfg["order_reward"],
+                    label_suffix=f"after_{submitted_this_visit}",
+                    completed_today=completed_today,
+                    latest_progress=latest_progress,
+                    action_evidences=action_evidences,
+                )
             )
-            if claimed_mid:
-                milestones_claimed += 1
+            if claimed_mid > 0:
+                milestones_claimed += claimed_mid
                 after_snap = read_resident_order_snapshot(ctx, next_frame)
+                completed_today, latest_progress = await _calibrate_daily_ledger_from_progress(
+                    ctx,
+                    progress=after_snap.progress,
+                    completed_today=completed_today,
+                    latest_progress=latest_progress,
+                )
 
-            if daily_cap > 0 and completed_today >= daily_cap:
+            current_frame = next_frame
+            cached_snap = after_snap
+            if completed_today >= effective_daily_cap:
                 break
             if ctx.should_preempt():
                 preempted_now = True
                 break
 
-            current_frame = next_frame
-            cached_snap = after_snap
             if after_snap.active_tab is not None and after_snap.active_tab != cur_tab:
                 if after_snap.active_tab in dirty_tabs:
                     cur_tab = after_snap.active_tab
@@ -979,25 +1227,51 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
         # 居民订单彻底不再向模块需求表写排产需求，退出/达上限时同步清空自身残留需求行
         clear_consumer_demands(ctx, task_id)
 
-        daily_cap_reached = daily_cap > 0 and completed_today >= daily_cap
+        daily_cap_reached = completed_today >= effective_daily_cap
+        if (
+            daily_cap_reached
+            and not preempted_now
+            and res_cfg["order_reward"]
+            and is_milestone_bag_claimable(current_frame.frame_bgr)
+        ):
+            claimed_final, current_frame, completed_today, latest_progress = (
+                await _claim_ready_milestone_bags(
+                    ctx,
+                    current_frame,
+                    enabled=res_cfg["order_reward"],
+                    label_suffix="before_daily_finish",
+                    completed_today=completed_today,
+                    latest_progress=latest_progress,
+                    action_evidences=action_evidences,
+                )
+            )
+            if claimed_final > 0:
+                milestones_claimed += claimed_final
+                cached_snap = None
+
         made_progress = (
             submitted_this_visit > 0
             or refreshed_this_visit > 0
             or milestones_claimed > 0
         )
-        cap_desc = f"{completed_today}/{daily_cap}" if daily_cap > 0 else str(completed_today)
+        cap_desc = f"{completed_today}/{effective_daily_cap}"
         milestone_suffix = (
             f"，领取里程碑外卖袋 {milestones_claimed} 次" if milestones_claimed > 0 else ""
         )
         refresh_suffix = (
             f"，免费刷新 {refreshed_this_visit} 次" if refreshed_this_visit > 0 else ""
         )
+        stage_suffix = (
+            f"，阶段 {latest_progress[0]}/{latest_progress[1]}"
+            if latest_progress is not None
+            else ""
+        )
         task_event = (
             TaskEventContribution(
                 module="居民需求",
                 title="居民订单巡检完成",
                 desc=(
-                    f"居民订单交付 {submitted_this_visit} 单（今日累计 {cap_desc}）"
+                    f"居民订单交付 {submitted_this_visit} 单（今日累计 {cap_desc}{stage_suffix}）"
                     f"{refresh_suffix}{milestone_suffix}"
                 ),
                 status="success",
@@ -1006,6 +1280,9 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                     "residentRefreshed": refreshed_this_visit,
                     "residentCompletedToday": completed_today,
                     "residentMilestonesClaimed": milestones_claimed,
+                    "residentStageProgress": (
+                        list(latest_progress) if latest_progress is not None else None
+                    ),
                 },
             )
             if made_progress
@@ -1018,6 +1295,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
         total_refreshed_wave = (
             (prev_res.refreshed_count if prev_res is not None else 0) + refreshed_this_visit
         )
+        total_milestones_wave = prev_milestones_wave + milestones_claimed
 
         if preempted_now:
             all_records = (
@@ -1025,18 +1303,21 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 + list(refreshed_records)
                 + [tab_final_records[t] for t in sorted(tab_final_records)]
             )
+            set_resident_runtime_progress_meta(ctx, stage_progress=latest_progress)
             ctx.set_module_output(
                 self._module_id,
                 ResidentFulfillmentResult(
                     enabled=True,
                     submitted_count=total_submitted_wave,
                     orders_completed_today=completed_today,
-                    daily_cap=daily_cap,
+                    daily_cap=effective_daily_cap,
                     consumed_inventory=consumed_inventory,
                     unmet_demands={},
                     records=tuple(all_records),
                     shortage_modal_dismissed=shortage_dismissed,
                     refreshed_count=total_refreshed_wave,
+                    stage_progress=latest_progress,
+                    milestones_claimed=total_milestones_wave,
                 ),
             )
             return TaskExecutionDraft.preempted(
@@ -1050,11 +1331,66 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             )
 
         if daily_cap_reached:
-            await clear_resident_persisted_cooldown(ctx, module_id=self._module_id)
+            final_reward_pending = bool(
+                not is_custom_lower_cap
+                and res_cfg["order_reward"]
+                and is_milestone_bag_claimable(current_frame.frame_bgr)
+            )
             all_records = (
                 list(submitted_records)
                 + list(refreshed_records)
                 + [tab_final_records[t] for t in sorted(tab_final_records)]
+            )
+            if not final_reward_pending:
+                await clear_resident_persisted_cooldown(
+                    ctx,
+                    module_id=self._module_id,
+                    keep_stage_progress=latest_progress,
+                )
+                ctx.set_module_output(
+                    self._module_id,
+                    ResidentFulfillmentResult(
+                        enabled=True,
+                        submitted_count=total_submitted_wave,
+                        orders_completed_today=completed_today,
+                        daily_cap=effective_daily_cap,
+                        consumed_inventory=consumed_inventory,
+                        unmet_demands={},
+                        records=tuple(all_records),
+                        shortage_modal_dismissed=shortage_dismissed,
+                        refreshed_count=total_refreshed_wave,
+                        stage_progress=latest_progress,
+                        milestones_claimed=total_milestones_wave,
+                    ),
+                )
+                obs_text = (
+                    f"今日满足需求 {latest_progress[0]}/{latest_progress[1]}（已满 {completed_today}/{effective_daily_cap}）"
+                    if latest_progress is not None
+                    else f"今日居民订单已满 {completed_today}/{effective_daily_cap}"
+                )
+                return TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.DAILY,
+                    claimed_made_progress=made_progress,
+                    action_evidences=tuple(action_evidences),
+                    verified_noop=(not made_progress),
+                    verified_noop_reason=(
+                        obs_text if not made_progress else ""
+                    ),
+                    daily_exhaustion=DailyExhaustionEvidence(
+                        kind="resident_daily_cap_reached",
+                        observed_text=obs_text,
+                        current_count=completed_today,
+                        daily_cap=effective_daily_cap,
+                        verified_on_target=entry.verified,
+                        source="ui",
+                    ),
+                    event=task_event,
+                )
+
+            set_resident_runtime_progress_meta(
+                ctx,
+                stage_progress=latest_progress,
+                final_reward_pending_day=ctx.day_key,
             )
             ctx.set_module_output(
                 self._module_id,
@@ -1062,26 +1398,23 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                     enabled=True,
                     submitted_count=total_submitted_wave,
                     orders_completed_today=completed_today,
-                    daily_cap=daily_cap,
+                    daily_cap=effective_daily_cap,
                     consumed_inventory=consumed_inventory,
                     unmet_demands={},
                     records=tuple(all_records),
                     shortage_modal_dismissed=shortage_dismissed,
                     refreshed_count=total_refreshed_wave,
+                    stage_progress=latest_progress,
+                    milestones_claimed=total_milestones_wave,
                 ),
             )
             return TaskExecutionDraft.completed(
-                finish_scope=FinishScope.DAILY,
+                finish_scope=FinishScope.CYCLE,
                 claimed_made_progress=made_progress,
                 action_evidences=tuple(action_evidences),
-                daily_exhaustion=DailyExhaustionEvidence(
-                    kind="resident_daily_cap_reached",
-                    observed_text=f"今日居民订单已满 {completed_today}/{daily_cap}",
-                    current_count=completed_today,
-                    daily_cap=daily_cap,
-                    verified_on_target=entry.verified,
-                    source="ui",
-                ),
+                verified_noop=False,
+                unmet_goal_without_progress=(not made_progress),
+                no_change_attempts=max(no_change_attempts, 1) if not made_progress else 0,
                 event=task_event,
             )
 
@@ -1091,18 +1424,21 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 + list(refreshed_records)
                 + [tab_final_records[t] for t in sorted(tab_final_records)]
             )
+            set_resident_runtime_progress_meta(ctx, stage_progress=latest_progress)
             ctx.set_module_output(
                 self._module_id,
                 ResidentFulfillmentResult(
                     enabled=True,
                     submitted_count=total_submitted_wave,
                     orders_completed_today=completed_today,
-                    daily_cap=daily_cap,
+                    daily_cap=effective_daily_cap,
                     consumed_inventory=consumed_inventory,
                     unmet_demands={},
                     records=tuple(all_records),
                     shortage_modal_dismissed=shortage_dismissed,
                     refreshed_count=total_refreshed_wave,
+                    stage_progress=latest_progress,
+                    milestones_claimed=total_milestones_wave,
                 ),
             )
             return TaskExecutionDraft.completed(
@@ -1131,6 +1467,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             next_due_at_ms=wake_at_ms,
             now_ms=live_now_ms(ctx),
             slot_refresh_at_ms=slot_refresh_at_ms,
+            stage_progress=latest_progress,
         )
 
         # 卡片保留已交付记录 + 4 槽最终状态（含真实冷却 refreshAt；未落入冷却态者保留已刷新记录）
@@ -1146,7 +1483,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 enabled=True,
                 submitted_count=total_submitted_wave,
                 orders_completed_today=completed_today,
-                daily_cap=daily_cap,
+                daily_cap=effective_daily_cap,
                 consumed_inventory=consumed_inventory,
                 unmet_demands={},
                 records=tuple(all_records),
@@ -1155,6 +1492,8 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 next_due_at_ms=wake_at_ms,
                 slot_refresh_at_ms=dict(slot_refresh_at_ms),
                 wake_fallback_used=fallback_used,
+                stage_progress=latest_progress,
+                milestones_claimed=total_milestones_wave,
             ),
         )
 
