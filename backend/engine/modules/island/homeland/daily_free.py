@@ -165,15 +165,7 @@ async def persist_homeland_daily_free_patch(
     module_id: str = HOMELAND_DAILY_MODULE_ID,
 ) -> dict[str, Any]:
     """将每日免费双账本增量持久化写入 `real_engine_daily_ledgers.module_states_json`（无 sink 时写内存镜像）。"""
-    ts_ms = live_now_ms(ctx)
-    cur_day = format_shanghai_day(ts_ms)
-    return await persist_module_daily_state(
-        ctx,
-        module_id,
-        patch,
-        day_key=cur_day,
-        now_ms=ts_ms,
-    )
+    return await persist_module_daily_state(ctx, module_id, patch)
 
 
 # ---------------------------------------------------------------------------
