@@ -34,12 +34,12 @@ from .layout import (
     FARM_DRAG_STEPS,
     FARM_PLANT_DRAG_DURATION_S,
     FARM_POST_DRAG_SETTLE_CAP_S,
-    _FARM_CAMERA_PAN_DONE_KEY,
-    _FARM_LAST_FRAME_KEY,
-    _STAGE1_CAMERA_RESET_KEY,
-    _WRONG_BUILDING_TITLE_KEYWORDS,
-    _is_live_rhythm_farm,
-    _post_click_settle_s,
+    FARM_CAMERA_PAN_DONE_KEY,
+    FARM_LAST_FRAME_KEY,
+    STAGE1_CAMERA_RESET_KEY,
+    WRONG_BUILDING_TITLE_KEYWORDS,
+    is_live_rhythm_farm,
+    post_click_settle_s,
 )
 from .vision import (
     FARM_CAMERA_PAN_END_PT,
@@ -61,9 +61,9 @@ from .vision import (
     FARM_STOCK_ROI,
     FARM_TOPLEFT_CROP_BAR_ROI,
     FarmSeedTrayLayout,
-    _extract_farm_plant_ocr_snapshot,
-    _filter_pre_probe_locked_points,
-    _is_acceptable_replant_panel,
+    extract_farm_plant_ocr_snapshot,
+    filter_pre_probe_locked_points,
+    is_acceptable_replant_panel,
     build_seed_tray_composite_ocr_strip,
     has_farm_seed_plant_tray,
     has_farm_sickle_harvest_tray,
@@ -76,10 +76,10 @@ from .vision import (
     seed_tray_slot_position,
     seed_tray_swipe_plan,
 )
-from .wakeup import _observe_live_stocks_to_ledger
+from .wakeup import observe_live_stocks_to_ledger
 
 
-def _safe_click_farm(
+def safe_click_farm(
     ctx: TaskExecutionContext | CycleContext,
     x: float,
     y: float,
@@ -89,7 +89,7 @@ def _safe_click_farm(
     settle_s: float | None = None,
 ) -> None:
     eff_settle = (
-        _post_click_settle_s(ctx) if settle_s is None else max(0.0, float(settle_s))
+        post_click_settle_s(ctx) if settle_s is None else max(0.0, float(settle_s))
     )
     safe_click(
         ctx,  # type: ignore[arg-type]
@@ -101,7 +101,7 @@ def _safe_click_farm(
     )
 
 
-def _safe_drag_farm(
+def safe_drag_farm(
     ctx: TaskExecutionContext | CycleContext,
     x1: float,
     y1: float,
@@ -114,7 +114,7 @@ def _safe_drag_farm(
     steps: int | None = None,
 ) -> None:
     eff_settle = (
-        _post_click_settle_s(ctx) if settle_s is None else max(0.0, float(settle_s))
+        post_click_settle_s(ctx) if settle_s is None else max(0.0, float(settle_s))
     )
     safe_drag(
         ctx,  # type: ignore[arg-type]
@@ -129,7 +129,7 @@ def _safe_drag_farm(
     )
 
 
-def _dismiss_shortage_modal_farm(
+def dismiss_shortage_modal_farm(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
     *,
@@ -139,30 +139,30 @@ def _dismiss_shortage_modal_farm(
         ctx,
         frame,
         label=label,
-        settle_s=_post_click_settle_s(ctx),
+        settle_s=post_click_settle_s(ctx),
     )
 
 
-def _ensure_stage1_camera_reset_farm(ctx: TaskExecutionContext | CycleContext) -> None:
-    if ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) or ctx.get_module_output(
-        _FARM_CAMERA_PAN_DONE_KEY
+def ensure_stage1_camera_reset_farm(ctx: TaskExecutionContext | CycleContext) -> None:
+    if ctx.get_module_output(STAGE1_CAMERA_RESET_KEY) or ctx.get_module_output(
+        FARM_CAMERA_PAN_DONE_KEY
     ):
         return
     reset_stage1_equip_camera(
         ctx,
-        click_fn=_safe_click_farm,
-        base_settle=_post_click_settle_s(ctx),
+        click_fn=safe_click_farm,
+        base_settle=post_click_settle_s(ctx),
         dismiss_pt=FARM_SAFE_DISMISS_PT,
     )
 
 
-def _ensure_farm_camera_pan(ctx: TaskExecutionContext | CycleContext) -> None:
+def ensure_farm_camera_pan(ctx: TaskExecutionContext | CycleContext) -> None:
     """装备厂视口复位后将镜头居中平移至安全农田核（每波复位后执行一次）。"""
-    if ctx.get_module_output(_FARM_CAMERA_PAN_DONE_KEY):
+    if ctx.get_module_output(FARM_CAMERA_PAN_DONE_KEY):
         return
-    base_settle = _post_click_settle_s(ctx)
+    base_settle = post_click_settle_s(ctx)
     is_live_settle = base_settle > 0.0
-    _safe_drag_farm(
+    safe_drag_farm(
         ctx,
         FARM_CAMERA_PAN_START_PT[0],
         FARM_CAMERA_PAN_START_PT[1],
@@ -172,16 +172,16 @@ def _ensure_farm_camera_pan(ctx: TaskExecutionContext | CycleContext) -> None:
         settle_s=max(0.45, base_settle) if is_live_settle else base_settle,
     )
     # 镜头已从装备厂平移至农田，必须清零装备厂锚点标志，防止后续工厂/选种厂跳过复位直接盲点
-    ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
-    ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, True)
+    ctx.set_module_output(STAGE1_CAMERA_RESET_KEY, False)
+    ctx.set_module_output(FARM_CAMERA_PAN_DONE_KEY, True)
 
 
-def _invalidate_farm_camera_state(ctx: TaskExecutionContext | CycleContext) -> None:
-    ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
-    ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, False)
+def invalidate_farm_camera_state(ctx: TaskExecutionContext | CycleContext) -> None:
+    ctx.set_module_output(STAGE1_CAMERA_RESET_KEY, False)
+    ctx.set_module_output(FARM_CAMERA_PAN_DONE_KEY, False)
 
 
-def _is_frame_clean_hud(
+def is_frame_clean_hud(
     ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
 ) -> bool:
     return is_clean_hud_frame(ctx, frame)
@@ -193,7 +193,7 @@ def _has_red_back_anchor(
     return match_ui_anchor(ctx, frame, "red_back_btn")
 
 
-def _drag_z_sweep_from(
+def drag_z_sweep_from(
     ctx: TaskExecutionContext | CycleContext,
     start_pt: tuple[float, float],
     waypoints: Sequence[tuple[float, float]],
@@ -210,7 +210,7 @@ def _drag_z_sweep_from(
     sx, sy = float(start_pt[0]), float(start_pt[1])
     last_x, last_y = sx, sy
     n_seg_steps = max(1, int(steps_per_segment))
-    post_settle = _post_click_settle_s(ctx)
+    post_settle = post_click_settle_s(ctx)
     eff_delay = max(0.0, float(step_delay_s)) if post_settle > 0.0 else 0.0
 
     driver.mouse_down(sx, sy)
@@ -233,7 +233,7 @@ def _drag_z_sweep_from(
     sleep_interruptible(ctx, post_settle)  # type: ignore[arg-type]
 
 
-def _drag_sickle_z_sweep(
+def drag_sickle_z_sweep(
     ctx: TaskExecutionContext | CycleContext,
     waypoints: Sequence[tuple[float, float]],
     *,
@@ -242,7 +242,7 @@ def _drag_sickle_z_sweep(
     step_delay_s: float = 0.006,
 ) -> None:
     """从真实镰刀中心 (480, 1440) 按压不松手执行多点连贯 Z 字全覆盖收割拖拽。"""
-    _drag_z_sweep_from(
+    drag_z_sweep_from(
         ctx,
         FARM_SICKLE_DRAG_START_PT,
         waypoints,
@@ -252,17 +252,17 @@ def _drag_sickle_z_sweep(
     )
 
 
-def _close_farm_if_not_clean_hud(
+def close_farm_if_not_clean_hud(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
     *,
     label: str,
 ) -> bool:
     """退出农田安全守则：一律先检 check_clean_hud，已自动退回主界面则零点击；未退回才点击上方安全空白 (447, 320)，绝不盲点左下 RED_BACK_PT。"""
-    if _is_frame_clean_hud(ctx, frame):
+    if is_frame_clean_hud(ctx, frame):
         return False
-    base_settle = _post_click_settle_s(ctx)
-    _safe_click_farm(
+    base_settle = post_click_settle_s(ctx)
+    safe_click_farm(
         ctx,
         FARM_SAFE_DISMISS_PT[0],
         FARM_SAFE_DISMISS_PT[1],
@@ -273,7 +273,7 @@ def _close_farm_if_not_clean_hud(
     return True
 
 
-def _withdraw_farm_panel_common(
+def withdraw_farm_panel_common(
     ctx: TaskExecutionContext | CycleContext,
     *,
     shortage_label: str,
@@ -283,16 +283,16 @@ def _withdraw_farm_panel_common(
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
     if ctx.ports is None:
         return
-    last_frame = ctx.get_module_output(_FARM_LAST_FRAME_KEY)
+    last_frame = ctx.get_module_output(FARM_LAST_FRAME_KEY)
     if isinstance(last_frame, CapturedFrame):
         frame = last_frame
     else:
         frame = capture_frame(ctx)  # type: ignore[arg-type]
-    _dismiss_shortage_modal_farm(ctx, frame, label=shortage_label)
-    _close_farm_if_not_clean_hud(ctx, frame, label=close_label)
+    dismiss_shortage_modal_farm(ctx, frame, label=shortage_label)
+    close_farm_if_not_clean_hud(ctx, frame, label=close_label)
 
 
-def _read_farm_panel_ocr(
+def read_farm_panel_ocr(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
     *,
@@ -301,7 +301,7 @@ def _read_farm_panel_ocr(
     read_legacy_stock_rois: bool | None = None,
 ) -> dict[str, Any]:
     use_legacy_rois = (
-        (not _is_live_rhythm_farm(ctx))
+        (not is_live_rhythm_farm(ctx))
         if read_legacy_stock_rois is None
         else bool(read_legacy_stock_rois)
     )
@@ -463,7 +463,7 @@ def _read_farm_panel_ocr(
     }
 
 
-def _evaluate_farm_plant_evidence(
+def evaluate_farm_plant_evidence(
     ctx: TaskExecutionContext,
     *,
     post_frame: CapturedFrame,
@@ -475,14 +475,14 @@ def _evaluate_farm_plant_evidence(
 ) -> tuple[bool, Mapping[str, Any], int, ActionEvidence | None]:
     """公共农田播种后置 OCR 采集与 4 路正交 `ActionEvidence` 构造（供 Z 字全扫与逐块混种共用）。"""
     pre_seed_ocr, pre_empty_ocr, pre_is_plant_prompt = pre_snapshot
-    auto_returned = _is_frame_clean_hud(ctx, post_frame)
+    auto_returned = is_frame_clean_hud(ctx, post_frame)
     post_parsed: Mapping[str, Any] = (
-        {} if auto_returned else _read_farm_panel_ocr(ctx, post_frame)
+        {} if auto_returned else read_farm_panel_ocr(ctx, post_frame)
     )
     post_seed_ocr, post_empty_ocr, post_is_plant_prompt = (
         (None, None, False)
         if auto_returned
-        else _extract_farm_plant_ocr_snapshot(post_parsed, seed_item)
+        else extract_farm_plant_ocr_snapshot(post_parsed, seed_item)
     )
 
     planted_count = 0
@@ -574,18 +574,18 @@ def _is_wrong_surrounding_building(
     if parsed.get("verified"):
         return False
     combined = str(parsed.get("combined_hint") or "")
-    if any(kw in combined for kw in _WRONG_BUILDING_TITLE_KEYWORDS):
+    if any(kw in combined for kw in WRONG_BUILDING_TITLE_KEYWORDS):
         return True
     title_lines = ocr_roi(ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title")  # type: ignore[arg-type]
     official_name, _lv, raw_title = parse_factory_title(title_lines)
     if official_name is not None:
         return True
-    if raw_title and any(kw in raw_title for kw in _WRONG_BUILDING_TITLE_KEYWORDS):
+    if raw_title and any(kw in raw_title for kw in WRONG_BUILDING_TITLE_KEYWORDS):
         return True
     return False
 
 
-def _has_crop_cap_toast(
+def has_crop_cap_toast(
     ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
 ) -> bool:
     """检测农田拖拽后是否弹出「该农作物库存已达上限」类满仓提示条。"""
@@ -607,12 +607,12 @@ def _dismiss_non_farm_panel(
     dismiss_label: str,
 ) -> None:
     if _has_red_back_anchor(ctx, frame):
-        _safe_click_farm(ctx, RED_BACK_PT[0], RED_BACK_PT[1], label=red_back_label)
+        safe_click_farm(ctx, RED_BACK_PT[0], RED_BACK_PT[1], label=red_back_label)
     else:
-        _close_farm_if_not_clean_hud(ctx, frame, label=dismiss_label)
+        close_farm_if_not_clean_hud(ctx, frame, label=dismiss_label)
 
 
-def _inspect_clicked_farm_frame(
+def inspect_clicked_farm_frame(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
     *,
@@ -621,12 +621,12 @@ def _inspect_clicked_farm_frame(
     transit_only: bool = False,
 ) -> tuple[str, CapturedFrame, dict[str, Any] | None]:
     """判定点击农田锚点/邻格后截帧的状态（严格过滤周边建筑红返回、锁田与未知弹窗，零误触解锁按钮）。"""
-    if _is_frame_clean_hud(ctx, frame):
+    if is_frame_clean_hud(ctx, frame):
         return "missed", frame, None
 
     # 农田面板（空地/熟田/生长中）左下角永不出现红色返回箭头；凡命中 red_back_btn 一律为误入周边建筑面板（如装备厂）
     if _has_red_back_anchor(ctx, frame):
-        _safe_click_farm(
+        safe_click_farm(
             ctx,
             RED_BACK_PT[0],
             RED_BACK_PT[1],
@@ -639,7 +639,7 @@ def _inspect_clicked_farm_frame(
     if transit_only:
         return "growing", frame, {}
 
-    parsed = _read_farm_panel_ocr(
+    parsed = read_farm_panel_ocr(
         ctx,
         frame,
         read_crop_bar=read_crop_bar,
@@ -672,14 +672,14 @@ def _inspect_clicked_farm_frame(
         )
         return "locked", frame, parsed
 
-    _observe_live_stocks_to_ledger(
+    observe_live_stocks_to_ledger(
         ctx, parsed.get("crop_stock"), parsed.get("seed_stock")
     )
     if parsed["is_live_harvest_prompt"]:
         return "mature", frame, parsed
     if parsed["is_growing_plot_panel"]:
         return "growing", frame, parsed
-    if _is_acceptable_replant_panel(parsed):
+    if is_acceptable_replant_panel(parsed):
         return "empty", frame, parsed
     _dismiss_non_farm_panel(
         ctx,
@@ -690,7 +690,7 @@ def _inspect_clicked_farm_frame(
     return "unknown", frame, parsed
 
 
-def _reset_and_enter_column_head(
+def reset_and_enter_column_head(
     ctx: TaskExecutionContext | CycleContext,
     col: int,
     *,
@@ -701,13 +701,13 @@ def _reset_and_enter_column_head(
 ) -> tuple[str, CapturedFrame | None, dict[str, Any] | None]:
     """经装备厂 HUD 复位回干净主界面 → 零拖动直点 1 号田 (235, 1185) → 沿 NW (298, 785) 步进至第 `col` 排排头。"""
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
-    _invalidate_farm_camera_state(ctx)
-    _ensure_stage1_camera_reset_farm(ctx)
+    invalidate_farm_camera_state(ctx)
+    ensure_stage1_camera_reset_farm(ctx)
 
-    base_settle = _post_click_settle_s(ctx)
+    base_settle = post_click_settle_s(ctx)
     transit_settle = min(base_settle, 0.12) if base_settle > 0.0 else 0.0
     p1_is_transit = (col > 0) or target_transit_only
-    _safe_click_farm(
+    safe_click_farm(
         ctx,
         FARM_PLOT1_ANCHOR_PT[0],
         FARM_PLOT1_ANCHOR_PT[1],
@@ -715,8 +715,8 @@ def _reset_and_enter_column_head(
         settle_s=transit_settle if p1_is_transit else None,
     )
     frame = capture_frame(ctx)  # type: ignore[arg-type]
-    ctx.set_module_output(_FARM_LAST_FRAME_KEY, frame)
-    state, frame, parsed = _inspect_clicked_farm_frame(
+    ctx.set_module_output(FARM_LAST_FRAME_KEY, frame)
+    state, frame, parsed = inspect_clicked_farm_frame(
         ctx,
         frame,
         read_crop_bar=read_crop_bar,
@@ -726,7 +726,7 @@ def _reset_and_enter_column_head(
     if state not in ("mature", "empty", "growing"):
         # 点击 1 号田锚点可能已命中周边建筑/锁田并拉偏镜头，失败返回前必须失效相机复位缓存，
         # 避免回退到 _enter_farm_panel_common 时跳过装备厂复位而在偏移镜头上叠加平移。
-        _invalidate_farm_camera_state(ctx)
+        invalidate_farm_camera_state(ctx)
         return state, frame, parsed
 
     if col <= 0:
@@ -736,17 +736,17 @@ def _reset_and_enter_column_head(
     for nw_idx in range(col):
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
         if cur_frame is not None:
-            _close_farm_if_not_clean_hud(
+            close_farm_if_not_clean_hud(
                 ctx, cur_frame, label=f"{label_prefix}:col{col}:nw_close_{nw_idx}"
             )
         hud_frame = capture_frame(ctx)  # type: ignore[arg-type]
         if is_neighbor_target_locked_on_hud(hud_frame.frame_bgr, FARM_NEIGHBOR_NW_PT):
-            ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
-            _invalidate_farm_camera_state(ctx)
+            ctx.set_module_output(FARM_LAST_FRAME_KEY, None)
+            invalidate_farm_camera_state(ctx)
             return "locked", hud_frame, None
 
         nw_is_transit = (nw_idx < col - 1) or target_transit_only
-        _safe_click_farm(
+        safe_click_farm(
             ctx,
             FARM_NEIGHBOR_NW_PT[0],
             FARM_NEIGHBOR_NW_PT[1],
@@ -754,8 +754,8 @@ def _reset_and_enter_column_head(
             settle_s=transit_settle if nw_is_transit else None,
         )
         next_frame = capture_frame(ctx)  # type: ignore[arg-type]
-        ctx.set_module_output(_FARM_LAST_FRAME_KEY, next_frame)
-        state, next_frame, parsed = _inspect_clicked_farm_frame(
+        ctx.set_module_output(FARM_LAST_FRAME_KEY, next_frame)
+        state, next_frame, parsed = inspect_clicked_farm_frame(
             ctx,
             next_frame,
             read_crop_bar=read_crop_bar,
@@ -764,13 +764,13 @@ def _reset_and_enter_column_head(
         )
         cur_frame = next_frame
         if state not in ("mature", "empty", "growing"):
-            _invalidate_farm_camera_state(ctx)
+            invalidate_farm_camera_state(ctx)
             return state, next_frame, parsed
 
     return state, cur_frame, parsed
 
 
-def _step_sw_to_next_plot(
+def step_sw_to_next_plot(
     ctx: TaskExecutionContext | CycleContext,
     *,
     current_frame: CapturedFrame | None,
@@ -782,14 +782,14 @@ def _step_sw_to_next_plot(
     """关闭当前田块面板回干净主界面（保持当前田居中于 (447, 875)），预检锁田胶囊后点击西南邻格 SW (298, 965)。"""
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
     if current_frame is not None:
-        _close_farm_if_not_clean_hud(ctx, current_frame, label=f"{label}:close_prev")
+        close_farm_if_not_clean_hud(ctx, current_frame, label=f"{label}:close_prev")
     hud_frame = capture_frame(ctx)  # type: ignore[arg-type]
     if is_neighbor_target_locked_on_hud(hud_frame.frame_bgr, FARM_NEIGHBOR_SW_PT):
-        ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+        ctx.set_module_output(FARM_LAST_FRAME_KEY, None)
         return "locked", hud_frame, None
 
-    base_settle = _post_click_settle_s(ctx)
-    _safe_click_farm(
+    base_settle = post_click_settle_s(ctx)
+    safe_click_farm(
         ctx,
         FARM_NEIGHBOR_SW_PT[0],
         FARM_NEIGHBOR_SW_PT[1],
@@ -799,8 +799,8 @@ def _step_sw_to_next_plot(
         else None,
     )
     next_frame = capture_frame(ctx)  # type: ignore[arg-type]
-    ctx.set_module_output(_FARM_LAST_FRAME_KEY, next_frame)
-    return _inspect_clicked_farm_frame(
+    ctx.set_module_output(FARM_LAST_FRAME_KEY, next_frame)
+    return inspect_clicked_farm_frame(
         ctx,
         next_frame,
         read_crop_bar=read_crop_bar,
@@ -809,7 +809,7 @@ def _step_sw_to_next_plot(
     )
 
 
-def _enter_farm_panel_common(
+def enter_farm_panel_common(
     ctx: TaskExecutionContext | CycleContext,
     *,
     purpose: Literal["harvest", "replant"],
@@ -819,8 +819,8 @@ def _enter_farm_panel_common(
     """农田收割与补种共享进场探查：装备厂视口复位 + 农田居中平移 + 5 点安全探查 + 锁田过滤 + 误入红返。"""
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
     if not skip_camera_reset:
-        _ensure_stage1_camera_reset_farm(ctx)
-        _ensure_farm_camera_pan(ctx)
+        ensure_stage1_camera_reset_farm(ctx)
+        ensure_farm_camera_pan(ctx)
 
     hud_ref = getattr(ctx, "last_clean_hud_frame", None)
     hud_bgr = hud_ref.frame_bgr if isinstance(hud_ref, CapturedFrame) else None
@@ -829,7 +829,7 @@ def _enter_farm_panel_common(
         if (skip_camera_reset and purpose == "replant")
         else FARM_PLOT_PROBE_PTS
     )
-    candidates, locked_skipped = _filter_pre_probe_locked_points(hud_bgr, probe_source)
+    candidates, locked_skipped = filter_pre_probe_locked_points(hud_bgr, probe_source)
 
     last_frame: CapturedFrame | None = None
     last_parsed: dict[str, Any] | None = None
@@ -839,17 +839,17 @@ def _enter_farm_panel_common(
     for seq_idx, (orig_idx, pt) in enumerate(candidates):
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
         lbl = open_label if seq_idx == 0 else f"{open_label}:probe_{orig_idx}"
-        _safe_click_farm(ctx, pt[0], pt[1], label=lbl)
+        safe_click_farm(ctx, pt[0], pt[1], label=lbl)
         frame = capture_frame(ctx)  # type: ignore[arg-type]
-        ctx.set_module_output(_FARM_LAST_FRAME_KEY, frame)
-        _dismiss_shortage_modal_farm(ctx, frame)
+        ctx.set_module_output(FARM_LAST_FRAME_KEY, frame)
+        dismiss_shortage_modal_farm(ctx, frame)
         last_frame = frame
 
         # 点到海面/空地仍停留在干净主界面：直接探查下一个候选点
-        if _is_frame_clean_hud(ctx, frame):
+        if is_frame_clean_hud(ctx, frame):
             continue
 
-        parsed = _read_farm_panel_ocr(ctx, frame)
+        parsed = read_farm_panel_ocr(ctx, frame)
         last_parsed = parsed
 
         # 1. 未解锁农田文案命中：显式跳过并关闭后继续探查
@@ -885,7 +885,7 @@ def _enter_farm_panel_common(
                     saw_growing_plot = True
                     if fallback_harvest_result is None:
                         fallback_harvest_result = (frame, parsed)
-                    _close_farm_if_not_clean_hud(
+                    close_farm_if_not_clean_hud(
                         ctx, frame, label="task:farm:dismiss_growing_plot"
                     )
                     continue
@@ -900,7 +900,7 @@ def _enter_farm_panel_common(
             break
 
         # purpose == "replant"
-        if _is_acceptable_replant_panel(parsed):
+        if is_acceptable_replant_panel(parsed):
             return {
                 "ok": True,
                 "frame": frame,
@@ -912,7 +912,7 @@ def _enter_farm_panel_common(
 
         if parsed["is_growing_plot_panel"] or parsed["is_live_harvest_prompt"]:
             saw_growing_plot = True
-            _close_farm_if_not_clean_hud(
+            close_farm_if_not_clean_hud(
                 ctx, frame, label="task:farm:dismiss_non_empty_plot"
             )
             continue
@@ -931,7 +931,7 @@ def _enter_farm_panel_common(
         }
 
     if purpose == "replant" and saw_growing_plot:
-        ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+        ctx.set_module_output(FARM_LAST_FRAME_KEY, None)
         return {
             "ok": True,
             "frame": last_frame,
@@ -951,7 +951,7 @@ def _enter_farm_panel_common(
     }
 
 
-def _swipe_seed_tray_to_page(
+def swipe_seed_tray_to_page(
     ctx: TaskExecutionContext | CycleContext,
     *,
     current_page: int,
@@ -972,7 +972,7 @@ def _swipe_seed_tray_to_page(
     while cur != target_page:
         sx, sy = start_pt if step_dir > 0 else end_pt
         ex, ey = end_pt if step_dir > 0 else start_pt
-        _safe_drag_farm(
+        safe_drag_farm(
             ctx,
             sx,
             sy,
@@ -998,14 +998,14 @@ def drag_seed_to_selected_plot(
         unlocked_seeds=unlocked_seeds,
         layout=FARM_SEED_TRAY_LAYOUT,
     )
-    next_page = _swipe_seed_tray_to_page(
+    next_page = swipe_seed_tray_to_page(
         ctx,
         current_page=current_tray_page,
         target_page=target_page,
         unlocked_seeds=unlocked_seeds,
     )
-    plant_settle = _post_click_settle_s(ctx)
-    _safe_drag_farm(
+    plant_settle = post_click_settle_s(ctx)
+    safe_drag_farm(
         ctx,
         bag_x,
         bag_y,
@@ -1021,31 +1021,31 @@ def drag_seed_to_selected_plot(
         ),
     )
     post_frame = capture_frame(ctx)  # type: ignore[arg-type]
-    ctx.set_module_output(_FARM_LAST_FRAME_KEY, post_frame)
+    ctx.set_module_output(FARM_LAST_FRAME_KEY, post_frame)
     return next_page, post_frame
 
 
 __all__ = [
-    "_close_farm_if_not_clean_hud",
-    "_dismiss_shortage_modal_farm",
-    "_drag_sickle_z_sweep",
-    "_drag_z_sweep_from",
-    "_ensure_farm_camera_pan",
-    "_ensure_stage1_camera_reset_farm",
-    "_enter_farm_panel_common",
-    "_evaluate_farm_plant_evidence",
-    "_has_crop_cap_toast",
     "_has_red_back_anchor",
-    "_inspect_clicked_farm_frame",
-    "_invalidate_farm_camera_state",
-    "_is_frame_clean_hud",
     "_is_wrong_surrounding_building",
-    "_read_farm_panel_ocr",
-    "_reset_and_enter_column_head",
-    "_safe_click_farm",
-    "_safe_drag_farm",
-    "_step_sw_to_next_plot",
-    "_swipe_seed_tray_to_page",
-    "_withdraw_farm_panel_common",
+    "close_farm_if_not_clean_hud",
+    "dismiss_shortage_modal_farm",
     "drag_seed_to_selected_plot",
+    "drag_sickle_z_sweep",
+    "drag_z_sweep_from",
+    "ensure_farm_camera_pan",
+    "ensure_stage1_camera_reset_farm",
+    "enter_farm_panel_common",
+    "evaluate_farm_plant_evidence",
+    "has_crop_cap_toast",
+    "inspect_clicked_farm_frame",
+    "invalidate_farm_camera_state",
+    "is_frame_clean_hud",
+    "read_farm_panel_ocr",
+    "reset_and_enter_column_head",
+    "safe_click_farm",
+    "safe_drag_farm",
+    "step_sw_to_next_plot",
+    "swipe_seed_tray_to_page",
+    "withdraw_farm_panel_common",
 ]

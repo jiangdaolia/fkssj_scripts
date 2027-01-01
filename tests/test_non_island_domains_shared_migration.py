@@ -105,7 +105,8 @@ def test_recruit_tasks_inherit_explicit_public_shared_bases() -> None:
 
 def test_rewarded_ad_recheck_and_stage_afk_5h_cooldown_are_single_source() -> None:
     from backend.engine.modules.battle import stage_ad_afk
-    from backend.engine.modules.welfare import ad_shop, daily
+    from backend.engine.modules.welfare import ad_shop
+    from backend.engine.modules.welfare.daily import idle_chest
     from backend.engine.rewarded_ad_ledger import (
         read_ad_recheck_due_at_ms as ledger_read_ad_recheck_due_at_ms,
     )
@@ -117,4 +118,4 @@ def test_rewarded_ad_recheck_and_stage_afk_5h_cooldown_are_single_source() -> No
     assert shared_read_ad_recheck_due_at_ms is ledger_read_ad_recheck_due_at_ms
     assert ad_shop.read_ad_recheck_due_at_ms is ledger_read_ad_recheck_due_at_ms
     assert stage_ad_afk.sample_5h_cooldown_ms is sample_5h_cooldown_ms
-    assert daily._sample_5h_cooldown_ms is sample_5h_cooldown_ms
+    assert idle_chest.sample_5h_cooldown_ms is sample_5h_cooldown_ms

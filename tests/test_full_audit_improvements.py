@@ -44,7 +44,7 @@ from backend.engine.modules.hero.free_recruit import (
 from backend.engine.modules.island.museum.vision import parse_countdown_seconds
 from backend.engine.modules.island.resident.vision import _FRACTION_TOKEN_RE
 from backend.engine.shared.time_utils import parse_duration_seconds_optional
-from backend.engine.modules.island.farm import _format_farm_wait_summary
+from backend.engine.modules.island.farm import format_farm_wait_summary
 from backend.engine.modules.island.gather.diving import parse_diving_top_anchor
 from backend.engine.modules.island.resident import ResidentOrderSnapshot, _evaluate_order_snapshot
 from backend.engine.modules.world.radar.vision import (
@@ -77,8 +77,8 @@ def test_city_war_pre_open_grace_prevents_premature_exit_before_20_02() -> None:
 def test_farm_wait_summary_distinguishes_planted_crops_from_empty_field() -> None:
     """农田补种后若成熟时长待采样，不得误报「暂无在田作物」。"""
     ts = _shanghai_ms(2026, 12, 26, 13, 49, 1)
-    assert "暂无在田作物" in _format_farm_wait_summary(ts, "farm_fallback_5m", has_planted_crops=False)
-    planted_msg = _format_farm_wait_summary(ts, "farm_fallback_5m", has_planted_crops=True)
+    assert "暂无在田作物" in format_farm_wait_summary(ts, "farm_fallback_5m", has_planted_crops=False)
+    planted_msg = format_farm_wait_summary(ts, "farm_fallback_5m", has_planted_crops=True)
     assert "已补种作物" in planted_msg
     assert "暂无在田作物" not in planted_msg
 

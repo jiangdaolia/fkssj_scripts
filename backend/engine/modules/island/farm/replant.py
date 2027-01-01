@@ -31,7 +31,7 @@ from backend.engine.shared.vision_io import capture_frame, raise_if_interrupted
 from backend.vision.ports import CapturedFrame
 
 from .demand import (
-    sync_farm_seed_demands_to_table as _sync_farm_seed_demands_to_table,
+    sync_farm_seed_demands_to_table,
 )
 from .grid import (
     FARM_MAX_COLUMNS,
@@ -41,40 +41,40 @@ from .grid import (
     walk_lattice_empty_plots,
 )
 from .layout import (
-    _FARM_FRESH_PLANTED_META_KEY,
-    _FARM_LAST_FRAME_KEY,
-    _FARM_SKIP_GATE_KEY,
-    _resolve_farm_cfg,
+    FARM_FRESH_PLANTED_META_KEY,
+    FARM_LAST_FRAME_KEY,
+    FARM_SKIP_GATE_KEY,
+    resolve_farm_cfg,
 )
 from .navigation import (
-    _close_farm_if_not_clean_hud,
-    _dismiss_shortage_modal_farm,
-    _drag_z_sweep_from,
-    _enter_farm_panel_common,
-    _evaluate_farm_plant_evidence,
-    _has_crop_cap_toast,
-    _invalidate_farm_camera_state,
-    _is_frame_clean_hud,
-    _reset_and_enter_column_head,
-    _step_sw_to_next_plot,
-    _swipe_seed_tray_to_page,
+    close_farm_if_not_clean_hud,
+    dismiss_shortage_modal_farm,
+    drag_z_sweep_from,
+    enter_farm_panel_common,
+    evaluate_farm_plant_evidence,
+    has_crop_cap_toast,
+    invalidate_farm_camera_state,
+    is_frame_clean_hud,
+    reset_and_enter_column_head,
+    step_sw_to_next_plot,
+    swipe_seed_tray_to_page,
     drag_seed_to_selected_plot,
 )
 from .vision import (
     FARM_SEED_TRAY_LAYOUT,
     FARM_SICKLE_Z_PATH_PRIMARY,
-    _extract_farm_plant_ocr_snapshot,
-    _parse_growing_plot_info,
+    extract_farm_plant_ocr_snapshot,
+    parse_growing_plot_info,
     judge_crop_full,
     seed_tray_slot_position,
 )
 from .wakeup import (
-    _load_observed_crop_durations_s,
-    _observe_live_stocks_to_ledger,
-    _persist_farm_plots,
-    _persist_observed_crop_durations_s,
-    _resolve_dynamic_crop_cap,
-    _resolve_farm_plots_fact,
+    load_observed_crop_durations_s,
+    observe_live_stocks_to_ledger,
+    persist_farm_plots,
+    persist_observed_crop_durations_s,
+    resolve_dynamic_crop_cap,
+    resolve_farm_plots_fact,
 )
 
 
@@ -139,7 +139,7 @@ def handle_no_empty_plots_short_circuit(
     pass1_planted_by_crop: Mapping[str, int],
 ) -> TaskExecutionDraft:
     """短路路径 1：无空地（含首趟原地已种完或全田生长中）——清空 farm 需求行并零点击收敛。"""
-    _sync_farm_seed_demands_to_table(
+    sync_farm_seed_demands_to_table(
         ctx,
         task_id=task_id,
         missing_seeds={},
@@ -211,7 +211,7 @@ async def handle_empty_plan_short_circuit(
 ) -> TaskExecutionDraft:
     """短路路径 2：有空地但无立即可种计划（满仓 / 无外部需求 / 缺种写入 farm 需求行不阻塞）。"""
     if removed_plot_ids:
-        await _persist_farm_plots(
+        await persist_farm_plots(
             ctx,
             {},
             remove_plots=removed_plot_ids,
@@ -225,7 +225,7 @@ async def handle_empty_plan_short_circuit(
 
     wave_state["replant_runs"] = int(wave_state.get("replant_runs", 0)) + 1
 
-    recorded_seed_demands = _sync_farm_seed_demands_to_table(
+    recorded_seed_demands = sync_farm_seed_demands_to_table(
         ctx,
         task_id=task_id,
         missing_seeds=missing_seeds,
@@ -345,7 +345,7 @@ async def record_replant_planted_plots(
 ) -> None:
     """持久化补种新增地块、自学习生长时长、扣减空地数并回写账本种子与在田增量。"""
     ts_ms = live_now_ms(ctx)  # type: ignore[arg-type]
-    _pc, post_rem_s = _parse_growing_plot_info(post_header_text)
+    _pc, post_rem_s = parse_growing_plot_info(post_header_text)
     mature_at_ms: int | None = None
     if post_rem_s > 0:
         mature_at_ms = ts_ms + int(post_rem_s) * 1000
@@ -393,7 +393,7 @@ async def record_replant_planted_plots(
             )
         )
 
-    state.saved_state = await _persist_farm_plots(
+    state.saved_state = await persist_farm_plots(
         ctx,
         upsert_batch,
         remove_plots=state.pending_removes if state.pending_removes else None,
@@ -490,7 +490,7 @@ async def execute_lattice_walk_replant(
                 plan_cursor += 1
                 continue
 
-            pre_snapshot = _extract_farm_plant_ocr_snapshot(cur_parsed, seed_item)
+            pre_snapshot = extract_farm_plant_ocr_snapshot(cur_parsed, seed_item)
             state.current_tray_page, post_frame = drag_seed_to_selected_plot(
                 ctx,
                 crop_name=crop_name,
@@ -500,8 +500,8 @@ async def execute_lattice_walk_replant(
             )
             open_frame = post_frame
 
-            post_is_clean_hud = _is_frame_clean_hud(ctx, post_frame)
-            if not post_is_clean_hud and _dismiss_shortage_modal_farm(
+            post_is_clean_hud = is_frame_clean_hud(ctx, post_frame)
+            if not post_is_clean_hud and dismiss_shortage_modal_farm(
                 ctx, post_frame, label="task:farm_plant:shortage_close"
             ):
                 _record_missing_seed_shortage(
@@ -511,7 +511,7 @@ async def execute_lattice_walk_replant(
                 continue
 
             auto_returned, post_parsed, _planted_cnt, ev = (
-                _evaluate_farm_plant_evidence(
+                evaluate_farm_plant_evidence(
                     ctx,
                     post_frame=post_frame,
                     crop_name=crop_name,
@@ -521,7 +521,7 @@ async def execute_lattice_walk_replant(
                     is_z_sweep=False,
                 )
             )
-            if not auto_returned and _has_crop_cap_toast(ctx, post_frame):
+            if not auto_returned and has_crop_cap_toast(ctx, post_frame):
                 state.full_crops_set.add(crop_name)
                 state.live_red_full_crops.add(crop_name)
                 plan_cursor += 1
@@ -564,7 +564,7 @@ async def execute_lattice_walk_replant(
             return open_frame, True
         return open_frame, False
 
-    stage1_farm_fact = _resolve_farm_plots_fact(ctx, state.farm_cfg)
+    stage1_farm_fact = resolve_farm_plots_fact(ctx, state.farm_cfg)
     ocr_flags = {
         "crop_bar_fresh": bool(
             stage1_farm_fact.crop_stock
@@ -596,7 +596,7 @@ async def execute_lattice_walk_replant(
         label_prefix: str,
         target_transit_only: bool = False,
     ) -> tuple[str, CapturedFrame | None, dict[str, Any] | None]:
-        st, fr, pa = _reset_and_enter_column_head(
+        st, fr, pa = reset_and_enter_column_head(
             c,
             col=col,
             label_prefix=label_prefix,
@@ -617,7 +617,7 @@ async def execute_lattice_walk_replant(
         label: str,
         transit_only: bool = False,
     ) -> tuple[str, CapturedFrame | None, dict[str, Any] | None]:
-        st, fr, pa = _step_sw_to_next_plot(
+        st, fr, pa = step_sw_to_next_plot(
             c,
             current_frame=current_frame,
             label=label,
@@ -637,24 +637,24 @@ async def execute_lattice_walk_replant(
         label_prefix="task:farm_replant",
         enter_col_head=_replant_enter_col_head,
         step_sw=_replant_step_sw,
-        close_panel=_close_farm_if_not_clean_hud,
-        clear_last_frame=lambda: ctx.set_module_output(_FARM_LAST_FRAME_KEY, None),
+        close_panel=close_farm_if_not_clean_hud,
+        clear_last_frame=lambda: ctx.set_module_output(FARM_LAST_FRAME_KEY, None),
         on_empty_plot=_plant_on_empty_lattice_plot,
         should_stop=_should_stop_lattice_replant,
         preopened=preopened,
         mark_locked_on_end=True,
     )
     if unconsumed_preopened is not None:
-        _close_farm_if_not_clean_hud(
+        close_farm_if_not_clean_hud(
             ctx,
             unconsumed_preopened.frame,
             label="task:farm_replant_probe:cleanup_close",
         )
-        ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+        ctx.set_module_output(FARM_LAST_FRAME_KEY, None)
 
     state.plant_plan = []
     state.panel_auto_returned = True
-    _invalidate_farm_camera_state(ctx)
+    invalidate_farm_camera_state(ctx)
 
 
 async def execute_single_crop_z_sweep_replant(
@@ -670,22 +670,22 @@ async def execute_single_crop_z_sweep_replant(
         unlocked_seeds=state.unlocked_seeds,
         layout=FARM_SEED_TRAY_LAYOUT,
     )
-    state.current_tray_page = _swipe_seed_tray_to_page(
+    state.current_tray_page = swipe_seed_tray_to_page(
         ctx,
         current_page=state.current_tray_page,
         target_page=target_page,
         unlocked_seeds=state.unlocked_seeds,
     )
-    pre_snapshot = _extract_farm_plant_ocr_snapshot(cur_parsed, sweep_seed)
-    _drag_z_sweep_from(
+    pre_snapshot = extract_farm_plant_ocr_snapshot(cur_parsed, sweep_seed)
+    drag_z_sweep_from(
         ctx,
         (bag_x, bag_y),
         FARM_SICKLE_Z_PATH_PRIMARY,
         label=f"task:farm_plant_z_sweep:{sweep_crop}",
     )
     post_frame = capture_frame(ctx)  # type: ignore[arg-type]
-    ctx.set_module_output(_FARM_LAST_FRAME_KEY, post_frame)
-    if _dismiss_shortage_modal_farm(
+    ctx.set_module_output(FARM_LAST_FRAME_KEY, post_frame)
+    if dismiss_shortage_modal_farm(
         ctx, post_frame, label="task:farm_plant_z_sweep:shortage_close"
     ):
         _record_missing_seed_shortage(
@@ -694,7 +694,7 @@ async def execute_single_crop_z_sweep_replant(
         state.plant_plan = []
         return cur_parsed
 
-    auto_returned, post_parsed, swept_count, sweep_ev = _evaluate_farm_plant_evidence(
+    auto_returned, post_parsed, swept_count, sweep_ev = evaluate_farm_plant_evidence(
         ctx,
         post_frame=post_frame,
         crop_name=sweep_crop,
@@ -740,7 +740,7 @@ async def execute_mixed_per_plot_replant(
         if state.panel_auto_returned:
             if int(state.wave_state.get("remaining_empty", 0)) <= 0:
                 break
-            reprobe = _enter_farm_panel_common(
+            reprobe = enter_farm_panel_common(
                 ctx,
                 purpose="replant",
                 open_label="task:farm:open:next_plot",
@@ -753,7 +753,7 @@ async def execute_mixed_per_plot_replant(
             ):
                 break
             cur_parsed = reprobe["parsed"]
-            _observe_live_stocks_to_ledger(
+            observe_live_stocks_to_ledger(
                 ctx, cur_parsed.get("crop_stock"), cur_parsed.get("seed_stock")
             )
             state.current_tray_page = 0
@@ -771,7 +771,7 @@ async def execute_mixed_per_plot_replant(
             state.next_plot_candidate += 1
         plot_idx = state.next_plot_candidate
 
-        pre_snapshot = _extract_farm_plant_ocr_snapshot(cur_parsed, seed_item)
+        pre_snapshot = extract_farm_plant_ocr_snapshot(cur_parsed, seed_item)
         state.current_tray_page, post_frame = drag_seed_to_selected_plot(
             ctx,
             crop_name=crop_name,
@@ -779,7 +779,7 @@ async def execute_mixed_per_plot_replant(
             current_tray_page=state.current_tray_page,
             label=f"task:farm_plant:{crop_name}:plot_{plot_idx}",
         )
-        if _dismiss_shortage_modal_farm(
+        if dismiss_shortage_modal_farm(
             ctx, post_frame, label="task:farm_plant:shortage_close"
         ):
             _record_missing_seed_shortage(
@@ -787,7 +787,7 @@ async def execute_mixed_per_plot_replant(
             )
             continue
 
-        auto_returned, post_parsed, _planted_cnt, ev = _evaluate_farm_plant_evidence(
+        auto_returned, post_parsed, _planted_cnt, ev = evaluate_farm_plant_evidence(
             ctx,
             post_frame=post_frame,
             crop_name=crop_name,
@@ -860,8 +860,8 @@ async def finalize_replant_phase_draft(
         merged_by_crop[c_k] = merged_by_crop.get(c_k, 0) + c_cnt
 
     if state.durations_dirty:
-        await _persist_observed_crop_durations_s(ctx, state.observed_crop_durations_s)
-    ctx.set_module_output(_FARM_FRESH_PLANTED_META_KEY, state.fresh_planted_meta)
+        await persist_observed_crop_durations_s(ctx, state.observed_crop_durations_s)
+    ctx.set_module_output(FARM_FRESH_PLANTED_META_KEY, state.fresh_planted_meta)
 
     replant_next_mature_ms: int | None = None
     if state.active_lattice_map is not None:
@@ -893,7 +893,7 @@ async def finalize_replant_phase_draft(
                     for p in unlocked_after
                 )
             )
-            prev_gate = ctx.get_module_output(_FARM_SKIP_GATE_KEY)
+            prev_gate = ctx.get_module_output(FARM_SKIP_GATE_KEY)
             gate_dict = dict(prev_gate) if isinstance(prev_gate, Mapping) else {}
             gate_dict.update(
                 {
@@ -905,7 +905,7 @@ async def finalize_replant_phase_draft(
                     "farm_lattice": state.active_lattice_map,
                 }
             )
-            ctx.set_module_output(_FARM_SKIP_GATE_KEY, gate_dict)
+            ctx.set_module_output(FARM_SKIP_GATE_KEY, gate_dict)
 
     replant_res = FarmReplantResult(
         enabled=True,
@@ -966,7 +966,7 @@ async def finalize_replant_phase_draft(
         )
 
     remaining_after = int(state.wave_state.get("remaining_empty", 0))
-    _sync_farm_seed_demands_to_table(
+    sync_farm_seed_demands_to_table(
         ctx,
         task_id=task_id,
         missing_seeds=state.missing_seeds,
@@ -996,7 +996,7 @@ async def execute_replant_phase(
     """补种主执行协调入口：分派短路路径、实时满仓复筛、晶格/Z字/逐块播种与收尾。"""
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
     ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
-    farm_cfg = ps.get("farm_cfg") or _resolve_farm_cfg(ctx)
+    farm_cfg = ps.get("farm_cfg") or resolve_farm_cfg(ctx)
     wave_state: dict[str, Any] = ps.get("wave_state") or {}
     available_empty = int(ps.get("available_empty", 0))
     replant_plan: FarmReplantPlan | None = ps.get("replant_plan")
@@ -1026,7 +1026,7 @@ async def execute_replant_phase(
     dynamic_crop_cap = (
         replant_plan.dynamic_crop_cap
         if replant_plan is not None
-        else _resolve_dynamic_crop_cap(ctx)
+        else resolve_dynamic_crop_cap(ctx)
     )
     full_crops_set: set[str] = set(replant_plan.full_crops if replant_plan else ())
     all_targets_full = bool(replant_plan.all_targets_full) if replant_plan else False
@@ -1074,7 +1074,7 @@ async def execute_replant_phase(
         full_crops_set=full_crops_set,
     )
     if not plant_plan:
-        _sync_farm_seed_demands_to_table(
+        sync_farm_seed_demands_to_table(
             ctx,
             task_id=task_id,
             missing_seeds=missing_seeds,
@@ -1103,7 +1103,7 @@ async def execute_replant_phase(
             verified_noop_reason="农田面板红条满仓复核：待播品种均已满仓，静默停种",
         )
 
-    raw_fresh_meta = ctx.get_module_output(_FARM_FRESH_PLANTED_META_KEY)
+    raw_fresh_meta = ctx.get_module_output(FARM_FRESH_PLANTED_META_KEY)
     active_lattice_map: FarmLatticeState | None = (
         ps.get("farm_lattice")
         if isinstance(ps.get("farm_lattice"), FarmLatticeState)
@@ -1135,7 +1135,7 @@ async def execute_replant_phase(
         },
         pending_removes=list(removed_plot_ids),
         saved_state=ctx.runtime_state,
-        observed_crop_durations_s=_load_observed_crop_durations_s(ctx),
+        observed_crop_durations_s=load_observed_crop_durations_s(ctx),
         fresh_planted_meta=(
             dict(raw_fresh_meta) if isinstance(raw_fresh_meta, Mapping) else {}
         ),

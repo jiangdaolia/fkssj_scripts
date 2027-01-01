@@ -47,11 +47,11 @@ from backend.engine.modules.island.factory.layout import (
     FACT_FACTORY_SNAPSHOT,
     FACTORY_DETAIL_ROI,
     FACTORY_QUEUE_ROI,
-    _HUMAN_YIELD_SIGNALS,
+    HUMAN_YIELD_SIGNALS,
 )
 from backend.engine.modules.island.factory.vision import (
-    _count_occupied_queue_slots_visual_fac,
-    _has_visual_queue_slot_cards_fac,
+    count_occupied_queue_slots_visual_fac,
+    has_visual_queue_slot_cards_fac,
     parse_named_counts,
 )
 from backend.engine.pipeline_types import (
@@ -80,7 +80,7 @@ from backend.vision.pipeline import parse_fraction
 from backend.vision.ports import CapturedFrame, OperationInterruptedError
 
 
-def _post_click_settle_s_fac(ctx: TaskExecutionContext | CycleContext) -> float:
+def post_click_settle_s_fac(ctx: TaskExecutionContext | CycleContext) -> float:
     """工厂专属点击稳定等待：默认收紧至 `DEFAULT_FACTORY_POST_CLICK_SETTLE_S` (0.10s)，离线 0.0 仍保持 0.0。"""
     if hasattr(ctx, "factory_post_click_settle_s"):
         raw_fac = getattr(ctx, "factory_post_click_settle_s")
@@ -101,7 +101,7 @@ def _post_click_settle_s_fac(ctx: TaskExecutionContext | CycleContext) -> float:
 FACTORY_LOOP_DIRECTION_PARAM: str = "island.factory.loop_direction"
 
 
-def _factory_loop_direction(ctx: TaskExecutionContext | CycleContext) -> str:
+def factory_loop_direction(ctx: TaskExecutionContext | CycleContext) -> str:
     getter = getattr(ctx, "get_module_param", None)
     if callable(getter):
         val = getter(FACTORY_LOOP_DIRECTION_PARAM)
@@ -115,7 +115,7 @@ def _factory_loop_direction(ctx: TaskExecutionContext | CycleContext) -> str:
     return "prev"
 
 
-def _resolve_projection_fac(ctx_or_view: Any) -> Any:
+def resolve_projection_fac(ctx_or_view: Any) -> Any:
     proj = getattr(ctx_or_view, "projection", None)
     if proj is not None:
         return proj
@@ -123,7 +123,7 @@ def _resolve_projection_fac(ctx_or_view: Any) -> Any:
     return project_scheduling_config(cfg or {})
 
 
-def _resolve_effective_instant_items(
+def resolve_effective_instant_items(
     ctx: TaskExecutionContext | CycleContext,
 ) -> tuple[set[str], set[str], set[str]]:
     """汇总有效秒产品类（兼容软依赖 `island.basic:fixed_reduction` 缺失/降级按默认耗时安全继续）。"""
@@ -197,7 +197,7 @@ def _resolve_effective_instant_items(
     return predicted, observed, effective
 
 
-def _factory_human_yield_guard(phase_fn):
+def factory_human_yield_guard(phase_fn):
     """工厂系列任务 enter/execute/withdraw 共享硬中断守卫：捕获人工退让硬中断即原子清零动态账本。"""
 
     @functools.wraps(phase_fn)
@@ -205,28 +205,28 @@ def _factory_human_yield_guard(phase_fn):
         try:
             return await phase_fn(self, ctx, *args, **kwargs)
         except OperationInterruptedError as exc:
-            if getattr(exc, "signal_kind", "") in _HUMAN_YIELD_SIGNALS:
+            if getattr(exc, "signal_kind", "") in HUMAN_YIELD_SIGNALS:
                 invalidate_factory_progress_on_human_yield(ctx)
             raise
 
     return _wrapper
 
 
-def _factory_execute_guard(execute_fn):
+def factory_execute_guard(execute_fn):
     """工厂系列任务 execute 共享守卫：解析进度账本 + 同步当日校准 + 人工退让清零动态账本（ADR-0016）。"""
 
-    guarded = _factory_human_yield_guard(execute_fn)
+    guarded = factory_human_yield_guard(execute_fn)
 
     @functools.wraps(execute_fn)
     async def _wrapper(self, ctx, *, entry, session=None):
         state = resolve_factory_progress_state(ctx)
-        _sync_factory_daily_calibration_fac(ctx, state)
+        sync_factory_daily_calibration_fac(ctx, state)
         return await guarded(self, ctx, entry=entry, session=session)
 
     return _wrapper
 
 
-def _sync_factory_daily_calibration_fac(
+def sync_factory_daily_calibration_fac(
     ctx: TaskExecutionContext | CycleContext,
     state: Any,
 ) -> None:
@@ -275,7 +275,7 @@ def _sync_factory_daily_calibration_fac(
     )
 
 
-def _enrich_instant_items_from_daily_fac(
+def enrich_instant_items_from_daily_fac(
     ctx: TaskExecutionContext | CycleContext,
     state: Any,
     effective_instant_items: set[str],
@@ -313,7 +313,7 @@ def _record_observed_effective_duration_fac(
     persist_factory_progress_state(ctx, state)
 
 
-def _confirm_instant_permanent_fac(
+def confirm_instant_permanent_fac(
     ctx: TaskExecutionContext | CycleContext,
     state: Any,
     item: str,
@@ -326,7 +326,7 @@ def _confirm_instant_permanent_fac(
     return newly
 
 
-def _confirm_long_non_instant_fac(
+def confirm_long_non_instant_fac(
     ctx: TaskExecutionContext | CycleContext,
     state: Any,
     item: str,
@@ -351,24 +351,24 @@ def _confirm_long_non_instant_fac(
     return newly
 
 
-def _is_live_rhythm_fac(ctx: TaskExecutionContext | CycleContext) -> bool:
+def is_live_rhythm_fac(ctx: TaskExecutionContext | CycleContext) -> bool:
     """实机节奏：点击后有真实 settle 且非脚本离线 `_frames` 帧序列窗口。"""
     ports = getattr(ctx, "ports", None)
     return (
-        _post_click_settle_s_fac(ctx) > 0.0
+        post_click_settle_s_fac(ctx) > 0.0
         and ports is not None
         and not hasattr(ports.window, "_frames")
     )
 
 
-def _is_instant_probe_enabled_fac(ctx: TaskExecutionContext | CycleContext) -> bool:
+def is_instant_probe_enabled_fac(ctx: TaskExecutionContext | CycleContext) -> bool:
     """3.0s 空槽探边界与非空槽首槽探测开关：真机节奏或显式开启探测时启用。"""
     if bool(getattr(ctx, "instant_probe_enabled", False)):
         return True
-    return _is_live_rhythm_fac(ctx)
+    return is_live_rhythm_fac(ctx)
 
 
-def _reconcile_queue_delta_and_credit_stock_fac(
+def reconcile_queue_delta_and_credit_stock_fac(
     ctx: TaskExecutionContext | CycleContext,
     state: Any,
     *,
@@ -401,7 +401,7 @@ def _reconcile_queue_delta_and_credit_stock_fac(
     return reconciliation
 
 
-def _compute_max_affordable_fac(
+def compute_max_affordable_fac(
     node: RecipeNode,
     stock: Mapping[str, int],
     reserved: Mapping[str, int] | None = None,
@@ -428,7 +428,7 @@ def _is_live_instant_batch_enabled_fac(
     return ports is not None and not hasattr(ports.window, "_frames")
 
 
-def _sample_instant_paced_interval_s_fac(
+def sample_instant_paced_interval_s_fac(
     ctx: TaskExecutionContext | CycleContext,
 ) -> float:
     """定拍稳点秒产单次点击间隔：真机在 `DEFAULT_INSTANT_PACED_INTERVAL_S` 随机；离线/`jitter_scale==0` 固定中值 0.29s。"""
@@ -440,7 +440,7 @@ def _sample_instant_paced_interval_s_fac(
     jitter_scale = getattr(cfg, "jitter_scale", None)
     if jitter_scale is not None and float(jitter_scale) == 0.0:
         return mid
-    if not _is_live_rhythm_fac(ctx):
+    if not is_live_rhythm_fac(ctx):
         return mid
     rng = getattr(driver, "rng", None)
     if rng is not None and hasattr(rng, "uniform"):
@@ -463,7 +463,7 @@ def _instant_craft_pause_fac(ctx: TaskExecutionContext | CycleContext) -> bool:
     return sleep_preemptible(ctx, 0.20)
 
 
-def _apply_batch_instant_stock_delta_fac(
+def apply_batch_instant_stock_delta_fac(
     ctx: TaskExecutionContext | CycleContext,
     state: Any,
     node: RecipeNode,
@@ -514,7 +514,7 @@ def _apply_batch_instant_stock_delta_fac(
     return step_deltas
 
 
-def _record_first_pass_building_scan_fac(
+def record_first_pass_building_scan_fac(
     ctx: TaskExecutionContext | CycleContext,
     state: Any,
     *,
@@ -582,11 +582,11 @@ def _record_first_pass_building_scan_fac(
         if qty is not None:
             state.dynamic.stock[mat_name] = max(0, int(qty))
     hud_stock: dict[str, int] = {}
-    _merge_hud_basic_materials_into_inventory_fac(ctx, hud_stock)
+    merge_hud_basic_materials_into_inventory_fac(ctx, hud_stock)
     state.dynamic.stock.update(hud_stock)
 
 
-async def _append_observed_instant_items(
+async def append_observed_instant_items(
     ctx: TaskExecutionContext | CycleContext,
     items: Sequence[str],
 ) -> None:
@@ -705,7 +705,7 @@ def check_recipe_detail_precondition(
     return "ok"
 
 
-def _has_ingredients_fac(
+def has_ingredients_fac(
     node: RecipeNode,
     stock: Mapping[str, int],
     reserved: Mapping[str, int] | None = None,
@@ -718,12 +718,12 @@ def _has_ingredients_fac(
     return True
 
 
-def _deduct_ingredients_fac(node: RecipeNode, stock: dict[str, int]) -> None:
+def deduct_ingredients_fac(node: RecipeNode, stock: dict[str, int]) -> None:
     for ing_name, req_qty in node.ingredients:
         stock[ing_name] = max(0, stock.get(ing_name, 0) - req_qty)
 
 
-def _resolve_factory_snapshots_fac(
+def resolve_factory_snapshots_fac(
     ctx: TaskExecutionContext | CycleContext,
 ) -> dict[str, FactoryBuildingSnapshot]:
     """优先从共享事实库 `FACT_FACTORY_SNAPSHOT` 读取工厂快照，回退至 `island.factory:produce` 输出。"""
@@ -739,7 +739,7 @@ def _resolve_factory_snapshots_fac(
     return {}
 
 
-def _resolve_unlocked_items_by_building_fac(
+def resolve_unlocked_items_by_building_fac(
     ctx: TaskExecutionContext | CycleContext,
 ) -> dict[str, frozenset[str]]:
     """读取工厂快照采得的已解锁绿格单品集（供选种厂三层规划过滤灰格）。"""
@@ -770,7 +770,7 @@ def _resolve_unlocked_items_by_building_fac(
     return result
 
 
-def _extract_gap_maps_fac(
+def extract_gap_maps_fac(
     ctx: TaskExecutionContext | CycleContext,
 ) -> tuple[
     dict[str, dict[str, int]],
@@ -791,7 +791,7 @@ def _extract_gap_maps_fac(
         in_progress_by_item=in_prog_map,
         recipes=ctx.recipes,
     )
-    _, _, instant_set = _resolve_effective_instant_items(ctx)
+    _, _, instant_set = resolve_effective_instant_items(ctx)
     inst_by_bldg: dict[str, dict[str, int]] = {}
     long_by_bldg: dict[str, dict[str, int]] = {}
     all_long_gaps: dict[str, int] = {}
@@ -810,13 +810,13 @@ def _extract_gap_maps_fac(
     return inst_by_bldg, long_by_bldg, seed_demands, all_long_gaps
 
 
-def _observed_queue_occupied_fac(
+def observed_queue_occupied_fac(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
 ) -> int:
     """结合视觉 6 槽像素占用（真机图形队列零文字免 OCR）与文字 OCR（兼容离线测试）返回占用槽数。"""
-    visual_count = _count_occupied_queue_slots_visual_fac(frame.frame_bgr)
-    if _is_live_rhythm_fac(ctx) and _has_visual_queue_slot_cards_fac(frame.frame_bgr):
+    visual_count = count_occupied_queue_slots_visual_fac(frame.frame_bgr)
+    if is_live_rhythm_fac(ctx) and has_visual_queue_slot_cards_fac(frame.frame_bgr):
         return visual_count
     ocr_count = sum(
         parse_named_counts(
@@ -851,7 +851,7 @@ def compute_factory_independent_wake_at_ms(
     return min(fallback_ms, max_wait_ms), "factory_fallback_5m"
 
 
-def _get_fresh_factory_snapshot_fac(
+def get_fresh_factory_snapshot_fac(
     ctx: TaskExecutionContext,
 ) -> dict[str, Any] | None:
     """仅当共享事实库存在同波次新鲜且非空的 `FACT_FACTORY_SNAPSHOT` 时返回副本（软优化）。"""
@@ -870,7 +870,7 @@ def _get_fresh_factory_snapshot_fac(
     return None
 
 
-def _merge_hud_basic_materials_into_inventory_fac(
+def merge_hud_basic_materials_into_inventory_fac(
     ctx: TaskExecutionContext,
     working_inventory: dict[str, int],
 ) -> None:
@@ -989,7 +989,7 @@ def resolve_active_demand_rows(
     proj: SchedulingProjection | None = None,
 ) -> tuple[OrderedDemandRow, ...]:
     """从唯一纯被动 `ModuleDemandTable` 读取按 `demandPriority` 排序的活跃需求行（自动透传暂停与降级过滤）。"""
-    eff_proj = proj if proj is not None else _resolve_projection_fac(ctx)
+    eff_proj = proj if proj is not None else resolve_projection_fac(ctx)
     return resolve_active_demand_rows_core(ctx, projection=eff_proj)
 
 

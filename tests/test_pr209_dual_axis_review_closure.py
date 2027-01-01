@@ -60,7 +60,7 @@ from backend.engine.modules.island.factory.skip_gate import (
     extract_farm_seed_demands,
     resolve_active_demand_rows as skip_gate_resolve_active_demand_rows,
 )
-from backend.engine.modules.island.farm import _compute_farm_crop_demands_from_table
+from backend.engine.modules.island.farm import compute_farm_crop_demands_from_table
 from backend.engine.modules.island.resident import IslandResidentModule
 from backend.engine.pipeline_types import (
     FactoryBuildingSnapshot,
@@ -577,7 +577,7 @@ def test_must_fix_3_defense_in_depth_paused_tasks_in_runtime_state_hidden_across
     assert fac_rows == ()
 
     # 3. 农田读表不可见已暂停的 trade 行
-    rigid_gaps, _ = _compute_farm_crop_demands_from_table(
+    rigid_gaps, _ = compute_farm_crop_demands_from_table(
         task_ctx,
         proj,
         crop_stock={"小麦": 0},

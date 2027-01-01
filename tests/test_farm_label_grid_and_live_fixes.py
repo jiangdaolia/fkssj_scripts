@@ -44,7 +44,7 @@ from backend.engine.modules.island.factory import (
     FACTORY_QUEUE_SLOT_Y1,
     FACTORY_QUEUE_SLOT_Y2,
     IslandFactoryModule,
-    _parse_fraction_with_units,
+    parse_fraction_with_units,
     count_visual_occupied_queue_slots,
     enter_factory_ring_to_building,
 )
@@ -54,10 +54,10 @@ from backend.engine.modules.island.farm import (
     FarmHarvestTask,
     FarmReplantTask,
     IslandFarmModule,
-    _FARM_SKIP_GATE_KEY,
-    _are_all_unlocked_crops_physically_full,
-    _ensure_farm_camera_pan,
-    _ensure_stage1_camera_reset_farm,
+    FARM_SKIP_GATE_KEY,
+    are_all_unlocked_crops_physically_full,
+    ensure_farm_camera_pan,
+    ensure_stage1_camera_reset_farm,
 )
 from backend.schema.assets import load_static_asset_bundle
 from backend.vision.calibration import DEFAULT_FORBIDDEN_CLICK_ZONES, check_forbidden_click
@@ -545,9 +545,9 @@ def test_live_bug_regressions_manifest_camera_invalidation_and_factory_guards() 
         template_store=tpl_store,
         desired_config=_auto_farm_cfg(),
     )
-    _ensure_stage1_camera_reset_farm(harness.ctx)
+    ensure_stage1_camera_reset_farm(harness.ctx)
     assert harness.ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is True
-    _ensure_farm_camera_pan(harness.ctx)
+    ensure_farm_camera_pan(harness.ctx)
     assert harness.ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is False
 
     # 模拟未进入任何工厂面板：enter_factory_ring_to_building 必须立即中止，严禁点击 factory_prev_arrow
@@ -592,9 +592,9 @@ def test_live_bug_regressions_manifest_camera_invalidation_and_factory_guards() 
     assert "stage1:equip_reset_back" not in clicks_rec
 
     # 5. 选种厂「万」单位分数解析与 6 槽视觉占槽数检测
-    assert _parse_fraction_with_units("57.38万/2700") == (573800, 2700)
-    assert _parse_fraction_with_units("57.11万/2700") == (571100, 2700)
-    assert _parse_fraction_with_units("12/50") == (12, 50)
+    assert parse_fraction_with_units("57.38万/2700") == (573800, 2700)
+    assert parse_fraction_with_units("57.11万/2700") == (571100, 2700)
+    assert parse_fraction_with_units("12/50") == (12, 50)
 
     empty_fac = np.full((1674, 894, 3), 230, dtype=np.uint8)
     assert count_visual_occupied_queue_slots(empty_fac) == 0
@@ -639,7 +639,7 @@ def test_live_bug_regressions_manifest_camera_invalidation_and_factory_guards() 
     assert "stage1:equip_reset_back" in clicks_rec3
 
     # 7. _inspect_clicked_farm_frame 遇带红返回箭头的周边建筑面板（如装备厂）必须直接判定 wrong_building 并点红返退出
-    from backend.engine.modules.island.farm import _inspect_clicked_farm_frame
+    from backend.engine.modules.island.farm import inspect_clicked_farm_frame
 
     harness4 = build_contract_offline_context(
         frames=[("equip", equip_panel_img)],
@@ -647,7 +647,7 @@ def test_live_bug_regressions_manifest_camera_invalidation_and_factory_guards() 
         template_store=tpl_store,
         desired_config=_auto_farm_cfg(),
     )
-    st4, _f4, _p4 = _inspect_clicked_farm_frame(harness4.ctx, harness4.bundle.window._frames[0])
+    st4, _f4, _p4 = inspect_clicked_farm_frame(harness4.ctx, harness4.bundle.window._frames[0])
     assert st4 == "wrong_building"
     assert any(c.label == "task:farm:wrong_building_red_back" for c in harness4.bundle.raw_input.clicks)
 
@@ -705,12 +705,12 @@ def test_live_bug_regressions_manifest_camera_invalidation_and_factory_guards() 
 def test_are_all_unlocked_crops_physically_full_boundaries() -> None:
     """校验全品种物理满仓判定的正反例与 OCR 漏读防误停守卫。"""
     assert (
-        _are_all_unlocked_crops_physically_full({}, {}, dynamic_crop_cap=250)
+        are_all_unlocked_crops_physically_full({}, {}, dynamic_crop_cap=250)
         is False
     )
     # 全部达到动态上限
     assert (
-        _are_all_unlocked_crops_physically_full(
+        are_all_unlocked_crops_physically_full(
             {"小麦": 250, "玉米": 255},
             {"小麦": False, "玉米": True},
             dynamic_crop_cap=250,
@@ -719,7 +719,7 @@ def test_are_all_unlocked_crops_physically_full_boundaries() -> None:
     )
     # 任一品种未满仓（物理 < 250 且无红条）
     assert (
-        _are_all_unlocked_crops_physically_full(
+        are_all_unlocked_crops_physically_full(
             {"小麦": 240, "玉米": 255},
             {"小麦": False, "玉米": True},
             dynamic_crop_cap=250,
@@ -728,7 +728,7 @@ def test_are_all_unlocked_crops_physically_full_boundaries() -> None:
     )
     # 物理数低于上限但全部命中左上角红条满仓
     assert (
-        _are_all_unlocked_crops_physically_full(
+        are_all_unlocked_crops_physically_full(
             {"小麦": 200, "玉米": 200},
             {"小麦": True, "玉米": True},
             dynamic_crop_cap=250,
@@ -737,7 +737,7 @@ def test_are_all_unlocked_crops_physically_full_boundaries() -> None:
     )
     # 已知选种厂解锁清单中存在 OCR 漏读品种时保守不早停
     assert (
-        _are_all_unlocked_crops_physically_full(
+        are_all_unlocked_crops_physically_full(
             {"小麦": 250, "玉米": 255},
             {"小麦": True, "玉米": True},
             dynamic_crop_cap=250,
@@ -747,7 +747,7 @@ def test_are_all_unlocked_crops_physically_full_boundaries() -> None:
     )
     # 全部已解锁品种都被覆盖且满仓
     assert (
-        _are_all_unlocked_crops_physically_full(
+        are_all_unlocked_crops_physically_full(
             {"小麦": 250, "玉米": 255, "土豆": 251},
             {"小麦": False, "玉米": True, "土豆": True},
             dynamic_crop_cap=250,
@@ -914,7 +914,7 @@ async def test_lattice_harvest_stops_at_plot1_when_all_unlocked_crops_full(
     assert fact_rec.meta["allCropsFullEarlyStop"] is True
     assert fact_rec.meta["discoveredUnlockedPlots"] == 1
     assert snap.crop_stock == {"小麦": 250, "玉米": 255}
-    skip_gate = harness.ctx.get_module_output(_FARM_SKIP_GATE_KEY)
+    skip_gate = harness.ctx.get_module_output(FARM_SKIP_GATE_KEY)
     assert isinstance(skip_gate, dict)
     assert skip_gate["all_plots_known_growing"] is False
 

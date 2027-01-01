@@ -23,7 +23,7 @@ from backend.engine.modules.island.factory import (
     DEFAULT_INSTANT_STAY_INTERVAL_S,
     FACT_BASIC_FIXED_REDUCTION,
     FACTORY_PRODUCE_DURATION_ROI,
-    _sync_factory_daily_calibration_fac,
+    sync_factory_daily_calibration_fac,
     parse_produce_button_duration_seconds,
 )
 from backend.cli import build_parser
@@ -147,7 +147,7 @@ def test_sync_daily_calibration_preserves_zero_reduction() -> None:
             return {"total_fixed_reduction_secs": 0.0, "speed_bonus_ratio": 0.0}
 
     ctx.fact_store = _FactStore()
-    _sync_factory_daily_calibration_fac(ctx, state)
+    sync_factory_daily_calibration_fac(ctx, state)
     assert state.daily.fixed_reduction_secs == 0.0
     assert state.daily.speed_bonus_ratio == 0.0
     assert state.daily.reduction_calibrated is True

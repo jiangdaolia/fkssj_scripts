@@ -29,13 +29,13 @@ from backend.engine.modules.island.farm.grid import FarmLatticeState
 from backend.engine.modules.island._supply_helpers import FARM_WAVE_STATE_KEY
 from backend.engine.modules.island.factory import IslandFactoryModule
 from backend.engine.modules.island.farm import (
-    _FARM_SKIP_GATE_KEY,
+    FARM_SKIP_GATE_KEY,
     FarmHarvestTask,
     IslandFarmModule,
-    _can_skip_farm_harvest_via_gate,
-    _load_observed_crop_durations_s,
-    _persist_farm_next_mature_at,
-    _persist_observed_crop_durations_s,
+    can_skip_farm_harvest_via_gate,
+    load_observed_crop_durations_s,
+    persist_farm_next_mature_at,
+    persist_observed_crop_durations_s,
     invalidate_farm_progress_on_human_yield,
     resolve_earliest_farm_mature_ms,
 )
@@ -245,7 +245,7 @@ async def test_farm_harvest_zero_click_skip_gate_and_human_yield_invalidation() 
     p1.crop_name = "胡萝卜"
     p1.mature_at_ms = now + 600_000
     cycle_ctx.set_module_output(
-        _FARM_SKIP_GATE_KEY,
+        FARM_SKIP_GATE_KEY,
         {
             "epoch": "ep_farm_skip",
             "invalidated": False,
@@ -276,14 +276,14 @@ async def test_farm_harvest_zero_click_skip_gate_and_human_yield_invalidation() 
     assert wave["next_mature_at_ms"] == now + 600_000
 
     # 第 1 波成熟时刻刚到但未满 +2 分钟缓冲期 -> 门禁依然 0 点击跳过
-    assert _can_skip_farm_harvest_via_gate(tctx, now_ms=now + 600_001) is not None
-    assert _can_skip_farm_harvest_via_gate(tctx, now_ms=now + 719_999) is not None
+    assert can_skip_farm_harvest_via_gate(tctx, now_ms=now + 600_001) is not None
+    assert can_skip_farm_harvest_via_gate(tctx, now_ms=now + 719_999) is not None
     # 满成熟 + 2 分钟（+720s）后门禁放行
-    assert _can_skip_farm_harvest_via_gate(tctx, now_ms=now + 720_000) is None
+    assert can_skip_farm_harvest_via_gate(tctx, now_ms=now + 720_000) is None
 
     # 人工退让失效后门禁立即失效
     invalidate_farm_progress_on_human_yield(cycle_ctx, reason="human_yield")
-    assert _can_skip_farm_harvest_via_gate(tctx, now_ms=now + 10_000) is None
+    assert can_skip_farm_harvest_via_gate(tctx, now_ms=now + 10_000) is None
 
 
 @pytest.mark.asyncio
@@ -301,10 +301,10 @@ async def test_observed_crop_duration_and_next_mature_cooldown_helpers() -> None
         daily_ledger={},
         runtime_state={},
     )
-    await _persist_observed_crop_durations_s(ctx, {"小麦": 300, "胡萝卜": 3000})
-    assert _load_observed_crop_durations_s(ctx) == {"小麦": 300, "胡萝卜": 3000}
+    await persist_observed_crop_durations_s(ctx, {"小麦": 300, "胡萝卜": 3000})
+    assert load_observed_crop_durations_s(ctx) == {"小麦": 300, "胡萝卜": 3000}
 
-    await _persist_farm_next_mature_at(ctx, now + 300_000, now_ms=now)
+    await persist_farm_next_mature_at(ctx, now + 300_000, now_ms=now)
     assert resolve_earliest_farm_mature_ms(ctx, now_ms=now) == now + 300_000
 
 

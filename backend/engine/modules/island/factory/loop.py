@@ -12,9 +12,9 @@ from __future__ import annotations
 from backend.engine.modules.island.factory.layout import FACT_FACTORY_SNAPSHOT
 from backend.engine.modules.island.factory.vision import ordered_recipes_for_building
 from backend.engine.modules.island.factory.ledger_sync import (
-    _factory_loop_direction,
-    _resolve_projection_fac,
-    _sync_factory_daily_calibration_fac,
+    factory_loop_direction,
+    resolve_projection_fac,
+    sync_factory_daily_calibration_fac,
 )
 
 from collections.abc import Mapping
@@ -33,22 +33,22 @@ from backend.engine.modules.island.factory.stock_scan import (
     refresh_building_stock_after_claim,
 )
 from backend.engine.shared.vision_io import raise_if_interrupted
-from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.collect_ops import FactoryRingNavigator
 from backend.engine.modules.island.factory.finalize import (
     finalize_step4,
     handle_step0_short_circuit,
 )
 from backend.engine.modules.island.factory.instant_ops import (
-    _has_unrecoverable_base_shortage,  # noqa: F401 - 供单测兼容引用
+    has_unrecoverable_base_shortage,  # noqa: F401 - 供单测兼容引用
 )
 from backend.engine.modules.island.factory.runtime import UnifiedProduceRuntime
 from backend.engine.modules.island.factory.wave1 import (
     run_wave1_ring_and_instant_convergence,
 )
 from backend.engine.modules.island.factory.wave2 import (
-    _ProjectedQueueSnapshot,  # noqa: F401 - 供单测兼容引用
-    _collect_short_non_empty_buildings,  # noqa: F401 - 供单测兼容引用
-    _project_non_empty_queue_at,  # noqa: F401 - 供单测兼容引用
+    ProjectedQueueSnapshot,  # noqa: F401 - 供单测兼容引用
+    collect_short_non_empty_buildings,  # noqa: F401 - 供单测兼容引用
+    project_non_empty_queue_at,  # noqa: F401 - 供单测兼容引用
     run_wave2_offline_plan_and_execute,
 )
 from backend.vision.ports import CapturedFrame
@@ -64,9 +64,9 @@ async def execute_unified_factory_produce(
 ) -> TaskExecutionDraft:
     """执行单次 HUD 进出原子工厂闭环（Wave 1 -> 纯内存离线规划 -> Wave 2 -> 收工发布快照）。"""
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
-    proj = _resolve_projection_fac(ctx)
+    proj = resolve_projection_fac(ctx)
     state = resolve_factory_progress_state(ctx)
-    _sync_factory_daily_calibration_fac(ctx, state)
+    sync_factory_daily_calibration_fac(ctx, state)
 
     ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
     short_circuit_kind = str(ps.get("short_circuit") or "")
@@ -104,7 +104,7 @@ async def execute_unified_factory_produce(
         else ()
     )
 
-    def _handle_after_claim(nav: _FactoryRingNavigator) -> None:
+    def _handle_after_claim(nav: FactoryRingNavigator) -> None:
         bldg_name = nav.building
         if not bldg_name:
             return
@@ -129,13 +129,13 @@ async def execute_unified_factory_produce(
         persist_factory_progress_state(runtime.ctx, runtime.state)
 
     # 离厂单次收气泡与零途经补产契约（ADR-0024）：不注册 on_pass_building
-    navigator = _FactoryRingNavigator(
+    navigator = FactoryRingNavigator(
         ctx,
         initial_frame=initial_entry_p[0],
         initial_building=initial_entry_p[1],
         initial_level=initial_entry_p[2],
         initial_raw_title=initial_entry_p[3],
-        loop_direction=_factory_loop_direction(ctx),
+        loop_direction=factory_loop_direction(ctx),
         proj=proj,
         ring_order=initial_ring_order,
         on_after_claim=_handle_after_claim,

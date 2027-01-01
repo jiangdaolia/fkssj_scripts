@@ -20,8 +20,8 @@ from backend.engine.modules.island.factory.vision import (
     resolve_recipe_slot_index,
 )
 from backend.engine.modules.island.factory.ledger_sync import (
-    _deduct_ingredients_fac,
-    _reconcile_queue_delta_and_credit_stock_fac,
+    deduct_ingredients_fac,
+    reconcile_queue_delta_and_credit_stock_fac,
 )
 
 from collections.abc import Collection
@@ -54,12 +54,12 @@ from backend.engine.factory_wave2_planner import (
     plan_wave2_buildings,
 )
 from backend.engine.shared.vision_io import raise_if_interrupted
-from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.collect_ops import FactoryRingNavigator
 from backend.engine.modules.island.factory.click_ops import (
-    _click_and_probe_slot1_unknown,
-    _click_queue_single_no_probe,
-    _expand_queue_slots,
-    _observe_building_panel_queue,
+    click_and_probe_slot1_unknown,
+    click_queue_single_no_probe,
+    expand_queue_slots,
+    observe_building_panel_queue,
     resolve_entry_queue_under_5s,
 )
 from backend.engine.modules.island.factory.instant_ops import (
@@ -75,18 +75,18 @@ _DURATION_EPSILON_S: float = 1e-9
 
 
 @dataclass(frozen=True)
-class _ProjectedQueueSnapshot:
+class ProjectedQueueSnapshot:
     remaining_slots: tuple[str, ...]
     slot1_remaining_s: float | None
     known_remaining_s: float
     has_unknown_slot: bool
 
 
-def _project_non_empty_queue_at(
+def project_non_empty_queue_at(
     runtime: UnifiedProduceRuntime,
     bldg: str,
     now_ms: int,
-) -> _ProjectedQueueSnapshot | None:
+) -> ProjectedQueueSnapshot | None:
     """按 `now_ms` 使用多槽时间推进投影非空厂当前真实队列与已知剩余总时长。"""
     dyn = runtime.state.dynamic.buildings.get(bldg)
     existing_slots = tuple(
@@ -133,7 +133,7 @@ def _project_non_empty_queue_at(
         permanent_instant_items=runtime.effective_instant_items,
         recipes=runtime.ctx.recipes,
     )
-    return _ProjectedQueueSnapshot(
+    return ProjectedQueueSnapshot(
         remaining_slots=rem_slots,
         slot1_remaining_s=adj_slot1_rem,
         known_remaining_s=rem_s,
@@ -141,7 +141,7 @@ def _project_non_empty_queue_at(
     )
 
 
-def _collect_short_non_empty_buildings(
+def collect_short_non_empty_buildings(
     runtime: UnifiedProduceRuntime,
     *,
     exclude_buildings: Collection[str] = (),
@@ -163,7 +163,7 @@ def _collect_short_non_empty_buildings(
             or runtime.ctx.degradation.is_building_degraded(bldg)
         ):
             continue
-        snap = _project_non_empty_queue_at(runtime, bldg, now_ms)
+        snap = project_non_empty_queue_at(runtime, bldg, now_ms)
         if (
             snap is None
             or not snap.remaining_slots
@@ -176,7 +176,7 @@ def _collect_short_non_empty_buildings(
     return out
 
 
-def _is_projected_effectively_empty(snap: _ProjectedQueueSnapshot | None) -> bool:
+def _is_projected_effectively_empty(snap: ProjectedQueueSnapshot | None) -> bool:
     if snap is None or not snap.remaining_slots:
         return True
     return (not snap.has_unknown_slot) and (
@@ -216,7 +216,7 @@ def _build_wave2_snapshots(
         if bldg in runtime.empty_buildings:
             snaps.append(Wave2BuildingSnapshot(building=bldg, is_empty=True))
             continue
-        proj_snap = _project_non_empty_queue_at(runtime, bldg, now_ms)
+        proj_snap = project_non_empty_queue_at(runtime, bldg, now_ms)
         if _is_projected_effectively_empty(proj_snap):
             # 保障 #3：规划前推算已自然清空的短剩余非空厂直接转为空厂规划
             runtime.empty_buildings.add(bldg)
@@ -267,7 +267,7 @@ def _pop_next_wave2_plan(
 
 def _dispatch_wave2_click_outcome(
     runtime: UnifiedProduceRuntime,
-    navigator: _FactoryRingNavigator,
+    navigator: FactoryRingNavigator,
     *,
     bldg: str,
     decision: Any,
@@ -319,7 +319,7 @@ def _dispatch_wave2_click_outcome(
     runtime.consecutive_no_change = 0
     if ev is not None:
         runtime.action_evidences.append(ev)
-    _deduct_ingredients_fac(node, runtime.raw_inventory)
+    deduct_ingredients_fac(node, runtime.raw_inventory)
     produced = max(1, node.yield_per_batch)
 
     if outcome == "crafted_instant":
@@ -370,7 +370,7 @@ def _dispatch_wave2_click_outcome(
 
 def _execute_single_wave2_building(
     runtime: UnifiedProduceRuntime,
-    navigator: _FactoryRingNavigator,
+    navigator: FactoryRingNavigator,
     *,
     bldg: str,
     planned_is_empty: bool,
@@ -410,7 +410,7 @@ def _execute_single_wave2_building(
         obs_slot1_rem_s,
         obs_bldg_stock,
         obs_bldg_cap,
-    ) = _observe_building_panel_queue(
+    ) = observe_building_panel_queue(
         runtime.ctx,
         navigator.frame,
         official_name=bldg,
@@ -444,7 +444,7 @@ def _execute_single_wave2_building(
     if obs_occ == 0:
         # 现场确认为空厂（包括原短剩余非空厂自然完工清空 -> 自动转空厂逻辑！）
         if not is_empty_target:
-            _reconcile_queue_delta_and_credit_stock_fac(
+            reconcile_queue_delta_and_credit_stock_fac(
                 runtime.ctx,
                 runtime.state,
                 building=bldg,
@@ -466,7 +466,7 @@ def _execute_single_wave2_building(
         # 现场确认为非空厂：绝不取消原队，结合现场读数与账本投影算实时剩余时长
         is_empty_target = False
         now_enter_ms = runtime.ctx.now_ms()
-        obs_tuple_live = _expand_queue_slots(
+        obs_tuple_live = expand_queue_slots(
             obs_slot_items, obs_in_progress, queue_occupied=obs_occ
         )
         rem_live_s, has_unknown_live = estimate_queue_known_remaining_s(
@@ -654,7 +654,7 @@ def _execute_single_wave2_building(
             or needs_daily_slot1_duration_refresh(runtime.state, decision.item)
         )
         if needs_slot1_probe:
-            outcome, unit_dur_s, rem_s, ev, post_f = _click_and_probe_slot1_unknown(
+            outcome, unit_dur_s, rem_s, ev, post_f = click_and_probe_slot1_unknown(
                 runtime.ctx,
                 runtime.state,
                 official_name=bldg,
@@ -715,7 +715,7 @@ def _execute_single_wave2_building(
             continue
 
         # 分支 B：已知非秒产 0 等待直排（0 气泡点击）
-        outcome, rem_s, ev, post_f = _click_queue_single_no_probe(
+        outcome, rem_s, ev, post_f = click_queue_single_no_probe(
             runtime.ctx,
             runtime.state,
             official_name=bldg,
@@ -851,7 +851,7 @@ def _execute_single_wave2_building(
 
 def run_wave2_offline_plan_and_execute(
     runtime: UnifiedProduceRuntime,
-    navigator: _FactoryRingNavigator,
+    navigator: FactoryRingNavigator,
 ) -> None:
     """第 2 波总执行：纯内存离线规划 + 按短到长零回头执行 + 未访建筑非空兜底（每厂最多访问 1 次）。"""
     fw_stock_cfg = (

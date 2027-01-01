@@ -11,10 +11,10 @@ from backend.engine.modules.island.factory.vision import (
     resolve_recipe_slot_index,
 )
 from backend.engine.modules.island.factory.ledger_sync import (
-    _observed_queue_occupied_fac,
-    _reconcile_queue_delta_and_credit_stock_fac,
+    observed_queue_occupied_fac,
+    reconcile_queue_delta_and_credit_stock_fac,
 )
-from backend.engine.modules.island.factory.navigation import _select_recipe_slot_fac
+from backend.engine.modules.island.factory.navigation import select_recipe_slot_fac
 
 from collections.abc import Sequence
 from typing import Any
@@ -39,10 +39,10 @@ from backend.engine.shared.vision_io import (
     ocr_roi,
     raise_if_interrupted,
 )
-from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.collect_ops import FactoryRingNavigator
 from backend.engine.modules.island.factory.click_ops import (
-    _expand_queue_slots,
-    _observe_building_panel_queue,
+    expand_queue_slots,
+    observe_building_panel_queue,
     resolve_entry_queue_under_5s,
 )
 from backend.engine.modules.island.factory.stock_scan import (
@@ -106,7 +106,7 @@ def calibrate_missing_crop_ingredients_for_empty_building(
     runtime: UnifiedProduceRuntime,
     official_name: str,
     bldg_ordered: Sequence[RecipeNode],
-    navigator: _FactoryRingNavigator,
+    navigator: FactoryRingNavigator,
 ) -> set[str]:
     """空厂存在未满生效目标水位的配方且依赖从未观测过的农作物库存时，原地顺手点详情卡校真农作物库存。
 
@@ -184,7 +184,7 @@ def calibrate_missing_crop_ingredients_for_empty_building(
         slot_idx = resolve_recipe_slot_index(
             node, ordered_recipes=bldg_ordered, fallback_idx=0
         )
-        _select_recipe_slot_fac(
+        select_recipe_slot_fac(
             runtime.ctx,
             official_name=official_name,
             node=node,
@@ -255,7 +255,7 @@ def _merge_unlocked_building_items(
 
 def _service_special_building_wave1(
     runtime: UnifiedProduceRuntime,
-    navigator: _FactoryRingNavigator,
+    navigator: FactoryRingNavigator,
     *,
     official_name: str,
     parsed_level: int | None,
@@ -289,7 +289,7 @@ def _service_special_building_wave1(
             obs_slot1_rem_s,
             obs_bldg_stock,
             obs_bldg_cap,
-        ) = _observe_building_panel_queue(
+        ) = observe_building_panel_queue(
             runtime.ctx,
             navigator.frame,
             official_name=official_name,
@@ -319,13 +319,13 @@ def _service_special_building_wave1(
     if snap1 is not None:
         # 已有同波快照时以 snap1 实时队列为准；若 snap1 已空绝不复活旧 prev_dyn_sp 队列
         if snap1.in_progress or snap1.queue_occupied > 0:
-            existing_sp_slots = _expand_queue_slots(
+            existing_sp_slots = expand_queue_slots(
                 None, snap1.in_progress, queue_occupied=snap1.queue_occupied
             )
     else:
         # 无旧快照时以本帧 _observe_building_panel_queue 实时观测为准；若实测为空绝不复活旧队列
         if obs_queue_occupied > 0 or obs_in_progress:
-            existing_sp_slots = _expand_queue_slots(
+            existing_sp_slots = expand_queue_slots(
                 obs_slot_items, obs_in_progress, queue_occupied=obs_queue_occupied
             )
 
@@ -382,7 +382,7 @@ def _service_special_building_wave1(
             preserved_sp_next_claim_ms = None
             cur_free = DEFAULT_QUEUE_CAPACITY
         else:
-            existing_sp_slots = _expand_queue_slots(
+            existing_sp_slots = expand_queue_slots(
                 entry_res_sp.slot_items,
                 entry_res_sp.bldg_in_progress,
                 queue_occupied=entry_res_sp.queue_occupied,
@@ -479,7 +479,7 @@ def _snapshot_regular_building_stock(
 
 async def run_wave1_ring_and_instant_convergence(
     runtime: UnifiedProduceRuntime,
-    navigator: _FactoryRingNavigator,
+    navigator: FactoryRingNavigator,
 ) -> None:
     """第 1 波：首圈全厂巡检（`< 5s` 判空 + 空厂秒产 OCR 复核 + 选种/兵工厂顺手处理）+ 跨厂秒产收敛。"""
     start_official: str | None = None
@@ -580,7 +580,7 @@ async def run_wave1_ring_and_instant_convergence(
                 prev_dyn_bldg.next_claim_at_ms is not None
                 and now_ms_cur >= int(prev_dyn_bldg.next_claim_at_ms)
             )
-            vis_occ_now = _observed_queue_occupied_fac(runtime.ctx, frame)
+            vis_occ_now = observed_queue_occupied_fac(runtime.ctx, frame)
             if not claim_due and vis_occ_now == len(prev_dyn_bldg.queue_slots):
                 live_rem_s = _read_slot1_countdown_from_frame(runtime.ctx, frame)
                 eff_rem_s = live_rem_s if live_rem_s is not None else adjusted_rem_s
@@ -629,7 +629,7 @@ async def run_wave1_ring_and_instant_convergence(
                 slot1_remaining_s,
                 bldg_stock_obs,
                 bldg_stock_cap_obs,
-            ) = _observe_building_panel_queue(
+            ) = observe_building_panel_queue(
                 runtime.ctx,
                 frame,
                 official_name=official_name,
@@ -684,10 +684,10 @@ async def run_wave1_ring_and_instant_convergence(
             runtime.state.dynamic.calibrated
             and official_name in runtime.state.dynamic.buildings
         ):
-            obs_tuple_pre = _expand_queue_slots(
+            obs_tuple_pre = expand_queue_slots(
                 slot_items, bldg_in_progress, queue_occupied=queue_occupied
             )
-            _reconcile_queue_delta_and_credit_stock_fac(
+            reconcile_queue_delta_and_credit_stock_fac(
                 runtime.ctx,
                 runtime.state,
                 building=official_name,
@@ -707,7 +707,7 @@ async def run_wave1_ring_and_instant_convergence(
                 free_slots_after=free_now,
                 skipped_reason="produce_disabled",
             )
-            obs_tuple = _expand_queue_slots(
+            obs_tuple = expand_queue_slots(
                 slot_items, bldg_in_progress, queue_occupied=queue_occupied
             )
             for r_node in bldg_ordered:
@@ -770,7 +770,7 @@ async def run_wave1_ring_and_instant_convergence(
         for r_node in bldg_ordered:
             runtime.in_progress_by_item.pop(r_node.item, None)
         if queue_occupied > 0:
-            obs_tuple = _expand_queue_slots(
+            obs_tuple = expand_queue_slots(
                 slot_items, bldg_in_progress, queue_occupied=queue_occupied
             )
             runtime.queue_slots_by_building[official_name] = list(obs_tuple)

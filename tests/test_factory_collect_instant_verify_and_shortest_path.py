@@ -20,7 +20,7 @@ from backend.engine.modules.island.factory import (
     FACTORY_RECIPE_ROW_Y1S,
     FACTORY_RECIPE_ROW_Y2S,
     IslandFactoryModule,
-    _FactoryRingNavigator,
+    FactoryRingNavigator,
     choose_shortest_ring_direction,
 )
 from backend.engine.modules.island.factory import collect_ops as fac_collect_ops
@@ -640,7 +640,7 @@ def test_batch_instant_craft_verifies_after_claim_and_patches_missed_clicks_and_
         harness.bundle.ocr._resolver = _ocr
 
         working_inv = {"木材": 2000, "塑料": 2000, "淡水": st["stock"]}
-        delta, outcome, _f, _pre = fac._batch_instant_craft_in_place_fac(
+        delta, outcome, _f, _pre = fac.batch_instant_craft_in_place_fac(
             harness.ctx,
             fp,
             official_name="海水提取厂",
@@ -725,7 +725,7 @@ def test_factory_ring_navigator_uses_bidirectional_shortest_path_and_falls_back_
         template_store=tpl_store,
         desired_config=cfg,
     )
-    proj = fac._resolve_projection_fac(harness.ctx)
+    proj = fac.resolve_projection_fac(harness.ctx)
     state: dict[str, Any] = {"idx": 0, "dirs": [], "allow_next": True}
 
     def _fake_step(
@@ -741,7 +741,7 @@ def test_factory_ring_navigator_uses_bidirectional_shortest_path_and_falls_back_
             state["idx"] = (state["idx"] + 1) % len(ring)
         return True
 
-    monkeypatch.setattr(fac_collect_ops, "_step_factory_ring_common", _fake_step)
+    monkeypatch.setattr(fac_collect_ops, "step_factory_ring_common", _fake_step)
 
     def _ocr(
         _roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any
@@ -752,7 +752,7 @@ def test_factory_ring_navigator_uses_bidirectional_shortest_path_and_falls_back_
 
     harness.bundle.ocr._resolver = _ocr
 
-    nav = _FactoryRingNavigator(
+    nav = FactoryRingNavigator(
         harness.ctx,
         initial_frame=fac_frame,
         initial_building=ring[0],

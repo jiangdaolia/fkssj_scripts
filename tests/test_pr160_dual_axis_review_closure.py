@@ -597,12 +597,12 @@ def test_standards3_reserved_yield_never_calls_report_shortage_modal() -> None:
     assert not hasattr(harness.ctx, "report_shortage_modal")
 
     from backend.engine.modules.island.factory.click_ops import (
-        _click_queue_single_no_probe,
+        click_queue_single_no_probe,
     )
 
     harness.bundle.raw_input.click(0, 0, label="open_start_factory")
     node = harness.ctx.recipes["铜锭"]
-    outcome, _rem, _ev, _f = _click_queue_single_no_probe(
+    outcome, _rem, _ev, _f = click_queue_single_no_probe(
         harness.ctx,
         fp,
         official_name="金属厂",
@@ -626,23 +626,23 @@ def test_standards3_refill_stalled_buildings_distinguishes_transient_vs_unrecove
     因暂缺上游次级制作材料或已达上限而 crafted_cnt==0 时仅当步跳过，后续恢复后仍可正常回补。
     """
     from backend.engine.modules.island.factory.loop import (
-        _has_unrecoverable_base_shortage,
+        has_unrecoverable_base_shortage,
     )
 
     # 长绳需要 碎布(base raw) + 海藻(base raw)：海藻=0 属于不可产基础原料缺失 -> 不可恢复
     rope_node = DEFAULT_RECIPE_CATALOG["长绳"]
-    assert _has_unrecoverable_base_shortage(
+    assert has_unrecoverable_base_shortage(
         rope_node, {"碎布": 500, "海藻": 0}, DEFAULT_RECIPE_CATALOG
     ) is True
 
     # 铜锭需要 废金属(base raw) + 玻璃(base raw) + 淡水(crafted)：基础原料充足、仅淡水=0 -> 可产次级制作材料暂缺，绝非不可恢复！
     copper_node = DEFAULT_RECIPE_CATALOG["铜锭"]
-    assert _has_unrecoverable_base_shortage(
+    assert has_unrecoverable_base_shortage(
         copper_node, {"废金属": 500, "玻璃": 500, "淡水": 0}, DEFAULT_RECIPE_CATALOG
     ) is False
 
     # 若废金属也缺 -> 不可恢复
-    assert _has_unrecoverable_base_shortage(
+    assert has_unrecoverable_base_shortage(
         copper_node, {"废金属": 0, "玻璃": 500, "淡水": 100}, DEFAULT_RECIPE_CATALOG
     ) is True
 
