@@ -172,6 +172,9 @@ def test_schema_default_stock_threshold_is_10_and_post_submit_wording() -> None:
     assert "提交后" in field["tooltip"]
     assert "不少于" in field["tooltip"]
     assert "免费刷新" in field["tooltip"]
+    assert "非秒产" in field["tooltip"]
+    assert "秒产" in field["tooltip"]
+    assert "豁免" in field["tooltip"]
 
 
 def test_schema_and_projector_default_order_reward_true_and_native_daily_cap_40() -> None:

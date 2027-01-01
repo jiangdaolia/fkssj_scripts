@@ -38,6 +38,7 @@ from backend.vision.calibration import ContextProofRejectedError
 from backend.vision.ports import CapturedFrame
 
 MAX_MILESTONE_CLAIMS_PER_CHECK = 6
+RESIDENT_INSTANT_SHORTAGE_RECHECK_MS: int = 15 * 60 * 1000
 
 
 @dataclass(frozen=True)
@@ -326,7 +327,13 @@ def scan_all_slots_cooldown_before_exit(
     wait_s: float,
     tab_final_records: dict[int, ResidentOrderRecord],
 ) -> tuple[int, dict[int, int], bool]:
-    """退出居民广场前逐一扫描全部 4 槽读取冷却倒计时，计算 `min_cooldown + 10s` 或安全兜底间隔。"""
+    """退出居民广场前扫描非待秒产槽位冷却倒计时，并对多等待源取最小唤醒时刻 `min(...)`。
+
+    - 已标记为 `waiting_instant` 的槽位跳过冷却倒计时扫描，保留原待秒产记录且绝不伪造 `refreshAt`；
+    - 对其余槽位读取冷却倒计时，汇总 `min(slot_refresh_at_ms) + 10s`；
+    - 若存在任何 `waiting_instant` 槽位，纳入 `now_ms + RESIDENT_INSTANT_SHORTAGE_RECHECK_MS`（15 分钟）；
+    - 最终唤醒时刻取所有可执行候选的 `min(...)`；若既无冷却倒计时又无待秒产槽位，回退默认重检间隔。
+    """
     # 防御性以当前帧真实识别到的 active_tab 对齐起始槽位，杜绝陈旧 cur_tab 错位归属或漏扫
     effective_cur_tab = (
         int(cached_snap.active_tab)
@@ -334,12 +341,18 @@ def scan_all_slots_cooldown_before_exit(
         else int(cur_tab)
     )
     ordered_tabs = [effective_cur_tab] + [t for t in range(4) if t != effective_cur_tab]
+    waiting_instant_tabs = {
+        tab_idx
+        for tab_idx, rec in tab_final_records.items()
+        if rec.state == "waiting_instant"
+    }
+    tabs_to_scan = [t for t in ordered_tabs if t not in waiting_instant_tabs]
     slot_refresh_at_ms: dict[int, int] = {}
     active_tab = effective_cur_tab
     frame_in_hand = current_frame
     snap_in_hand = cached_snap
 
-    for tab_idx in ordered_tabs:
+    for tab_idx in tabs_to_scan:
         raise_if_interrupted(ctx)
         if tab_idx != active_tab:
             frame_in_hand = select_resident_tab(
@@ -386,9 +399,15 @@ def scan_all_slots_cooldown_before_exit(
             )
 
     now_after_scan = live_now_ms(ctx)
+    wake_candidates: list[int] = []
     if slot_refresh_at_ms:
-        wake_at_ms = min(slot_refresh_at_ms.values()) + RESIDENT_COOLDOWN_WAKE_BUFFER_MS
-        return wake_at_ms, slot_refresh_at_ms, False
+        wake_candidates.append(
+            min(slot_refresh_at_ms.values()) + RESIDENT_COOLDOWN_WAKE_BUFFER_MS
+        )
+    if waiting_instant_tabs:
+        wake_candidates.append(now_after_scan + RESIDENT_INSTANT_SHORTAGE_RECHECK_MS)
+    if wake_candidates:
+        return min(wake_candidates), slot_refresh_at_ms, False
 
     fallback_ms = resolve_demand_recheck_cooldown_ms(ctx.desired_config)
     return now_after_scan + fallback_ms, slot_refresh_at_ms, True
@@ -397,6 +416,7 @@ def scan_all_slots_cooldown_before_exit(
 __all__ = [
     "FreeRefreshExecutionOutcome",
     "MAX_MILESTONE_CLAIMS_PER_CHECK",
+    "RESIDENT_INSTANT_SHORTAGE_RECHECK_MS",
     "calibrate_daily_ledger_from_progress",
     "claim_ready_milestone_bags",
     "execute_verified_free_refresh",

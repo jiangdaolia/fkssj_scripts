@@ -3,16 +3,17 @@
 职责：
 - 暴露一等自治任务单元 `island.resident:deliver`（`demand_source="resident"`, `establishes_reservation=False`,
   `preemptible=True`, `finish_scope=FinishScope.DAILY`, `island.factory:snapshot` 软依赖支持独立单跑）；
-- 四槽提交与免费刷新闭环：直接从居民订单单行分数区读取每项 `<拥有>/<需求>`，满足每项
-  `owned - need >= stockThreshold`（默认 10；设为 0 时够交即提交）、未命中过滤规则且未触碰
-  `ModuleDemandTable` 更高优先级禁耗品时点击绿色「满足TA」交付；任一项 `< stockThreshold`
-  （含物理缺货与蓝按钮「获取物品」）、命中过滤或高优礼让时，经 `resident_free_refresh` 强上下文证明
-  单次放行执行单槽免费刷新，彻底不再点击「获取物品」弹窗也不向模块需求表写入排产需求；
-- 退出前 4 槽最小冷却扫描与持久化唤醒：本轮无可继续提交/刷新的槽位时，退出前逐一扫描全部 4 槽读取
-  冷却倒计时，计算 `min_cooldown_ms + 10_000` 持久化写入会话冷却并返回 `WAITING_SCHEDULE`；
-  若 4 槽倒计时均不可读则安全回退默认重检间隔（默认 5 分钟），不触发安全熔断；
+- 四槽提交与免费刷新闭环：直接从居民订单单行分数区读取每项 `<拥有>/<需求>`；过滤规则照常生效，
+  非秒产物资（非秒产制作材料/农作物/基础原料/未知物品）须满足每项 `owned - need >= stockThreshold`
+  （默认 10；设为 0 时够交即提交）且未触碰 `ModuleDemandTable` 更高优先级禁耗品，任一项不满足即经
+  `resident_free_refresh` 强上下文证明单次放行执行单槽免费刷新；秒产物资豁免留底阈值与高优礼让，
+  物理够交即点击绿色「满足TA」交付，若仅秒产物理不够则保留不刷（`waiting_instant`），彻底不点
+  「获取物品」弹窗也不向模块需求表写入排产需求；
+- 退出前多等待源取最小 `min(...)` 持久化唤醒：本轮无可继续提交/刷新的槽位时，退出前跳过
+  `waiting_instant` 槽位并扫描其余槽位冷却倒计时，汇总 `min(min_cooldown_ms + 10_000, now_ms + 15min)`
+  持久化写入会话冷却并返回 `WAITING_SCHEDULE`；若既无冷却倒计时又无待秒产槽位则回退默认重检间隔（5 分钟）；
 - 开启 `orderReward` 时自动检测顶部 `? Take Away` 外卖袋亮红可领态，领奖后安全关闭「恭喜获得」；
-- 自报「居民需求」原生 `CardContribution`（每槽写入实测真实 `refreshAt`，严禁伪造）。
+- 自报「居民需求」原生 `CardContribution`（冷却槽写入实测真实 `refreshAt`，待秒产槽展示「待秒产补满」且 `refreshAt=None`，严禁伪造）。
 """
 
 from __future__ import annotations
@@ -40,6 +41,9 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
+from backend.engine.factory_progress_bridge import (
+    resolve_effective_crafted_instant_items,
+)
 from backend.engine.modules.island._fulfillment_helpers import (
     RED_BACK_PT,
     clear_consumer_demands,
@@ -49,6 +53,7 @@ from backend.engine.modules.island._resident_card import (
     RESIDENT_COOLDOWN_KEY,
     RESIDENT_DELIVER_TASK_ID,
     RESIDENT_MODULE_ID,
+    RESIDENT_RUNTIME_SNAPSHOT_KEY,
     build_resident_card,
     clear_resident_persisted_cooldown,
     is_resident_final_reward_pending,
@@ -69,6 +74,7 @@ from backend.engine.modules.island._resident_loop import (
 )
 from backend.engine.modules.island._resident_ops import (
     MAX_MILESTONE_CLAIMS_PER_CHECK,
+    RESIDENT_INSTANT_SHORTAGE_RECHECK_MS,
     calibrate_daily_ledger_from_progress,
     claim_ready_milestone_bags,
     scan_all_slots_cooldown_before_exit,
@@ -202,19 +208,36 @@ def _evaluate_order_snapshot(
     res_cfg: ResidentOrderProjection,
     *,
     forbidden_items: frozenset[str],
+    instant_items: frozenset[str] | None = None,
 ) -> tuple[bool, str, bool, dict[str, int]]:
-    """纯规则评估当前居民订单快照（ADR-0038）。
+    """纯规则评估当前居民订单快照（ADR-0038：秒产豁免留底与礼让，仅缺秒产保留不刷）。
 
     返回 `(can_submit, skip_reason, has_physical_shortage, known_item_needs)`：
     - 槽位已处于刷新冷却态 -> `refresh_cooldown`（严禁点击任何按钮）；
-    - 命中过滤策略（屏蔽/农作物/金属厂）-> 触发单槽免费刷新；
-    - 任一已识别物品命中高优按表礼让禁耗集 -> `priority_yield`（礼让不消耗，触发单槽免费刷新）；
-    - 任一项物理缺货（红字 / `owned < need` / 蓝按钮）-> `shortage`（触发单槽免费刷新，不写需求表）；
-    - 物理齐备时逐项核验 `owned - need >= stock_threshold`（默认 10；0 等价于够交即提交）；
-      任一项 `< stock_threshold` 判 `below_stock_threshold` 并触发单槽免费刷新。
+    - 命中过滤策略（屏蔽/农作物/金属厂）-> 触发单槽免费刷新（秒产亦受过滤约束）；
+    - 任一非秒产物资命中高优按表礼让禁耗集 -> `priority_yield`（秒产物资豁免礼让，触发单槽免费刷新）；
+    - 任一非秒产物资（非秒产制作材料/农作物/基础原料/未知物品）物理缺货或提交后剩余
+      `< stock_threshold`（默认 10；0 等价于够交即提交）-> 立即触发单槽免费刷新（不写需求表）；
+    - 在所有非秒产项均满足上述条件的前提下：
+      - 若所有秒产项物理够交且主按钮绿色 -> 豁免 `stock_threshold` 与高优礼让，立即提交；
+      - 若仅有秒产项物理不够（`owned < need` / 红字 / 蓝按钮）-> `instant_shortage_wait`
+        （严禁免费刷新、不写需求表，保留订单等待空厂秒产补满并在 15 分钟后重检）。
     """
     if snap.in_cooldown:
         return False, "refresh_cooldown", False, {}
+
+    effective_instant = (
+        resolve_effective_crafted_instant_items(ctx)
+        if instant_items is None
+        else instant_items
+    )
+    recipes = ctx.recipes
+
+    def _is_crafted_instant(name: str | None) -> bool:
+        if not name or name not in effective_instant:
+            return False
+        node = recipes.get(name)
+        return node is not None and node.category == "crafted"
 
     has_item_guard_rules = bool(
         res_cfg.blocked_materials
@@ -239,17 +262,41 @@ def _evaluate_order_snapshot(
 
     known_needs: dict[str, int] = {}
     all_parsed = True
-    has_physical_shortage = False
+    has_non_instant_red = False
+    has_instant_red = False
+    has_any_instant = False
     for item_name, owned, need, red in items:
+        is_inst = _is_crafted_instant(item_name)
+        if is_inst:
+            has_any_instant = True
+        if red:
+            if is_inst:
+                has_instant_red = True
+            else:
+                has_non_instant_red = True
         if owned is None or need is None or need <= 0:
             all_parsed = False
             continue
         if item_name:
             known_needs[item_name] = known_needs.get(item_name, 0) + need
-        if red or owned < need:
-            has_physical_shortage = True
 
-    if any(item_name in forbidden_items for item_name in known_needs):
+    has_non_instant_shortage = has_non_instant_red
+    has_instant_shortage = has_instant_red
+    for item_name, owned, need, red in items:
+        if owned is None or need is None or need <= 0:
+            continue
+        qty = known_needs[item_name] if item_name else need
+        if red or owned < qty:
+            if _is_crafted_instant(item_name):
+                has_instant_shortage = True
+            else:
+                has_non_instant_shortage = True
+    has_physical_shortage = has_non_instant_shortage or has_instant_shortage
+
+    if any(
+        item_name and item_name in forbidden_items and not _is_crafted_instant(item_name)
+        for item_name, _owned, _need, _red in items
+    ):
         return False, "priority_yield", has_physical_shortage, known_needs
 
     if not all_parsed:
@@ -257,15 +304,24 @@ def _evaluate_order_snapshot(
             return False, "shortage", True, known_needs
         return False, "unparsed_order", False, known_needs
 
-    if has_physical_shortage or not snap.green_btn:
+    if has_non_instant_shortage:
         return False, "shortage", True, known_needs
 
     threshold = max(0, int(res_cfg.stock_threshold))
     for item_name, owned, need, _red in items:
+        if _is_crafted_instant(item_name):
+            continue
         assert owned is not None and need is not None
         qty = known_needs[item_name] if item_name else need
         if owned - qty < threshold:
-            return False, "below_stock_threshold", False, known_needs
+            return False, "below_stock_threshold", has_physical_shortage, known_needs
+
+    if has_instant_shortage:
+        return False, "instant_shortage_wait", True, known_needs
+    if not snap.green_btn:
+        if has_any_instant:
+            return False, "instant_shortage_wait", True, known_needs
+        return False, "shortage", True, known_needs
 
     return True, "", False, known_needs
 
@@ -335,9 +391,26 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             )
         next_due = read_resident_stored_next_due_ms(view.runtime_state, self._module_id)
         if next_due is not None and view.now_ms < next_due:
+            raw_snap = (
+                view.runtime_state.get(RESIDENT_RUNTIME_SNAPSHOT_KEY)
+                if isinstance(view.runtime_state, Mapping)
+                else None
+            )
+            has_waiting_inst = bool(
+                isinstance(raw_snap, Mapping) and raw_snap.get("waitingInstantSlots")
+            )
+            has_cd_slots = bool(
+                isinstance(raw_snap, Mapping) and raw_snap.get("slotRefreshAt")
+            )
+            if has_waiting_inst and not has_cd_slots:
+                wait_reason = "居民订单待秒产补满重检中"
+            elif has_waiting_inst and has_cd_slots:
+                wait_reason = "居民订单冷却与待秒产补满重检中"
+            else:
+                wait_reason = "居民订单槽位刷新冷却中"
             return TaskEligibility.waiting_schedule(
                 next_due,
-                reason="居民订单槽位刷新冷却中",
+                reason=wait_reason,
                 persistent=True,
             )
         return TaskEligibility.runnable()
@@ -591,12 +664,13 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             demand_source="resident",
             source_id=task_id,
         )
+        instant_items = resolve_effective_crafted_instant_items(ctx)
         await run_resident_slot_loop(
             ctx,
             st,
             forbidden_items=forbidden_items,
             evaluate_order_fn=lambda c, s, cfg, forb: _evaluate_order_snapshot(
-                c, s, cfg, forbidden_items=forb
+                c, s, cfg, forbidden_items=forb, instant_items=instant_items
             ),
         )
 
@@ -670,7 +744,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 event=task_event,
             )
 
-        # 退出前全量巡检 4 槽冷却倒计时并持久化最小冷却 + 10s 定时唤醒
+        # 退出前巡检非待秒产槽位冷却倒计时，与 15 分钟秒产重检多等待源取 min(...) 并持久化唤醒
         wake_at_ms, slot_refresh_at_ms, fallback_used = scan_all_slots_cooldown_before_exit(
             ctx,
             cur_tab=st.cur_tab,
@@ -679,11 +753,17 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             wait_s=st.wait_s,
             tab_final_records=st.tab_final_records,
         )
+        waiting_instant_slots = sorted(
+            tab_idx
+            for tab_idx, rec in st.tab_final_records.items()
+            if rec.state == "waiting_instant"
+        )
         await persist_resident_cooldown(
             ctx,
             module_id=self._module_id,
             next_due_at_ms=wake_at_ms,
             slot_refresh_at_ms=slot_refresh_at_ms,
+            waiting_instant_slots=waiting_instant_slots,
             stage_progress=st.latest_progress,
         )
         ctx.set_module_output(
@@ -695,11 +775,14 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 wake_fallback_used=fallback_used,
             ),
         )
-        wait_summary = (
-            "4 槽冷却倒计时暂不可读，已安全回退默认重检间隔"
-            if fallback_used
-            else "4 槽均在冷却中，已按最短冷却 + 10 秒排程唤醒"
-        )
+        if fallback_used:
+            wait_summary = "4 槽冷却倒计时暂不可读，已安全回退默认重检间隔"
+        elif waiting_instant_slots and slot_refresh_at_ms:
+            wait_summary = "含待秒产补满与刷新冷却槽位，已按最早唤醒时间排程重检"
+        elif waiting_instant_slots:
+            wait_summary = "槽位仅缺秒产物资已保留不刷，已排程 15 分钟后重检"
+        else:
+            wait_summary = "4 槽均在冷却中，已按最短冷却 + 10 秒排程唤醒"
         return TaskExecutionDraft.waiting_schedule(
             wake_at_ms,
             persistent=True,
@@ -790,6 +873,7 @@ __all__ = [
     "RESIDENT_FRACTION_ROW_ROI",
     "RESIDENT_HEADER_ROI",
     "RESIDENT_ICON_CY",
+    "RESIDENT_INSTANT_SHORTAGE_RECHECK_MS",
     "RESIDENT_ITEM_XS_BY_COUNT",
     "RESIDENT_MILESTONE_BAG_PT",
     "RESIDENT_MILESTONE_BAG_ROI",
@@ -800,4 +884,5 @@ __all__ = [
     "RESIDENT_SUBMIT_BTN_PT",
     "RESIDENT_SUBMIT_BTN_ROI",
     "RESIDENT_TAB_PTS",
+    "resolve_effective_crafted_instant_items",
 ]

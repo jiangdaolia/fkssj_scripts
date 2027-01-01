@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -217,9 +217,10 @@ async def persist_resident_cooldown(
     module_id: str = RESIDENT_MODULE_ID,
     next_due_at_ms: int,
     slot_refresh_at_ms: Mapping[int, int] | None = None,
+    waiting_instant_slots: Iterable[int] | None = None,
     stage_progress: tuple[int, int] | None = None,
 ) -> None:
-    """将居民订单 4 槽最小冷却 + 10s 唤醒时间持久化写入 `cooldowns_json` 并同步运行时快照。"""
+    """将居民订单多等待源取最小后的持久化唤醒时间写入 `cooldowns_json` 并同步运行时快照。"""
     due_i = int(next_due_at_ms)
     if hasattr(ctx, "update_module_cooldowns"):
         if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
@@ -245,12 +246,15 @@ async def persist_resident_cooldown(
         if isinstance(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY), Mapping)
         else {}
     )
+    waiting_slots_list = sorted({int(s) for s in (waiting_instant_slots or ())})
     snap_payload: dict[str, Any] = {
         "nextWakeAt": due_i,
         "slotRefreshAt": {
             str(int(k)): int(v) for k, v in (slot_refresh_at_ms or {}).items()
         },
     }
+    if waiting_slots_list:
+        snap_payload["waitingInstantSlots"] = waiting_slots_list
     if stage_progress is not None:
         snap_payload["stageProgress"] = [int(stage_progress[0]), int(stage_progress[1])]
     elif "stageProgress" in prev_snap:
@@ -301,6 +305,7 @@ async def clear_resident_persisted_cooldown(
     )
     prev_snap.pop("nextWakeAt", None)
     prev_snap.pop("slotRefreshAt", None)
+    prev_snap.pop("waitingInstantSlots", None)
     if clear_final_reward_pending:
         prev_snap.pop("finalRewardPendingDay", None)
     if keep_stage_progress is not None:
@@ -320,6 +325,10 @@ def _format_order_entry(rec: ResidentOrderRecord) -> dict[str, Any]:
         state = "ready"
         state_name = "已交付"
         reason = "满足提交后剩余库存阈值且未触碰高优禁耗品，已交付"
+    elif rec.state == "waiting_instant":
+        state = "waiting_instant"
+        state_name = "待秒产补满"
+        reason = "仅缺秒产物资，保留订单不刷新并等待 15 分钟重检"
     elif rec.state == "cooldown" or rec.refresh_at_ms is not None:
         state = "cooldown"
         state_name = "冷却中"
@@ -345,7 +354,11 @@ def _format_order_entry(rec: ResidentOrderRecord) -> dict[str, Any]:
             {"name": name or "未知物资", "count": int(need)}
             for name, _owned, need in rec.items
         ],
-        "refreshAt": int(rec.refresh_at_ms) if rec.refresh_at_ms is not None else None,
+        "refreshAt": (
+            None
+            if state == "waiting_instant"
+            else (int(rec.refresh_at_ms) if rec.refresh_at_ms is not None else None)
+        ),
     }
 
 
@@ -394,31 +407,43 @@ def build_resident_card(
     if res is not None:
         for rec in res.records:
             orders_payload.append(_format_order_entry(rec))
-    elif isinstance(raw_snap, Mapping) and isinstance(
-        raw_snap.get("slotRefreshAt"), Mapping
-    ):
-        for slot_key, raw_ts in sorted(raw_snap["slotRefreshAt"].items()):
-            try:
-                slot_idx = int(slot_key)
-                ts_val = int(raw_ts)
-            except (TypeError, ValueError):
-                continue
-            orders_payload.append(
-                _format_order_entry(
-                    ResidentOrderRecord(
-                        slot_index=slot_idx,
-                        state="cooldown",
-                        skipped_reason="槽位刷新冷却中",
-                        refresh_at_ms=ts_val,
-                    )
+    elif isinstance(raw_snap, Mapping):
+        snap_by_slot: dict[int, ResidentOrderRecord] = {}
+        raw_waiting = raw_snap.get("waitingInstantSlots")
+        if isinstance(raw_waiting, (list, tuple)):
+            for raw_idx in raw_waiting:
+                try:
+                    slot_idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    continue
+                snap_by_slot[slot_idx] = ResidentOrderRecord(
+                    slot_index=slot_idx,
+                    state="waiting_instant",
+                    skipped_reason="instant_shortage_wait",
+                    refresh_at_ms=None,
                 )
-            )
+        raw_refresh_map = raw_snap.get("slotRefreshAt")
+        if isinstance(raw_refresh_map, Mapping):
+            for slot_key, raw_ts in sorted(raw_refresh_map.items()):
+                try:
+                    slot_idx = int(slot_key)
+                    ts_val = int(raw_ts)
+                except (TypeError, ValueError):
+                    continue
+                snap_by_slot[slot_idx] = ResidentOrderRecord(
+                    slot_index=slot_idx,
+                    state="cooldown",
+                    skipped_reason="槽位刷新冷却中",
+                    refresh_at_ms=ts_val,
+                )
+        for slot_idx in sorted(snap_by_slot):
+            orders_payload.append(_format_order_entry(snap_by_slot[slot_idx]))
 
     thresh = max(0, int(res_cfg.stock_threshold))
     threshold_text = (
-        f"提交后剩余 >= {thresh} 提交，少于/缺货/过滤/礼让直接免费刷新（不写需求表）"
+        f"非秒产提交后剩余 >= {thresh} 提交（秒产豁免留底与高优礼让，仅缺秒产保留不刷 15 分钟重检），其余少于/缺货/过滤/礼让直接免费刷新（不写需求表）"
         if thresh > 0
-        else "够交即提交，缺货/过滤/礼让直接免费刷新（不写需求表）"
+        else "非秒产够交即提交（秒产豁免高优礼让，仅缺秒产保留不刷 15 分钟重检），其余缺货/过滤/礼让直接免费刷新（不写需求表）"
     )
     daily_finished = today_done >= effective_daily_cap
     if next_wake_at_ms:

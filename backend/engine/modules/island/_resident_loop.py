@@ -570,6 +570,17 @@ async def run_resident_slot_loop(
                     st.preempted_now = True
                     break
                 continue
+            if skip_reason == "instant_shortage_wait":
+                st.tab_final_records[st.cur_tab] = ResidentOrderRecord(
+                    slot_index=st.cur_tab,
+                    items=compact_items,
+                    submitted=False,
+                    skipped_reason="instant_shortage_wait",
+                    state="waiting_instant",
+                    refresh_at_ms=None,
+                )
+                st.sync_frame(st.current_frame, snap)
+                continue
             st.tab_final_records[st.cur_tab] = ResidentOrderRecord(
                 slot_index=st.cur_tab,
                 items=compact_items,

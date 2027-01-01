@@ -24,7 +24,10 @@ from backend.engine.factory_progress_ledger import (
     rollover_if_new_day,
 )
 from backend.engine.mock_engine import format_shanghai_day
-from backend.engine.recipe_dag import normalize_factory_to_official
+from backend.engine.recipe_dag import (
+    DEFAULT_RECIPE_CATALOG,
+    normalize_factory_to_official,
+)
 
 
 def _current_day_key(ctx: TaskExecutionContext | CycleContext) -> str:
@@ -252,6 +255,57 @@ def resolve_earliest_factory_claim_ms(
     return earliest
 
 
+def resolve_effective_crafted_instant_items(
+    ctx: TaskExecutionContext | CycleContext,
+) -> frozenset[str]:
+    """解析当前角色生效的制作材料秒产集合（单源只读，绝不写盘或污染磁盘）。
+
+    合并 `ctx.effective_instant_items` 与本账号工厂进度账本永久层
+    `permanent.permanent_instant_items`（优先复用已挂载 `factory_progress_state`，
+    否则仅当配置了 `FactoryProgressStore` 时通过 `resolve_factory_progress_state` 只读加载），
+    且严格限定为配方表中的**制作材料**（`node.category == "crafted"`），
+    天然排除**农作物**（`crop`）、**基础原料**（`gatherable`）及未知物品。
+    """
+    candidates: set[str] = set()
+    raw_eff = getattr(ctx, "effective_instant_items", None)
+    if raw_eff:
+        for item in raw_eff:
+            clean = str(item or "").strip()
+            if clean:
+                candidates.add(clean)
+
+    parent_cycle = getattr(ctx, "_cycle_ctx", None)
+    state = getattr(ctx, "factory_progress_state", None)
+    if state is None and parent_cycle is not None:
+        state = getattr(parent_cycle, "factory_progress_state", None)
+    if state is None:
+        if isinstance(getattr(ctx, "factory_progress_store", None), FactoryProgressStore):
+            state = resolve_factory_progress_state(ctx)
+        elif parent_cycle is not None and isinstance(
+            getattr(parent_cycle, "factory_progress_store", None), FactoryProgressStore
+        ):
+            state = resolve_factory_progress_state(parent_cycle)
+
+    permanent = getattr(state, "permanent", None) if state is not None else None
+    raw_perm = (
+        getattr(permanent, "permanent_instant_items", None)
+        if permanent is not None
+        else None
+    )
+    if raw_perm:
+        for item in raw_perm:
+            clean = str(item or "").strip()
+            if clean:
+                candidates.add(clean)
+
+    recipes = getattr(ctx, "recipes", None) or DEFAULT_RECIPE_CATALOG
+    return frozenset(
+        item
+        for item in candidates
+        if (node := recipes.get(item)) is not None and node.category == "crafted"
+    )
+
+
 __all__ = [
     "apply_factory_progress_external_consumption",
     "build_factory_progress_consumer",
@@ -261,5 +315,6 @@ __all__ = [
     "invalidate_factory_progress_on_restart",
     "persist_factory_progress_state",
     "resolve_earliest_factory_claim_ms",
+    "resolve_effective_crafted_instant_items",
     "resolve_factory_progress_state",
 ]
