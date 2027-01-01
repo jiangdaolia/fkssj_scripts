@@ -967,6 +967,45 @@ class OpenCVVisionPipeline(
         diag = getattr(self, "_last_treasure_loot_entry_diag", None)
         return dict(diag) if isinstance(diag, dict) else {}
 
+    def _verify_main_bottom_nav(
+        self,
+        frame_ref: np.ndarray,
+        *,
+        frame_id: str,
+        roi_name: str,
+    ) -> bool:
+        """统一校验基地/世界主界面底栏门禁（供右侧活动栏全部入口与滚动验真共用）。
+
+        校验顺序：
+        1. 原窄右下角底栏 OCR `(580, 1590, 890, 1674)`（零额外开销，100% 兼容离线桩）；
+        2. 窄 ROI 漏读时自动回退至全宽底栏 OCR `(0, 1590, 894, 1674)`，消除 Apple Vision 在窄图上的孤立字漏检；
+        3. 若底栏 OCR 仍偶发漏读，在排除红返回弹窗（`has_red_back_btn`）后回退核验干净基地 HUD 四锚点。
+        """
+        bottom_lines = self._ocr_abs_lines(
+            frame_ref,
+            (580, 1590, 890, 1674),
+            frame_id=frame_id,
+            roi_name=roi_name,
+        )
+        bottom_text = " ".join(ln.text for ln in bottom_lines)
+        if any(tok in bottom_text for tok in ("世界", "基地", "联盟")):
+            return True
+
+        full_lines = self._ocr_abs_lines(
+            frame_ref,
+            (0, 1590, 894, 1674),
+            frame_id=frame_id,
+            roi_name=f"{roi_name}_full",
+        )
+        full_text = " ".join(ln.text for ln in full_lines)
+        if any(tok in full_text for tok in ("世界", "基地", "联盟")):
+            return True
+
+        if has_red_back_btn(frame_ref):
+            return False
+        hud = self.check_clean_hud(frame_ref)
+        return bool(hud.is_clean_hud and not hud.has_red_back_button)
+
     def verify_world_treasure_loot_entry(
         self,
         frame_bgr: np.ndarray,
@@ -997,17 +1036,15 @@ class OpenCVVisionPipeline(
             if shortage:
                 diag["reason"] = "shortage_modal"
                 return None
-            bottom_lines = self._ocr_abs_lines(
+            bottom_ok = self._verify_main_bottom_nav(
                 frame_ref,
-                (580, 1590, 890, 1674),
                 frame_id=fid,
                 roi_name="loot_entry_bottom_nav",
             )
         except RuntimeError:
             diag["reason"] = "ocr_unavailable"
             return None
-        bottom_text = " ".join(ln.text for ln in bottom_lines)
-        if not any(tok in bottom_text for tok in ("世界", "基地", "联盟")):
+        if not bottom_ok:
             diag["reason"] = "bottom_nav_missing"
             return None
 
@@ -1164,16 +1201,14 @@ class OpenCVVisionPipeline(
             shortage, _ = self.detect_shortage_modal(frame_ref, frame_id=fid)
             if shortage:
                 return None
-            bottom_lines = self._ocr_abs_lines(
+            bottom_ok = self._verify_main_bottom_nav(
                 frame_ref,
-                (580, 1590, 890, 1674),
                 frame_id=fid,
                 roi_name="right_col_scroll_bottom",
             )
         except RuntimeError:
             return None
-        bottom_text = " ".join(ln.text for ln in bottom_lines)
-        if not any(tok in bottom_text for tok in ("世界", "基地", "联盟")):
+        if not bottom_ok:
             return None
 
         # x=838 稳落右侧活动图标正中心（894 宽下图标横跨 x≈795~875）；
