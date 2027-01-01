@@ -1894,7 +1894,7 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
         Path(_supply_helpers.__file__),
         Path(basic.__file__),
         Path(building.__file__),
-        Path(farm.__file__),
+        *sorted(Path(farm.__file__).parent.glob("*.py")),
         Path(factory.__file__),
         Path(gather.__file__),
         Path(gather_materials.__file__),
@@ -1918,8 +1918,8 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     for py_path in module_files:
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
         own_mod = (
-            "backend.engine.modules.island.gather"
-            if py_path.parent.name == "gather"
+            f"backend.engine.modules.island.{py_path.parent.name}"
+            if py_path.parent.name in ("gather", "farm")
             else f"backend.engine.modules.island.{py_path.stem}"
         )
         for node in ast.walk(tree):
