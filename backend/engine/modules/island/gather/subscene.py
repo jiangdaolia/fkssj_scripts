@@ -2033,6 +2033,11 @@ class BaseActiveGatherModule(BaseGameplayModule):
     def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
         return (self._gather_unit.descriptor,)
 
+    def fact_providers(self) -> tuple[Any, ...]:
+        from backend.engine.modules.island.hud_facts import HudBaselineFactProvider
+
+        return (HudBaselineFactProvider(),)
+
     @classmethod
     def _is_enabled(cls, ctx: TaskExecutionContext | CycleContext) -> bool:
         gather_cfg = ctx.get_config_slice("gather")

@@ -7,10 +7,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from backend.engine.assembly import build_default_fact_store
 from backend.engine.core import (
     CycleContext,
     FactScope,
-    FactStore,
     ModuleRegistry,
     SharedResourceLedger,
 )
@@ -219,7 +219,7 @@ async def _run_modular_stage4(
     )
     ctx.ledger = ledger
     ctx.demand_table = demand_table
-    fact_store = FactStore.with_builtin_providers(
+    fact_store = build_default_fact_store(
         day_key=s02.day_key,
         epoch=safety.epoch,
         clock_fn=bundle.clock.now_ms,

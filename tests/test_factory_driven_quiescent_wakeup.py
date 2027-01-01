@@ -20,7 +20,7 @@ from backend.engine.core.contracts import (
     TaskExecutionDraft,
     TaskRole,
 )
-from backend.engine.core.fact_store import FactStore
+from backend.engine.assembly import build_default_fact_store
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.core.scheduler import TaskScheduler
@@ -151,7 +151,7 @@ def _build_scheduler_for_priority_tests(
     desired_cfg: dict[str, Any] = {"basic": {"hostingTime": "00:00-24:00"}}
     proj = project_scheduling_config(desired_cfg, module_registry=reg)
     ledger = SharedResourceLedger()
-    fact_store = FactStore.with_builtin_providers(clock_fn=lambda: now_ms)
+    fact_store = build_default_fact_store(clock_fn=lambda: now_ms)
     sched = TaskScheduler(
         registry=reg,
         ledger=ledger,

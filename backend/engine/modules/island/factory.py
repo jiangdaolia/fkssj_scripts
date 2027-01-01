@@ -25,6 +25,7 @@ import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
+from backend.engine.modules.island.hud_facts import HudBaselineFactProvider
 from backend.engine.core.contracts import (
     ActionEvidence,
     AutonomousTaskUnit,
@@ -4569,6 +4570,9 @@ class IslandFactoryModule(BaseGameplayModule):
 
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return self._units
+
+    def fact_providers(self) -> tuple[HudBaselineFactProvider, ...]:
+        return (HudBaselineFactProvider(),)
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()

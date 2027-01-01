@@ -6,7 +6,7 @@
 2. 支持显式注入模拟库存（`inject_stock`）、模拟需求（`inject_demands`）与前置事实覆写（`inject_facts`）；
 3. 缺失必需硬前置事实且未显式注入时：
    - 默认（`no_deps=False`）按 `provides_facts` 最小依赖闭包拓扑自动补跑前置提供者
-     （涵盖内置零点击 `HudBaselineFactProvider` 与注册表中的前置任务提供者，含循环依赖保护）；
+     （涵盖已注册的零点击 `FactProvider` 与注册表中的前置任务提供者，含循环依赖保护）；
    - 开启 `no_deps=True` 时严格零补跑，精准返回缺失硬前置事实键与原因诊断；
 4. 支持 `dry_run=True`（走到目标界面正交验真后即走规范撤退，零业务点击），返回含各阶段耗时、
    正交证据、动作审计、自动补跑前置清单与异常截图路径的结构化诊断报告。
@@ -18,7 +18,7 @@ import copy
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
@@ -35,7 +35,7 @@ from backend.engine.core.executor import (
     TaskPipelineConfig,
     TaskPipelineExecutor,
 )
-from backend.engine.core.fact_store import FactStore
+from backend.engine.core.fact_store import FactProvider, FactStore
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
@@ -288,6 +288,7 @@ class StandaloneTaskRunner:
         registry: ModuleRegistry | None = None,
         executor: TaskPipelineExecutor | None = None,
         pipeline_config: TaskPipelineConfig | None = None,
+        fact_providers: Iterable[FactProvider] = (),
     ) -> None:
         self._registry = (
             registry if registry is not None else build_default_module_registry()
@@ -297,6 +298,7 @@ class StandaloneTaskRunner:
             if executor is not None
             else TaskPipelineExecutor(config=pipeline_config)
         )
+        self._fact_providers: tuple[FactProvider, ...] = tuple(fact_providers)
 
     @property
     def registry(self) -> ModuleRegistry:
@@ -317,10 +319,11 @@ class StandaloneTaskRunner:
         target_unit: AutonomousTaskUnit,
     ) -> None:
         if task_ctx.fact_store is None:
-            fs = FactStore.with_builtin_providers(
+            fs = FactStore(
                 day_key=task_ctx.day_key,
                 epoch=task_ctx.epoch,
                 clock_fn=task_ctx.now_ms,
+                providers=(*self._registry.fact_providers(), *self._fact_providers),
             )
             task_ctx.fact_store = fs
             legacy = task_ctx.as_legacy_cycle_context()

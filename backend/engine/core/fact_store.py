@@ -1,12 +1,13 @@
-"""作用域前置事实账本 `FactStore` 与内置零点击主界面观测提供者（ADR-0014）。
+"""作用域前置事实账本 `FactStore` 与通用提供者注册接缝（ADR-0014 / ADR-0039）。
 
 核心职责：
 1. 管理带显式失效作用域（`FactScope.WAVE` / `FactScope.DAILY`）的结构化状态真值；
    - `WAVE`：随轮间休眠、外层护栏恢复与跨 `Asia/Shanghai 00:00` 自动标脏；
    - `DAILY`：随跨 `Asia/Shanghai 00:00` 自动标脏，同日内跨波次与护栏恢复保持有效；
 2. 支持声明式硬/软依赖校验（提供者关闭、不可用或任务降级时，硬依赖安全阻塞/降级，软依赖按保守默认继续）；
-3. 将零点击主界面顶栏（`hud.top_bar`）与 7 行基础原料水位（`hud.basic_materials`）正式收编为内置 `FactProvider`，
-   直接复用 `entry_gate` / `SafetyRuntime.last_clean_hud_frame` 干净帧按需自动补齐，严禁额外点击。
+3. 仅作为纯调度内核提供者注册接缝（`FactStore(providers=...)`、`FactStore.with_providers(...)`、
+   `register_provider(...)`、`register_providers(...)`），不内置或导入任何具体玩法模块；
+   主界面顶栏与基础原料等具体零点击观测提供者由所属玩法模块或引擎装配层在装配期注入。
 """
 
 from __future__ import annotations
@@ -94,97 +95,6 @@ class CallableFactProvider:
         return None
 
 
-class HudBaselineFactProvider:
-    """内置零点击主界面顶栏与 7 行基础原料水位观测提供者（复用干净 HUD 帧，不修改玩法模块）。"""
-
-    provider_id: str = BUILTIN_HUD_BASELINE_PROVIDER_ID
-    provides: tuple[FactProvision, ...] = (
-        FactProvision(
-            fact_key=FACT_HUD_TOP_BAR,
-            scope=FactScope.WAVE,
-            description="主界面顶栏零点击观测（金币/电力/等级等）",
-        ),
-        FactProvision(
-            fact_key=FACT_HUD_BASIC_MATERIALS,
-            scope=FactScope.WAVE,
-            description="主界面右侧 7 行基础原料水位零点击观测",
-        ),
-    )
-
-    def provide(
-        self,
-        ctx: Any,
-        *,
-        hud_frame: CapturedFrame | None = None,
-        fact_store: FactStore | None = None,
-        force: bool = False,
-    ) -> Mapping[str, Any] | None:
-        _ = (fact_store, force)
-        if ctx is None:
-            return None
-
-        resolved_frame = hud_frame
-        if resolved_frame is None:
-            resolved_frame = getattr(ctx, "last_clean_hud_frame", None)
-        if resolved_frame is None:
-            safety = getattr(ctx, "safety", None)
-            if safety is not None:
-                resolved_frame = getattr(safety, "last_clean_hud_frame", None)
-
-        ports = getattr(ctx, "ports", None)
-        if ports is None:
-            return None
-
-        from backend.engine.modules.island._vision_helpers import (
-            capture_frame,
-            ocr_roi,
-            raise_if_interrupted,
-        )
-        from backend.engine.modules.island.basic import TOP_BAR_ROI, parse_top_bar_lines
-        from backend.engine.modules.island.gather.materials import (
-            RAW_MATERIAL_BAR_ROI,
-            parse_basic_material_bar,
-        )
-
-        raise_if_interrupted(ctx)
-        active_frame = resolved_frame if resolved_frame is not None else capture_frame(ctx)
-
-        top_lines = ocr_roi(ctx, active_frame, TOP_BAR_ROI, roi_name="top_bar")
-        top_bar = parse_top_bar_lines(top_lines)
-
-        ledger = getattr(ctx, "ledger", None)
-        fallback_stock: dict[str, int] = dict(ledger.stock) if ledger is not None else {}
-
-        bar_lines = ocr_roi(
-            ctx, active_frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
-        )
-        cap_cache = getattr(ctx, "material_cap_cache", None)
-        cached_caps = (
-            cap_cache.get_caps(epoch=str(getattr(ctx, "epoch", "")))
-            if cap_cache is not None
-            else {}
-        )
-        statuses = parse_basic_material_bar(
-            bar_lines,
-            fallback_stock=fallback_stock,
-            gatherable_gaps={},
-            frame_bgr=active_frame.frame_bgr,
-            cached_caps=cached_caps,
-        )
-
-        if ledger is not None:
-            for mat_name, st in statuses.items():
-                if st.owned is not None and hasattr(ledger, "observe_live_stock"):
-                    ledger.observe_live_stock(mat_name, st.owned)
-                if st.is_full and hasattr(ledger, "mark_stock_capped"):
-                    ledger.mark_stock_capped(mat_name, is_raw_full=True)
-
-        return {
-            FACT_HUD_TOP_BAR: top_bar,
-            FACT_HUD_BASIC_MATERIALS: dict(statuses),
-        }
-
-
 @dataclass(frozen=True)
 class FactCheckResult:
     """一组声明式 `FactRequirement` 在当前 `FactStore` 与提供者可用性下的结构化评估结果。"""
@@ -232,20 +142,21 @@ class FactStore:
             self.register_provider(prov)
 
     @classmethod
-    def with_builtin_providers(
+    def with_providers(
         cls,
+        providers: Iterable[FactProvider],
         *,
         day_key: str = "",
         epoch: str = "",
         clock_fn: Callable[[], int] | None = None,
-        extra_providers: Iterable[FactProvider] = (),
     ) -> FactStore:
-        """构造已注册内置零点击主界面观测提供者（`hud.top_bar` / `hud.basic_materials`）的 `FactStore`。"""
-        store = cls(day_key=day_key, epoch=epoch, clock_fn=clock_fn)
-        store.register_provider(HudBaselineFactProvider())
-        for prov in extra_providers:
-            store.register_provider(prov)
-        return store
+        """构造并批量注册指定前置事实提供者的 `FactStore`。"""
+        return cls(
+            day_key=day_key,
+            epoch=epoch,
+            clock_fn=clock_fn,
+            providers=providers,
+        )
 
     @property
     def current_day_key(self) -> str:
@@ -294,6 +205,15 @@ class FactStore:
             owners = self._fact_to_provider_ids.setdefault(prov.fact_key, [])
             if pid not in owners:
                 owners.append(pid)
+
+    def register_providers(self, providers: Iterable[FactProvider]) -> None:
+        """批量注册多个前置事实提供者。"""
+        for provider in providers:
+            self.register_provider(provider)
+
+    def registered_provider_ids(self) -> tuple[str, ...]:
+        """返回按注册顺序排列的已注册前置事实提供者 ID 列表。"""
+        return tuple(self._providers.keys())
 
     def unregister_provider(self, provider_id: str) -> FactProvider | None:
         pid = str(provider_id or "").strip()
@@ -632,5 +552,4 @@ __all__ = [
     "FactCheckResult",
     "FactProvider",
     "FactStore",
-    "HudBaselineFactProvider",
 ]

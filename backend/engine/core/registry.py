@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Iterable, Iterator
+from typing import TYPE_CHECKING, Iterable, Iterator
+
+if TYPE_CHECKING:
+    from backend.engine.core.fact_store import FactProvider
 
 from backend.engine.capabilities import (
     ALL_CAPABILITY_MODULE_IDS,
@@ -507,6 +510,23 @@ class ModuleRegistry:
             ):
                 resolvers[tdesc.demand_source] = tdesc.is_demand_enabled
         return resolvers
+
+    def fact_providers(self) -> tuple[FactProvider, ...]:
+        """收集全部已注册玩法模块在装配期声明的前置事实提供者（按注册顺序按 provider_id 去重）。"""
+        collected: list[FactProvider] = []
+        seen_ids: set[str] = set()
+        for mod in self._modules.values():
+            fn = getattr(mod, "fact_providers", None)
+            if not callable(fn):
+                continue
+            for prov in fn() or ():
+                pid = str(getattr(prov, "provider_id", "") or "").strip()
+                if pid and pid in seen_ids:
+                    continue
+                if pid:
+                    seen_ids.add(pid)
+                collected.append(prov)
+        return tuple(collected)
 
     def non_reservation_demand_sources(self) -> frozenset[str]:
         sources: set[str] = {

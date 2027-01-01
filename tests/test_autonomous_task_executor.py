@@ -2166,6 +2166,7 @@ async def test_executor_preflight_blocks_missing_hard_required_facts_zero_captur
         TaskOutcomeStatus,
         TaskPipelineExecutor,
     )
+    from backend.engine.assembly import build_default_fact_store
     from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FactStore
     from backend.vision.ports import OcrLine
 
@@ -2247,7 +2248,7 @@ async def test_executor_preflight_blocks_missing_hard_required_facts_zero_captur
     bundle3.ocr._resolver = lambda _r, _f, roi_name, _b: (
         [OcrLine("木材 100/500", 0.99)] if roi_name == "basic_materials_bar" else []
     )
-    fs3 = FactStore.with_builtin_providers()
+    fs3 = build_default_fact_store()
     ctx3 = TaskExecutionContext.standalone(
         account_id=1, ports=bundle3.ports, fact_store=fs3
     )

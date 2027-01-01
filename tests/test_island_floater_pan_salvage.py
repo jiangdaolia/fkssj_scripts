@@ -16,7 +16,8 @@ from backend.engine.core.contracts import (
     TaskEligibilityStatus,
     TaskOutcomeStatus,
 )
-from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FactStore
+from backend.engine.assembly import build_default_fact_store
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.modules.island._floater_patrol import (
@@ -288,7 +289,7 @@ def _build_ctx_with_world(
 
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-flt-pan", sink=sink)
     ledger = SharedResourceLedger()
-    fact_store = FactStore.with_builtin_providers(
+    fact_store = build_default_fact_store(
         day_key="2026-12-20",
         epoch="ep-flt-pan",
         clock_fn=bundle.clock.now_ms,
@@ -343,7 +344,7 @@ def test_unconditional_15m_eligibility_ignores_full_warehouse() -> None:
         m: BasicMaterialStatus(material=m, scene="salvage", owned=4200, cap=4200, is_full=True)
         for m in ("鱼", "塑料", "木材", "碎布", "废金属", "玻璃", "海藻")
     }
-    fs = FactStore.with_builtin_providers(day_key="2026-12-20", epoch="ep-1", clock_fn=lambda: _T0_MS)
+    fs = build_default_fact_store(day_key="2026-12-20", epoch="ep-1", clock_fn=lambda: _T0_MS)
     fs.set_fact(FACT_HUD_BASIC_MATERIALS, full_statuses)
 
     fact_rec = fs.get_fact(FACT_HUD_BASIC_MATERIALS)

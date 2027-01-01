@@ -249,9 +249,9 @@ def run_task_command(
     registry: Any | None = None,
     store: Any | None = None,
 ) -> int:
+    from backend.engine.assembly import build_default_fact_store
     from backend.engine.core.context import TaskExecutionContext
     from backend.engine.core.demand_table import ModuleDemandTable
-    from backend.engine.core.fact_store import FactStore
     from backend.engine.core.ledger import SharedResourceLedger
     from backend.engine.core.registry import build_default_module_registry
     from backend.engine.core.runner import StandaloneTaskRunner
@@ -624,10 +624,11 @@ def run_task_command(
             epoch=epoch,
             day_key=daily_ledger.get("dayKey", ""),
         )
-        fact_store = FactStore.with_builtin_providers(
+        fact_store = build_default_fact_store(
             day_key=daily_ledger.get("dayKey", ""),
             epoch=epoch,
             clock_fn=lambda: int(active_ports.clock.now_ms()),
+            registry=active_registry,
         )
 
         rewarded_ad_ledger = RewardedAdSessionLedger(

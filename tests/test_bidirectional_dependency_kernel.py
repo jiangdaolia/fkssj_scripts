@@ -86,13 +86,13 @@ async def test_fact_store_scopes_builtin_zero_click_hud_provider_and_hard_soft_c
     """Slice 2: FactStore 支持 WAVE/DAILY 作用域精确失效；内置零点击 HUD 提供者复用干净帧产出顶栏与7行原料；硬/软依赖校验符合契约。"""
     import numpy as np
 
+    from backend.engine.assembly import build_default_fact_store
     from backend.engine.core.context import TaskExecutionContext
     from backend.engine.core.contracts import FactRequirement, FactScope
     from backend.engine.core.fact_store import (
         BUILTIN_HUD_BASELINE_PROVIDER_ID,
         FACT_HUD_BASIC_MATERIALS,
         FACT_HUD_TOP_BAR,
-        FactStore,
     )
     from backend.vision.calibration import REF_WIN_H, REF_WIN_W
     from backend.vision.ports import OcrLine
@@ -102,7 +102,7 @@ async def test_fact_store_scopes_builtin_zero_click_hud_provider_and_hard_soft_c
     # 1. WAVE vs DAILY 作用域失效语义
     day1_ms = 1_765_800_000_000  # 2025-12-15T20:00:00+08:00
     day2_ms = day1_ms + 5 * 3600 * 1000  # 2025-12-16T01:00:00+08:00 (跨 Asia/Shanghai 00:00)
-    store = FactStore.with_builtin_providers(day_key="2025-12-15", epoch="ep-1")
+    store = build_default_fact_store(day_key="2025-12-15", epoch="ep-1")
     store.set_fact("island.farm:plots", {"empty": 3}, scope=FactScope.WAVE, observed_at_ms=day1_ms)
     store.set_fact(
         "island.basic:fixed_reduction",
@@ -224,7 +224,6 @@ async def test_scheduler_fact_gating_hard_soft_degradation_scope_invalidation_an
     from backend.engine.core.fact_store import (
         FACT_HUD_BASIC_MATERIALS,
         FACT_HUD_TOP_BAR,
-        FactStore,
     )
     from backend.engine.core.scheduler import TaskScheduler
     from backend.engine.protocol import EngineSink
@@ -386,7 +385,9 @@ async def test_scheduler_fact_gating_hard_soft_degradation_scope_invalidation_an
 
     now_ms = [1_765_800_000_000]  # 2025-12-15T20:00:00+08:00
     proj = project_scheduling_config(cfg, module_registry=reg)
-    fact_store = FactStore.with_builtin_providers(
+    from backend.engine.assembly import build_default_fact_store
+
+    fact_store = build_default_fact_store(
         day_key="2025-12-15",
         epoch="ep-slice4",
         clock_fn=lambda: now_ms[0],
@@ -844,7 +845,6 @@ async def test_hard_fact_provider_disabled_and_degradation_recovery_plus_core_ex
         FactRequirement,
         FactScope,
         FactStore,
-        HudBaselineFactProvider,
         ModuleDemandTable,
         TaskEligibility,
         TaskExecutionContext,
@@ -852,6 +852,8 @@ async def test_hard_fact_provider_disabled_and_degradation_recovery_plus_core_ex
         TaskScheduler,
         TaskState,
     )
+    from backend.engine.assembly import build_default_fact_store
+    from backend.engine.modules.island.hud_facts import HudBaselineFactProvider
     from backend.engine.protocol import EngineSink
     from backend.engine.real_engine import RealExecutionEngine
     from backend.store.database import StateStore
@@ -860,6 +862,7 @@ async def test_hard_fact_provider_disabled_and_degradation_recovery_plus_core_ex
     assert FACT_HUD_TOP_BAR == "hud.top_bar"
     assert FACT_HUD_BASIC_MATERIALS == "hud.basic_materials"
     assert isinstance(HudBaselineFactProvider(), FactProvider)
+    assert FactStore is not None
     assert CallableFactProvider is not None
     assert FactCheckResult is not None
     assert ModuleDemandTable is not None
@@ -982,7 +985,7 @@ async def test_hard_fact_provider_disabled_and_degradation_recovery_plus_core_ex
 
     now_ms = 1_765_800_000_000
     proj = project_scheduling_config(cfg, module_registry=reg)
-    fact_store = FactStore.with_builtin_providers(day_key="2025-12-15", epoch="ep-6b")
+    fact_store = build_default_fact_store(day_key="2025-12-15", epoch="ep-6b")
     scheduler = TaskScheduler(registry=reg, fact_store=fact_store, clock_fn=lambda: now_ms)
     ctx = CycleContext.for_snapshot(
         account_id=acc["id"],
