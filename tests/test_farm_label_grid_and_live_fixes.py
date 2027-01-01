@@ -12,7 +12,7 @@ import yaml
 
 from backend.engine.core.fact_store import FactScope
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.modules.island._farm_grid import (
+from backend.engine.modules.island.farm.grid import (
     FARM_MAX_COLUMNS,
     FARM_NEIGHBOR_NW_PT,
     FARM_NEIGHBOR_SW_PT,
@@ -22,7 +22,7 @@ from backend.engine.modules.island._farm_grid import (
     is_live_lattice_walk_supported,
     is_neighbor_target_locked_on_hud,
 )
-from backend.engine.modules.island._farm_vision import (
+from backend.engine.modules.island.farm.vision import (
     FARM_HEADER_ROI,
     FARM_LABEL_OCR_ROI,
     FARM_NEIGHBOR_NE_PT,
@@ -163,7 +163,7 @@ def test_is_neighbor_target_locked_on_hud_and_label_offset() -> None:
     assert is_neighbor_target_locked_on_hud(locked_hud, FARM_NEIGHBOR_NW_PT) is False
 
     # 实机 8 号锁田建造弹窗 OCR 容错回归（即使「建造条件」识别成「建這余件」且含「1天1小时」，仍须判锁田而非生长田）
-    from backend.engine.modules.island._farm_vision import is_locked_farm_plot_text
+    from backend.engine.modules.island.farm.vision import is_locked_farm_plot_text
 
     locked_modal_txt = "建這余件 42.78万/24900 217/10 获取 20/800 L 1天1小时"
     assert is_locked_farm_plot_text(locked_modal_txt) is True

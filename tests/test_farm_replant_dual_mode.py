@@ -34,7 +34,7 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.farm_replant_planner import plan_farm_replant
-from backend.engine.modules.island._farm_vision import (
+from backend.engine.modules.island.farm.vision import (
     FARM_CAMERA_PAN_START_PT,
     FARM_SELECTED_PLOT_CENTER_PT,
     FARM_SICKLE_Z_PATH_PRIMARY,

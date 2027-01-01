@@ -32,10 +32,10 @@ def test_farm_replant_planner_has_zero_module_layer_imports() -> None:
     assert violations == [], f"farm_replant_planner must not import modules layer: {violations}"
 
     from backend.engine import farm_replant_planner
-    from backend.engine.modules.island import _farm_vision
+    from backend.engine.modules.island.farm import vision as farm_vision
 
-    assert farm_replant_planner.compute_dynamic_crop_caps is _farm_vision.compute_dynamic_crop_caps
-    assert farm_replant_planner.judge_crop_full is _farm_vision.judge_crop_full
+    assert farm_replant_planner.compute_dynamic_crop_caps is farm_vision.compute_dynamic_crop_caps
+    assert farm_replant_planner.judge_crop_full is farm_vision.judge_crop_full
     assert farm_replant_planner.compute_dynamic_crop_caps(60)["小麦"] == 300
     assert (
         farm_replant_planner.judge_crop_full("小麦", crop_owned=300, seed_stock_cap=60)
