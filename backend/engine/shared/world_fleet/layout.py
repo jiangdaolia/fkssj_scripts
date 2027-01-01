@@ -1,4 +1,4 @@
-"""世界玩法共享底座的界面坐标与 OCR ROI（894×1674 基准，实测自 `world_radar_probe_85/86` 41 帧夹具）。
+"""世界大地图导航与舰队共享底座的界面坐标与 OCR ROI（894×1674 基准，实测自 `world_radar_probe_85/86` 41 帧夹具）。
 
 全部静态点击点均经 `VisionCalibration.check_forbidden_click` 校验零命中 10 类付费硬黑名单：
 - 选择舰队右侧 `维修` / `>>` 加速列（Layer A 在场付费区 `735..865 × 415..1180`）与行军圆环 `加速` 永不点击；
@@ -20,29 +20,6 @@ WORLD_RETURN_TO_BASE_PT: tuple[float, float] = (795.0, 1645.0)
 WORLD_RETURN_TO_BASE_MIN_Y: float = 1630.0
 # 左下快捷入口右上绿勾待领奖角标探针区域（围绕 (95, 1222)）
 RADAR_CLAIM_BADGE_ROI: tuple[int, int, int, int] = (82, 1196, 114, 1230)
-
-# ---------------------------------------------------------------------------
-# WorldRadar：全屏海图解析与大地图弹窗区域
-# ---------------------------------------------------------------------------
-
-# 情报等级升级进度条数值（如 `28/50`）
-RADAR_LEVEL_PROGRESS_ROI: tuple[int, int, int, int] = (290, 120, 690, 170)
-# 展开底卡 OCR 区（覆盖标题 `打捞宝箱` / `击退海盗` / `进行中...` 与奖励一览）
-RADAR_BOTTOM_CARD_OCR_ROI: tuple[int, int, int, int] = (20, 1325, 874, 1660)
-# 全屏海图有效图钉区（x[80, 860] × y[300, 1320]，涵盖右侧禁区内 (792, 520)）
-RADAR_PIN_SCAN_ROI: tuple[int, int, int, int] = (80, 300, 860, 1320)
-# 全屏海图右上角装饰罗盘排除区（N/E/S/W 橙黄色纹饰，远高于首行合法图钉 y≈508）
-RADAR_COMPASS_EXCLUSION_ROI: tuple[int, int, int, int] = (675, 300, 860, 395)
-# 领奖 `恭喜获得` 遮罩安全空白关闭点（严禁命中 10 类付费硬黑名单）
-RADAR_REWARD_DISMISS_PT: tuple[float, float] = (442.0, 1450.0)
-# 救援难民大地图弹窗需求物品槽横向分布与默认数字带（相对 `解救需求` 动态校正）
-REFUGEE_DEMAND_SLOT_X_BANDS: tuple[tuple[int, int], ...] = (
-    (315, 440),
-    (455, 580),
-    (595, 720),
-)
-REFUGEE_DEMAND_DIGIT_DEFAULT_Y: tuple[int, int] = (470, 515)
-REFUGEE_DEMAND_HEADER_TO_DIGIT_DY: tuple[int, int] = (136, 181)
 
 # ---------------------------------------------------------------------------
 # WorldFleetService：世界大地图零弹窗读数
@@ -92,12 +69,20 @@ def fleet_select_row_top(index: int) -> int:
 
 
 def fleet_select_checkbox_pt(index: int) -> tuple[float, float]:
-    return (FLEET_SELECT_CHECKBOX_CLICK_X, float(fleet_select_row_top(index)) + FLEET_SELECT_CHECKBOX_CLICK_DY)
+    return (
+        FLEET_SELECT_CHECKBOX_CLICK_X,
+        float(fleet_select_row_top(index)) + FLEET_SELECT_CHECKBOX_CLICK_DY,
+    )
 
 
 def fleet_select_power_roi(index: int) -> tuple[int, int, int, int]:
     top = fleet_select_row_top(index)
-    return (FLEET_SELECT_POWER_X[0], top, FLEET_SELECT_POWER_X[1], top + FLEET_SELECT_POWER_HEIGHT)
+    return (
+        FLEET_SELECT_POWER_X[0],
+        top,
+        FLEET_SELECT_POWER_X[1],
+        top + FLEET_SELECT_POWER_HEIGHT,
+    )
 
 
 __all__ = [
@@ -118,17 +103,9 @@ __all__ = [
     "FLEET_SELECT_ROW_HEIGHT",
     "FLEET_SELECT_ROW_PITCH",
     "FLEET_SELECT_SAFE_CLOSE_PT",
-    "RADAR_BOTTOM_CARD_OCR_ROI",
     "RADAR_CLAIM_BADGE_ROI",
-    "RADAR_COMPASS_EXCLUSION_ROI",
-    "RADAR_LEVEL_PROGRESS_ROI",
-    "RADAR_PIN_SCAN_ROI",
     "RADAR_RED_BACK_PT",
-    "RADAR_REWARD_DISMISS_PT",
     "RADAR_SHORTCUT_PT",
-    "REFUGEE_DEMAND_DIGIT_DEFAULT_Y",
-    "REFUGEE_DEMAND_HEADER_TO_DIGIT_DY",
-    "REFUGEE_DEMAND_SLOT_X_BANDS",
     "WORLD_FLEET_BAR_ROI",
     "WORLD_FLEET_BAR_SLOT0_X",
     "WORLD_FLEET_BAR_SLOT0_X_3FLEETS",

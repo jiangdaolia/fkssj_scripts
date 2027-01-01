@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from backend.engine.modules.world.fleet_ocr import format_power_text
-from backend.engine.modules.world.fleet_solver import FleetCandidate, FleetState
+from backend.engine.shared.world_fleet.fleet_ocr import format_power_text
+from backend.engine.shared.world_fleet.fleet_solver import FleetCandidate, FleetState
 
 _CN_ORDINALS: tuple[str, ...] = ("一", "二", "三", "四", "五", "六")
 

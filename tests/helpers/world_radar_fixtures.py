@@ -119,7 +119,8 @@ def register_recorded_ocr(ocr: FixtureOcrBackend) -> None:
 
 
 def _recording_rois() -> dict[str, tuple[int, int, int, int]]:
-    from backend.engine.modules.world import layout as world_layout
+    from backend.engine.modules.world.radar import vision as radar_vision
+    from backend.engine.shared.world_fleet import layout as world_layout
     from backend.vision import hud_gate
     from backend.vision.pipeline import WORLD_SAFETY_OCR_ROIS
 
@@ -137,8 +138,8 @@ def _recording_rois() -> dict[str, tuple[int, int, int, int]]:
             "world_gasoline": world_layout.WORLD_GASOLINE_ROI,
             "world_fleet_bar": world_layout.WORLD_FLEET_BAR_ROI,
             # Issue #105：全屏海图情报等级进度条与展开底卡 OCR
-            "radar_level_progress": world_layout.RADAR_LEVEL_PROGRESS_ROI,
-            "radar_bottom_card": world_layout.RADAR_BOTTOM_CARD_OCR_ROI,
+            "radar_level_progress": radar_vision.RADAR_LEVEL_PROGRESS_ROI,
+            "radar_bottom_card": radar_vision.RADAR_BOTTOM_CARD_OCR_ROI,
         }
     )
     return rois

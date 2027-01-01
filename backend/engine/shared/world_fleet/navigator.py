@@ -34,7 +34,7 @@ from backend.engine.shared.vision_io import (
     safe_click_pt,
     sleep_interruptible,
 )
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.layout import (
     RADAR_CLAIM_BADGE_ROI,
     RADAR_RED_BACK_PT,
     RADAR_SHORTCUT_PT,

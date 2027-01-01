@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence, TaskExecutionDraft
-from backend.engine.modules.world.fleet_service import WorldFleetService
-from backend.engine.modules.world.navigator import WorldNavigator
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.navigator import WorldNavigator
 from backend.engine.modules.world.radar.io_ops import (
     click_radar_with_proof,
     collapse_bottom_card,

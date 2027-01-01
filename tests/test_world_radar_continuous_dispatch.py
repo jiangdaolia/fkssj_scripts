@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from backend.engine.core.contracts import TaskOutcomeStatus
-from backend.engine.modules.world.fleet_state import FleetSlot, FleetState, WorldFleetStatus
+from backend.engine.shared.world_fleet.fleet_state import FleetSlot, FleetState, WorldFleetStatus
 from backend.engine.modules.world.radar import WORLD_RADAR_TASK_ID
 from backend.engine.modules.world.radar.vision import RadarPinState, RadarQuality
 from backend.engine.modules.world.radar.wait import (

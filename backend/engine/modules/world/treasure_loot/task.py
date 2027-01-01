@@ -26,7 +26,7 @@ from backend.engine.core.contracts import (
     WakeupQueryView,
     WithdrawReason,
 )
-from backend.engine.modules.world.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
 from backend.engine.modules.world.treasure_loot.card import (
     LOOT_RUNTIME_SNAPSHOT_KEY,
     WORLD_CARD_NAME,

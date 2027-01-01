@@ -262,20 +262,22 @@ def test_legacy_flat_world_files_deleted_and_zero_residual_imports() -> None:
 
 
 def test_fleet_repair_does_not_depend_on_treasure_loot_subpackage() -> None:
-    fleet_repair_path = WORLD_ROOT / "fleet_repair.py"
+    fleet_repair_path = (
+        REPO_ROOT / "backend" / "engine" / "shared" / "world_fleet" / "fleet_repair.py"
+    )
     src = fleet_repair_path.read_text(encoding="utf-8")
     hits = [
         f"{lineno}: {target}"
         for lineno, _scope, target, sym in _iter_import_records(
             src,
-            module_name="backend.engine.modules.world.fleet_repair",
+            module_name="backend.engine.shared.world_fleet.fleet_repair",
             is_package_init=False,
             filename="fleet_repair.py",
         )
         if target.startswith("backend.engine.modules.world.treasure_loot")
         or (sym and f"{target}.{sym}".startswith("backend.engine.modules.world.treasure_loot"))
     ]
-    assert hits == [], f"world/fleet_repair.py 不应反向依赖 treasure_loot：{hits}"
+    assert hits == [], f"shared/world_fleet/fleet_repair.py 不应反向依赖 treasure_loot：{hits}"
 
 
 def test_execute_methods_decomposed_below_line_budget() -> None:

@@ -67,7 +67,7 @@ from backend.engine.modules.city_war.vision import (
     parse_city_war_fleet_bar,
 )
 from backend.engine.shared.vision_io import WorldOcrLine
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.layout import (
     FLEET_SELECT_DEPART_PT,
     FLEET_SELECT_SAFE_CLOSE_PT,
     WORLD_RETURN_TO_BASE_PT,

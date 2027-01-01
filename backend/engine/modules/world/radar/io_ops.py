@@ -6,22 +6,23 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.world.fleet_service import (
+from backend.engine.shared.world_fleet.fleet_service import (
     PrecheckVerdict,
     WorldFleetService,
 )
-from backend.engine.modules.world.fleet_solver import DispatchMission, FleetState
-from backend.engine.modules.world.fleet_state import WorldFleetStatus
-from backend.engine.modules.world.layout import (
-    RADAR_REWARD_DISMISS_PT,
-    RADAR_SHORTCUT_PT,
-)
-from backend.engine.modules.world.navigator import WorldNavigator
+from backend.engine.shared.world_fleet.fleet_solver import DispatchMission, FleetState
+from backend.engine.shared.world_fleet.fleet_state import WorldFleetStatus
+from backend.engine.shared.world_fleet.layout import RADAR_SHORTCUT_PT
+from backend.engine.shared.world_fleet.navigator import WorldNavigator
 from backend.engine.modules.world.radar.state import (
     MAX_REWARD_DISMISS_CLICKS,
     RADAR_OPEN_SETTLE_MIN_S,
 )
-from backend.engine.modules.world.radar.vision import RadarEventType, is_reward_overlay
+from backend.engine.modules.world.radar.vision import (
+    RADAR_REWARD_DISMISS_PT,
+    RadarEventType,
+    is_reward_overlay,
+)
 from backend.engine.modules.world.radar.wait import (
     IN_MAP_POLL_INTERVAL_S,
     POPUP_MAX_WAIT_ROUNDS,

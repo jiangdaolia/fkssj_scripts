@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import random
 from typing import Any
 
-from backend.engine.modules.world.fleet_state import FleetState, WorldFleetStatus
+from backend.engine.shared.world_fleet.fleet_state import FleetState, WorldFleetStatus
 from backend.engine.modules.world.radar.vision import RadarEventType
 
 RADAR_NEXT_REFRESH_COOLDOWN_KEY: str = "next_refresh_due_at"
