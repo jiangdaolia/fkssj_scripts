@@ -16,15 +16,25 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
-import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.modules.island._supply_helpers import EQUIP_SHORTCUT_PT
-from backend.engine.shared.time_utils import parse_duration_seconds_detail
+from backend.engine.shared.matrix_panel import (
+    QualityTierSpec,
+    is_green_roi_active,
+    order_quality_codes,
+    parse_cn_gold,
+    parse_hms_countdown_s,
+    parse_stock_fraction,
+    resolve_quality_card_center,
+    roi_line_center,
+    rotate_after_last,
+    select_matrix_candidate,
+)
 from backend.engine.shared.vision_io import ocr_roi
 from backend.vision.hud_gate import MODAL_UPPER_HEADER_ROI
-from backend.vision.ports import CapturedFrame, OcrLine
+from backend.vision.ports import CapturedFrame
 
 # ---------------------------------------------------------------------------
 # 1. 实机标定坐标与 ROI（894×1674 基准坐标系）
@@ -86,19 +96,7 @@ EQUIP_DEFAULT_RETRY_COOLDOWN_S = 1800
 EQUIP_FORGING_UNKNOWN_TIMER_COOLDOWN_S = 15
 EQUIP_FORGE_FINISH_BUFFER_MS = 3_000
 
-
-@dataclass(frozen=True)
-class EquipQualitySpec:
-    """装备打造品质档元信息（与 `schema.json` / `evt-state.sanitized.json` 对齐）。"""
-
-    code: str
-    label: str
-    color: str
-    material_need: int
-    gold_cost: int
-    default_duration_text: str
-    default_duration_s: int
-
+EquipQualitySpec = QualityTierSpec
 
 EQUIP_QUALITY_SPECS: tuple[EquipQualitySpec, ...] = (
     EquipQualitySpec("BLUE", "稀有", "blue", 40, 2_000, "0:30:00", 1_800),
@@ -154,7 +152,7 @@ class EquipMaterialSlot:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "EquipMaterialSlot | None":
+    def from_dict(cls, data: Mapping[str, Any]) -> EquipMaterialSlot | None:
         equip_type = str(data.get("equipType") or "").strip()
         quality_code = normalize_quality_code(data.get("qualityCode"))
         if equip_type not in EQUIP_TYPE_TAB_MAP or quality_code is None:
@@ -251,10 +249,14 @@ class EquipForgeResult:
 # 3. 纯解析辅助（数字 / 金币 / 倒计时 / 品质 / 绿色对勾）
 # ---------------------------------------------------------------------------
 
-_GOLD_NUM_RE = re.compile(r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*([万亿])?")
-_FRACTION_RE = re.compile(r"(\d+)?\s*[/／]\s*(\d+)")
 _LEVEL_RE = re.compile(r"锻造等级\s*[:：]?\s*(\d+)")
 _INT_RE = re.compile(r"\d+")
+
+_EQUIP_TYPE_OCR_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("枪械", ("枪械", "枪机", "枪城")),
+    ("防具", ("防具", "防弹")),
+    ("兵刃", ("兵刃", "兵刀", "兵力", "兵羽")),
+)
 
 
 def _opt_int(value: Any) -> int | None:
@@ -302,42 +304,13 @@ def normalize_equip_qualities(raw: Sequence[Any] | None) -> tuple[str, ...]:
 
 
 def parse_equip_gold(text: str | None) -> int | None:
-    """解析装备厂金币文本（支持 `166.60万`、`10万`、`50万`、`2000`、`108,958`）。"""
-    clean = str(text or "").strip().replace(" ", "")
-    if not clean:
-        return None
-    m = _GOLD_NUM_RE.search(clean)
-    if m is None:
-        return None
-    num_str = m.group(1).replace(",", "")
-    unit = m.group(2)
-    try:
-        val = float(num_str)
-    except ValueError:
-        return None
-    if unit == "万":
-        val *= 10_000.0
-    elif unit == "亿":
-        val *= 100_000_000.0
-    result = int(round(val))
-    return result if result >= 0 else None
+    """解析装备厂金币文本（复用共享中文金币解析原语）。"""
+    return parse_cn_gold(text)
 
 
 def parse_equip_countdown_s(text: str | None) -> int | None:
-    """解析装备打造耗时或剩余倒计时（容错全角冒号与 OCR 丢冒号空格）。"""
-    parsed, _ = parse_duration_seconds_detail(
-        text,
-        allow_cn_units=False,
-        allow_en_units=False,
-    )
-    return parsed if (parsed is not None and parsed > 0) else None
-
-
-_EQUIP_TYPE_OCR_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("枪械", ("枪械", "枪机", "枪城")),
-    ("防具", ("防具", "防弹")),
-    ("兵刃", ("兵刃", "兵刀", "兵力", "兵羽")),
-)
+    """解析装备打造耗时或剩余倒计时（复用共享 HH:MM:SS 倒计时解析原语）。"""
+    return parse_hms_countdown_s(text)
 
 
 def parse_equip_material_label(text: str | None) -> tuple[str | None, str | None]:
@@ -386,43 +359,21 @@ def detect_active_equip_tab_by_brightness(frame_bgr: Any) -> str | None:
     return None
 
 
-def _count_bright_green_px(
-    frame_bgr: np.ndarray, roi: tuple[int, int, int, int]
-) -> int:
-    if frame_bgr is None or frame_bgr.size == 0:
-        return 0
-    h, w = frame_bgr.shape[:2]
-    x1, y1, x2, y2 = roi
-    x1 = max(0, min(w, int(x1)))
-    x2 = max(0, min(w, int(x2)))
-    y1 = max(0, min(h, int(y1)))
-    y2 = max(0, min(h, int(y2)))
-    if x2 <= x1 or y2 <= y1:
-        return 0
-    crop = frame_bgr[y1:y2, x1:x2]
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    mask = (
-        (hsv[:, :, 0] >= 35)
-        & (hsv[:, :, 0] <= 85)
-        & (hsv[:, :, 1] >= 100)
-        & (hsv[:, :, 2] >= 100)
-    )
-    return int(np.count_nonzero(mask))
-
-
 def is_universal_checkbox_checked(frame_bgr: np.ndarray) -> bool:
-    """判断装备厂「快速兑换」万能图纸复选框是否已勾选。"""
-    return (
-        _count_bright_green_px(frame_bgr, EQUIP_UNIVERSAL_CHECKBOX_ROI)
-        >= EQUIP_UNIVERSAL_CHECKED_MIN_GREEN_PX
+    """判断装备厂「快速兑换」万能图纸复选框是否已勾选（复用共享亮绿像素原语）。"""
+    return is_green_roi_active(
+        frame_bgr,
+        EQUIP_UNIVERSAL_CHECKBOX_ROI,
+        min_green_px=EQUIP_UNIVERSAL_CHECKED_MIN_GREEN_PX,
     )
 
 
 def has_equip_shortcut_ready_badge(frame_bgr: np.ndarray) -> bool:
-    """判断干净主界面左侧快捷栏装备厂图标右上角是否挂有锻造完工亮绿勾。"""
-    return (
-        _count_bright_green_px(frame_bgr, EQUIP_SHORTCUT_BADGE_ROI)
-        >= EQUIP_SHORTCUT_BADGE_MIN_GREEN_PX
+    """判断干净主界面左侧快捷栏装备厂图标右上角是否挂有锻造完工亮绿勾（复用共享亮绿像素原语）。"""
+    return is_green_roi_active(
+        frame_bgr,
+        EQUIP_SHORTCUT_BADGE_ROI,
+        min_green_px=EQUIP_SHORTCUT_BADGE_MIN_GREEN_PX,
     )
 
 
@@ -436,18 +387,6 @@ def default_material_name(equip_type: str, quality_code: str) -> str:
 # ---------------------------------------------------------------------------
 # 4. 面板 OCR 观测与选单决策
 # ---------------------------------------------------------------------------
-
-
-def _line_center(
-    line: OcrLine,
-    roi: tuple[int, int, int, int] = (0, 0, 0, 0),
-) -> tuple[float, float]:
-    """将 `ocr_roi` 返回的 ROI 局部 bbox 中心还原至 894×1674 全图基准坐标。"""
-    x1, y1, x2, y2 = line.bbox
-    return (
-        float(roi[0]) + (float(x1) + float(x2)) * 0.5,
-        float(roi[1]) + (float(y1) + float(y2)) * 0.5,
-    )
 
 
 def _format_duration_display(seconds: int | None, fallback: str) -> str:
@@ -504,10 +443,9 @@ def observe_equip_panel(
     m_lv = _LEVEL_RE.search(header_text)
     if m_lv is not None:
         forge_level = int(m_lv.group(1))
-    m_exp = _FRACTION_RE.search(header_text)
-    if m_exp is not None and m_exp.group(1) is not None:
-        forge_exp_current = int(m_exp.group(1))
-        forge_exp_total = int(m_exp.group(2))
+    exp_frac = parse_stock_fraction(header_text)
+    if exp_frac is not None and exp_frac[0] is not None:
+        forge_exp_current, forge_exp_total = exp_frac
 
     # 顶栏金币
     gold_lines = ocr_roi(ctx, frame, EQUIP_GOLD_ROI, roi_name="equip_gold")
@@ -531,15 +469,14 @@ def observe_equip_panel(
     card_lines = ocr_roi(ctx, frame, EQUIP_CARD_ROW_ROI, roi_name="equip_card_row")
     card_fractions: dict[str, tuple[int | None, int, tuple[float, float]]] = {}
     for line in card_lines:
-        m_frac = _FRACTION_RE.search(line.text)
-        if m_frac is None:
+        frac = parse_stock_fraction(line.text)
+        if frac is None:
             continue
-        need = int(m_frac.group(2))
+        stock_val, need = frac
         spec = EQUIP_QUALITY_BY_NEED.get(need)
         if spec is None:
             continue
-        stock_val = int(m_frac.group(1)) if m_frac.group(1) is not None else None
-        cx, _cy = _line_center(line, EQUIP_CARD_ROW_ROI)
+        cx, _cy = roi_line_center(line, EQUIP_CARD_ROW_ROI)
         card_fractions[spec.code] = (stock_val, need, (cx, 978.0))
 
     # 判定空闲 vs 锻造中
@@ -590,11 +527,9 @@ def observe_equip_panel(
     progress_stock: int | None = None
     material_need: int | None = None
     for line in progress_lines:
-        m_frac = _FRACTION_RE.search(line.text)
-        if m_frac is not None:
-            if m_frac.group(1) is not None:
-                progress_stock = int(m_frac.group(1))
-            material_need = int(m_frac.group(2))
+        frac = parse_stock_fraction(line.text)
+        if frac is not None:
+            progress_stock, material_need = frac
             break
 
     if active_quality is None and material_need in EQUIP_QUALITY_BY_NEED:
@@ -684,10 +619,7 @@ def resolve_rotated_equip_types(
     """按配置过滤并计算轮流打造顺序（不选 = 枪械/防具/兵刃依次轮换）。"""
     configured = normalize_equip_types(make_types)
     pool = configured if configured else EQUIP_TYPES
-    if last_forged_type in pool and len(pool) > 1:
-        idx = pool.index(last_forged_type)
-        return tuple(pool[idx + 1 :] + pool[: idx + 1])
-    return tuple(pool)
+    return rotate_after_last(pool, last_forged_type)
 
 
 def resolve_ordered_equip_qualities(
@@ -698,9 +630,7 @@ def resolve_ordered_equip_qualities(
     """按配置过滤并按指定品质方向排序（`asc`：蓝→紫→橙→红；`desc`：红→橙→紫→蓝）。"""
     configured = normalize_equip_qualities(make_qualities)
     base = configured if configured else EQUIP_QUALITIES_ASC
-    if str(quality_order or "asc").strip().lower() == "desc":
-        return tuple(reversed(base))
-    return base
+    return order_quality_codes(base, quality_order=quality_order)
 
 
 def choose_equip_forge_candidate(
@@ -713,17 +643,7 @@ def choose_equip_forge_candidate(
     last_forged_type: str | None = None,
     quality_order: str | None = None,
 ) -> EquipForgeCandidate | None:
-    """从已扫描的材料矩阵中挑选最优先的可打造 `(equip_type, quality_code)`。
-
-    规则：
-    1. 类型顺序：遵循 `makeTypes`（空=三类轮流，从 `last_forged_type` 下一类起）；
-    2. 品质顺序：常规模式（`quality_order=None`）保持类型优先+低品质优先；
-       周活动覆盖模式（`quality_order="asc"|"desc"`）品质优先、同品质内按类型轮换，
-       防止高阶品质被其他类型的低阶品质遮蔽；
-    3. 金币校验：若已观测到顶栏金币且低于该品质金币花费，跳过；
-    4. 材料校验：专属库存 >= 需求时无需勾选万能图纸；仅当 `allow_universal=True` 且
-       `专属库存 + 万能库存 >= 需求` 时允许勾选「快速兑换」补齐缺口。
-    """
+    """从已扫描的材料矩阵中挑选最优先的可打造 `(equip_type, quality_code)`（复用共享矩阵候选评分器）。"""
     ordered_types = resolve_rotated_equip_types(
         make_types, last_forged_type=last_forged_type
     )
@@ -735,55 +655,30 @@ def choose_equip_forge_candidate(
     ordered_qualities = resolve_ordered_equip_qualities(
         make_qualities, quality_order=eff_order
     )
-
-    if quality_order is not None:
-        search_pairs = (
-            (equip_type, quality_code)
-            for quality_code in ordered_qualities
-            for equip_type in ordered_types
-        )
-    else:
-        search_pairs = (
-            (equip_type, quality_code)
-            for equip_type in ordered_types
-            for quality_code in ordered_qualities
-        )
-
-    for equip_type, quality_code in search_pairs:
-        slot = slots.get((equip_type, quality_code))
-        if slot is None or not slot.unlocked:
-            continue
-        if slot.material_stock is None or slot.material_need <= 0:
-            continue
-        if gold is not None and gold < slot.gold_cost:
-            continue
-        if slot.material_stock >= slot.material_need:
-            return EquipForgeCandidate(
-                equip_type=equip_type,
-                quality_code=quality_code,
-                needs_universal=False,
-                material_stock=slot.material_stock,
-                material_need=slot.material_need,
-                universal_stock=slot.universal_stock or 0,
-                gold_cost=slot.gold_cost,
-                duration_text=slot.duration_text,
-            )
-        if (
-            allow_universal
-            and slot.universal_stock is not None
-            and slot.material_stock + slot.universal_stock >= slot.material_need
-        ):
-            return EquipForgeCandidate(
-                equip_type=equip_type,
-                quality_code=quality_code,
-                needs_universal=True,
-                material_stock=slot.material_stock,
-                material_need=slot.material_need,
-                universal_stock=slot.universal_stock,
-                gold_cost=slot.gold_cost,
-                duration_text=slot.duration_text,
-            )
-    return None
+    selected = select_matrix_candidate(
+        slots,
+        categories=ordered_types,
+        qualities=ordered_qualities,
+        allow_universal=allow_universal,
+        current_gold=gold,
+        quality_specs_by_code=EQUIP_QUALITY_BY_CODE,
+        primary_axis="quality" if quality_order is not None else "category",
+        require_unlocked=True,
+        require_positive_slot_need=True,
+        require_explicit_universal=True,
+    )
+    if selected is None:
+        return None
+    return EquipForgeCandidate(
+        equip_type=selected.category,
+        quality_code=selected.quality_code,
+        needs_universal=selected.needs_universal,
+        material_stock=selected.material_stock,
+        material_need=selected.material_need,
+        universal_stock=selected.universal_stock,
+        gold_cost=selected.gold_cost,
+        duration_text=selected.duration_text,
+    )
 
 
 def resolve_card_center(
@@ -791,14 +686,12 @@ def resolve_card_center(
     quality_code: str,
 ) -> tuple[float, float] | None:
     """返回指定品质卡的点击坐标（优先使用本帧 OCR 实测中心，缺失时回退 S1/S2 默认几何）。"""
-    hit = card_fractions.get(quality_code)
-    if hit is not None:
-        return hit[2]
-    has_red = "RED" in card_fractions
-    defaults = (
-        EQUIP_DEFAULT_CARD_CENTERS_S2 if has_red else EQUIP_DEFAULT_CARD_CENTERS_S1
+    return resolve_quality_card_center(
+        quality_code,
+        card_fractions,
+        default_centers_s1=EQUIP_DEFAULT_CARD_CENTERS_S1,
+        default_centers_s2=EQUIP_DEFAULT_CARD_CENTERS_S2,
     )
-    return defaults.get(quality_code)
 
 
 def update_slots_from_obs(
@@ -997,6 +890,7 @@ __all__ = [
     "EquipQualitySpec",
     "choose_equip_forge_candidate",
     "default_material_name",
+    "detect_active_equip_tab_by_brightness",
     "has_equip_shortcut_ready_badge",
     "is_equip_level_up_overlay",
     "is_universal_checkbox_checked",

@@ -38,9 +38,11 @@ from backend.engine.modules.hero.ad_recruit import (
     RECRUIT_TV_SAFE_CLICK_PT,
     HeroAdRecruitModule,
 )
-from backend.engine.modules.island._floater_patrol import (
-    _MODAL_BODY_OCR_ROI,
-    _handle_non_hud_overlay_after_click,
+from backend.engine.modules.island.floater.geometry import (
+    MODAL_BODY_OCR_ROI as _MODAL_BODY_OCR_ROI,
+)
+from backend.engine.modules.island.floater.overlay import (
+    handle_non_hud_overlay_after_click as _handle_non_hud_overlay_after_click,
 )
 from backend.engine.modules.welfare.ad_shop import (
     AD_SHOP_ITEM_BY_KEY,

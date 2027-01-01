@@ -7,18 +7,18 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
-from backend.engine.shared.card_builder import CardBuilder
-from backend.engine.shared.module_state import read_module_cooldown_ms
-from backend.engine.shared.time_utils import (
-    format_duration_hhmmss,
-    format_shanghai_hhmmss,
-)
-from backend.engine.modules.island._museum_vision import (
+from backend.engine.modules.island.museum.vision import (
     MUSEUM_COOLDOWN_KEY,
     MUSEUM_FACTOR_HOURS,
     MuseumExploreResult,
     normalize_museum_factor,
     read_museum_retry_interval_ms,
+)
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.module_state import read_module_cooldown_ms
+from backend.engine.shared.time_utils import (
+    format_duration_hhmmss,
+    format_shanghai_hhmmss,
 )
 
 MUSEUM_CARD_NAME = "博物馆探宝"
@@ -122,7 +122,9 @@ def build_museum_card(
         else retry_minutes
     )
     truncated_by_return = bool(
-        next_due_ms is not None and next_due_ms > now_ms and next_due_ms < now_ms + retry_interval_ms
+        next_due_ms is not None
+        and next_due_ms > now_ms
+        and next_due_ms < now_ms + retry_interval_ms
     )
     made_progress = (result.claimed_count > 0) or (result.dispatched_count > 0)
     if not result.verified:

@@ -6,6 +6,18 @@ from collections.abc import Mapping
 from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
+from backend.engine.modules.island.pet_breed.vision import (
+    PET_BREED_COOLDOWN_KEY,
+    PET_BREED_FINISH_BUFFER_MS,
+    PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY,
+    PET_QUALITY_BY_CODE,
+    PET_QUALITY_SPECS,
+    PetBreedPanelObservation,
+    PetGeneStockSlot,
+    default_pet_gene_name,
+    resolve_pet_card_center,
+)
+from backend.engine.shared.matrix_panel import compute_deducted_stock
 from backend.engine.shared.module_state import (
     persist_module_cooldowns,
     persist_module_daily_state,
@@ -18,16 +30,6 @@ from backend.engine.shared.time_utils import (
     today_shanghai_str,
 )
 from backend.engine.shared.weekly_policy import WeeklyGatingDecision
-from backend.engine.modules.island._pet_breed_vision import (
-    PET_BREED_COOLDOWN_KEY,
-    PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY,
-    PET_QUALITY_BY_CODE,
-    PET_QUALITY_SPECS,
-    PetBreedPanelObservation,
-    PetGeneStockSlot,
-    default_pet_gene_name,
-    resolve_pet_card_center,
-)
 
 PET_BREED_RUNTIME_SNAPSHOT_KEY = "petBreedSnapshot"
 
@@ -198,7 +200,11 @@ def read_pending_claim_pets(
                     "scoredOnBreed": bool(item.get("scoredOnBreed", False)),
                 }
                 raw_fin = item.get("finishAtMs")
-                if isinstance(raw_fin, (int, float)) and not isinstance(raw_fin, bool) and int(raw_fin) > 0:
+                if (
+                    isinstance(raw_fin, (int, float))
+                    and not isinstance(raw_fin, bool)
+                    and int(raw_fin) > 0
+                ):
                     entry["finishAtMs"] = int(raw_fin)
                 out.append(entry)
             if out:
@@ -241,12 +247,10 @@ def pop_claimed_pending_pets(
         else:
             still_pending.append(entry)
 
-    # 若无 finishAtMs 或仍多于当前剩余培育中槽位数，按 FIFO 弹出最早开育的已完工记录
     safe_breeding = max(0, int(remaining_breeding_slots))
     while len(still_pending) > safe_breeding:
         claimed.append(still_pending.pop(0))
 
-    # 明确发生了领取但队列里所有项都未标完工：至少领出最早的 1 条
     if not claimed and still_pending:
         claimed.append(still_pending.pop(0))
 
@@ -419,15 +423,144 @@ def sync_universal_for_quality(
             )
 
 
+def deduct_gene_slot_after_breed(
+    gene_slots: dict[tuple[str, str], PetGeneStockSlot],
+    *,
+    species: str,
+    quality_code: str,
+    need: int,
+    used_universal: bool,
+) -> None:
+    """开育成功后同步扣减内存基因矩阵及同品质跨品种共享的万能图纸库存。"""
+    key = (species, quality_code)
+    slot = gene_slots.get(key)
+    if slot is None or slot.material_stock is None:
+        return
+    new_stock, new_univ = compute_deducted_stock(
+        material_stock=slot.material_stock,
+        material_need=need,
+        universal_stock=slot.universal_stock,
+        used_universal=used_universal,
+    )
+    gene_slots[key] = PetGeneStockSlot(
+        species=slot.species,
+        quality_code=slot.quality_code,
+        material_name=slot.material_name,
+        material_stock=new_stock,
+        material_need=slot.material_need,
+        universal_stock=new_univ,
+        gold_cost=slot.gold_cost,
+        duration_text=slot.duration_text,
+        card_center=slot.card_center,
+    )
+    if used_universal and new_univ is not None:
+        for k, s in list(gene_slots.items()):
+            if k[1] == quality_code and k != key:
+                gene_slots[k] = PetGeneStockSlot(
+                    species=s.species,
+                    quality_code=s.quality_code,
+                    material_name=s.material_name,
+                    material_stock=s.material_stock,
+                    material_need=s.material_need,
+                    universal_stock=new_univ,
+                    gold_cost=s.gold_cost,
+                    duration_text=s.duration_text,
+                    card_center=s.card_center,
+                )
+
+
+def compute_pet_finish_schedule(
+    *,
+    finish_now_ms: int,
+    obs: PetBreedPanelObservation,
+    weekly_decision: WeeklyGatingDecision,
+    allow_claim: bool,
+    allow_breed: bool,
+    daily_breed_enabled: bool,
+    daily_breed_done: bool,
+    skip_step2_after_claim_brake: bool,
+    retry_s: int,
+) -> tuple[int, int | None, str | None]:
+    """计算精确冷却唤醒点（严格对所有有效独立等待源取 min(...)）。"""
+    is_suppressed_now = weekly_decision.gating_active and weekly_decision.suppressed
+    need_daily_after = daily_breed_enabled and not daily_breed_done
+    retry_due_ms = finish_now_ms + retry_s * 1000
+    shortest_s = obs.shortest_breeding_remaining_s
+
+    if is_suppressed_now:
+        suppressed_base_wake = compute_pet_weekly_suppressed_wake_ms(
+            now_ms=finish_now_ms,
+            weekly_decision=weekly_decision,
+            daily_breed_enabled=daily_breed_enabled,
+        )
+        if (
+            not need_daily_after
+            or skip_step2_after_claim_brake
+            or weekly_decision.phase == "score_reached"
+        ):
+            return suppressed_base_wake, suppressed_base_wake, "suppressed_idle"
+        wake_candidates: list[int] = [suppressed_base_wake]
+        if obs.empty_slot_indices:
+            wake_candidates.append(retry_due_ms)
+        next_due = min(wake_candidates)
+        return next_due, next_due, "suppressed_daily_wait"
+
+    wake_candidates = []
+    if shortest_s is not None and shortest_s > 0:
+        wake_candidates.append(
+            finish_now_ms + shortest_s * 1000 + PET_BREED_FINISH_BUFFER_MS
+        )
+
+    has_pending_empty_work = bool(obs.empty_slot_indices) and (
+        allow_breed or need_daily_after
+    )
+    has_pending_claim = allow_claim and obs.has_claimable
+    if has_pending_empty_work or has_pending_claim:
+        wake_candidates.append(retry_due_ms)
+
+    if (
+        bool(obs.empty_slot_indices)
+        and daily_breed_enabled
+        and daily_breed_done
+        and not allow_breed
+    ):
+        wake_candidates.append(next_shanghai_midnight_ms(finish_now_ms))
+
+    raw_next_due_ms = min(wake_candidates) if wake_candidates else retry_due_ms
+    next_due_ms = raw_next_due_ms
+    weekly_aligned_due_at: int | None = None
+    weekly_aligned_mode: str | None = None
+    if (
+        weekly_decision.gating_active
+        and not need_daily_after
+        and weekly_decision.window_end_ms is not None
+        and raw_next_due_ms >= int(weekly_decision.window_end_ms)
+    ):
+        post_wake = compute_pet_post_window_wake_ms(
+            now_ms=finish_now_ms,
+            weekly_decision=weekly_decision,
+            daily_breed_enabled=daily_breed_enabled,
+        )
+        if post_wake is not None:
+            next_due_ms = post_wake
+            weekly_aligned_due_at = next_due_ms
+            weekly_aligned_mode = "window_end"
+    return next_due_ms, weekly_aligned_due_at, weekly_aligned_mode
+
+
 __all__ = [
     "PET_BREED_RUNTIME_SNAPSHOT_KEY",
+    "compute_pet_finish_schedule",
     "compute_pet_post_window_wake_ms",
     "compute_pet_weekly_suppressed_wake_ms",
+    "deduct_gene_slot_after_breed",
     "format_op_time",
     "is_pet_daily_breed_done_today",
     "next_shanghai_midnight_ms",
     "persist_pet_breed_state",
+    "pop_claimed_pending_pets",
     "read_daily_state_dict",
+    "read_pending_claim_pets",
     "read_snapshot_dict",
     "read_stored_next_due_ms",
     "read_weekly_aligned_due_ms",
