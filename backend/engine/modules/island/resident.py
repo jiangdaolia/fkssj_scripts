@@ -59,6 +59,11 @@ from backend.engine.modules.island._resident_card import (
     read_resident_stored_next_due_ms,
     set_resident_runtime_progress_meta,
 )
+from backend.engine.modules.island._resident_item_learner import (
+    dismiss_resident_item_popup,
+    is_resident_item_popup_open,
+    learn_unknown_resident_items,
+)
 from backend.engine.modules.island._resident_vision import (
     RESIDENT_COOLDOWN_WAKE_BUFFER_MS,
     RESIDENT_FRACTION_ROW_ROI,
@@ -128,6 +133,7 @@ _FREE_REFRESHABLE_REASONS: frozenset[str] = frozenset(
         "skip_metal_order",
         "priority_yield",
         "unidentified_item_filter_guard",
+        "unknown_item_learn_failed",
     }
 )
 
@@ -970,6 +976,16 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 cached_snap = snap
                 continue
 
+            learn_outcome = learn_unknown_resident_items(
+                ctx,
+                current_frame,
+                snap,
+                tab_idx=cur_tab,
+                wait_s=wait_s,
+            )
+            snap = learn_outcome.snapshot
+            current_frame = learn_outcome.frame
+
             for item_name, owned, _need, _red in snap.items:
                 if item_name and owned is not None:
                     ctx.observe_live_stock(item_name, owned)
@@ -977,11 +993,16 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             compact_items = tuple(
                 (name, owned or 0, need or 0) for name, owned, need, _ in snap.items
             )
-            can_submit, skip_reason, _has_physical_shortage, known_needs = (
-                _evaluate_order_snapshot(
-                    ctx, snap, res_cfg, forbidden_items=forbidden_items
+            if learn_outcome.failed_slots:
+                can_submit = False
+                skip_reason = "unknown_item_learn_failed"
+                known_needs: dict[str, int] = {}
+            else:
+                can_submit, skip_reason, _has_physical_shortage, known_needs = (
+                    _evaluate_order_snapshot(
+                        ctx, snap, res_cfg, forbidden_items=forbidden_items
+                    )
                 )
-            )
 
             if not can_submit:
                 dirty_tabs.discard(cur_tab)
@@ -1529,6 +1550,14 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             frame = capture_frame(ctx)
             if _is_clean_hud(ctx, frame):
                 return
+            if is_resident_item_popup_open(frame.frame_bgr):
+                dismiss_resident_item_popup(
+                    ctx,
+                    frame,
+                    label_prefix=f"task:resident:withdraw_item_popup_{step_idx}",
+                    wait_s=wait_s,
+                )
+                continue
             if _dismiss_shortage_modal(
                 ctx, frame, label=f"task:resident:withdraw_shortage_{step_idx}"
             ):
