@@ -43,7 +43,14 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.modules._rewarded_ad_common import (
+from backend.engine.modules.battle._trial_layout import count_hsv_purple_pixels
+from backend.engine.rewarded_ad_ledger import (
+    REWARDED_AD_DEFAULT_DAILY_LIMITS,
+    WAVE_AD_BUDGET_EXHAUSTED_REASON,
+    RewardedAdSessionLedger,
+    extract_rewarded_ad_config,
+)
+from backend.engine.shared.rewarded_ad import (
     build_guarded_rewarded_ad_card,
     build_non_success_ad_draft,
     build_second_half_hour_wait_draft,
@@ -53,7 +60,7 @@ from backend.engine.modules._rewarded_ad_common import (
     read_rewarded_ad_module_daily_state,
     resolve_ad_player_outcome,
 )
-from backend.engine.modules.battle._stage_afk_common import (
+from backend.engine.shared.stage_afk import (
     HANGUP_CLOSE_X_PT,
     HANGUP_CONGRATS_DISMISS_PT,
     HANGUP_CONGRATS_KEYWORDS,
@@ -66,11 +73,11 @@ from backend.engine.modules.battle._stage_afk_common import (
     STAGE_HANGUP_TV_PT,
     is_hangup_title_verified as _is_hangup_title_verified,
     parse_hangup_timer_seconds,
+    sample_5h_cooldown_ms,
     wait_for_hangup_modal,
     withdraw_from_stage_hangup_modal,
 )
-from backend.engine.modules.battle._trial_layout import count_hsv_purple_pixels
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     capture_frame,
     is_clean_hud_frame,
     match_ui_anchor,
@@ -79,12 +86,6 @@ from backend.engine.modules.island._vision_helpers import (
     raise_if_interrupted,
     require_ports,
     safe_click,
-)
-from backend.engine.rewarded_ad_ledger import (
-    REWARDED_AD_DEFAULT_DAILY_LIMITS,
-    WAVE_AD_BUDGET_EXHAUSTED_REASON,
-    RewardedAdSessionLedger,
-    extract_rewarded_ad_config,
 )
 from backend.vision.calibration import crop_ref
 from backend.vision.ports import CapturedFrame
@@ -393,10 +394,8 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
             free_claim_reset_done = True
             # 联动刷新主界面免费挂机宝箱（welfare.daily:idle_chest）5h±20% 冷却，避免随后重复空进同一弹窗
             try:
-                from backend.engine.modules.welfare.daily import _sample_5h_cooldown_ms
-
                 reset_now_ms = ctx.now_ms()
-                next_idle_due_ms = reset_now_ms + _sample_5h_cooldown_ms(ctx)
+                next_idle_due_ms = reset_now_ms + sample_5h_cooldown_ms(ctx)
                 if ctx.sink is not None:
                     updated_rt = await ctx.sink.update_runtime_state(
                         ctx.account_id,

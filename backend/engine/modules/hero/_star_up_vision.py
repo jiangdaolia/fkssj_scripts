@@ -24,7 +24,8 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.activity._star_up_vision_primitives import (
+from backend.engine.shared.recruit import detect_diamond_shortage_prompt
+from backend.engine.shared.star_up_vision import (
     DEFAULT_AUTO_EXCHANGE_CHECKED_MARKERS as _CHECKED_TEXT_MARKERS,
     StarUpBtnTextColor,
     crop_scaled_roi as _crop_scaled,
@@ -33,10 +34,7 @@ from backend.engine.modules.activity._star_up_vision_primitives import (
     measure_starup_button_visual as _shared_measure_starup_button_visual,
     parse_shard_ratio as parse_shard_progress,
 )
-from backend.engine.modules.hero._batch_recruit_vision import (
-    detect_diamond_shortage_prompt,
-)
-from backend.engine.modules.island._vision_helpers import ocr_roi
+from backend.engine.shared.vision_io import ocr_roi
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import CapturedFrame
 

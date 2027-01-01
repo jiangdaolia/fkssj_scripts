@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.weekly_policy import (
     WEEKLY_DEFAULT_STOP_LOSS_FLOOR,
     WEEKLY_DEFAULT_TIER_LADDER,
     WeeklyGatingDecision,

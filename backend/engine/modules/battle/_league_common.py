@@ -9,17 +9,20 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import EntryVerificationResult
-from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.battle._trial_layout import (
     CHALLENGE_BOTTOM_TAB_PT,
     RED_BACK_PT,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.time_utils import (
+    format_shanghai_day_int,
+    format_shanghai_hhmmss,
+    normalize_shanghai_day_token,
+)
+from backend.engine.shared.vision_io import (
     SAFE_MODAL_DISMISS_PT,
     capture_frame,
     is_clean_hud_frame as _is_clean_hud,
@@ -252,14 +255,6 @@ def extract_positive_int(raw: Any) -> int | None:
     return val if val > 0 else None
 
 
-def format_shanghai_hhmmss(ts_ms: int | None) -> str:
-    """格式化 Asia/Shanghai `HH:MM:SS` 展示时间。"""
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
-
-
 def format_power_display(power: int | None) -> str:
     """格式化战力展示文本（如 `489.73万`）。"""
     if power is None or power <= 0:
@@ -299,32 +294,6 @@ def read_league_cooldown_ms(
             if val is not None:
                 candidates.append(val)
     return max(candidates) if candidates else None
-
-
-def format_shanghai_day_int(day_str: str) -> int:
-    """将 `YYYY-MM-DD` 转为与 `update_module_cooldowns(int)` 兼容的 `YYYYMMDD` 整型日期码。"""
-    digits = "".join(ch for ch in str(day_str or "") if ch.isdigit())
-    if len(digits) != 8:
-        raise ValueError(f"Invalid Shanghai day string: {day_str!r}")
-    return int(digits)
-
-
-def normalize_shanghai_day_token(raw: Any) -> str | None:
-    """将持久化日期标记（整型 `20261220` 或字符串 `'2026-12-20'`）统一归一化为 `'YYYY-MM-DD'`。"""
-    if isinstance(raw, bool) or raw is None:
-        return None
-    if isinstance(raw, int):
-        s = str(raw)
-        if len(s) == 8:
-            return f"{s[0:4]}-{s[4:6]}-{s[6:8]}"
-        return None
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        if len(cleaned) == 10 and cleaned[4] == "-" and cleaned[7] == "-":
-            return cleaned
-        if len(cleaned) == 8 and cleaned.isdigit():
-            return f"{cleaned[0:4]}-{cleaned[4:6]}-{cleaned[6:8]}"
-    return None
 
 
 def read_league_cooldown_str(

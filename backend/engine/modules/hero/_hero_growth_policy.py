@@ -19,20 +19,20 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
 )
-from backend.engine.modules.activity.weekly_policy import (
-    WeeklyGatingDecision,
-    align_due_with_weekly_window,
-    evaluate_weekly_gating,
-)
-from backend.engine.modules.hero._batch_recruit_card import (
-    BATCH_RECRUIT_RECHECK_COOLDOWN_S,
-    HERO_BATCH_RECRUIT_MODULE_ID,
-    persist_batch_recruit_cooldown,
-)
 from backend.engine.modules.hero.sunday_cultivation import (
     SundayHeroCultivationResult,
     read_sunday_hero_daily_state,
     run_sunday_hero_cultivation,
+)
+from backend.engine.shared.recruit import (
+    BATCH_RECRUIT_RECHECK_COOLDOWN_S,
+    HERO_BATCH_RECRUIT_MODULE_ID,
+    persist_batch_recruit_cooldown,
+)
+from backend.engine.shared.weekly_policy import (
+    WeeklyGatingDecision,
+    align_due_with_weekly_window,
+    evaluate_weekly_gating,
 )
 from backend.vision.ports import CapturedFrame
 

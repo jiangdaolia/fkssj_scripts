@@ -40,7 +40,13 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.modules._rewarded_ad_common import (
+from backend.engine.rewarded_ad_ledger import (
+    AD_SHOP_ITEM_KEYS,
+    WAVE_AD_BUDGET_EXHAUSTED_REASON,
+    RewardedAdSessionLedger,
+    extract_rewarded_ad_config,
+)
+from backend.engine.shared.rewarded_ad import (
     build_guarded_rewarded_ad_card,
     build_non_success_ad_draft,
     build_second_half_hour_wait_draft,
@@ -52,7 +58,7 @@ from backend.engine.modules._rewarded_ad_common import (
     resolve_ad_player_outcome,
     sync_module_daily_state_mem,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     capture_frame,
     click_verified_modal_control,
@@ -65,12 +71,6 @@ from backend.engine.modules.island._vision_helpers import (
     safe_click,
     safe_drag,
     sleep_interruptible,
-)
-from backend.engine.rewarded_ad_ledger import (
-    AD_SHOP_ITEM_KEYS,
-    WAVE_AD_BUDGET_EXHAUSTED_REASON,
-    RewardedAdSessionLedger,
-    extract_rewarded_ad_config,
 )
 from backend.vision.calibration import crop_ref
 from backend.vision.ports import CapturedFrame
