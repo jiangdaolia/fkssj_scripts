@@ -29,7 +29,7 @@ from backend.engine.modules.world.radar import (
     WorldRadarOutput,
     WorldRadarTask,
 )
-from backend.engine.modules.world.radar_vision import (
+from backend.engine.modules.world.radar.vision import (
     BottomCardInfo,
     LevelProgress,
     RadarEventType,

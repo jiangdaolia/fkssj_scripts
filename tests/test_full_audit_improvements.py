@@ -47,7 +47,7 @@ from backend.engine.shared.time_utils import parse_duration_seconds_optional
 from backend.engine.modules.island.farm import _format_farm_wait_summary
 from backend.engine.modules.island.gather.diving import parse_diving_top_anchor
 from backend.engine.modules.island.resident import ResidentOrderSnapshot, _evaluate_order_snapshot
-from backend.engine.modules.world.radar_vision import (
+from backend.engine.modules.world.radar.vision import (
     parse_refresh_countdown_s as parse_radar_refresh_countdown_s,
 )
 from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger

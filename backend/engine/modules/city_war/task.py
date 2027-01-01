@@ -99,7 +99,7 @@ from backend.engine.modules.world.layout import (
     fleet_select_checkbox_pt,
 )
 from backend.engine.modules.world.navigator import WorldNavigator
-from backend.engine.modules.world.radar_vision import is_reward_overlay
+from backend.engine.modules.world.radar.vision import is_reward_overlay
 from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
 from backend.vision.ports import CapturedFrame
 from backend.vision.world_safety import WORLD_POPUP_SCAN_ROI

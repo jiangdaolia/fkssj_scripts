@@ -75,7 +75,7 @@ from backend.engine.modules.world.radar import (
     WorldRadarModule,
     WorldRadarOutput,
 )
-from backend.engine.modules.world.radar_wait import (
+from backend.engine.modules.world.radar.wait import (
     RADAR_NEXT_REFRESH_CFG_SIG_KEY,
     RADAR_NEXT_REFRESH_COOLDOWN_KEY,
     compute_radar_config_sig,
@@ -87,7 +87,7 @@ from backend.engine.modules.world.treasure_loot import (
     WORLD_TREASURE_LOOT_TASK_ID,
     WorldTreasureLootModule,
 )
-from backend.engine.modules.world.treasure_loot_repair import LOOT_REPAIR_DUE_AT_KEY
+from backend.engine.modules.world.treasure_loot.repair import LOOT_REPAIR_DUE_AT_KEY
 from backend.engine.pipeline_types import (
     EveningTasksResult,
     IdleChestResult,

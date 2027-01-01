@@ -82,6 +82,9 @@ FLEET_SELECT_DEPART_PT: tuple[float, float] = (621.0, 1320.0)
 FLEET_SELECT_DEPART_TOLERANCE_PX: float = 40.0
 # 弹窗左上模态外安全关闭区（绝不碰右上 ✕ 与右侧维修 / >> 加速列）
 FLEET_SELECT_SAFE_CLOSE_PT: tuple[float, float] = (200.0, 260.0)
+# 舰队最大耐久合理区间（共享于大世界满血维修与货轮耐久阈值计算）
+FLEET_MAX_DURABILITY_MIN: int = 500
+FLEET_MAX_DURABILITY_MAX: int = 99999
 
 
 def fleet_select_row_top(index: int) -> int:
@@ -98,6 +101,8 @@ def fleet_select_power_roi(index: int) -> tuple[int, int, int, int]:
 
 
 __all__ = [
+    "FLEET_MAX_DURABILITY_MAX",
+    "FLEET_MAX_DURABILITY_MIN",
     "FLEET_SELECT_CHECKBOX_CLICK_DY",
     "FLEET_SELECT_CHECKBOX_CLICK_X",
     "FLEET_SELECT_CHECKBOX_DY",

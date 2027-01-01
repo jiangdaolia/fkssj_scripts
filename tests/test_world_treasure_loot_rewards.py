@@ -12,13 +12,13 @@ import pytest
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.world._treasure_loot_card import build_treasure_loot_card
+from backend.engine.modules.world.treasure_loot.card import build_treasure_loot_card
 from backend.engine.modules.world.treasure_loot import (
     LOOT_COOLDOWN_KEY,
     WORLD_TREASURE_LOOT_MODULE_ID,
     WorldTreasureLootTask,
 )
-from backend.engine.modules.world.treasure_loot_rewards import (
+from backend.engine.modules.world.treasure_loot.rewards import (
     BUILTIN_REWARD_TEMPLATES_DIR,
     RewardSlotMatch,
     TreasureLootRewardMatcher,
@@ -27,7 +27,7 @@ from backend.engine.modules.world.treasure_loot_rewards import (
     evaluate_reward_filter,
     inspect_unknown_reward_slot,
 )
-from backend.engine.modules.world.treasure_loot_vision import (
+from backend.engine.modules.world.treasure_loot.vision import (
     LOOT_LEVEL_MEGA1,
     LOOT_REFRESH_BUFFER_MS,
     TreasureLootListObservation,
@@ -371,7 +371,7 @@ def test_builtin_reward_templates_loaded_and_self_learning_loop(
 def test_reward_slot_4_clamps_left_of_right_shop_and_skips_forbidden_overlap() -> None:
     """回归：槽位 4 (709..797) 点击点必须左偏至 <=738 避免抖动压到 right_shop_and_packs_col(x1=755)；
     完全落入 shortage_modal_buy_diamond 的行 3 槽位应零点击安全跳过，绝不触发安全熔断。"""
-    from backend.engine.modules.world.treasure_loot_rewards import (
+    from backend.engine.modules.world.treasure_loot.rewards import (
         REWARD_SLOT_CLICK_SAFE_RADIUS_PX,
         resolve_safe_reward_slot_click_pt,
     )
