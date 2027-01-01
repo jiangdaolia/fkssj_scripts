@@ -1238,13 +1238,15 @@ def test_homeland_registry_capability_projection_app_whitelist_and_wakeup_min(
     """验证默认注册表显式注册、island.homeland 自动投影 partial、app 默认白名单与唤醒 min(...) 汇聚。"""
     from backend.app import create_app
     from backend.engine.capabilities import resolve_account_capabilities
-    from backend.engine.core.registry import build_default_module_registry
-    from backend.engine.real_engine import RealSchedulerConfig
-    from backend.engine.three_module_loop import (
-        HOMELAND_ALLOWED_MODULE_IDS,
-        compute_shortest_production_wake_at_ms,
-        resolve_earliest_homeland_workshop_due_ms,
+    from backend.engine.core.contracts import (
+        WakeupCandidate,
+        WakeupQueryView,
+        select_earliest_wakeup,
     )
+    from backend.engine.core.loop_policy import HOMELAND_ALLOWED_MODULE_IDS
+    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.modules.island.homeland import IslandHomelandModule
+    from backend.engine.real_engine import RealSchedulerConfig
     from backend.schema.assets import load_static_asset_bundle
 
     reg = build_default_module_registry()
@@ -1277,27 +1279,28 @@ def test_homeland_registry_capability_projection_app_whitelist_and_wakeup_min(
     cfg_on = _make_homeland_desired_config(enabled=True, workshop_enabled=True)
     cfg_off = _make_homeland_desired_config(enabled=True, workshop_enabled=False)
 
-    assert (
-        resolve_earliest_homeland_workshop_due_ms(
-            None, runtime_state=rt_state, desired_config=cfg_on, now_ms=now_ms
-        )
-        == homeland_due
+    homeland_mod = IslandHomelandModule()
+    cand_on = homeland_mod.resolve_next_wakeup(
+        WakeupQueryView(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt_state)
     )
+    assert cand_on is not None and cand_on.wake_at_ms == homeland_due
     assert (
-        resolve_earliest_homeland_workshop_due_ms(
-            None, runtime_state=rt_state, desired_config=cfg_off, now_ms=now_ms
+        homeland_mod.resolve_next_wakeup(
+            WakeupQueryView(now_ms=now_ms, desired_config=cfg_off, runtime_state=rt_state)
         )
         is None
     )
 
-    wake_ms, source = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=now_ms + 1_200_000,
-        earliest_museum_ms=now_ms + 2_400_000,
-        earliest_homeland_workshop_ms=homeland_due,
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=now_ms + 1_200_000, source="factory_shortest"),
+            WakeupCandidate(wake_at_ms=now_ms + 2_400_000, source="museum_due"),
+            cand_on,
+        ]
     )
-    assert wake_ms == homeland_due
-    assert source == "homeland_workshop_due"
+    assert winner is not None
+    assert winner.wake_at_ms == homeland_due
+    assert winner.source == "homeland_workshop_due"
 
 
 # ---------------------------------------------------------------------------

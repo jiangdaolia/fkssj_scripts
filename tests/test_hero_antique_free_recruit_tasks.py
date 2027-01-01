@@ -51,11 +51,12 @@ from backend.engine.modules.hero.free_recruit import (
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
-    FREE_RECRUIT_ALLOWED_MODULE_IDS,
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_free_recruit_due_ms,
+from backend.engine.core.contracts import (
+    WakeupCandidate,
+    WakeupQueryView,
+    select_earliest_wakeup,
 )
+from backend.engine.core.loop_policy import FREE_RECRUIT_ALLOWED_MODULE_IDS
 from backend.store.database import StateStore
 from backend.vision.calibration import (
     DEFAULT_CALIBRATION,
@@ -764,31 +765,36 @@ def test_registry_capabilities_and_scheduler_wakeup_integration() -> None:
             f"{ANTIQUE_FREE_RECRUIT_MODULE_ID}:{FREE_RECRUIT_COOLDOWN_KEY}": antique_due,
         }
     }
-    earliest = resolve_earliest_free_recruit_due_ms(
-        None,
+    recruit_mods = (HeroFreeRecruitModule(), AntiqueFreeRecruitModule())
+    view_both = WakeupQueryView(
+        now_ms=now_ms,
         runtime_state=rt,
         desired_config=_make_config(hero_free=True, antique_master=True, antique_free=True),
-        now_ms=now_ms,
     )
-    assert earliest == antique_due
+    earliest = select_earliest_wakeup(m.resolve_next_wakeup(view_both) for m in recruit_mods)
+    assert earliest is not None and earliest.wake_at_ms == antique_due
 
     # 若藏品开关关闭，仅采纳英雄到期时刻
-    earliest_hero_only = resolve_earliest_free_recruit_due_ms(
-        None,
+    view_hero_only = WakeupQueryView(
+        now_ms=now_ms,
         runtime_state=rt,
         desired_config=_make_config(hero_free=True, antique_master=True, antique_free=False),
-        now_ms=now_ms,
     )
-    assert earliest_hero_only == hero_due
+    earliest_hero_only = select_earliest_wakeup(
+        m.resolve_next_wakeup(view_hero_only) for m in recruit_mods
+    )
+    assert earliest_hero_only is not None and earliest_hero_only.wake_at_ms == hero_due
 
-    wake_ms, source = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=now_ms + 20 * 60_000,
-        earliest_museum_ms=now_ms + 4 * 3600_000,
-        earliest_free_recruit_ms=earliest,
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=now_ms + 20 * 60_000, source="factory_shortest"),
+            WakeupCandidate(wake_at_ms=now_ms + 4 * 3600_000, source="museum_due"),
+            earliest,
+        ]
     )
-    assert wake_ms == antique_due
-    assert source == "free_recruit_due"
+    assert winner is not None
+    assert winner.wake_at_ms == antique_due
+    assert winner.source == "free_recruit_due"
 
 
 # ---------------------------------------------------------------------------

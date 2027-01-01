@@ -13,25 +13,35 @@ from backend.engine.core import (
     FactStore,
     build_default_module_registry,
 )
-from backend.engine.core.contracts import WithdrawReason
+from backend.engine.core.contracts import (
+    CycleLoopPolicy,
+    WakeupQueryView,
+    WithdrawReason,
+    select_earliest_wakeup,
+)
+from backend.engine.factory_progress_ledger import (
+    AccountFactoryProgressState,
+    BuildingQueueState,
+    FactoryDailyCalibration,
+    FactoryDynamicProgress,
+)
 from backend.engine.modules.island._farm_grid import FarmLatticeState
 from backend.engine.modules.island._supply_helpers import FARM_WAVE_STATE_KEY
+from backend.engine.modules.island.factory import IslandFactoryModule
 from backend.engine.modules.island.farm import (
     _FARM_SKIP_GATE_KEY,
     FarmHarvestTask,
+    IslandFarmModule,
     _can_skip_farm_harvest_via_gate,
     _load_observed_crop_durations_s,
     _persist_farm_next_mature_at,
     _persist_observed_crop_durations_s,
     invalidate_farm_progress_on_human_yield,
+    resolve_earliest_farm_mature_ms,
 )
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_farm_mature_ms,
-)
 from backend.store.database import StateStore
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.templates import VisionTemplateStore
@@ -41,84 +51,126 @@ from backend.vision.testing import build_offline_platform_ports
 def test_combined_shortest_wakeup_picks_min_of_factory_and_farm() -> None:
     """工厂（受 5 分钟底线约束）与农田（第 1 波成熟 + 2 分钟独立启动）均活跃时取更早者；均无则保底 5 分钟。"""
     now = 1_800_000_000_000
+    farm_mod = IslandFarmModule()
+    factory_mod = IslandFactoryModule()
+    shortest_policy = CycleLoopPolicy(
+        independent_module_loops=False,
+        use_shortest_production_wakeup=True,
+        fallback_cooldown_s=300.0,
+    )
+    cfg = {
+        "island": {
+            "farm": {"enabled": True, "harvest": True, "plantingEnabled": True},
+            "factory": {"enabled": True, "gain": True, "produce": True},
+        }
+    }
+
+    def _resolve_pair(
+        *,
+        factory_ms: int | None,
+        farm_ms: int | None,
+        factory_min_visit_ms: int | None = None,
+        anchor_done_ms: int | None = None,
+        farm_done_ms: int | None = None,
+    ) -> tuple[int, str]:
+        rt: dict[str, object] = {}
+        if farm_ms is not None:
+            rt["farmPlots"] = {
+                "1": {"plotIndex": 1, "crop": "小麦", "plantedAt": now - 600_000, "matureAt": farm_ms}
+            }
+        ctx = CycleContext.for_snapshot(
+            account_id=1,
+            epoch="ep_pair",
+            desired_config=cfg,
+            projection=project_scheduling_config(cfg),
+            sink=None,  # type: ignore[arg-type]
+            now_ms=now,
+            daily_ledger={},
+            runtime_state=rt,
+        )
+        if factory_ms is not None:
+            ctx.factory_progress_state = AccountFactoryProgressState(
+                account_id=1,
+                daily=FactoryDailyCalibration(day_key="2026-12-22"),
+                dynamic=FactoryDynamicProgress(
+                    calibrated=True,
+                    last_full_calibration_ms=now,
+                    min_next_visit_at_ms=factory_min_visit_ms,
+                    buildings={
+                        "建材厂": BuildingQueueState(
+                            official_name="建材厂",
+                            queue_slots=("木板",),
+                            recorded_at_ms=now,
+                            next_claim_at_ms=factory_ms,
+                        )
+                    },
+                ),
+            )
+        view = WakeupQueryView.from_context(
+            ctx,
+            now_ms=now,
+            cycle_loop_policy=shortest_policy,
+            independent_module_loops=False,
+            anchor_stage_completed_at_ms=anchor_done_ms,
+            farm_stage_completed_at_ms=farm_done_ms,
+        )
+        winner = select_earliest_wakeup(
+            [factory_mod.resolve_next_wakeup(view), farm_mod.resolve_next_wakeup(view)]
+        )
+        if winner is None:
+            return now + 300_000, "fallback_5m"
+        return winner.wake_at_ms, winner.source
 
     # 1) 农田 +5 分钟成熟 -> +2 分钟即 +7 分钟启动，早于工厂 +20 分钟 -> 按农田唤醒
-    wake, src = compute_shortest_production_wake_at_ms(
-        now_ms=now,
-        earliest_production_ms=now + 1_200_000,
-        earliest_farm_ms=now + 300_000,
+    assert _resolve_pair(factory_ms=now + 1_200_000, farm_ms=now + 300_000) == (
+        now + 420_000,
+        "farm_shortest",
     )
-    assert wake == now + 420_000
-    assert src == "farm_shortest"
 
     # 2) 工厂 +6 分钟完工，农田 +30 分钟成熟（+32 分钟启动）-> 按工厂唤醒
-    wake2, src2 = compute_shortest_production_wake_at_ms(
-        now_ms=now,
-        earliest_production_ms=now + 360_000,
-        earliest_farm_ms=now + 1_800_000,
+    assert _resolve_pair(factory_ms=now + 360_000, farm_ms=now + 1_800_000) == (
+        now + 360_000,
+        "factory_shortest",
     )
-    assert wake2 == now + 360_000
-    assert src2 == "factory_shortest"
 
     # 3) 工厂空闲，农田 +12 分钟成熟 -> +14 分钟启动
-    wake3, src3 = compute_shortest_production_wake_at_ms(
-        now_ms=now,
-        earliest_production_ms=None,
-        earliest_farm_ms=now + 720_000,
+    assert _resolve_pair(factory_ms=None, farm_ms=now + 720_000) == (
+        now + 840_000,
+        "farm_shortest",
     )
-    assert wake3 == now + 840_000
-    assert src3 == "farm_shortest"
 
     # 4) 农田第 1 波成熟 + 2 分钟恰好在本轮后续阶段期间到期 -> 立即唤醒
-    wake4, src4 = compute_shortest_production_wake_at_ms(
-        now_ms=now,
-        earliest_production_ms=now + 900_000,
-        anchor_stage_completed_at_ms=now - 20_000,
-        earliest_farm_ms=now - 125_000,  # +120s = now - 5s > farm_stage_completed_at_ms
-        farm_stage_completed_at_ms=now - 60_000,
-    )
-    assert wake4 == now
-    assert src4 == "farm_due_now"
+    assert _resolve_pair(
+        factory_ms=now + 900_000,
+        anchor_done_ms=now - 20_000,
+        farm_ms=now - 125_000,  # +120s = now - 5s > farm_stage_completed_at_ms
+        farm_done_ms=now - 60_000,
+    ) == (now, "farm_due_now")
 
     # 5) 农田启动时刻（成熟+2m）在农田阶段完成前就已陈旧过期 -> 忽略陈旧时间，回退工厂未来时间防 0ms 空转
-    wake5, src5 = compute_shortest_production_wake_at_ms(
-        now_ms=now,
-        earliest_production_ms=now + 900_000,
-        anchor_stage_completed_at_ms=now - 20_000,
-        earliest_farm_ms=now - 240_000,  # +120s = now - 120s <= farm_stage_completed_at_ms
-        farm_stage_completed_at_ms=now - 60_000,
-    )
-    assert wake5 == now + 900_000
-    assert src5 == "factory_shortest"
+    assert _resolve_pair(
+        factory_ms=now + 900_000,
+        anchor_done_ms=now - 20_000,
+        farm_ms=now - 240_000,  # +120s = now - 120s <= farm_stage_completed_at_ms
+        farm_done_ms=now - 60_000,
+    ) == (now + 900_000, "factory_shortest")
 
     # 6) 农田第 1 波 1 分钟熟（+2m = 3 分钟启动）早于工厂 5 分钟底线 -> 农田单独 3 分钟醒来，不被工厂 5 分钟拖慢
-    wake6, src6 = compute_shortest_production_wake_at_ms(
-        now_ms=now,
-        earliest_production_ms=now + 210_000,  # 工厂有厂补到 3.5 分钟
-        factory_min_next_visit_at_ms=now + 300_000,  # 工厂循环最低 5 分钟
-        earliest_farm_ms=now + 60_000,  # 农田 1 分钟熟 -> 3 分钟启动
-    )
-    assert wake6 == now + 180_000
-    assert src6 == "farm_shortest"
+    assert _resolve_pair(
+        factory_ms=now + 210_000,
+        factory_min_visit_ms=now + 300_000,
+        farm_ms=now + 60_000,
+    ) == (now + 180_000, "farm_shortest")
 
     # 7) 工厂有厂补到 3.5 分钟 + 5 分钟循环底线，且农田 20 分钟熟 -> 工厂在 5 分钟准时唤醒（而非 3.5 分钟）
-    wake7, src7 = compute_shortest_production_wake_at_ms(
-        now_ms=now,
-        earliest_production_ms=now + 210_000,
-        factory_min_next_visit_at_ms=now + 300_000,
-        earliest_farm_ms=now + 1_200_000,
-    )
-    assert wake7 == now + 300_000
-    assert src7 == "factory_shortest"
+    assert _resolve_pair(
+        factory_ms=now + 210_000,
+        factory_min_visit_ms=now + 300_000,
+        farm_ms=now + 1_200_000,
+    ) == (now + 300_000, "factory_shortest")
 
     # 8) 两者均无有效未来时间 -> 保底 5 分钟
-    wake8, src8 = compute_shortest_production_wake_at_ms(
-        now_ms=now,
-        earliest_production_ms=None,
-        earliest_farm_ms=None,
-    )
-    assert wake8 == now + 300_000
-    assert src8 == "fallback_5m"
+    assert _resolve_pair(factory_ms=None, farm_ms=None) == (now + 300_000, "fallback_5m")
 
 
 def test_resolve_earliest_farm_mature_ms_precedence_and_fallbacks() -> None:
@@ -261,7 +313,7 @@ def test_real_engine_quiescent_cooldown_honors_farm_earliest_mature(tmp_path: Pa
         sink,
         module_registry=build_default_module_registry(),
         enable_background_loop=False,
-        scheduler_config=RealSchedulerConfig.for_three_module_loop(
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(
             prevent_display_sleep=False
         ),
     )
@@ -348,7 +400,7 @@ def test_real_engine_decouples_farm_cycle_from_factory_5min_floor(tmp_path: Path
         sink,
         module_registry=build_default_module_registry(),
         enable_background_loop=False,
-        scheduler_config=RealSchedulerConfig.for_three_module_loop(
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(
             prevent_display_sleep=False
         ),
     )

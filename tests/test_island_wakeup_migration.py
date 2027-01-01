@@ -5,9 +5,8 @@
   `IslandMuseumModule`、`IslandEquipModule`、`IslandPetBreedModule`、
   `IslandHomelandModule`、`IslandFloaterModule`）及其自治任务单元的公开只读方法
   `resolve_next_wakeup(view: WakeupQueryView) -> WakeupCandidate | None`。
-- 以旧 `three_module_loop.resolve_earliest_*` / `compute_shortest_production_wake_at_ms`
-  与显式真值用例作为独立对照基准，覆盖活跃冷却、双源取新、到期立即唤醒（`allow_immediate`）、
-  配置关闭、任务暂停/降级、单建筑降级、周活动门控与空/过期冷却边界。
+- 以显式独立真值用例（含活跃冷却、双源取新、到期立即唤醒 `allow_immediate`、配置关闭、
+  任务暂停/降级、单建筑降级、周活动门控与空/过期冷却边界）校验各模块契约行为。
 """
 
 from __future__ import annotations
@@ -33,11 +32,15 @@ from backend.engine.factory_progress_ledger import (
     FactoryDynamicProgress,
 )
 from backend.engine.modules.island.equip import IslandEquipModule
-from backend.engine.modules.island.factory import IslandFactoryModule
+from backend.engine.modules.island.factory import (
+    IslandFactoryModule,
+    compute_factory_independent_wake_at_ms,
+)
 from backend.engine.modules.island.farm import (
     FARM_COOLDOWN_NEXT_WAKE_AT_KEY,
     FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY,
     IslandFarmModule,
+    resolve_earliest_farm_mature_ms,
 )
 from backend.engine.modules.island.floater import (
     FLOATER_COOLDOWN_MS,
@@ -49,19 +52,6 @@ from backend.engine.modules.island.museum import IslandMuseumModule
 from backend.engine.modules.island.pet_breed import IslandPetBreedModule
 from backend.engine.modules.island.resident import IslandResidentModule
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
-    compute_factory_independent_wake_at_ms,
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_equip_due_ms,
-    resolve_earliest_factory_claim_ms,
-    resolve_earliest_farm_due_ms,
-    resolve_earliest_farm_mature_ms,
-    resolve_earliest_floater_due_ms,
-    resolve_earliest_homeland_workshop_due_ms,
-    resolve_earliest_museum_due_ms,
-    resolve_earliest_pet_breed_due_ms,
-    resolve_earliest_resident_due_ms,
-)
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -113,11 +103,9 @@ def test_island_resident_resolve_next_wakeup_matches_legacy() -> None:
     }
     ctx = _make_ctx(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt_dual)
     view = WakeupQueryView.from_context(ctx, now_ms=now_ms)
-    legacy = resolve_earliest_resident_due_ms(ctx, runtime_state=rt_dual, desired_config=cfg_on, now_ms=now_ms)
     cand = mod.resolve_next_wakeup(view)
-    assert legacy == now_ms + 240_000
     assert cand is not None
-    assert cand.wake_at_ms == legacy
+    assert cand.wake_at_ms == now_ms + 240_000
     assert cand.source == "resident_due"
     assert cand.module_id == "island.resident"
     assert cand.task_id == "island.resident:deliver"
@@ -126,14 +114,11 @@ def test_island_resident_resolve_next_wakeup_matches_legacy() -> None:
     # 2. 模块输出更早 -> 取 min(output, max(flat, nested))
     ctx.set_module_output("island.resident", SimpleNamespace(next_due_at_ms=now_ms + 90_000))
     view_out = WakeupQueryView.from_context(ctx, now_ms=now_ms)
-    legacy_out = resolve_earliest_resident_due_ms(ctx, runtime_state=rt_dual, desired_config=cfg_on, now_ms=now_ms)
     cand_out = mod.resolve_next_wakeup(view_out)
-    assert legacy_out == now_ms + 90_000
-    assert cand_out is not None and cand_out.wake_at_ms == legacy_out
+    assert cand_out is not None and cand_out.wake_at_ms == now_ms + 90_000
 
     # 3. 开关关闭 -> None
     ctx_off = _make_ctx(now_ms=now_ms, desired_config=cfg_off, runtime_state=rt_dual)
-    assert resolve_earliest_resident_due_ms(ctx_off, runtime_state=rt_dual, desired_config=cfg_off, now_ms=now_ms) is None
     assert mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_off, now_ms=now_ms)) is None
 
     # 4. 当日完成数达有效上限（dailyCap=0 -> 默认 40；显式 dailyCap=15 -> 15）-> None
@@ -143,7 +128,6 @@ def test_island_resident_resolve_next_wakeup_matches_legacy() -> None:
         runtime_state=rt_dual,
         daily_ledger={"residentOrdersCompleted": 40},
     )
-    assert resolve_earliest_resident_due_ms(ctx_cap40, runtime_state=rt_dual, desired_config=cfg_on, now_ms=now_ms) is None
     assert mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_cap40, now_ms=now_ms)) is None
 
     cfg_cap15: dict[str, Any] = {"island": {"resident": {"enabled": True, "dailyCap": 15}}}
@@ -153,7 +137,6 @@ def test_island_resident_resolve_next_wakeup_matches_legacy() -> None:
         runtime_state=rt_dual,
         daily_ledger={"residentOrdersCompleted": 15},
     )
-    assert resolve_earliest_resident_due_ms(ctx_cap15, runtime_state=rt_dual, desired_config=cfg_cap15, now_ms=now_ms) is None
     assert mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_cap15, now_ms=now_ms)) is None
 
     # 5. 暂停 / 降级 / 策略白名单阻断 / 过期冷却 / 空冷却 -> None
@@ -170,14 +153,13 @@ def test_island_resident_resolve_next_wakeup_matches_legacy() -> None:
     ) is None
     rt_expired = {"cooldowns": {"island.resident:refresh_next_due_at": now_ms - 1_000}}
     ctx_exp = _make_ctx(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt_expired)
-    assert resolve_earliest_resident_due_ms(ctx_exp, runtime_state=rt_expired, desired_config=cfg_on, now_ms=now_ms) is None
     assert mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_exp, now_ms=now_ms)) is None
     ctx_empty = _make_ctx(now_ms=now_ms, desired_config=cfg_on, runtime_state={})
     assert mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_empty, now_ms=now_ms)) is None
 
 
 def test_island_museum_resolve_next_wakeup_matches_legacy() -> None:
-    """`IslandMuseumModule.resolve_next_wakeup` 与 `resolve_earliest_museum_due_ms` 全场景 100% 行为等价。"""
+    """`IslandMuseumModule.resolve_next_wakeup` 全场景行为契约验证。"""
     mod = IslandMuseumModule()
     now_ms = 1_765_600_000_000
     cfg_on: dict[str, Any] = {"island": {"museum": {"enabled": True}}}
@@ -188,25 +170,20 @@ def test_island_museum_resolve_next_wakeup_matches_legacy() -> None:
     }
 
     ctx = _make_ctx(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt)
-    legacy = resolve_earliest_museum_due_ms(ctx, runtime_state=rt, desired_config=cfg_on, now_ms=now_ms)
     cand = mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx, now_ms=now_ms))
-    assert legacy == now_ms + 600_000
     assert cand is not None
-    assert cand.wake_at_ms == legacy
+    assert cand.wake_at_ms == now_ms + 600_000
     assert cand.source == "museum_due"
     assert cand.module_id == "island.museum"
     assert cand.task_id == "island.museum:explore"
 
     # 模块输出更早
     ctx.set_module_output("island.museum:explore", SimpleNamespace(next_due_at_ms=now_ms + 180_000))
-    legacy_out = resolve_earliest_museum_due_ms(ctx, runtime_state=rt, desired_config=cfg_on, now_ms=now_ms)
     cand_out = mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx, now_ms=now_ms))
-    assert legacy_out == now_ms + 180_000
-    assert cand_out is not None and cand_out.wake_at_ms == legacy_out
+    assert cand_out is not None and cand_out.wake_at_ms == now_ms + 180_000
 
     # 关闭 / 暂停 / 降级 / 空冷却
     ctx_off = _make_ctx(now_ms=now_ms, desired_config=cfg_off, runtime_state=rt)
-    assert resolve_earliest_museum_due_ms(ctx_off, runtime_state=rt, desired_config=cfg_off, now_ms=now_ms) is None
     assert mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_off, now_ms=now_ms)) is None
     assert mod.resolve_next_wakeup(
         WakeupQueryView.from_context(ctx, now_ms=now_ms, paused_task_ids=("island.museum:explore",))
@@ -220,7 +197,7 @@ def test_island_museum_resolve_next_wakeup_matches_legacy() -> None:
 
 
 def test_island_homeland_resolve_next_wakeup_matches_legacy() -> None:
-    """`IslandHomelandModule.resolve_next_wakeup` 与 `resolve_earliest_homeland_workshop_due_ms` 全场景 100% 行为等价。"""
+    """`IslandHomelandModule.resolve_next_wakeup` 全场景行为契约验证。"""
     mod = IslandHomelandModule()
     now_ms = 1_765_600_000_000
     cfg_on: dict[str, Any] = {
@@ -240,32 +217,21 @@ def test_island_homeland_resolve_next_wakeup_matches_legacy() -> None:
     }
 
     ctx = _make_ctx(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt)
-    legacy = resolve_earliest_homeland_workshop_due_ms(
-        ctx, runtime_state=rt, desired_config=cfg_on, now_ms=now_ms
-    )
     cand = mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx, now_ms=now_ms))
-    assert legacy == now_ms + 1_200_000
     assert cand is not None
-    assert cand.wake_at_ms == legacy
+    assert cand.wake_at_ms == now_ms + 1_200_000
     assert cand.source == "homeland_workshop_due"
     assert cand.module_id == "island.homeland"
     assert cand.task_id == "island.homeland:workshop"
 
     # 模块输出更早
     ctx.set_module_output("island.homeland:workshop", SimpleNamespace(next_due_at_ms=now_ms + 450_000))
-    legacy_out = resolve_earliest_homeland_workshop_due_ms(
-        ctx, runtime_state=rt, desired_config=cfg_on, now_ms=now_ms
-    )
     cand_out = mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx, now_ms=now_ms))
-    assert legacy_out == now_ms + 450_000
-    assert cand_out is not None and cand_out.wake_at_ms == legacy_out
+    assert cand_out is not None and cand_out.wake_at_ms == now_ms + 450_000
 
     # 任一开关关闭 -> None
     for off_cfg in (cfg_sub_off, cfg_top_off):
         ctx_off = _make_ctx(now_ms=now_ms, desired_config=off_cfg, runtime_state=rt)
-        assert resolve_earliest_homeland_workshop_due_ms(
-            ctx_off, runtime_state=rt, desired_config=off_cfg, now_ms=now_ms
-        ) is None
         assert mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_off, now_ms=now_ms)) is None
 
     # 暂停 / 降级 / 空冷却
@@ -281,7 +247,7 @@ def test_island_homeland_resolve_next_wakeup_matches_legacy() -> None:
 
 
 def test_island_floater_resolve_next_wakeup_matches_legacy() -> None:
-    """`IslandFloaterModule.resolve_next_wakeup` 与 `resolve_earliest_floater_due_ms` 全场景 100% 行为等价。"""
+    """`IslandFloaterModule.resolve_next_wakeup` 全场景行为契约验证。"""
     mod = IslandFloaterModule()
     now_ms = 1_765_600_000_000
     cfg_on: dict[str, Any] = {"gather": {"floater": True}}
@@ -292,13 +258,11 @@ def test_island_floater_resolve_next_wakeup_matches_legacy() -> None:
     expected_aligned = align_floater_due_to_second_half_hour_ms(last_scanned + FLOATER_COOLDOWN_MS)
     rt_scanned = {"floaterLastScannedAt": last_scanned, "floaterNextDueAt": now_ms + 30_000}
     ctx = _make_ctx(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt_scanned)
-    legacy = resolve_earliest_floater_due_ms(ctx, runtime_state=rt_scanned, desired_config=cfg_on, now_ms=now_ms)
     cand = mod.resolve_next_wakeup(
         WakeupQueryView.from_context(ctx, now_ms=now_ms, independent_module_loops=True)
     )
-    assert legacy == expected_aligned
     assert cand is not None
-    assert cand.wake_at_ms == legacy
+    assert cand.wake_at_ms == expected_aligned
     assert cand.source == "floater_due"
     assert cand.module_id == "island.floater"
     assert cand.task_id == "island.floater:scan"
@@ -315,7 +279,7 @@ def test_island_floater_resolve_next_wakeup_matches_legacy() -> None:
             independent_module_loops=False,
         )
     )
-    assert cand_shortest is not None and cand_shortest.wake_at_ms == legacy
+    assert cand_shortest is not None and cand_shortest.wake_at_ms == expected_aligned
 
     # 默认 5~10 分钟随机休眠分支（cycle_loop_policy=None 且 independent_module_loops=False）不介入生产唤醒
     assert mod.resolve_next_wakeup(
@@ -325,24 +289,22 @@ def test_island_floater_resolve_next_wakeup_matches_legacy() -> None:
     # 2. 无 floaterLastScannedAt 时回退 floaterNextDueAt 并对齐后半小时
     rt_next = {"floaterNextDueAt": now_ms + 1_800_000}
     ctx_next = _make_ctx(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt_next)
-    legacy_next = resolve_earliest_floater_due_ms(ctx_next, runtime_state=rt_next, desired_config=cfg_on, now_ms=now_ms)
     cand_next = mod.resolve_next_wakeup(
         WakeupQueryView.from_context(ctx_next, now_ms=now_ms, independent_module_loops=True)
     )
-    assert cand_next is not None and cand_next.wake_at_ms == legacy_next
+    assert cand_next is not None and cand_next.wake_at_ms == align_floater_due_to_second_half_hour_ms(
+        now_ms + 1_800_000
+    )
 
     # 3. 模块输出（支持 island.floater:scan 或 island.floater）更早时取 min
     ctx.set_module_output("island.floater", SimpleNamespace(next_due_at_ms=now_ms + 120_000))
-    legacy_out = resolve_earliest_floater_due_ms(ctx, runtime_state=rt_scanned, desired_config=cfg_on, now_ms=now_ms)
     cand_out = mod.resolve_next_wakeup(
         WakeupQueryView.from_context(ctx, now_ms=now_ms, independent_module_loops=True)
     )
-    assert legacy_out == now_ms + 120_000
-    assert cand_out is not None and cand_out.wake_at_ms == legacy_out
+    assert cand_out is not None and cand_out.wake_at_ms == now_ms + 120_000
 
     # 4. 关闭 / 暂停 / 降级 / 空冷却 -> None
     ctx_off = _make_ctx(now_ms=now_ms, desired_config=cfg_off, runtime_state=rt_scanned)
-    assert resolve_earliest_floater_due_ms(ctx_off, runtime_state=rt_scanned, desired_config=cfg_off, now_ms=now_ms) is None
     assert mod.resolve_next_wakeup(
         WakeupQueryView.from_context(ctx_off, now_ms=now_ms, independent_module_loops=True)
     ) is None
@@ -371,11 +333,13 @@ def test_island_floater_resolve_next_wakeup_matches_legacy() -> None:
 
 
 def test_island_equip_resolve_next_wakeup_matches_legacy() -> None:
-    """`IslandEquipModule.resolve_next_wakeup` 与 `resolve_earliest_equip_due_ms` 全场景 100% 行为等价。"""
+    """`IslandEquipModule.resolve_next_wakeup` 全场景行为契约验证。"""
     mod = IslandEquipModule()
     # 2026-12-18 周五（装备周活动日）10:00，2026-12-16 周三（非活动日）10:00
     fri_10 = _shanghai_ms(2026, 12, 18, 10, 0)
     wed_10 = _shanghai_ms(2026, 12, 16, 10, 0)
+    fri_08 = _shanghai_ms(2026, 12, 18, 8, 0)
+    next_fri_08 = _shanghai_ms(2026, 12, 25, 8, 0)
 
     cfg_plain: dict[str, Any] = {
         "island": {"equip": {"enabled": True, "collect": True, "make": True}},
@@ -397,23 +361,17 @@ def test_island_equip_resolve_next_wakeup_matches_legacy() -> None:
     # 1. 普通活跃冷却（周活动关闭）
     rt_active = {"cooldowns": {"island.equip:forge_next_due_at": fri_10 + 180_000}}
     ctx = _make_ctx(now_ms=fri_10, desired_config=cfg_plain, runtime_state=rt_active)
-    legacy = resolve_earliest_equip_due_ms(ctx, runtime_state=rt_active, desired_config=cfg_plain, now_ms=fri_10)
     cand = mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx, now_ms=fri_10))
-    assert legacy == fri_10 + 180_000
     assert cand is not None
-    assert cand.wake_at_ms == legacy
+    assert cand.wake_at_ms == fri_10 + 180_000
     assert cand.source == "equip_due"
     assert cand.module_id == "island.equip"
     assert cand.task_id == "island.equip:forge"
 
     # 2. 周活动抑制态（周三非周五活动日）-> 返回下次周五活动窗口开启时刻
     ctx_wed = _make_ctx(now_ms=wed_10, desired_config=cfg_weekly, runtime_state={})
-    legacy_sup = resolve_earliest_equip_due_ms(
-        ctx_wed, runtime_state={}, desired_config=cfg_weekly, now_ms=wed_10
-    )
     cand_sup = mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_wed, now_ms=wed_10))
-    assert legacy_sup is not None and legacy_sup > wed_10
-    assert cand_sup is not None and cand_sup.wake_at_ms == legacy_sup
+    assert cand_sup is not None and cand_sup.wake_at_ms == fri_08
 
     # 3. 冷却恰好等于 weekly_aligned_due_at -> 解除对齐阻塞返回 None
     rt_aligned = {
@@ -423,23 +381,17 @@ def test_island_equip_resolve_next_wakeup_matches_legacy() -> None:
         }
     }
     ctx_al = _make_ctx(now_ms=fri_10, desired_config=cfg_plain, runtime_state=rt_aligned)
-    assert resolve_earliest_equip_due_ms(ctx_al, runtime_state=rt_aligned, desired_config=cfg_plain, now_ms=fri_10) is None
     assert mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_al, now_ms=fri_10)) is None
 
     # 4. 周五窗口内但锻造到期跨过 22:00 窗口结束 -> 自动顺延至下周五窗口开始
     fri_21 = _shanghai_ms(2026, 12, 18, 21, 0)
     rt_post_win = {"cooldowns": {"island.equip:forge_next_due_at": _shanghai_ms(2026, 12, 18, 23, 0)}}
     ctx_pw = _make_ctx(now_ms=fri_21, desired_config=cfg_weekly, runtime_state=rt_post_win)
-    legacy_pw = resolve_earliest_equip_due_ms(
-        ctx_pw, runtime_state=rt_post_win, desired_config=cfg_weekly, now_ms=fri_21
-    )
     cand_pw = mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_pw, now_ms=fri_21))
-    assert legacy_pw is not None and legacy_pw > _shanghai_ms(2026, 12, 18, 23, 0)
-    assert cand_pw is not None and cand_pw.wake_at_ms == legacy_pw
+    assert cand_pw is not None and cand_pw.wake_at_ms == next_fri_08
 
     # 5. collect=False & make=False / 暂停 / 降级 / 空冷却 -> None
     ctx_off = _make_ctx(now_ms=fri_10, desired_config=cfg_off, runtime_state=rt_active)
-    assert resolve_earliest_equip_due_ms(ctx_off, runtime_state=rt_active, desired_config=cfg_off, now_ms=fri_10) is None
     assert mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_off, now_ms=fri_10)) is None
     assert mod.resolve_next_wakeup(
         WakeupQueryView.from_context(ctx, now_ms=fri_10, paused_task_ids=("island.equip:forge",))
@@ -453,12 +405,14 @@ def test_island_equip_resolve_next_wakeup_matches_legacy() -> None:
 
 
 def test_island_pet_breed_resolve_next_wakeup_matches_legacy() -> None:
-    """`IslandPetBreedModule.resolve_next_wakeup` 与 `resolve_earliest_pet_breed_due_ms` 全场景 100% 行为等价。"""
+    """`IslandPetBreedModule.resolve_next_wakeup` 全场景行为契约验证。"""
     mod = IslandPetBreedModule()
     # 2026-12-15 周二（海兽周活动日），2026-12-16 周三（非海兽活动日）
     tue_10 = _shanghai_ms(2026, 12, 15, 10, 0)
     tue_21 = _shanghai_ms(2026, 12, 15, 21, 0)
     wed_10 = _shanghai_ms(2026, 12, 16, 10, 0)
+    next_tue_08 = _shanghai_ms(2026, 12, 22, 8, 0)
+    thu_000005 = _shanghai_ms(2026, 12, 17, 0, 0) + 5_000
 
     cfg_plain: dict[str, Any] = {
         "island": {"pet": {"enabled": True, "claim": True, "breed": True, "dailyBreed": False}},
@@ -486,33 +440,23 @@ def test_island_pet_breed_resolve_next_wakeup_matches_legacy() -> None:
     # 1. 普通活跃冷却（周活动关闭）
     rt_active = {"cooldowns": {"island.pet.breed:breed_next_due_at": tue_10 + 360_000}}
     ctx = _make_ctx(now_ms=tue_10, desired_config=cfg_plain, runtime_state=rt_active)
-    legacy = resolve_earliest_pet_breed_due_ms(ctx, runtime_state=rt_active, desired_config=cfg_plain, now_ms=tue_10)
     cand = mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx, now_ms=tue_10))
-    assert legacy == tue_10 + 360_000
     assert cand is not None
-    assert cand.wake_at_ms == legacy
+    assert cand.wake_at_ms == tue_10 + 360_000
     assert cand.source == "pet_breed_due"
     assert cand.module_id == "island.pet.breed"
     assert cand.task_id == "island.pet.breed:breed"
 
     # 2. 抑制态且未开启 dailyBreed -> 直接按周活动抑制唤醒时刻返回
     ctx_sup1 = _make_ctx(now_ms=wed_10, desired_config=cfg_weekly_no_daily, runtime_state={})
-    legacy_sup1 = resolve_earliest_pet_breed_due_ms(
-        ctx_sup1, runtime_state={}, desired_config=cfg_weekly_no_daily, now_ms=wed_10
-    )
     cand_sup1 = mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_sup1, now_ms=wed_10))
-    assert legacy_sup1 is not None and legacy_sup1 > wed_10
-    assert cand_sup1 is not None and cand_sup1.wake_at_ms == legacy_sup1
+    assert cand_sup1 is not None and cand_sup1.wake_at_ms == next_tue_08
 
     # 3. 抑制态 + dailyBreed=True 且今日未完成 + 有更早冷却 -> 取 min(raw_sup_due, suppressed_wake)
     rt_sup_cd = {"cooldowns": {"island.pet.breed:breed_next_due_at": wed_10 + 180_000}}
     ctx_sup2 = _make_ctx(now_ms=wed_10, desired_config=cfg_weekly_daily, runtime_state=rt_sup_cd)
-    legacy_sup2 = resolve_earliest_pet_breed_due_ms(
-        ctx_sup2, runtime_state=rt_sup_cd, desired_config=cfg_weekly_daily, now_ms=wed_10
-    )
     cand_sup2 = mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_sup2, now_ms=wed_10))
-    assert legacy_sup2 == wed_10 + 180_000
-    assert cand_sup2 is not None and cand_sup2.wake_at_ms == legacy_sup2
+    assert cand_sup2 is not None and cand_sup2.wake_at_ms == wed_10 + 180_000
 
     # 4. 抑制态 + dailyBreed=True 且今日未完成，但冷却标记为 suppressed_idle 对齐 -> 解除阻塞返回 None
     rt_sup_idle = {
@@ -523,12 +467,9 @@ def test_island_pet_breed_resolve_next_wakeup_matches_legacy() -> None:
         "petBreedSnapshot": {"weeklyAlignedMode": "suppressed_idle"},
     }
     ctx_sup_idle = _make_ctx(now_ms=wed_10, desired_config=cfg_weekly_daily, runtime_state=rt_sup_idle)
-    assert resolve_earliest_pet_breed_due_ms(
-        ctx_sup_idle, runtime_state=rt_sup_idle, desired_config=cfg_weekly_daily, now_ms=wed_10
-    ) is None
     assert mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_sup_idle, now_ms=wed_10)) is None
 
-    # 5. 抑制态 + dailyBreed=True 且今日已完成 -> 按次日/下次窗口 suppressed_wake 返回
+    # 5. 抑制态 + dailyBreed=True 且今日已完成 -> 按次日 00:00:05 唤醒返回
     ledger_done = {
         "dayKey": "2026-12-16",
         "moduleStates": {
@@ -541,27 +482,18 @@ def test_island_pet_breed_resolve_next_wakeup_matches_legacy() -> None:
         runtime_state={},
         daily_ledger=ledger_done,
     )
-    legacy_sup_done = resolve_earliest_pet_breed_due_ms(
-        ctx_sup_done, runtime_state={}, desired_config=cfg_weekly_daily, now_ms=wed_10
-    )
     cand_sup_done = mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_sup_done, now_ms=wed_10))
-    assert legacy_sup_done is not None and legacy_sup_done > wed_10
-    assert cand_sup_done is not None and cand_sup_done.wake_at_ms == legacy_sup_done
+    assert cand_sup_done is not None and cand_sup_done.wake_at_ms == thu_000005
 
-    # 6. 周二活动窗内但到期越过 22:00 窗尾 -> post_window_wake 对齐
+    # 6. 周二活动窗内但到期越过 22:00 窗尾 -> post_window_wake 对齐下周二 08:00
     rt_post = {"cooldowns": {"island.pet.breed:breed_next_due_at": _shanghai_ms(2026, 12, 15, 23, 0)}}
     ctx_post = _make_ctx(now_ms=tue_21, desired_config=cfg_weekly_no_daily, runtime_state=rt_post)
-    legacy_post = resolve_earliest_pet_breed_due_ms(
-        ctx_post, runtime_state=rt_post, desired_config=cfg_weekly_no_daily, now_ms=tue_21
-    )
     cand_post = mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_post, now_ms=tue_21))
-    assert legacy_post is not None and legacy_post > _shanghai_ms(2026, 12, 15, 23, 0)
-    assert cand_post is not None and cand_post.wake_at_ms == legacy_post
+    assert cand_post is not None and cand_post.wake_at_ms == next_tue_08
 
     # 7. 关闭 / 暂停 / 降级 / 空冷却 -> None
     cfg_off: dict[str, Any] = {"island": {"pet": {"enabled": False}}}
     ctx_off = _make_ctx(now_ms=tue_10, desired_config=cfg_off, runtime_state=rt_active)
-    assert resolve_earliest_pet_breed_due_ms(ctx_off, runtime_state=rt_active, desired_config=cfg_off, now_ms=tue_10) is None
     assert mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_off, now_ms=tue_10)) is None
     assert mod.resolve_next_wakeup(
         WakeupQueryView.from_context(ctx, now_ms=tue_10, paused_task_ids=("island.pet.breed:breed",))
@@ -580,7 +512,7 @@ def test_island_pet_breed_resolve_next_wakeup_matches_legacy() -> None:
 
 
 def test_island_farm_resolve_next_wakeup_matches_legacy_all_modes() -> None:
-    """`IslandFarmModule.resolve_next_wakeup` 在独立循环、最短生产唤醒（含即时早醒）与默认模式下与旧逻辑 100% 等价。"""
+    """`IslandFarmModule.resolve_next_wakeup` 在独立循环、最短生产唤醒（含即时早醒）与默认模式下的行为契约验证。"""
     mod = IslandFarmModule()
     now_ms = 1_800_000_000_000
     cfg_on: dict[str, Any] = {
@@ -598,15 +530,11 @@ def test_island_farm_resolve_next_wakeup_matches_legacy_all_modes() -> None:
         }
     }
     ctx_long = _make_ctx(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt_long)
-    legacy_indep = resolve_earliest_farm_due_ms(
-        ctx_long, runtime_state=rt_long, desired_config=cfg_on, now_ms=now_ms
-    )
     cand_indep = mod.resolve_next_wakeup(
         WakeupQueryView.from_context(ctx_long, now_ms=now_ms, independent_module_loops=True)
     )
-    assert legacy_indep == now_ms + 1_800_000
     assert cand_indep is not None
-    assert cand_indep.wake_at_ms == legacy_indep
+    assert cand_indep.wake_at_ms == now_ms + 1_800_000
     assert cand_indep.source == "farm_shortest"
     assert cand_indep.module_id == "island.farm"
     assert cand_indep.task_id == "island.farm:replant"
@@ -620,9 +548,6 @@ def test_island_farm_resolve_next_wakeup_matches_legacy_all_modes() -> None:
         }
     }
     ctx_bad_sig = _make_ctx(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt_bad_sig)
-    assert resolve_earliest_farm_due_ms(
-        ctx_bad_sig, runtime_state=rt_bad_sig, desired_config=cfg_on, now_ms=now_ms
-    ) is None
     assert mod.resolve_next_wakeup(
         WakeupQueryView.from_context(ctx_bad_sig, now_ms=now_ms, independent_module_loops=True)
     ) is None
@@ -639,12 +564,6 @@ def test_island_farm_resolve_next_wakeup_matches_legacy_all_modes() -> None:
         independent_module_loops=False,
         use_shortest_production_wakeup=True,
     )
-    legacy_mature = resolve_earliest_farm_mature_ms(ctx_buf, runtime_state=rt_buf, now_ms=now_ms)
-    legacy_wake, legacy_src = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=None,
-        earliest_farm_ms=legacy_mature,
-    )
     cand_buf = mod.resolve_next_wakeup(
         WakeupQueryView.from_context(
             ctx_buf,
@@ -653,10 +572,8 @@ def test_island_farm_resolve_next_wakeup_matches_legacy_all_modes() -> None:
             independent_module_loops=False,
         )
     )
-    assert legacy_wake == now_ms + 60_000
-    assert legacy_src == "farm_shortest"
     assert cand_buf is not None
-    assert cand_buf.wake_at_ms == legacy_wake
+    assert cand_buf.wake_at_ms == now_ms + 60_000
     assert cand_buf.source == "farm_shortest"
     assert cand_buf.allow_immediate is False
 
@@ -669,15 +586,6 @@ def test_island_farm_resolve_next_wakeup_matches_legacy_all_modes() -> None:
         }
     }
     ctx_due = _make_ctx(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt_just_due)
-    legacy_due_mature = resolve_earliest_farm_mature_ms(
-        ctx_due, runtime_state=rt_just_due, now_ms=stage_done
-    )
-    legacy_due_wake, legacy_due_src = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=None,
-        earliest_farm_ms=legacy_due_mature,
-        farm_stage_completed_at_ms=stage_done,
-    )
     cand_due = mod.resolve_next_wakeup(
         WakeupQueryView.from_context(
             ctx_due,
@@ -687,8 +595,6 @@ def test_island_farm_resolve_next_wakeup_matches_legacy_all_modes() -> None:
             farm_stage_completed_at_ms=stage_done,
         )
     )
-    assert legacy_due_wake == now_ms
-    assert legacy_due_src == "farm_due_now"
     assert cand_due is not None
     assert cand_due.wake_at_ms == now_ms
     assert cand_due.source == "farm_due_now"
@@ -922,12 +828,7 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
             )
         },
     )
-    legacy_imm_claim = resolve_bridge_factory_claim_ms(ctx_imm, now_ms=anchor_done)
-    legacy_imm_wake, legacy_imm_src = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=legacy_imm_claim,
-        anchor_stage_completed_at_ms=anchor_done,
-    )
+    assert resolve_bridge_factory_claim_ms(ctx_imm, now_ms=anchor_done) == now_ms - 30_000
     cand_imm = mod.resolve_next_wakeup(
         WakeupQueryView.from_context(
             ctx_imm,
@@ -937,8 +838,6 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
             anchor_stage_completed_at_ms=anchor_done,
         )
     )
-    assert legacy_imm_wake == now_ms
-    assert legacy_imm_src == "factory_due_now"
     assert cand_imm is not None
     assert cand_imm.wake_at_ms == now_ms
     assert cand_imm.source == "factory_due_now"
@@ -947,7 +846,6 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
     # 6. use_shortest_production_wakeup=True 无账本时兜底读取 produce_out 与 moduleCooldowns
     ctx_out = _make_ctx(now_ms=now_ms, desired_config=cfg_on)
     ctx_out.set_output("island.factory:produce", {"nextWakeupMs": now_ms + 120_000})
-    legacy_out = resolve_earliest_factory_claim_ms(ctx_out)
     cand_out = mod.resolve_next_wakeup(
         WakeupQueryView.from_context(
             ctx_out,
@@ -956,12 +854,10 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
             independent_module_loops=False,
         )
     )
-    assert legacy_out == now_ms + 120_000
-    assert cand_out is not None and cand_out.wake_at_ms == legacy_out
+    assert cand_out is not None and cand_out.wake_at_ms == now_ms + 120_000
 
     rt_cd = {"moduleCooldowns": {"island.factory": {"nextClaimAt": now_ms + 240_000}}}
     ctx_cd = _make_ctx(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt_cd)
-    legacy_cd = resolve_earliest_factory_claim_ms(ctx_cd, runtime_state=rt_cd)
     cand_cd = mod.resolve_next_wakeup(
         WakeupQueryView.from_context(
             ctx_cd,
@@ -970,8 +866,7 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
             independent_module_loops=False,
         )
     )
-    assert legacy_cd == now_ms + 240_000
-    assert cand_cd is not None and cand_cd.wake_at_ms == legacy_cd
+    assert cand_cd is not None and cand_cd.wake_at_ms == now_ms + 240_000
 
     # 7. 关闭 / 暂停 / 降级 / 策略白名单阻断 -> None
     ctx_off = _make_ctx(now_ms=now_ms, desired_config=cfg_off)

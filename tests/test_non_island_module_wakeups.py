@@ -2,8 +2,8 @@
 
 测试接缝：
 - 各非基地玩法模块/任务单元的公开只读接口 `resolve_next_wakeup(view: WakeupQueryView) -> WakeupCandidate | None`；
-- 逐一与 `backend.engine.three_module_loop` 旧集中式唤醒函数对比典型场景、跨日/休赛期/周活动门控、
-  配置指纹穿透、多源取 `min(...)` 及 `WakeupQueryView` 暂停/降级/白名单过滤，确保 100% 行为等价。
+- 覆盖典型场景、跨日/休赛期/周活动门控、配置指纹穿透、多源取 `min(...)` 及
+  `WakeupQueryView` 暂停/降级/白名单过滤，确保独立真值契约完全等价。
 """
 
 from __future__ import annotations
@@ -100,17 +100,6 @@ from backend.engine.shared.recruit import (
     BatchRecruitOutcomeSnapshot,
 )
 from backend.engine.shared.time_utils import SHANGHAI_TZ
-from backend.engine.three_module_loop import (
-    resolve_earliest_antique_cultivation_due_ms,
-    resolve_earliest_arena_sweep_due_ms,
-    resolve_earliest_free_recruit_due_ms,
-    resolve_earliest_hero_growth_due_ms,
-    resolve_earliest_idle_chest_due_ms,
-    resolve_earliest_league_challenge_due_ms,
-    resolve_earliest_league_hangup_due_ms,
-    resolve_earliest_radar_due_ms,
-    resolve_earliest_treasure_loot_due_ms,
-)
 
 
 def _shanghai_ms(year: int, month: int, day: int, hour: int, minute: int = 0, second: int = 0) -> int:
@@ -207,11 +196,8 @@ def test_world_radar_wakeup_matches_legacy_including_config_sig_and_output_min()
     # 1. 正常匹配配置指纹 -> 返回持久化刷新唤醒点且 source == "radar_due"
     view_on = WakeupQueryView(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt_state)
     cand_on = mod.resolve_next_wakeup(view_on)
-    legacy_on = resolve_earliest_radar_due_ms(
-        None, runtime_state=rt_state, desired_config=cfg_on, now_ms=now_ms
-    )
     assert cand_on is not None
-    assert cand_on.wake_at_ms == legacy_on == radar_due
+    assert cand_on.wake_at_ms == radar_due
     assert cand_on.source == "radar_due"
     assert cand_on.module_id == WORLD_RADAR_MODULE_ID
     assert cand_on.task_id == WORLD_RADAR_TASK_ID
@@ -219,16 +205,10 @@ def test_world_radar_wakeup_matches_legacy_including_config_sig_and_output_min()
     # 2. 开关关闭 -> None
     view_off = WakeupQueryView(now_ms=now_ms, desired_config=cfg_off, runtime_state=rt_state)
     assert mod.resolve_next_wakeup(view_off) is None
-    assert resolve_earliest_radar_due_ms(
-        None, runtime_state=rt_state, desired_config=cfg_off, now_ms=now_ms
-    ) is None
 
     # 3. 配置指纹变更 -> 穿透旧刷新冷却返回 None
     view_changed = WakeupQueryView(now_ms=now_ms, desired_config=cfg_changed, runtime_state=rt_state)
     assert mod.resolve_next_wakeup(view_changed) is None
-    assert resolve_earliest_radar_due_ms(
-        None, runtime_state=rt_state, desired_config=cfg_changed, now_ms=now_ms
-    ) is None
 
     # 4. 内存模块输出更早时取 min；配置变更同时穿透非持久化内存输出
     short_wake = now_ms + 30_000
@@ -240,11 +220,10 @@ def test_world_radar_wakeup_matches_legacy_including_config_sig_and_output_min()
     view_min = WakeupQueryView.from_context(cyc, now_ms=now_ms)
     cand_min = mod.resolve_next_wakeup(view_min)
     assert cand_min is not None
-    assert cand_min.wake_at_ms == resolve_earliest_radar_due_ms(cyc, now_ms=now_ms) == short_wake
+    assert cand_min.wake_at_ms == short_wake
 
     view_inv = WakeupQueryView.from_context(cyc, now_ms=now_ms, desired_config=cfg_changed)
     assert mod.resolve_next_wakeup(view_inv) is None
-    assert resolve_earliest_radar_due_ms(cyc, desired_config=cfg_changed, now_ms=now_ms) is None
 
     # 5. 暂停 / 降级 / 策略白名单门控生效
     assert mod.resolve_next_wakeup(
@@ -289,11 +268,8 @@ def test_world_treasure_loot_wakeup_matches_legacy_for_hours_alignment_repair_an
     cand_align = mod.resolve_next_wakeup(
         WakeupQueryView(now_ms=ts_0753, desired_config=cfg_on, runtime_state=rt_align)
     )
-    legacy_align = resolve_earliest_treasure_loot_due_ms(
-        None, runtime_state=rt_align, desired_config=cfg_on, now_ms=ts_0753
-    )
     assert cand_align is not None
-    assert cand_align.wake_at_ms == legacy_align == ts_080005
+    assert cand_align.wake_at_ms == ts_080005
     assert cand_align.source == "treasure_loot_due"
     assert cand_align.task_id == WORLD_TREASURE_LOOT_TASK_ID
 
@@ -301,18 +277,12 @@ def test_world_treasure_loot_wakeup_matches_legacy_for_hours_alignment_repair_an
     cand_cold = mod.resolve_next_wakeup(
         WakeupQueryView(now_ms=ts_0753, desired_config=cfg_on, runtime_state={})
     )
-    legacy_cold = resolve_earliest_treasure_loot_due_ms(
-        None, runtime_state={}, desired_config=cfg_on, now_ms=ts_0753
-    )
     assert cand_cold is not None
-    assert cand_cold.wake_at_ms == legacy_cold == ts_080005
+    assert cand_cold.wake_at_ms == ts_080005
 
     # 3. 处于允许整点内且无冷却 -> None
     assert mod.resolve_next_wakeup(
         WakeupQueryView(now_ms=ts_0910, desired_config=cfg_on, runtime_state={})
-    ) is None
-    assert resolve_earliest_treasure_loot_due_ms(
-        None, runtime_state={}, desired_config=cfg_on, now_ms=ts_0910
     ) is None
 
     # 4. 抢船冷却与补修冷却并存时取 min(...)（且支持 moduleCooldowns 嵌套双源取 max）
@@ -332,11 +302,8 @@ def test_world_treasure_loot_wakeup_matches_legacy_for_hours_alignment_repair_an
     cand_both = mod.resolve_next_wakeup(
         WakeupQueryView(now_ms=ts_0910, desired_config=cfg_on, runtime_state=rt_both)
     )
-    legacy_both = resolve_earliest_treasure_loot_due_ms(
-        None, runtime_state=rt_both, desired_config=cfg_on, now_ms=ts_0910
-    )
     assert cand_both is not None
-    assert cand_both.wake_at_ms == legacy_both == repair_due
+    assert cand_both.wake_at_ms == repair_due
     assert cand_both.source == "treasure_loot_due"
     assert cand_both.task_id == WORLD_TREASURE_LOOT_REPAIR_TASK_ID
 
@@ -442,9 +409,7 @@ def test_hero_and_antique_recruit_wakeups_match_legacy_across_free_paid_weekly_a
 
     winner = select_earliest_wakeup((c_hero, c_ant))
     assert winner is not None
-    assert winner.wake_at_ms == resolve_earliest_free_recruit_due_ms(
-        None, runtime_state=rt_free, desired_config=cfg_free, now_ms=wed_10
-    )
+    assert winner.wake_at_ms == wed_10 + 300_000
 
     # 2. 内存输出早于持久化冷却 -> 取 min
     cyc_free = _make_cycle_context(cfg_free, runtime_state=rt_free)
@@ -460,11 +425,7 @@ def test_hero_and_antique_recruit_wakeups_match_legacy_across_free_paid_weekly_a
     )
     c_hero_out = hero_mod.resolve_next_wakeup(WakeupQueryView.from_context(cyc_free, now_ms=wed_10))
     assert c_hero_out is not None
-    assert c_hero_out.wake_at_ms == resolve_earliest_free_recruit_due_ms(
-        cyc_free,
-        now_ms=wed_10,
-        allowed_module_ids=(HERO_FREE_RECRUIT_MODULE_ID,),
-    ) == wed_10 + 120_000
+    assert c_hero_out.wake_at_ms == wed_10 + 120_000
 
     # 3. 周三开启英雄周活动门控 -> 英雄付费对齐至周日 08:00；非活动日旧对齐标记在活动日窗口内被穿透忽略
     cfg_wk_hero = _recruit_cfg(
@@ -477,9 +438,7 @@ def test_hero_and_antique_recruit_wakeups_match_legacy_across_free_paid_weekly_a
     v_wk = WakeupQueryView(now_ms=wed_10, desired_config=cfg_wk_hero, runtime_state={})
     c_wk = hero_mod.resolve_next_wakeup(v_wk)
     assert c_wk is not None
-    assert c_wk.wake_at_ms == resolve_earliest_free_recruit_due_ms(
-        None, runtime_state={}, desired_config=cfg_wk_hero, now_ms=wed_10
-    ) == sun_08
+    assert c_wk.wake_at_ms == sun_08
     assert c_wk.task_id == HERO_BATCH_RECRUIT_TASK_ID
 
     # 周日活动窗口内：若旧冷却等于 weekly_aligned_due_at 则穿透返回 None；若不等于则返回常规冷却
@@ -491,9 +450,6 @@ def test_hero_and_antique_recruit_wakeups_match_legacy_across_free_paid_weekly_a
     }
     assert hero_mod.resolve_next_wakeup(
         WakeupQueryView(now_ms=sun_10, desired_config=cfg_wk_hero, runtime_state=rt_aligned)
-    ) is None
-    assert resolve_earliest_free_recruit_due_ms(
-        None, runtime_state=rt_aligned, desired_config=cfg_wk_hero, now_ms=sun_10
     ) is None
 
     # 4. 周日英雄培育当日已止损/达标 -> 唤醒对齐下周日 08:00（即使不传 ctx 仅凭 view.daily_ledger 也生效）
@@ -515,11 +471,8 @@ def test_hero_and_antique_recruit_wakeups_match_legacy_across_free_paid_weekly_a
     c_settled_view = hero_mod.resolve_next_wakeup(
         WakeupQueryView(now_ms=sun_10, desired_config=cfg_wk_hero, daily_ledger=ledger_settled)
     )
-    legacy_settled = resolve_earliest_free_recruit_due_ms(
-        cyc_settled, now_ms=sun_10, allowed_module_ids=(HERO_FREE_RECRUIT_MODULE_ID,)
-    )
     assert c_settled_ctx is not None and c_settled_view is not None
-    assert c_settled_ctx.wake_at_ms == c_settled_view.wake_at_ms == legacy_settled == next_sun_08
+    assert c_settled_ctx.wake_at_ms == c_settled_view.wake_at_ms == next_sun_08
 
     # 5. 藏品付费批量招募常规冷却与输出取 min
     cfg_ant_paid = _recruit_cfg(
@@ -548,9 +501,7 @@ def test_hero_and_antique_recruit_wakeups_match_legacy_across_free_paid_weekly_a
     )
     c_ant_paid = antique_mod.resolve_next_wakeup(WakeupQueryView.from_context(cyc_ant, now_ms=wed_10))
     assert c_ant_paid is not None
-    assert c_ant_paid.wake_at_ms == resolve_earliest_free_recruit_due_ms(
-        cyc_ant, now_ms=wed_10, allowed_module_ids=(ANTIQUE_FREE_RECRUIT_MODULE_ID,)
-    ) == wed_10 + 450_000
+    assert c_ant_paid.wake_at_ms == wed_10 + 450_000
     assert c_ant_paid.task_id == ANTIQUE_BATCH_RECRUIT_TASK_ID
 
 
@@ -587,9 +538,7 @@ def test_hero_growth_wakeup_matches_legacy_across_weekly_sunday_settled_and_cool
     # 1. 非周日且开启周活动 -> 对齐周日 08:00
     c_wk = mod.resolve_next_wakeup(WakeupQueryView(now_ms=wed_10, desired_config=cfg_wk))
     assert c_wk is not None
-    assert c_wk.wake_at_ms == resolve_earliest_hero_growth_due_ms(
-        None, desired_config=cfg_wk, now_ms=wed_10
-    ) == sun_08
+    assert c_wk.wake_at_ms == sun_08
     assert c_wk.source == "hero_growth_due"
     assert c_wk.module_id == HERO_GROWTH_MODULE_ID
     assert c_wk.task_id == HERO_STARUP_TASK_ID
@@ -612,12 +561,7 @@ def test_hero_growth_wakeup_matches_legacy_across_weekly_sunday_settled_and_cool
         WakeupQueryView(now_ms=sun_10, desired_config=cfg_wk, daily_ledger=ledger_settled)
     )
     assert c_sun_ctx is not None and c_sun_view is not None
-    assert (
-        c_sun_ctx.wake_at_ms
-        == c_sun_view.wake_at_ms
-        == resolve_earliest_hero_growth_due_ms(cyc, now_ms=sun_10)
-        == next_sun_08
-    )
+    assert c_sun_ctx.wake_at_ms == c_sun_view.wake_at_ms == next_sun_08
 
     # 3. 常规冷却 & 周活动对齐锁穿透（aligned == stored -> None）
     rt_cd = {"cooldowns": {f"{HERO_GROWTH_MODULE_ID}:{HERO_STARUP_COOLDOWN_KEY}": wed_10 + 900_000}}
@@ -625,9 +569,7 @@ def test_hero_growth_wakeup_matches_legacy_across_weekly_sunday_settled_and_cool
         WakeupQueryView(now_ms=wed_10, desired_config=cfg_plain, runtime_state=rt_cd)
     )
     assert c_cd is not None
-    assert c_cd.wake_at_ms == resolve_earliest_hero_growth_due_ms(
-        None, runtime_state=rt_cd, desired_config=cfg_plain, now_ms=wed_10
-    ) == wed_10 + 900_000
+    assert c_cd.wake_at_ms == wed_10 + 900_000
 
     rt_aligned = {
         "cooldowns": {
@@ -637,9 +579,6 @@ def test_hero_growth_wakeup_matches_legacy_across_weekly_sunday_settled_and_cool
     }
     assert mod.resolve_next_wakeup(
         WakeupQueryView(now_ms=wed_10, desired_config=cfg_plain, runtime_state=rt_aligned)
-    ) is None
-    assert resolve_earliest_hero_growth_due_ms(
-        None, runtime_state=rt_aligned, desired_config=cfg_plain, now_ms=wed_10
     ) is None
 
     # 4. 开关关闭 -> None
@@ -684,9 +623,7 @@ def test_antique_cultivation_wakeup_matches_legacy_across_weekly_wednesday_settl
     # 1. 非周三（周四）开启周活动 -> 对齐下周三 08:00
     c_thu = mod.resolve_next_wakeup(WakeupQueryView(now_ms=thu_10, desired_config=cfg_wk))
     assert c_thu is not None
-    assert c_thu.wake_at_ms == resolve_earliest_antique_cultivation_due_ms(
-        None, desired_config=cfg_wk, now_ms=thu_10
-    ) == next_wed_08
+    assert c_thu.wake_at_ms == next_wed_08
     assert c_thu.source == "antique_cultivation_due"
     assert c_thu.module_id == ANTIQUE_CORE_MODULE_ID
     assert c_thu.task_id == ANTIQUE_CULTIVATION_TASK_ID
@@ -709,12 +646,7 @@ def test_antique_cultivation_wakeup_matches_legacy_across_weekly_wednesday_settl
         WakeupQueryView(now_ms=wed_10, desired_config=cfg_wk, daily_ledger=ledger_wed)
     )
     assert c_wed_ctx is not None and c_wed_view is not None
-    assert (
-        c_wed_ctx.wake_at_ms
-        == c_wed_view.wake_at_ms
-        == resolve_earliest_antique_cultivation_due_ms(cyc_wed, now_ms=wed_10)
-        == next_wed_08
-    )
+    assert c_wed_ctx.wake_at_ms == c_wed_view.wake_at_ms == next_wed_08
 
     # 3. 常规冷却 & 对齐锁穿透 & 开关关闭
     rt_cd = {
@@ -726,9 +658,7 @@ def test_antique_cultivation_wakeup_matches_legacy_across_weekly_wednesday_settl
         WakeupQueryView(now_ms=wed_10, desired_config=cfg_plain, runtime_state=rt_cd)
     )
     assert c_cd is not None
-    assert c_cd.wake_at_ms == resolve_earliest_antique_cultivation_due_ms(
-        None, runtime_state=rt_cd, desired_config=cfg_plain, now_ms=wed_10
-    ) == wed_10 + 1_200_000
+    assert c_cd.wake_at_ms == wed_10 + 1_200_000
 
     rt_aligned = {
         "cooldowns": {
@@ -738,9 +668,6 @@ def test_antique_cultivation_wakeup_matches_legacy_across_weekly_wednesday_settl
     }
     assert mod.resolve_next_wakeup(
         WakeupQueryView(now_ms=wed_10, desired_config=cfg_plain, runtime_state=rt_aligned)
-    ) is None
-    assert resolve_earliest_antique_cultivation_due_ms(
-        None, runtime_state=rt_aligned, desired_config=cfg_plain, now_ms=wed_10
     ) is None
     assert mod.resolve_next_wakeup(
         WakeupQueryView(now_ms=wed_10, desired_config=cfg_off, runtime_state=rt_cd)
@@ -769,9 +696,7 @@ def test_welfare_idle_chest_wakeup_matches_legacy_including_dual_switches_and_ou
             WakeupQueryView(now_ms=now_ms, desired_config=cfg, runtime_state=rt)
         )
         assert cand is not None
-        assert cand.wake_at_ms == resolve_earliest_idle_chest_due_ms(
-            None, runtime_state=rt, desired_config=cfg, now_ms=now_ms
-        ) == rt_due
+        assert cand.wake_at_ms == rt_due
         assert cand.source == "idle_chest_due"
         assert cand.module_id == "welfare.daily"
         assert cand.task_id == "welfare.daily:idle_chest"
@@ -794,7 +719,7 @@ def test_welfare_idle_chest_wakeup_matches_legacy_including_dual_switches_and_ou
     )
     cand_min = mod.resolve_next_wakeup(WakeupQueryView.from_context(cyc, now_ms=now_ms))
     assert cand_min is not None
-    assert cand_min.wake_at_ms == resolve_earliest_idle_chest_due_ms(cyc, now_ms=now_ms) == out_due
+    assert cand_min.wake_at_ms == out_due
 
     assert mod.resolve_next_wakeup(
         WakeupQueryView(
@@ -832,16 +757,8 @@ def test_battle_league_wakeup_matches_legacy_across_hangup_challenge_closed_wind
     c_both = mod.resolve_next_wakeup(
         WakeupQueryView(now_ms=ts_1400, desired_config=cfg_both, runtime_state=rt_both)
     )
-    legacy_hangup = resolve_earliest_league_hangup_due_ms(
-        None, runtime_state=rt_both, desired_config=cfg_both, now_ms=ts_1400
-    )
-    legacy_chal = resolve_earliest_league_challenge_due_ms(
-        None, runtime_state=rt_both, desired_config=cfg_both, now_ms=ts_1400
-    )
-    assert legacy_hangup == hangup_due
-    assert legacy_chal == chal_due
     assert c_both is not None
-    assert c_both.wake_at_ms == min(legacy_hangup, legacy_chal) == hangup_due
+    assert c_both.wake_at_ms == hangup_due
     assert c_both.source == "league_hangup_due"
     assert c_both.task_id == LEAGUE_HANGUP_TASK_ID
 
@@ -866,9 +783,7 @@ def test_battle_league_wakeup_matches_legacy_across_hangup_challenge_closed_wind
         WakeupQueryView(now_ms=ts_0200, desired_config=cfg_chal_only, runtime_state={})
     )
     assert c_closed is not None
-    assert c_closed.wake_at_ms == resolve_earliest_league_challenge_due_ms(
-        None, runtime_state={}, desired_config=cfg_chal_only, now_ms=ts_0200
-    ) == ts_0601
+    assert c_closed.wake_at_ms == ts_0601
 
     # 3. 18:00 且常规 9h 到次日 03:00（未清 23 点前保底）-> 触发 22:45:00 保底取 min
     ts_1800 = _shanghai_ms(2026, 12, 22, 18, 0, 0)
@@ -879,9 +794,7 @@ def test_battle_league_wakeup_matches_legacy_across_hangup_challenge_closed_wind
         WakeupQueryView(now_ms=ts_1800, desired_config=cfg_chal_only, runtime_state=rt_pre23)
     )
     assert c_pre23 is not None
-    assert c_pre23.wake_at_ms == resolve_earliest_league_challenge_due_ms(
-        None, runtime_state=rt_pre23, desired_config=cfg_chal_only, now_ms=ts_1800
-    ) == ts_2245
+    assert c_pre23.wake_at_ms == ts_2245
 
     # 已标记今日已清 23 点前保底 -> 顺延至次日 06:01:00
     ts_next_0601 = _shanghai_ms(2026, 12, 23, 6, 1, 0)
@@ -895,9 +808,7 @@ def test_battle_league_wakeup_matches_legacy_across_hangup_challenge_closed_wind
         WakeupQueryView(now_ms=ts_1800, desired_config=cfg_chal_only, runtime_state=rt_drained)
     )
     assert c_drained is not None
-    assert c_drained.wake_at_ms == resolve_earliest_league_challenge_due_ms(
-        None, runtime_state=rt_drained, desired_config=cfg_chal_only, now_ms=ts_1800
-    ) == ts_next_0601
+    assert c_drained.wake_at_ms == ts_next_0601
 
     # 4. 模块输出更早时取 min；总开关关闭返回 None
     cyc_out = _make_cycle_context(cfg_hangup_only, runtime_state=rt_both)
@@ -907,9 +818,7 @@ def test_battle_league_wakeup_matches_legacy_across_hangup_challenge_closed_wind
     )
     c_h_out = mod.resolve_next_wakeup(WakeupQueryView.from_context(cyc_out, now_ms=ts_1400))
     assert c_h_out is not None
-    assert c_h_out.wake_at_ms == resolve_earliest_league_hangup_due_ms(
-        cyc_out, now_ms=ts_1400
-    ) == ts_1400 + 180_000
+    assert c_h_out.wake_at_ms == ts_1400 + 180_000
 
     cyc_chal_out = _make_cycle_context(cfg_chal_only, runtime_state=rt_both)
     cyc_chal_out.set_output(
@@ -918,9 +827,7 @@ def test_battle_league_wakeup_matches_legacy_across_hangup_challenge_closed_wind
     )
     c_c_out = mod.resolve_next_wakeup(WakeupQueryView.from_context(cyc_chal_out, now_ms=ts_1400))
     assert c_c_out is not None
-    assert c_c_out.wake_at_ms == resolve_earliest_league_challenge_due_ms(
-        cyc_chal_out, now_ms=ts_1400
-    ) == ts_1400 + 240_000
+    assert c_c_out.wake_at_ms == ts_1400 + 240_000
 
     assert mod.resolve_next_wakeup(
         WakeupQueryView(now_ms=ts_1400, desired_config=cfg_off, runtime_state=rt_both)
@@ -928,7 +835,7 @@ def test_battle_league_wakeup_matches_legacy_across_hangup_challenge_closed_wind
 
 
 def test_battle_arena_sweep_wakeup_matches_legacy_including_dual_sources_and_output_min() -> None:
-    """`BattleArenaModule.resolve_next_wakeup` 与 `resolve_earliest_arena_sweep_due_ms` 100% 等价。"""
+    """`BattleArenaModule.resolve_next_wakeup` 全场景行为契约验证。"""
     mod = BattleArenaModule()
     now_ms = _shanghai_ms(2026, 12, 22, 15, 0, 0)
     cfg_on = {"battle": {"arena": {"enabled": True, "sweep": True}}}
@@ -945,9 +852,7 @@ def test_battle_arena_sweep_wakeup_matches_legacy_including_dual_sources_and_out
         WakeupQueryView(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt)
     )
     assert cand is not None
-    assert cand.wake_at_ms == resolve_earliest_arena_sweep_due_ms(
-        None, runtime_state=rt, desired_config=cfg_on, now_ms=now_ms
-    ) == newer_due
+    assert cand.wake_at_ms == newer_due
     assert cand.source == "arena_sweep_due"
     assert cand.module_id == ARENA_MODULE_ID
     assert cand.task_id == ARENA_SWEEP_TASK_ID
@@ -960,9 +865,7 @@ def test_battle_arena_sweep_wakeup_matches_legacy_including_dual_sources_and_out
     )
     cand_out = mod.resolve_next_wakeup(WakeupQueryView.from_context(cyc, now_ms=now_ms))
     assert cand_out is not None
-    assert cand_out.wake_at_ms == resolve_earliest_arena_sweep_due_ms(
-        cyc, now_ms=now_ms
-    ) == now_ms + 1_800_000
+    assert cand_out.wake_at_ms == now_ms + 1_800_000
 
     assert mod.resolve_next_wakeup(
         WakeupQueryView(now_ms=now_ms, desired_config=cfg_sweep_off, runtime_state=rt)

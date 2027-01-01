@@ -73,7 +73,6 @@ from backend.engine.factory_progress_bridge import (
     build_factory_progress_consumer,
     invalidate_factory_progress_on_human_yield,
     invalidate_factory_progress_on_restart,
-    resolve_earliest_factory_claim_ms,
 )
 from backend.engine.factory_progress_ledger import FactoryProgressStore
 from backend.engine.mock_engine import format_shanghai_day, is_within_hosting_window
@@ -102,19 +101,15 @@ from backend.engine.scheduling_projector import (
     SchedulingProjection,
     project_scheduling_config,
 )
-from backend.engine.three_module_loop import (
+from backend.engine.core.loop_policy import (
+    ANTIQUE_CORE_ALLOWED_MODULE_IDS,
     ARENA_ALLOWED_MODULE_IDS,
     BUILDING_BUBBLES_ALLOWED_TASK_IDS,
-    ANTIQUE_CORE_ALLOWED_MODULE_IDS,
     CITY_WAR_ALLOWED_MODULE_IDS,
     DAILY_TASKS_ALLOWED_TASK_IDS,
     DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
-    DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+    DEFAULT_LOOP_FALLBACK_COOLDOWN_S,
     EQUIP_ALLOWED_MODULE_IDS,
-    PET_BREED_ALLOWED_MODULE_IDS,
-    TREASURE_LOOT_ALLOWED_MODULE_IDS,
-    FACTORY_LOOP_GROUP_ID,
-    FARM_LOOP_GROUP_ID,
     FLOATER_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
     HERO_GROWTH_ALLOWED_MODULE_IDS,
@@ -122,35 +117,13 @@ from backend.engine.three_module_loop import (
     LEAGUE_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
     ORDER_MODULES_ALLOWED_MODULE_IDS,
+    PET_BREED_ALLOWED_MODULE_IDS,
     RADAR_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
     STAGE_AFK_ALLOWED_TASK_IDS,
+    TREASURE_LOOT_ALLOWED_MODULE_IDS,
     TRIAL_ALLOWED_MODULE_IDS,
     build_single_module_loop_policy,
-    compute_factory_independent_wake_at_ms,
-    compute_farm_independent_wake_at_ms,
-    compute_farm_wakeup_at_ms,
-    compute_shortest_production_wake_at_ms,
-    is_farm_linked_cycle_enabled,
-    resolve_default_independent_group_wake_ms,
-    resolve_earliest_antique_cultivation_due_ms,
-    resolve_earliest_arena_sweep_due_ms,
-    resolve_earliest_equip_due_ms,
-    resolve_earliest_pet_breed_due_ms,
-    resolve_earliest_treasure_loot_due_ms,
-    resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
-    resolve_earliest_farm_due_ms,
-    resolve_earliest_farm_mature_ms,
-    resolve_earliest_floater_due_ms,
-    resolve_earliest_free_recruit_due_ms,
-    resolve_earliest_hero_growth_due_ms,
-    resolve_earliest_homeland_workshop_due_ms,
-    resolve_earliest_idle_chest_due_ms,
-    resolve_earliest_league_challenge_due_ms,
-    resolve_earliest_league_hangup_due_ms,
-    resolve_earliest_museum_due_ms,
-    resolve_earliest_radar_due_ms,
-    resolve_earliest_resident_due_ms,
 )
 from backend.engine.wave_log_tracker import (
     WaveLogTracker,
@@ -215,7 +188,7 @@ class RealSchedulerConfig:
     def for_single_module_loop(
         cls,
         *,
-        fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+        fallback_cooldown_s: float = DEFAULT_LOOP_FALLBACK_COOLDOWN_S,
         prevent_display_sleep: bool = True,
         include_rewarded_ad: bool = False,
         include_museum: bool = False,
@@ -302,63 +275,6 @@ class RealSchedulerConfig:
                 independent_module_loops=independent_module_loops,
             ),
             prevent_display_sleep=prevent_display_sleep,
-            **kwargs,
-        )
-
-    @classmethod
-    def for_three_module_loop(
-        cls,
-        *,
-        fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
-        prevent_display_sleep: bool = True,
-        include_rewarded_ad: bool = False,
-        include_museum: bool = False,
-        include_equip: bool = False,
-        include_pet_breed: bool = False,
-        include_treasure_loot: bool = False,
-        include_free_recruit: bool = False,
-        include_antique_core: bool = False,
-        include_hero_growth: bool = False,
-        include_stage_afk: bool = False,
-        include_league: bool = False,
-        include_arena: bool = False,
-        include_homeland: bool = False,
-        include_radar: bool = False,
-        include_floater: bool = False,
-        include_city_war: bool = False,
-        include_trial: bool = False,
-        include_order_modules: bool = False,
-        include_building: bool = False,
-        include_daily_tasks: bool = False,
-        gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
-        independent_module_loops: bool = True,
-        **kwargs: Any,
-    ) -> "RealSchedulerConfig":
-        """兼容旧构造入口，默认委托 `for_single_module_loop`（ADR-0024）。"""
-        return cls.for_single_module_loop(
-            fallback_cooldown_s=fallback_cooldown_s,
-            prevent_display_sleep=prevent_display_sleep,
-            include_rewarded_ad=include_rewarded_ad,
-            include_museum=include_museum,
-            include_equip=include_equip,
-            include_pet_breed=include_pet_breed,
-            include_treasure_loot=include_treasure_loot,
-            include_free_recruit=include_free_recruit,
-            include_antique_core=include_antique_core,
-            include_hero_growth=include_hero_growth,
-            include_stage_afk=include_stage_afk,
-            include_league=include_league,
-            include_arena=include_arena,
-            include_homeland=include_homeland,
-            include_radar=include_radar,
-            include_floater=include_floater,
-            include_city_war=include_city_war,
-            include_trial=include_trial,
-            include_order_modules=include_order_modules,
-            include_building=include_building,
-            include_daily_tasks=include_daily_tasks,
-            gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
-            independent_module_loops=independent_module_loops,
             **kwargs,
         )
 
@@ -952,457 +868,6 @@ class RealExecutionEngine:
                 return open_ms, wake_max, int(p0_due)
         return wake_min, wake_max, wake_at
 
-    def _resolve_factory_earliest_claim_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        """校验工厂启用与任务暂停/降级门禁后，委托 `resolve_earliest_factory_claim_ms` 解析最早未来领取时刻。"""
-        ctx = session.modular_ctx
-        if ctx is None:
-            return None
-
-        desired_cfg = (
-            session.desired_config
-            if isinstance(session.desired_config, Mapping) and session.desired_config
-            else getattr(ctx, "desired_config", None)
-        )
-        if not isinstance(desired_cfg, Mapping):
-            return None
-        island_cfg = desired_cfg.get("island")
-        factory_cfg = island_cfg.get("factory") if isinstance(island_cfg, Mapping) else None
-        if not isinstance(factory_cfg, Mapping) or not bool(factory_cfg.get("enabled", False)):
-            return None
-
-        if session.scheduler is not None:
-            try:
-                produce_view = session.scheduler.get_task_view(
-                    _FACTORY_PRODUCE_TASK_ID, now_ms=now_ms
-                )
-            except KeyError:
-                produce_view = None
-            if produce_view is not None and produce_view.state is TaskState.SUSPENDED:
-                return None
-            if (
-                produce_view is None
-                and _FACTORY_PRODUCE_TASK_ID in session.scheduler.paused_target_ids()
-            ):
-                return None
-
-        degradation = getattr(ctx, "degradation", None)
-        if degradation is not None and degradation.is_task_degraded(_FACTORY_PRODUCE_TASK_ID):
-            return None
-
-        raw_disabled = factory_cfg.get("disabledFactories", ())
-        disabled_factories: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (
-            raw_disabled if isinstance(raw_disabled, (list, tuple, set, frozenset)) else ()
-        )
-        proj = getattr(ctx, "projection", None)
-        if proj is not None and getattr(proj, "factory", None) is not None:
-            effective_disabled: list[str] = []
-            for entry in disabled_factories:
-                b_policy = proj.factory.get_building(str(entry))
-                if b_policy is not None and b_policy.produce_enabled:
-                    continue
-                effective_disabled.append(str(entry))
-            disabled_factories = tuple(effective_disabled)
-        degraded_buildings = (
-            tuple(rec.building_name for rec in degradation.list_degraded_buildings())
-            if degradation is not None
-            else ()
-        )
-        return resolve_earliest_factory_claim_ms(
-            ctx,
-            now_ms=now_ms,
-            disabled_factories=disabled_factories,
-            degraded_buildings=degraded_buildings,
-        )
-
-    def _resolve_farm_wake_context(
-        self,
-        session: _RealAccountSession,
-        *,
-        now_ms: int,
-        require_policy_allowed: bool,
-    ) -> tuple[CycleContext, Mapping[str, Any]] | None:
-        """统一校验农田策略白名单、双开关联动启用与暂停/降级门禁。"""
-        if require_policy_allowed:
-            policy = self._scheduler_config.cycle_loop_policy
-            if policy is not None and not policy.is_module_allowed("island.farm"):
-                return None
-        ctx = session.modular_ctx
-        if ctx is None:
-            return None
-        desired_cfg = (
-            session.desired_config
-            if isinstance(session.desired_config, Mapping) and session.desired_config
-            else getattr(ctx, "desired_config", None)
-        )
-        if not is_farm_linked_cycle_enabled(desired_cfg):
-            return None
-        if session.scheduler is not None and hasattr(session.scheduler, "get_task_view"):
-            try:
-                farm_view = session.scheduler.get_task_view(
-                    _FARM_REPLANT_TASK_ID, now_ms=now_ms
-                )
-            except KeyError:
-                farm_view = None
-            if farm_view is not None and farm_view.state is TaskState.SUSPENDED:
-                return None
-            if (
-                farm_view is None
-                and hasattr(session.scheduler, "paused_target_ids")
-                and _FARM_REPLANT_TASK_ID in session.scheduler.paused_target_ids()
-            ):
-                return None
-        degradation = getattr(ctx, "degradation", None)
-        if degradation is not None:
-            if degradation.is_task_degraded(_FARM_REPLANT_TASK_ID):
-                return None
-            if degradation.is_building_degraded("农田"):
-                return None
-        return ctx, desired_cfg
-
-    def _resolve_farm_earliest_mature_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        """校验农田启用与任务暂停/降级门禁后，解析在田作物最早成熟时间戳。"""
-        resolved = self._resolve_farm_wake_context(
-            session, now_ms=now_ms, require_policy_allowed=False
-        )
-        if resolved is None:
-            return None
-        ctx, _ = resolved
-        rt_state = ctx.runtime_state if isinstance(ctx.runtime_state, Mapping) else None
-        return resolve_earliest_farm_mature_ms(
-            ctx,
-            runtime_state=rt_state,
-            now_ms=now_ms,
-        )
-
-    def _resolve_farm_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        """校验农田启用、联动开关与暂停/降级门禁后，读取农田持久化独立循环下次唤醒时刻。"""
-        resolved = self._resolve_farm_wake_context(
-            session, now_ms=now_ms, require_policy_allowed=True
-        )
-        if resolved is None:
-            return None
-        ctx, desired_cfg = resolved
-        rt_state = ctx.runtime_state if isinstance(ctx.runtime_state, Mapping) else None
-        return resolve_earliest_farm_due_ms(
-            ctx,
-            runtime_state=rt_state,
-            desired_config=desired_cfg,
-            now_ms=now_ms,
-        )
-
-    def _resolve_museum_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        policy = self._scheduler_config.cycle_loop_policy
-        if policy is not None and not policy.is_module_allowed("island.museum"):
-            return None
-        ctx = session.modular_ctx
-        rt_state = (
-            ctx.runtime_state
-            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
-            else None
-        )
-        return resolve_earliest_museum_due_ms(
-            ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _resolve_equip_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        policy = self._scheduler_config.cycle_loop_policy
-        if policy is not None and not policy.is_module_allowed("island.equip"):
-            return None
-        ctx = session.modular_ctx
-        rt_state = (
-            ctx.runtime_state
-            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
-            else None
-        )
-        return resolve_earliest_equip_due_ms(
-            ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _resolve_pet_breed_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        policy = self._scheduler_config.cycle_loop_policy
-        if policy is not None and not policy.is_module_allowed("island.pet.breed"):
-            return None
-        ctx = session.modular_ctx
-        rt_state = (
-            ctx.runtime_state
-            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
-            else None
-        )
-        return resolve_earliest_pet_breed_due_ms(
-            ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _resolve_treasure_loot_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        policy = self._scheduler_config.cycle_loop_policy
-        if policy is not None and not policy.is_module_allowed("world.treasureLoot"):
-            return None
-        ctx = session.modular_ctx
-        rt_state = (
-            ctx.runtime_state
-            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
-            else None
-        )
-        return resolve_earliest_treasure_loot_due_ms(
-            ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _resolve_free_recruit_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        policy = self._scheduler_config.cycle_loop_policy
-        allowed: list[str] | None = None
-        if policy is not None:
-            allowed = [
-                mod_id
-                for mod_id in FREE_RECRUIT_ALLOWED_MODULE_IDS
-                if policy.is_module_allowed(mod_id)
-            ]
-            if not allowed:
-                return None
-        ctx = session.modular_ctx
-        rt_state = (
-            ctx.runtime_state
-            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
-            else None
-        )
-        return resolve_earliest_free_recruit_due_ms(
-            ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-            allowed_module_ids=allowed,
-        )
-
-    def _resolve_hero_growth_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        policy = self._scheduler_config.cycle_loop_policy
-        if policy is not None and not policy.is_module_allowed("hero.growth"):
-            return None
-        ctx = session.modular_ctx
-        rt_state = (
-            ctx.runtime_state
-            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
-            else None
-        )
-        return resolve_earliest_hero_growth_due_ms(
-            ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _check_task_wakeup_gate(
-        self,
-        session: _RealAccountSession,
-        *,
-        module_id: str,
-        task_id: str,
-    ) -> tuple[bool, Mapping[str, Any] | None]:
-        """校验单任务是否通过策略白名单、暂停表与降级门禁，返回 `(allowed, runtime_state)`。"""
-        policy = self._scheduler_config.cycle_loop_policy
-        if policy is not None and not policy.is_task_allowed(module_id, task_id):
-            return False, None
-        ctx = session.modular_ctx
-        rt_state = (
-            ctx.runtime_state
-            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
-            else None
-        )
-        if isinstance(rt_state, Mapping):
-            paused = {
-                str(x).strip()
-                for x in (rt_state.get("pausedTasks") or [])
-                if str(x).strip()
-            }
-            if task_id in paused:
-                return False, None
-        if (
-            session.safety is not None
-            and session.safety.degradation.is_task_degraded(task_id)
-        ):
-            return False, None
-        return True, rt_state
-
-    def _resolve_antique_cultivation_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        allowed, rt_state = self._check_task_wakeup_gate(
-            session,
-            module_id="antique.core",
-            task_id="antique.core:cultivate",
-        )
-        if not allowed:
-            return None
-        return resolve_earliest_antique_cultivation_due_ms(
-            session.modular_ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _resolve_idle_chest_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        allowed, rt_state = self._check_task_wakeup_gate(
-            session,
-            module_id="welfare.daily",
-            task_id="welfare.daily:idle_chest",
-        )
-        if not allowed:
-            return None
-        return resolve_earliest_idle_chest_due_ms(
-            session.modular_ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _resolve_league_hangup_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        allowed, rt_state = self._check_task_wakeup_gate(
-            session,
-            module_id="battle.league",
-            task_id="battle.league:hangup_reward",
-        )
-        if not allowed:
-            return None
-        return resolve_earliest_league_hangup_due_ms(
-            session.modular_ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _resolve_league_challenge_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        allowed, rt_state = self._check_task_wakeup_gate(
-            session,
-            module_id="battle.league",
-            task_id="battle.league:challenge",
-        )
-        if not allowed:
-            return None
-        return resolve_earliest_league_challenge_due_ms(
-            session.modular_ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _resolve_arena_sweep_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        allowed, rt_state = self._check_task_wakeup_gate(
-            session,
-            module_id="battle.arena",
-            task_id="battle.arena:sweep",
-        )
-        if not allowed:
-            return None
-        return resolve_earliest_arena_sweep_due_ms(
-            session.modular_ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _resolve_homeland_workshop_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        allowed, rt_state = self._check_task_wakeup_gate(
-            session,
-            module_id="island.homeland",
-            task_id="island.homeland:workshop",
-        )
-        if not allowed:
-            return None
-        return resolve_earliest_homeland_workshop_due_ms(
-            session.modular_ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _resolve_radar_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        allowed, rt_state = self._check_task_wakeup_gate(
-            session,
-            module_id="world.radar",
-            task_id="world.radar",
-        )
-        if not allowed:
-            return None
-        return resolve_earliest_radar_due_ms(
-            session.modular_ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _resolve_floater_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        allowed, rt_state = self._check_task_wakeup_gate(
-            session,
-            module_id="island.floater",
-            task_id="island.floater:scan",
-        )
-        if not allowed:
-            return None
-        return resolve_earliest_floater_due_ms(
-            session.modular_ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
-    def _resolve_resident_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
-        allowed, rt_state = self._check_task_wakeup_gate(
-            session,
-            module_id="island.resident",
-            task_id="island.resident:deliver",
-        )
-        if not allowed:
-            return None
-        return resolve_earliest_resident_due_ms(
-            session.modular_ctx,
-            runtime_state=rt_state,
-            desired_config=session.desired_config,
-            now_ms=now_ms,
-        )
-
     def _resolve_independent_group_wake_ms(
         self,
         session: _RealAccountSession,
@@ -1410,58 +875,63 @@ class RealExecutionEngine:
         ctx: CycleContext,
         now_ms: int,
     ) -> tuple[int, str]:
-        """解析单模块独立循环组完成后的独立下次唤醒时刻（校验启停/暂停/降级门禁与 5 分钟保底）。"""
+        """基于已注册模块标准只读 `resolve_next_wakeup(view)` 解析单模块独立循环组下次唤醒时刻（零硬编码玩法名）。"""
         policy = self._scheduler_config.cycle_loop_policy
         fallback_s = (
             policy.fallback_cooldown_s
             if policy is not None
-            else DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S
+            else DEFAULT_LOOP_FALLBACK_COOLDOWN_S
         )
         clean_gid = str(group_id or "").strip()
-        if clean_gid == FARM_LOOP_GROUP_ID:
-            earliest_farm_ms = self._resolve_farm_earliest_mature_ms(
-                session, now_ms=now_ms
-            )
-            return compute_farm_independent_wake_at_ms(
-                now_ms=now_ms,
-                earliest_farm_ms=earliest_farm_ms,
-                fallback_cooldown_s=fallback_s,
-            )
-        if clean_gid == FACTORY_LOOP_GROUP_ID:
-            earliest_factory_ms = self._resolve_factory_earliest_claim_ms(
-                session, now_ms=now_ms
-            )
-            if earliest_factory_ms is None:
-                rt_state = (
-                    ctx.runtime_state if isinstance(ctx.runtime_state, Mapping) else None
-                )
-                earliest_factory_ms = resolve_three_module_factory_claim_ms(
-                    ctx,
-                    runtime_state=rt_state,
-                )
-            factory_min_next_visit_ms: int | None = None
-            f_state = getattr(ctx, "factory_progress_state", None)
-            f_dyn = getattr(f_state, "dynamic", None) if f_state is not None else None
-            if (
-                f_dyn is not None
-                and getattr(f_dyn, "calibrated", False) is True
-                and not getattr(f_dyn, "dirty_reason", None)
-            ):
-                raw_min_v = getattr(f_dyn, "min_next_visit_at_ms", None)
-                if raw_min_v is not None and not isinstance(raw_min_v, bool):
-                    factory_min_next_visit_ms = int(raw_min_v)
-            return compute_factory_independent_wake_at_ms(
-                now_ms=now_ms,
-                earliest_production_ms=earliest_factory_ms,
-                fallback_cooldown_s=fallback_s,
-                factory_min_next_visit_at_ms=factory_min_next_visit_ms,
-            )
-        return resolve_default_independent_group_wake_ms(
-            clean_gid,
-            ctx,
-            now_ms=now_ms,
-            fallback_cooldown_s=fallback_s,
+        group_task_ids = (
+            set(policy.group_task_ids(clean_gid)) if policy is not None and clean_gid else set()
         )
+        view = self._build_wakeup_query_view(
+            session,
+            now_ms=now_ms,
+            independent_module_loops=True,
+            ctx_override=ctx,
+        )
+        candidates: list[WakeupCandidate] = []
+        for module in self._module_registry.modules:
+            mod_id = module.descriptor.module_id
+            units = tuple(module.task_units())
+            matched = (clean_gid and mod_id == clean_gid) or (
+                bool(group_task_ids)
+                and any(u.descriptor.task_id in group_task_ids for u in units)
+            )
+            if not matched:
+                continue
+            resolver = getattr(module, "resolve_next_wakeup", None)
+            if not callable(resolver):
+                continue
+            if units:
+                if not any(
+                    view.is_task_allowed(mod_id, unit.descriptor.task_id)
+                    for unit in units
+                ):
+                    continue
+            elif (
+                not view.is_module_allowed(mod_id)
+                or mod_id in view.paused_task_ids
+                or mod_id in view.degraded_task_ids
+            ):
+                continue
+            cand = normalize_wakeup_candidate(
+                resolver(view),
+                now_ms=now_ms,
+                default_module_id=mod_id,
+            )
+            if cand is None:
+                continue
+            if cand.task_id and not view.is_task_allowed(mod_id, cand.task_id):
+                continue
+            candidates.append(cand)
+        winner = select_earliest_wakeup(candidates)
+        if winner is not None:
+            return int(winner.wake_at_ms), winner.source or "module_wakeup"
+        fallback_ms = int(now_ms) + int(round(max(1.0, float(fallback_s)) * 1000.0))
+        return fallback_ms, "fallback_5m"
 
     def _build_wakeup_query_view(
         self,
@@ -1469,9 +939,10 @@ class RealExecutionEngine:
         *,
         now_ms: int,
         independent_module_loops: bool,
+        ctx_override: CycleContext | None = None,
     ) -> WakeupQueryView:
         """基于当前会话构建零副作用只读 `WakeupQueryView`（兼容轻量测试假会话对象）。"""
-        ctx = getattr(session, "modular_ctx", None)
+        ctx = ctx_override if ctx_override is not None else getattr(session, "modular_ctx", None)
         session_cfg = getattr(session, "desired_config", None)
         desired_cfg: Mapping[str, Any] = (
             session_cfg
@@ -1555,7 +1026,7 @@ class RealExecutionEngine:
         fallback_s = (
             policy.fallback_cooldown_s
             if policy is not None
-            else DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S
+            else DEFAULT_LOOP_FALLBACK_COOLDOWN_S
         )
         return WakeupQueryView(
             now_ms=int(now_ms),
@@ -1627,7 +1098,7 @@ class RealExecutionEngine:
     def _compute_quiescent_cooldown_window(
         self, session: _RealAccountSession, *, now_ms: int
     ) -> tuple[str, int, int, int, int, str]:
-        """计算队列静止轮间冷却窗口：单模块独立循环取所有已启用单模块的最早独立唤醒时刻，否则走既有最短唤醒或 5~10 分钟策略。"""
+        """计算队列静止轮间冷却窗口：统一遍历已注册模块的标准唤醒接口取 `min(...)`，零硬编码玩法分支。"""
         cfg = self._scheduler_config
         policy = cfg.cycle_loop_policy
         if (
@@ -1642,109 +1113,6 @@ class RealExecutionEngine:
             )
             if sched_wake is not None:
                 candidates.append(int(sched_wake))
-            earliest_farm_due_ms = self._resolve_farm_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if earliest_farm_due_ms is not None and int(earliest_farm_due_ms) > now_ms:
-                candidates.append(int(earliest_farm_due_ms))
-            earliest_museum_ms = self._resolve_museum_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if earliest_museum_ms is not None and int(earliest_museum_ms) > now_ms:
-                candidates.append(int(earliest_museum_ms))
-            earliest_equip_ms = self._resolve_equip_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if earliest_equip_ms is not None and int(earliest_equip_ms) > now_ms:
-                candidates.append(int(earliest_equip_ms))
-            earliest_pet_breed_ms = self._resolve_pet_breed_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if earliest_pet_breed_ms is not None and int(earliest_pet_breed_ms) > now_ms:
-                candidates.append(int(earliest_pet_breed_ms))
-            earliest_treasure_loot_ms = self._resolve_treasure_loot_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if earliest_treasure_loot_ms is not None and int(earliest_treasure_loot_ms) > now_ms:
-                candidates.append(int(earliest_treasure_loot_ms))
-            earliest_free_recruit_ms = self._resolve_free_recruit_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if (
-                earliest_free_recruit_ms is not None
-                and int(earliest_free_recruit_ms) > now_ms
-            ):
-                candidates.append(int(earliest_free_recruit_ms))
-            earliest_antique_cultivation_ms = (
-                self._resolve_antique_cultivation_earliest_due_ms(
-                    session, now_ms=now_ms
-                )
-            )
-            if (
-                earliest_antique_cultivation_ms is not None
-                and int(earliest_antique_cultivation_ms) > now_ms
-            ):
-                candidates.append(int(earliest_antique_cultivation_ms))
-            earliest_hero_growth_ms = self._resolve_hero_growth_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if (
-                earliest_hero_growth_ms is not None
-                and int(earliest_hero_growth_ms) > now_ms
-            ):
-                candidates.append(int(earliest_hero_growth_ms))
-            earliest_idle_chest_ms = self._resolve_idle_chest_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if earliest_idle_chest_ms is not None and int(earliest_idle_chest_ms) > now_ms:
-                candidates.append(int(earliest_idle_chest_ms))
-            earliest_league_hangup_ms = self._resolve_league_hangup_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if (
-                earliest_league_hangup_ms is not None
-                and int(earliest_league_hangup_ms) > now_ms
-            ):
-                candidates.append(int(earliest_league_hangup_ms))
-            earliest_league_challenge_ms = self._resolve_league_challenge_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if (
-                earliest_league_challenge_ms is not None
-                and int(earliest_league_challenge_ms) > now_ms
-            ):
-                candidates.append(int(earliest_league_challenge_ms))
-            earliest_arena_sweep_ms = self._resolve_arena_sweep_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if (
-                earliest_arena_sweep_ms is not None
-                and int(earliest_arena_sweep_ms) > now_ms
-            ):
-                candidates.append(int(earliest_arena_sweep_ms))
-            earliest_homeland_ms = self._resolve_homeland_workshop_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if (
-                earliest_homeland_ms is not None
-                and int(earliest_homeland_ms) > now_ms
-            ):
-                candidates.append(int(earliest_homeland_ms))
-            earliest_radar_ms = self._resolve_radar_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if earliest_radar_ms is not None and int(earliest_radar_ms) > now_ms:
-                candidates.append(int(earliest_radar_ms))
-            earliest_floater_ms = self._resolve_floater_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if earliest_floater_ms is not None and int(earliest_floater_ms) > now_ms:
-                candidates.append(int(earliest_floater_ms))
-            earliest_resident_ms = self._resolve_resident_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            if earliest_resident_ms is not None and int(earliest_resident_ms) > now_ms:
-                candidates.append(int(earliest_resident_ms))
             for cand in self._collect_registered_module_wakeups(
                 session,
                 now_ms=now_ms,
@@ -1773,119 +1141,6 @@ class RealExecutionEngine:
             )
 
         if policy is not None and policy.use_shortest_production_wakeup:
-            earliest_factory_ms = self._resolve_factory_earliest_claim_ms(
-                session, now_ms=now_ms
-            )
-            if (
-                earliest_factory_ms is None
-                and session.anchor_stage_completed_at_ms is not None
-            ):
-                earliest_factory_ms = self._resolve_factory_earliest_claim_ms(
-                    session, now_ms=session.anchor_stage_completed_at_ms
-                )
-            if earliest_factory_ms is None:
-                rt_state = (
-                    session.modular_ctx.runtime_state
-                    if session.modular_ctx is not None
-                    else None
-                )
-                earliest_factory_ms = resolve_three_module_factory_claim_ms(
-                    session.modular_ctx,
-                    runtime_state=rt_state,
-                )
-            factory_min_next_visit_ms: int | None = None
-            if session.modular_ctx is not None:
-                f_state = getattr(session.modular_ctx, "factory_progress_state", None)
-                f_dyn = getattr(f_state, "dynamic", None) if f_state is not None else None
-                if (
-                    f_dyn is not None
-                    and getattr(f_dyn, "calibrated", False) is True
-                    and not getattr(f_dyn, "dirty_reason", None)
-                ):
-                    raw_min_v = getattr(f_dyn, "min_next_visit_at_ms", None)
-                    if raw_min_v is not None and not isinstance(raw_min_v, bool):
-                        factory_min_next_visit_ms = int(raw_min_v)
-            earliest_farm_ms = self._resolve_farm_earliest_mature_ms(
-                session, now_ms=now_ms
-            )
-            if (
-                earliest_farm_ms is None
-                and session.farm_stage_completed_at_ms is not None
-            ):
-                earliest_farm_ms = self._resolve_farm_earliest_mature_ms(
-                    session, now_ms=session.farm_stage_completed_at_ms
-                )
-            earliest_museum_ms = self._resolve_museum_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_equip_ms = self._resolve_equip_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_pet_breed_ms = self._resolve_pet_breed_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_treasure_loot_ms = self._resolve_treasure_loot_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_free_recruit_ms = self._resolve_free_recruit_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_antique_cultivation_ms = (
-                self._resolve_antique_cultivation_earliest_due_ms(
-                    session, now_ms=now_ms
-                )
-            )
-            earliest_hero_growth_ms = self._resolve_hero_growth_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_idle_chest_ms = self._resolve_idle_chest_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_league_hangup_ms = self._resolve_league_hangup_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_league_challenge_ms = self._resolve_league_challenge_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_arena_sweep_ms = self._resolve_arena_sweep_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_homeland_ms = self._resolve_homeland_workshop_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_radar_ms = self._resolve_radar_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_floater_ms = self._resolve_floater_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            earliest_resident_ms = self._resolve_resident_earliest_due_ms(
-                session, now_ms=now_ms
-            )
-            next_wake_at, legacy_source = compute_shortest_production_wake_at_ms(
-                now_ms=now_ms,
-                earliest_production_ms=earliest_factory_ms,
-                fallback_cooldown_s=policy.fallback_cooldown_s,
-                anchor_stage_completed_at_ms=session.anchor_stage_completed_at_ms,
-                earliest_farm_ms=earliest_farm_ms,
-                farm_stage_completed_at_ms=session.farm_stage_completed_at_ms,
-                factory_min_next_visit_at_ms=factory_min_next_visit_ms,
-                earliest_museum_ms=earliest_museum_ms,
-                earliest_equip_ms=earliest_equip_ms,
-                earliest_pet_breed_ms=earliest_pet_breed_ms,
-                earliest_treasure_loot_ms=earliest_treasure_loot_ms,
-                earliest_free_recruit_ms=earliest_free_recruit_ms,
-                earliest_antique_cultivation_ms=earliest_antique_cultivation_ms,
-                earliest_hero_growth_ms=earliest_hero_growth_ms,
-                earliest_idle_chest_ms=earliest_idle_chest_ms,
-                earliest_league_hangup_ms=earliest_league_hangup_ms,
-                earliest_league_challenge_ms=earliest_league_challenge_ms,
-                earliest_arena_sweep_ms=earliest_arena_sweep_ms,
-                earliest_homeland_workshop_ms=earliest_homeland_ms,
-                earliest_radar_ms=earliest_radar_ms,
-                earliest_floater_ms=earliest_floater_ms,
-                earliest_resident_ms=earliest_resident_ms,
-            )
             earliest_registered = select_earliest_wakeup(
                 self._collect_registered_module_wakeups(
                     session,
@@ -1894,12 +1149,11 @@ class RealExecutionEngine:
                 )
             )
             if earliest_registered is not None:
-                if legacy_source == "fallback_5m":
-                    next_wake_at = int(earliest_registered.wake_at_ms)
-                else:
-                    next_wake_at = min(
-                        int(next_wake_at), int(earliest_registered.wake_at_ms)
-                    )
+                next_wake_at = int(earliest_registered.wake_at_ms)
+            else:
+                next_wake_at = now_ms + int(
+                    round(max(1.0, float(policy.fallback_cooldown_s)) * 1000.0)
+                )
             t_regular = next_wake_at
             wake_kind = "regular"
             p0_due = (
@@ -1919,61 +1173,15 @@ class RealExecutionEngine:
                 wake_kind,
             )
 
-        factory_due = self._resolve_factory_earliest_claim_ms(session, now_ms=now_ms)
-        farm_due_raw = self._resolve_farm_earliest_mature_ms(session, now_ms=now_ms)
-        farm_wake_raw = compute_farm_wakeup_at_ms(farm_due_raw)
-        farm_due = (
-            int(farm_wake_raw)
-            if (farm_wake_raw is not None and int(farm_wake_raw) > int(now_ms))
-            else None
-        )
-        museum_due = self._resolve_museum_earliest_due_ms(session, now_ms=now_ms)
-        equip_due = self._resolve_equip_earliest_due_ms(session, now_ms=now_ms)
-        pet_breed_due = self._resolve_pet_breed_earliest_due_ms(session, now_ms=now_ms)
-        treasure_loot_due = self._resolve_treasure_loot_earliest_due_ms(session, now_ms=now_ms)
-        free_recruit_due = self._resolve_free_recruit_earliest_due_ms(session, now_ms=now_ms)
-        antique_cultivation_due = self._resolve_antique_cultivation_earliest_due_ms(
-            session, now_ms=now_ms
-        )
-        hero_growth_due = self._resolve_hero_growth_earliest_due_ms(
-            session, now_ms=now_ms
-        )
-        league_due = self._resolve_league_hangup_earliest_due_ms(session, now_ms=now_ms)
-        league_challenge_due = self._resolve_league_challenge_earliest_due_ms(
-            session, now_ms=now_ms
-        )
-        arena_due = self._resolve_arena_sweep_earliest_due_ms(session, now_ms=now_ms)
-        homeland_due = self._resolve_homeland_workshop_earliest_due_ms(session, now_ms=now_ms)
-        radar_due = self._resolve_radar_earliest_due_ms(session, now_ms=now_ms)
-        resident_due = self._resolve_resident_earliest_due_ms(session, now_ms=now_ms)
         production_candidates = [
-            int(ts)
-            for ts in (
-                factory_due,
-                farm_due,
-                museum_due,
-                equip_due,
-                pet_breed_due,
-                treasure_loot_due,
-                free_recruit_due,
-                antique_cultivation_due,
-                hero_growth_due,
-                league_due,
-                league_challenge_due,
-                arena_due,
-                homeland_due,
-                radar_due,
-                resident_due,
+            int(cand.wake_at_ms)
+            for cand in self._collect_registered_module_wakeups(
+                session,
+                now_ms=now_ms,
+                independent_module_loops=False,
             )
-            if ts is not None
+            if cand.participates_in_default_quiescent
         ]
-        for cand in self._collect_registered_module_wakeups(
-            session,
-            now_ms=now_ms,
-            independent_module_loops=False,
-        ):
-            if cand.participates_in_default_quiescent:
-                production_candidates.append(int(cand.wake_at_ms))
         earliest_production_due = min(production_candidates) if production_candidates else None
         if earliest_production_due is not None:
             floor_ms = now_ms + int(

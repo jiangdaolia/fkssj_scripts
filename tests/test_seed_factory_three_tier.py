@@ -640,8 +640,7 @@ def test_farm_seed_factory_flag_requires_factory_enabled_and_never_deadlocks_wai
 
 def test_real_engine_earliest_claim_includes_seed_factory_when_borrowed_despite_disabled_list() -> None:
     """种子厂位于 disabledFactories 但开启按需借用/逐种补种时，其 next_claim_at_ms 正常参与最短唤醒计算。"""
-    from types import SimpleNamespace
-    from backend.engine.real_engine import RealExecutionEngine
+    from backend.engine.core.contracts import WakeupQueryView
 
     cfg = _enable_factory(_cfg())
     cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "材料厂"]
@@ -679,15 +678,11 @@ def test_real_engine_earliest_claim_includes_seed_factory_when_borrowed_despite_
         level=5,
         next_claim_at_ms=now_ms + 300_000,
     )
-    session = SimpleNamespace(
-        modular_ctx=harness.ctx,
-        desired_config=cfg,
-        scheduler=None,
-    )
-    engine = RealExecutionEngine.__new__(RealExecutionEngine)
     # 材料厂真禁用被过滤，选种厂因 seedRestock=True 实际可排产，应返回选种厂到期时间
-    earliest = engine._resolve_factory_earliest_claim_ms(session, now_ms=now_ms)
-    assert earliest == now_ms + 1_200_000
+    cand = IslandFactoryModule().resolve_next_wakeup(
+        WakeupQueryView.from_context(harness.ctx, now_ms=now_ms, desired_config=cfg)
+    )
+    assert cand is not None and cand.wake_at_ms == now_ms + 1_200_000
 
 
 # ===========================================================================

@@ -323,7 +323,6 @@ def test_shared_layer_has_zero_forbidden_imports_and_is_acyclic_dag() -> None:
         "backend.engine.modules",
         "backend.engine.real_engine",
         "backend.engine.safety_runtime",
-        "backend.engine.three_module_loop",
         "backend.engine.mock_engine",
         "backend.store",
         "backend.routes",

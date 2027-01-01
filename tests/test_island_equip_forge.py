@@ -45,9 +45,9 @@ from backend.engine.modules.island.equip import (
     IslandEquipModule,
 )
 from backend.engine.real_engine import RealSchedulerConfig
-from backend.engine.three_module_loop import (
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_equip_due_ms,
+from backend.engine.core.contracts import (
+    WakeupQueryView,
+    select_earliest_wakeup,
 )
 from backend.vision.calibration import DEFAULT_FORBIDDEN_CLICK_ZONES
 from backend.vision.ports import (
@@ -637,28 +637,25 @@ def test_equip_registry_single_module_loop_and_wake_resolver() -> None:
     due_ms = now_ms + 420_000
     rt = {"cooldowns": {f"{EQUIP_MODULE_ID}:{EQUIP_COOLDOWN_KEY}": due_ms}}
     desired = {"island": {"equip": {"enabled": True, "collect": True, "make": True}}}
-    assert (
-        resolve_earliest_equip_due_ms(
-            None, runtime_state=rt, desired_config=desired, now_ms=now_ms
-        )
-        == due_ms
+    equip_mod = IslandEquipModule()
+    cand_on = equip_mod.resolve_next_wakeup(
+        WakeupQueryView(now_ms=now_ms, desired_config=desired, runtime_state=rt)
     )
+    assert cand_on is not None and cand_on.wake_at_ms == due_ms
     assert (
-        resolve_earliest_equip_due_ms(
-            None,
-            runtime_state=rt,
-            desired_config={"island": {"equip": {"enabled": False}}},
-            now_ms=now_ms,
+        equip_mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                desired_config={"island": {"equip": {"enabled": False}}},
+                runtime_state=rt,
+            )
         )
         is None
     )
 
-    wake_ms, tag = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=None,
-        earliest_equip_ms=due_ms,
-    )
-    assert (wake_ms, tag) == (due_ms, "equip_due")
+    winner = select_earliest_wakeup([cand_on])
+    assert winner is not None
+    assert (winner.wake_at_ms, winner.source) == (due_ms, "equip_due")
 
     # 资格检查在冷却内返回 waiting_schedule
     task = IslandEquipForgeTask()

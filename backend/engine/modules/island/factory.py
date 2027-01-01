@@ -3736,6 +3736,31 @@ def _try_click_produce_once_fac(
     return "no_change", False, None
 
 
+def compute_factory_independent_wake_at_ms(
+    *,
+    now_ms: int,
+    earliest_production_ms: int | None,
+    fallback_cooldown_s: float = 300.0,
+    factory_min_next_visit_at_ms: int | None = None,
+    max_single_check_wait_s: float = DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S,
+) -> tuple[int, str]:
+    """计算工厂单模块独立下次唤醒时刻：`min(max(全厂最早在产完工, 5 分钟底线), 30 分钟单查上限)`，无在产或已过期回退保底 5 分钟。"""
+    now_i = int(now_ms)
+    fallback_ms = now_i + int(round(max(1.0, float(fallback_cooldown_s)) * 1000.0))
+    max_wait_ms = now_i + int(round(max(1.0, float(max_single_check_wait_s)) * 1000.0))
+    if earliest_production_ms is not None and not isinstance(
+        earliest_production_ms, bool
+    ):
+        fac_target_ms = int(earliest_production_ms)
+        if factory_min_next_visit_at_ms is not None and not isinstance(
+            factory_min_next_visit_at_ms, bool
+        ):
+            fac_target_ms = max(fac_target_ms, int(factory_min_next_visit_at_ms))
+        if fac_target_ms > now_i:
+            return min(fac_target_ms, max_wait_ms), "factory_shortest"
+    return min(fallback_ms, max_wait_ms), "factory_fallback_5m"
+
+
 class FactoryProduceTask(BaseAutonomousTask):
     """常驻生产建筑单次原子收货与统一排产补库自治任务单元（`island.factory:produce`，ADR-0024）。"""
 
@@ -3780,34 +3805,12 @@ class FactoryProduceTask(BaseAutonomousTask):
             disabled_factories = tuple(effective_disabled)
         degraded_buildings = tuple(sorted(view.degraded_buildings))
 
-        if view.independent_module_loops:
-            if ctx is None:
-                return None
-            claim_ms = _resolve_bridge_factory_claim_ms(
-                ctx,
-                now_ms=now_i,
-                disabled_factories=disabled_factories,
-                degraded_buildings=degraded_buildings,
-            )
-            if claim_ms is None or int(claim_ms) <= now_i:
-                return None
-            max_wait_ms = now_i + int(
-                round(DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S * 1000.0)
-            )
-            return WakeupCandidate(
-                wake_at_ms=min(int(claim_ms), max_wait_ms),
-                source="factory_shortest",
-                reason="生产建筑最早在产完工唤醒",
-                module_id="island.factory",
-                task_id=self.descriptor.task_id,
-            )
-
         policy = view.cycle_loop_policy
         is_shortest_mode = bool(
             policy is not None and policy.use_shortest_production_wakeup
         )
 
-        if not is_shortest_mode:
+        if not view.independent_module_loops and not is_shortest_mode:
             if ctx is None:
                 return None
             claim_ms = _resolve_bridge_factory_claim_ms(
@@ -3835,7 +3838,8 @@ class FactoryProduceTask(BaseAutonomousTask):
                 degraded_buildings=degraded_buildings,
             )
             if (
-                earliest_factory_ms is None
+                not view.independent_module_loops
+                and earliest_factory_ms is None
                 and view.anchor_stage_completed_at_ms is not None
             ):
                 earliest_factory_ms = _resolve_bridge_factory_claim_ms(
@@ -3856,11 +3860,7 @@ class FactoryProduceTask(BaseAutonomousTask):
 
         if earliest_factory_ms is None:
             fallback_candidates: list[int] = []
-            if (
-                f_dyn is not None
-                and not getattr(f_dyn, "dirty_reason", None)
-                and getattr(f_dyn, "calibrated", False) is not True
-            ):
+            if f_dyn is not None:
                 disabled_official = {
                     norm
                     for entry in disabled_factories
@@ -3925,6 +3925,20 @@ class FactoryProduceTask(BaseAutonomousTask):
             )
             if min_visit_ms is not None:
                 fac_target_ms = max(fac_target_ms, min_visit_ms)
+
+        if view.independent_module_loops:
+            if fac_target_ms <= now_i:
+                return None
+            max_wait_ms = now_i + int(
+                round(DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S * 1000.0)
+            )
+            return WakeupCandidate(
+                wake_at_ms=min(fac_target_ms, max_wait_ms),
+                source="factory_shortest",
+                reason="生产建筑最早在产完工唤醒",
+                module_id="island.factory",
+                task_id=self.descriptor.task_id,
+            )
 
         if fac_target_ms > now_i:
             return WakeupCandidate(
@@ -5180,6 +5194,7 @@ class IslandFactoryModule(BaseGameplayModule):
 
 __all__ = [
     "DEFAULT_FACTORY_CLAIM_BUBBLE_SETTLE_S",
+    "DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S",
     "DEFAULT_FACTORY_POST_CLICK_SETTLE_S",
     "DEFAULT_FACTORY_QUEUE_CAPACITY",
     "DEFAULT_INSTANT_ANIMATION_PROBE_S",
@@ -5225,6 +5240,7 @@ __all__ = [
     "check_recipe_detail_precondition",
     "claim_factory_claimable_bubble",
     "click_factory_recipe_slot",
+    "compute_factory_independent_wake_at_ms",
     "detect_unlocked_green_recipe_cells",
     "enter_factory_ring_to_building",
     "execute_seed_factory_three_tier_plan",

@@ -53,25 +53,33 @@ from backend.engine.modules.battle.arena import (
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
+from backend.engine.core.contracts import (
+    WakeupCandidate,
+    WakeupQueryView,
+    select_earliest_wakeup,
+)
+from backend.engine.core.loop_policy import (
+    ANTIQUE_CORE_ALLOWED_MODULE_IDS,
     ARENA_ALLOWED_MODULE_IDS,
+    BUILDING_BUBBLES_ALLOWED_TASK_IDS,
     CITY_WAR_ALLOWED_MODULE_IDS,
+    CORE_ECONOMY_ALLOWED_MODULE_IDS,
+    DAILY_TASKS_ALLOWED_TASK_IDS,
+    EQUIP_ALLOWED_MODULE_IDS,
     FLOATER_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
     HERO_GROWTH_ALLOWED_MODULE_IDS,
     HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
-    EQUIP_ALLOWED_MODULE_IDS,
-    PET_BREED_ALLOWED_MODULE_IDS,
-    TREASURE_LOOT_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
+    ORDER_MODULES_ALLOWED_MODULE_IDS,
+    PET_BREED_ALLOWED_MODULE_IDS,
     RADAR_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
     STAGE_AFK_ALLOWED_TASK_IDS,
-    THREE_MODULE_ALLOWED_MODULE_IDS,
+    TREASURE_LOOT_ALLOWED_MODULE_IDS,
+    TRIAL_ALLOWED_MODULE_IDS,
     build_single_module_loop_policy,
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_arena_sweep_due_ms,
 )
 from backend.store.database import StateStore
 from backend.vision.calibration import DEFAULT_CALIBRATION, DEFAULT_FORBIDDEN_CLICK_ZONES
@@ -769,16 +777,8 @@ def test_app_default_single_module_policy_includes_arena_and_capability_partial(
     real_eng = app.state.engines["wechat_vision"]
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
-    from backend.engine.three_module_loop import (
-        ANTIQUE_CORE_ALLOWED_MODULE_IDS,
-        BUILDING_BUBBLES_ALLOWED_TASK_IDS,
-        DAILY_TASKS_ALLOWED_TASK_IDS,
-        ORDER_MODULES_ALLOWED_MODULE_IDS,
-        TRIAL_ALLOWED_MODULE_IDS,
-    )
-
     assert policy.allowed_module_ids == (
-        *THREE_MODULE_ALLOWED_MODULE_IDS,
+        *CORE_ECONOMY_ALLOWED_MODULE_IDS,
         *REWARDED_AD_ALLOWED_MODULE_IDS,
         *MUSEUM_ALLOWED_MODULE_IDS,
         *EQUIP_ALLOWED_MODULE_IDS,
@@ -812,47 +812,51 @@ def test_arena_sweep_wakeup_candidate_integrated_with_min_and_isolated() -> None
     now_ms = 1_781_600_000_000
     arena_due = now_ms + 90_000
     factory_due = now_ms + 600_000
-
-    wake_ms, source = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=factory_due,
-        earliest_arena_sweep_ms=arena_due,
-    )
-    assert wake_ms == arena_due
-    assert source == "arena_sweep_due"
+    arena_mod = BattleArenaModule()
 
     rt_state = {"cooldowns": {ARENA_SWEEP_COOLDOWN_FULL_KEY: arena_due}}
-    assert (
-        resolve_earliest_arena_sweep_due_ms(
-            None,
+    cand_on = arena_mod.resolve_next_wakeup(
+        WakeupQueryView(
+            now_ms=now_ms,
             runtime_state=rt_state,
             desired_config=_build_arena_config(enabled=True, sweep=True),
-            now_ms=now_ms,
         )
-        == arena_due
     )
+    assert cand_on is not None and cand_on.wake_at_ms == arena_due
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=factory_due, source="factory_shortest"),
+            cand_on,
+        ]
+    )
+    assert winner is not None
+    assert winner.wake_at_ms == arena_due
+    assert winner.source == "arena_sweep_due"
+
     assert (
-        resolve_earliest_arena_sweep_due_ms(
-            None,
-            runtime_state=rt_state,
-            desired_config=_build_arena_config(enabled=False, sweep=True),
-            now_ms=now_ms,
+        arena_mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                runtime_state=rt_state,
+                desired_config=_build_arena_config(enabled=False, sweep=True),
+            )
         )
         is None
     )
     assert (
-        resolve_earliest_arena_sweep_due_ms(
-            None,
-            runtime_state=rt_state,
-            desired_config=_build_arena_config(enabled=True, sweep=False),
-            now_ms=now_ms,
+        arena_mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                runtime_state=rt_state,
+                desired_config=_build_arena_config(enabled=True, sweep=False),
+            )
         )
         is None
     )
 
 
 def test_real_engine_arena_wakeup_respects_policy_paused_and_degraded(tmp_path: Path) -> None:
-    """`RealExecutionEngine._resolve_arena_sweep_earliest_due_ms` 遵守策略白名单、任务暂停与任务降级。"""
+    """`RealExecutionEngine` 统一唤醒汇聚遵守策略白名单、任务暂停与任务降级。"""
     cfg_on = _build_arena_config(enabled=True, sweep=True)
     store_db = StateStore(db_path=tmp_path / "arena_wake.db")
     account_id = _create_test_account(store_db, "竞技场唤醒号", cfg_on)
@@ -893,13 +897,18 @@ def test_real_engine_arena_wakeup_respects_policy_paused_and_degraded(tmp_path: 
             self.desired_config = ctx.desired_config
             self.safety = _FakeSafety(degraded)
 
-    assert (
-        eng_allowed._resolve_arena_sweep_earliest_due_ms(
-            _FakeSession(ctx_on),  # type: ignore[arg-type]
-            now_ms=now_ms,
-        )
-        == arena_due
-    )
+    def _collect_arena_wake(eng: RealExecutionEngine, sess: Any) -> int | None:
+        cands = [
+            c
+            for c in eng._collect_registered_module_wakeups(
+                sess, now_ms=now_ms, independent_module_loops=True
+            )
+            if c.task_id == ARENA_SWEEP_TASK_ID
+        ]
+        winner = select_earliest_wakeup(cands)
+        return winner.wake_at_ms if winner is not None else None
+
+    assert _collect_arena_wake(eng_allowed, _FakeSession(ctx_on)) == arena_due
 
     ctx_paused = CycleContext(
         account_id=account_id,
@@ -915,32 +924,14 @@ def test_real_engine_arena_wakeup_respects_policy_paused_and_degraded(tmp_path: 
         day_key="2026-12-20",
         fact_store=FactStore(),
     )
-    assert (
-        eng_allowed._resolve_arena_sweep_earliest_due_ms(
-            _FakeSession(ctx_paused),  # type: ignore[arg-type]
-            now_ms=now_ms,
-        )
-        is None
-    )
-    assert (
-        eng_allowed._resolve_arena_sweep_earliest_due_ms(
-            _FakeSession(ctx_on, degraded=True),  # type: ignore[arg-type]
-            now_ms=now_ms,
-        )
-        is None
-    )
+    assert _collect_arena_wake(eng_allowed, _FakeSession(ctx_paused)) is None
+    assert _collect_arena_wake(eng_allowed, _FakeSession(ctx_on, degraded=True)) is None
 
     eng_excluded = RealExecutionEngine(
         sink=EngineSink(store_db),
         scheduler_config=RealSchedulerConfig.for_single_module_loop(include_arena=False),
     )
-    assert (
-        eng_excluded._resolve_arena_sweep_earliest_due_ms(
-            _FakeSession(ctx_on),  # type: ignore[arg-type]
-            now_ms=now_ms,
-        )
-        is None
-    )
+    assert _collect_arena_wake(eng_excluded, _FakeSession(ctx_on)) is None
 
 
 # ---------------------------------------------------------------------------

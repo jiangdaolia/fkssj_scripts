@@ -38,16 +38,22 @@ from backend.engine.rewarded_ad_ledger import (
     RewardedAdSessionLedger,
 )
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
-    DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+from backend.engine.core.contracts import CycleLoopPolicy, WakeupQueryView
+from backend.engine.core.loop_policy import (
+    CORE_ECONOMY_ALLOWED_MODULE_IDS,
+    CORE_ECONOMY_ORDERED_STAGES,
+    CORE_ECONOMY_WITH_REWARDED_AD_ALLOWED_MODULE_IDS,
+    DEFAULT_LOOP_FALLBACK_COOLDOWN_S,
     REWARDED_AD_ALLOWED_MODULE_IDS,
-    THREE_MODULE_ALLOWED_MODULE_IDS,
-    THREE_MODULE_ORDERED_STAGES,
-    THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS,
-    build_three_module_loop_policy,
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_factory_claim_ms,
+    build_single_module_loop_policy,
 )
+from backend.engine.factory_progress_ledger import (
+    AccountFactoryProgressState,
+    FactoryDailyCalibration,
+    FactoryDynamicProgress,
+)
+from backend.engine.modules.island.factory import IslandFactoryModule
+from backend.engine.modules.island.farm import IslandFarmModule
 from backend.schema.assets import load_static_asset_bundle
 from backend.store.database import StateStore
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
@@ -143,13 +149,25 @@ class _StubTaskUnit(BaseAutonomousTask):
 
 
 class _StubModule(BaseGameplayModule):
-    def __init__(self, module_id: str, units: tuple[_StubTaskUnit, ...]) -> None:
+    def __init__(
+        self,
+        module_id: str,
+        units: tuple[_StubTaskUnit, ...],
+        *,
+        wakeup_delegate: Any = None,
+    ) -> None:
         self.descriptor = ModuleDescriptor(
             module_id=module_id,
             target_card="工厂",
             domain="island",
         )
         self.units = units
+        self._wakeup_delegate = wakeup_delegate
+
+    def resolve_next_wakeup(self, view: Any) -> Any:
+        if self._wakeup_delegate is not None:
+            return self._wakeup_delegate.resolve_next_wakeup(view)
+        return super().resolve_next_wakeup(view)
 
 
 class _SpyDisplaySleepGuard(NoopDisplaySleepGuard):
@@ -287,8 +305,8 @@ def _build_stub_registry(
             _StubModule("island.cargo", (cargo,)),
             _StubModule("island.floater", (floater,)),
             _StubModule("island.building", (collector,)),
-            _StubModule("island.farm", (farm_replant,)),
-            _StubModule("island.factory", (factory_produce,)),
+            _StubModule("island.farm", (farm_replant,), wakeup_delegate=IslandFarmModule()),
+            _StubModule("island.factory", (factory_produce,), wakeup_delegate=IslandFactoryModule()),
             _StubModule("island.gather.salvage", (salvage,)),
             _StubModule("island.gather.fishing", (fishing,)),
             _StubModule("island.gather.diving", (diving,)),
@@ -302,7 +320,7 @@ async def test_three_module_policy_runs_only_three_modules_in_strict_stage_order
     """三模块策略下仅运行农作物、工厂、主动补采三件套，且严格按 农作物 -> 工厂 -> 采补 顺序执行。"""
     log: list[str] = []
     reg, gather_units = _build_stub_registry(log)
-    policy = build_three_module_loop_policy()
+    policy = build_single_module_loop_policy()
 
     now_ms = 1_766_000_000_000
     scheduler = TaskScheduler(
@@ -348,51 +366,86 @@ async def test_three_module_policy_runs_only_three_modules_in_strict_stage_order
     fac_slot.is_running = False
 
 
-def test_compute_shortest_production_wake_at_ms_covers_all_boundaries() -> None:
+def test_factory_shortest_wakeup_covers_all_boundaries() -> None:
     """工厂最短生成时间唤醒计算覆盖短于5分钟、长于5分钟、采补期间刚到期、无在产兜底与过期防死循环。"""
     base = 1_766_000_000_000
+    factory_mod = IslandFactoryModule()
+    cfg = {"island": {"factory": {"enabled": True, "gain": True, "produce": True}}}
+    shortest_policy = CycleLoopPolicy(
+        independent_module_loops=False,
+        use_shortest_production_wakeup=True,
+        fallback_cooldown_s=DEFAULT_LOOP_FALLBACK_COOLDOWN_S,
+    )
+
+    def _resolve_factory_shortest(
+        earliest_production_ms: int | None,
+        *,
+        anchor_stage_completed_at_ms: int | None = None,
+    ) -> tuple[int, str]:
+        ctx = CycleContext.for_snapshot(
+            account_id=1,
+            epoch="ep_fac_boundaries",
+            desired_config=cfg,
+            projection=project_scheduling_config(cfg),
+            sink=None,  # type: ignore[arg-type]
+            now_ms=base,
+            daily_ledger={},
+            runtime_state={},
+        )
+        if earliest_production_ms is not None:
+            ctx.factory_progress_state = AccountFactoryProgressState(
+                account_id=1,
+                daily=FactoryDailyCalibration(day_key="2026-12-22"),
+                dynamic=FactoryDynamicProgress(
+                    calibrated=True,
+                    last_full_calibration_ms=anchor_stage_completed_at_ms or base,
+                    buildings={
+                        "材料厂": BuildingQueueState(
+                            official_name="材料厂",
+                            queue_slots=("绳子",),
+                            recorded_at_ms=anchor_stage_completed_at_ms or base,
+                            next_claim_at_ms=earliest_production_ms,
+                        )
+                    },
+                ),
+            )
+        cand = factory_mod.resolve_next_wakeup(
+            WakeupQueryView.from_context(
+                ctx,
+                now_ms=base,
+                cycle_loop_policy=shortest_policy,
+                independent_module_loops=False,
+                anchor_stage_completed_at_ms=anchor_stage_completed_at_ms,
+            )
+        )
+        if cand is None:
+            return base + int(DEFAULT_LOOP_FALLBACK_COOLDOWN_S * 1000), "fallback_5m"
+        return cand.wake_at_ms, cand.source
 
     # 1. 短于 5 分钟（90 秒）：严格按 90 秒唤醒，不被 5 分钟拉长
-    wake_short, src_short = compute_shortest_production_wake_at_ms(
-        now_ms=base,
-        earliest_production_ms=base + 90_000,
-    )
-    assert wake_short == base + 90_000
-    assert src_short == "factory_shortest"
+    assert _resolve_factory_shortest(base + 90_000) == (base + 90_000, "factory_shortest")
 
     # 2. 长于 5 分钟（18 分钟）：严格按 18 分钟唤醒
-    wake_long, src_long = compute_shortest_production_wake_at_ms(
-        now_ms=base,
-        earliest_production_ms=base + 18 * 60_000,
+    assert _resolve_factory_shortest(base + 18 * 60_000) == (
+        base + 18 * 60_000,
+        "factory_shortest",
     )
-    assert wake_long == base + 18 * 60_000
-    assert src_long == "factory_shortest"
 
     # 3. 无在产 / 拿不到最短时间：严格保底 5 分钟（300 秒）
-    wake_fallback, src_fallback = compute_shortest_production_wake_at_ms(
-        now_ms=base,
-        earliest_production_ms=None,
+    assert _resolve_factory_shortest(None) == (
+        base + int(DEFAULT_LOOP_FALLBACK_COOLDOWN_S * 1000),
+        "fallback_5m",
     )
-    assert wake_fallback == base + int(DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S * 1000)
-    assert src_fallback == "fallback_5m"
 
     # 4. 工厂在 t=base-60s 结束时排了个 30s 后完工的制品，采补耗了 60s 到 t=base 时刚到期 -> 立刻唤醒
-    wake_due, src_due = compute_shortest_production_wake_at_ms(
-        now_ms=base,
-        earliest_production_ms=base - 30_000,
-        anchor_stage_completed_at_ms=base - 60_000,
-    )
-    assert wake_due == base
-    assert src_due == "factory_due_now"
+    assert _resolve_factory_shortest(
+        base - 30_000, anchor_stage_completed_at_ms=base - 60_000
+    ) == (base, "factory_due_now")
 
     # 5. 工厂在 t=base-60s 结束时该时间戳就已经过期（t=base-90s 未消化，如满仓卡住）-> 保底 5 分钟防 0ms 空转
-    wake_stale, src_stale = compute_shortest_production_wake_at_ms(
-        now_ms=base,
-        earliest_production_ms=base - 90_000,
-        anchor_stage_completed_at_ms=base - 60_000,
-    )
-    assert wake_stale == base + 300_000
-    assert src_stale == "fallback_5m"
+    assert _resolve_factory_shortest(
+        base - 90_000, anchor_stage_completed_at_ms=base - 60_000
+    ) == (base + 300_000, "fallback_5m")
 
 
 def _make_clean_hud_frame(tpl_store: VisionTemplateStore) -> Any:
@@ -417,6 +470,7 @@ async def test_real_engine_three_module_loop_tracks_factory_shortest_and_fallbac
     assets = load_static_asset_bundle()
     desired = assets.clone_default_desired_config()
     desired["basic"]["hostingTime"] = "00:00-23:59"
+    desired["island"]["factory"]["enabled"] = True
 
     tpl_store = VisionTemplateStore()
     hud_frame = _make_clean_hud_frame(tpl_store)
@@ -483,7 +537,7 @@ async def test_real_engine_three_module_loop_tracks_factory_shortest_and_fallbac
         platform_ports=bundle.ports,
         clock=bundle.clock.now_ms,
         enable_background_loop=False,
-        scheduler_config=RealSchedulerConfig.for_three_module_loop(
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(
             startup_delay_s=0.0,
             resume_delay_s=0.0,
         ),
@@ -564,6 +618,7 @@ async def test_real_engine_three_module_loop_wakes_immediately_when_factory_matu
     assets = load_static_asset_bundle()
     desired = assets.clone_default_desired_config()
     desired["basic"]["hostingTime"] = "00:00-23:59"
+    desired["island"]["factory"]["enabled"] = True
 
     tpl_store = VisionTemplateStore()
     hud_frame = _make_clean_hud_frame(tpl_store)
@@ -609,7 +664,7 @@ async def test_real_engine_three_module_loop_wakes_immediately_when_factory_matu
         platform_ports=bundle.ports,
         clock=bundle.clock.now_ms,
         enable_background_loop=False,
-        scheduler_config=RealSchedulerConfig.for_three_module_loop(
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(
             startup_delay_s=0.0,
             resume_delay_s=0.0,
         ),
@@ -622,35 +677,59 @@ async def test_real_engine_three_module_loop_wakes_immediately_when_factory_matu
     await engine.stop(aid)
 
 
-def test_resolve_earliest_factory_claim_ms_reads_fallback_outputs_and_cooldowns() -> None:
+def test_factory_resolve_next_wakeup_reads_fallback_outputs_and_cooldowns() -> None:
     """无工厂动态账本状态时可兜底读取排产输出或模块冷却中的 nextClaimAt。"""
-    proj = project_scheduling_config({})
+    cfg = {"island": {"factory": {"enabled": True, "gain": True, "produce": True}}}
+    proj = project_scheduling_config(cfg)
+    fac_mod = IslandFactoryModule()
+    shortest_policy = CycleLoopPolicy(
+        independent_module_loops=False,
+        use_shortest_production_wakeup=True,
+    )
+    now_ms = 1_766_000_000_000
     ctx = CycleContext.for_snapshot(
         account_id=1,
         epoch="ep",
-        desired_config={},
+        desired_config=cfg,
         projection=proj,
         sink=None,  # type: ignore[arg-type]
-        now_ms=1_766_000_000_000,
+        now_ms=now_ms,
         daily_ledger={},
         runtime_state={},
     )
-    assert resolve_earliest_factory_claim_ms(ctx) is None
+    assert (
+        fac_mod.resolve_next_wakeup(
+            WakeupQueryView.from_context(
+                ctx, now_ms=now_ms, cycle_loop_policy=shortest_policy
+            )
+        )
+        is None
+    )
 
     ctx.set_output("island.factory:produce", {"nextWakeupMs": 1_766_000_120_000})
-    assert resolve_earliest_factory_claim_ms(ctx) == 1_766_000_120_000
+    cand1 = fac_mod.resolve_next_wakeup(
+        WakeupQueryView.from_context(
+            ctx, now_ms=now_ms, cycle_loop_policy=shortest_policy
+        )
+    )
+    assert cand1 is not None and cand1.wake_at_ms == 1_766_000_120_000
 
     ctx2 = CycleContext.for_snapshot(
         account_id=1,
         epoch="ep2",
-        desired_config={},
+        desired_config=cfg,
         projection=proj,
         sink=None,  # type: ignore[arg-type]
-        now_ms=1_766_000_000_000,
+        now_ms=now_ms,
         daily_ledger={},
         runtime_state={"moduleCooldowns": {"island.factory": {"nextClaimAt": 1_766_000_240_000}}},
     )
-    assert resolve_earliest_factory_claim_ms(ctx2) == 1_766_000_240_000
+    cand2 = fac_mod.resolve_next_wakeup(
+        WakeupQueryView.from_context(
+            ctx2, now_ms=now_ms, cycle_loop_policy=shortest_policy
+        )
+    )
+    assert cand2 is not None and cand2.wake_at_ms == 1_766_000_240_000
 
 
 def test_macos_display_sleep_guard_uses_caffeinate_bound_to_owner_pid(
@@ -722,7 +801,7 @@ def test_create_app_defaults_to_three_module_loop_while_preserving_full_capabili
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
     assert policy.allowed_module_ids == (
-        *THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS,
+        *CORE_ECONOMY_WITH_REWARDED_AD_ALLOWED_MODULE_IDS,
         "island.museum",
         "island.equip",
         "island.pet.breed",
@@ -744,18 +823,18 @@ def test_create_app_defaults_to_three_module_loop_while_preserving_full_capabili
         "activity.weekOrder",
     )
     assert set(REWARDED_AD_ALLOWED_MODULE_IDS).issubset(set(policy.allowed_module_ids))
-    assert set(THREE_MODULE_ALLOWED_MODULE_IDS).issubset(set(policy.allowed_module_ids))
-    assert policy.ordered_task_stages == THREE_MODULE_ORDERED_STAGES
-    assert policy.fallback_cooldown_s == DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S
+    assert set(CORE_ECONOMY_ALLOWED_MODULE_IDS).issubset(set(policy.allowed_module_ids))
+    assert policy.ordered_task_stages == CORE_ECONOMY_ORDERED_STAGES
+    assert policy.fallback_cooldown_s == DEFAULT_LOOP_FALLBACK_COOLDOWN_S
     assert policy.use_shortest_production_wakeup is True
     assert policy.independent_module_loops is True
     assert policy.gather_trigger_ratio_threshold == 0.80
     assert real_eng._scheduler_config.prevent_display_sleep is True
 
-    # 纯净三模块工厂默认仍严格保持 5 个基地经济模块不变
-    pure_policy = RealSchedulerConfig.for_three_module_loop().cycle_loop_policy
+    # 纯净单模块循环工厂默认仍严格保持 5 个基地经济模块不变
+    pure_policy = RealSchedulerConfig.for_single_module_loop().cycle_loop_policy
     assert pure_policy is not None
-    assert pure_policy.allowed_module_ids == THREE_MODULE_ALLOWED_MODULE_IDS
+    assert pure_policy.allowed_module_ids == CORE_ECONOMY_ALLOWED_MODULE_IDS
 
     # 模块注册表仍包含全部已注册模块，不破坏能力声明与卡片契约
     assert set(real_eng.module_registry.module_ids) == set(
@@ -857,7 +936,7 @@ async def test_three_module_with_rewarded_ad_runs_after_three_modules_and_skips_
             _StubModule("hero.adRecruit", (hero_ad,)),
         )
     )
-    policy = build_three_module_loop_policy(
+    policy = build_single_module_loop_policy(
         extra_allowed_module_ids=REWARDED_AD_ALLOWED_MODULE_IDS,
     )
 
@@ -951,7 +1030,7 @@ async def test_three_module_with_rewarded_ad_supports_max_per_wake_fair_rotation
             _StubModule("antique.adRecruit", (antique_ad,)),
         )
     )
-    policy = build_three_module_loop_policy(
+    policy = build_single_module_loop_policy(
         extra_allowed_module_ids=REWARDED_AD_ALLOWED_MODULE_IDS,
     )
 

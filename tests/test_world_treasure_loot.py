@@ -833,7 +833,7 @@ def test_farm_growing_plot_info_clamps_absurd_ocr_duration() -> None:
     assert wake_short is not None and wake_short < now_ms + 15 * 60 * 1000
 
     # compute_farm_independent_wake_at_ms 同样受 30 分钟单查上限钳制
-    from backend.engine.three_module_loop import compute_farm_independent_wake_at_ms
+    from backend.engine.modules.island.farm import compute_farm_independent_wake_at_ms
 
     ind_wake_ms, ind_tag = compute_farm_independent_wake_at_ms(
         now_ms=now_ms,
@@ -2549,8 +2549,8 @@ def test_treasure_loot_outside_hours_never_misreports_daily_full_and_aligns_lega
     """实机回归：07:59:09 不在允许时段 [8..19, 21..23] 时，绝不可误报「今日货轮领奖次数已满（0/3）」并睡到次日 00:00。"""
     from datetime import datetime
 
+    from backend.engine.core.contracts import WakeupQueryView
     from backend.engine.mock_engine import SHANGHAI_TZ
-    from backend.engine.three_module_loop import resolve_earliest_treasure_loot_due_ms
 
     hours_cfg = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23]
     ts_075346 = int(datetime(2026, 12, 29, 7, 53, 46, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
@@ -2583,7 +2583,7 @@ def test_treasure_loot_outside_hours_never_misreports_daily_full_and_aligns_lega
         }
     }
 
-    # --- 1. evaluate_eligibility & resolve_earliest_treasure_loot_due_ms 对齐旧库遗留的 07:59:09 ---
+    # --- 1. evaluate_eligibility & resolve_next_wakeup 对齐旧库遗留的 07:59:09 ---
     legacy_runtime_state = {
         "cooldowns": {f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_COOLDOWN_KEY}": ts_075909}
     }
@@ -2599,15 +2599,14 @@ def test_treasure_loot_outside_hours_never_misreports_daily_full_and_aligns_lega
     )
     assert elig.status.value == "waiting_schedule"
     assert elig.wake_at_ms == ts_080005
-    assert (
-        resolve_earliest_treasure_loot_due_ms(
-            None,
-            runtime_state=legacy_runtime_state,
-            desired_config=cfg_always,
+    cand = WorldTreasureLootModule().resolve_next_wakeup(
+        WakeupQueryView(
             now_ms=ts_075346,
+            desired_config=cfg_always,
+            runtime_state=legacy_runtime_state,
         )
-        == ts_080005
     )
+    assert cand is not None and cand.wake_at_ms == ts_080005
 
     # --- 2. 非手动触发在 07:59:09 进场+执行 -> 0 点击短路并排程至 08:00:05，绝不误报已满 ---
     unit_a, _reg_a, h_a, state_a = _build_loot_contract_harness(

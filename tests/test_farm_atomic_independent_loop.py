@@ -22,6 +22,11 @@ from backend.engine.core import (
     build_default_module_registry,
     build_static_scheduler_snapshot,
 )
+from backend.engine.core.contracts import WakeupQueryView
+from backend.engine.core.loop_policy import (
+    CORE_ECONOMY_ORDERED_STAGES,
+    build_single_module_loop_policy,
+)
 from backend.engine.modules.island.farm import (
     FACT_FARM_PLOTS,
     FARM_COOLDOWN_NEXT_MATURE_AT_KEY,
@@ -31,16 +36,11 @@ from backend.engine.modules.island.farm import (
     IslandFarmModule,
     _compute_farm_cfg_sig,
     _read_farm_cooldown_value,
+    compute_farm_wakeup_at_ms,
     resolve_stored_farm_wake_at_ms,
 )
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
-    THREE_MODULE_ORDERED_STAGES,
-    build_single_module_loop_policy,
-    compute_farm_wakeup_at_ms,
-    resolve_earliest_farm_due_ms,
-)
 from backend.schema.assets import load_static_asset_bundle
 from backend.schema.normalizer import normalize_desired_config
 from backend.schema.share_codec import (
@@ -221,8 +221,8 @@ def test_farm_atomic_descriptor_decoupled_from_factory_and_other_modules() -> No
         assert td is not None
         assert not any(r.fact_key == FACT_FARM_PLOTS for r in td.requires_facts), tid
 
-    # 农田已脱离旧三模块阶段序
-    for stage in THREE_MODULE_ORDERED_STAGES:
+    # 农田已脱离旧阶段序
+    for stage in CORE_ECONOMY_ORDERED_STAGES:
         assert "island.farm:harvest" not in stage
         assert "island.farm:replant" not in stage
 
@@ -313,26 +313,29 @@ def test_farm_persistent_eligibility_static_snapshot_and_cfg_fingerprint_bypass(
         unit.evaluate_eligibility(view_changed).status is TaskEligibilityStatus.RUNNABLE
     )
 
-    # 4. 休眠汇聚辅助函数在开启时返回 expected_wake，在关闭双开关时返回 None
-    assert (
-        resolve_earliest_farm_due_ms(
-            None,
+    # 4. 休眠汇聚标准接口在开启时返回 expected_wake，在关闭双开关时返回 None
+    farm_mod = IslandFarmModule()
+    cand_on = farm_mod.resolve_next_wakeup(
+        WakeupQueryView(
+            now_ms=now_ms,
             runtime_state=runtime_state,
             desired_config=cfg,
-            now_ms=now_ms,
+            independent_module_loops=True,
         )
-        == expected_wake
     )
+    assert cand_on is not None and cand_on.wake_at_ms == expected_wake
     cfg_disabled = assets.clone_default_desired_config()
     cfg_disabled["island"]["farm"]["enabled"] = True
     cfg_disabled["island"]["farm"]["harvest"] = False
     cfg_disabled["island"]["farm"]["plantingEnabled"] = False
     assert (
-        resolve_earliest_farm_due_ms(
-            None,
-            runtime_state=runtime_state,
-            desired_config=cfg_disabled,
-            now_ms=now_ms,
+        farm_mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                runtime_state=runtime_state,
+                desired_config=cfg_disabled,
+                independent_module_loops=True,
+            )
         )
         is None
     )
@@ -527,21 +530,25 @@ async def test_farm_manual_trigger_runs_atomically_during_cooldown_and_recompute
         ),
     )
     assert engine is not None
-    assert (
-        resolve_earliest_farm_due_ms(
+    cand_persisted = IslandFarmModule().resolve_next_wakeup(
+        WakeupQueryView.from_context(
             ctx,
+            now_ms=harness.bundle.clock.now_ms(),
             runtime_state=store.get_real_engine_runtime_state(aid),
             desired_config=cfg,
-            now_ms=harness.bundle.clock.now_ms(),
+            independent_module_loops=True,
         )
-        == persisted_cds[FARM_COOLDOWN_NEXT_WAKE_AT_KEY]
+    )
+    assert (
+        cand_persisted is not None
+        and cand_persisted.wake_at_ms == persisted_cds[FARM_COOLDOWN_NEXT_WAKE_AT_KEY]
     )
 
 
 def test_farm_due_ms_respects_cfg_sig_and_hash_reader_prefers_authoritative_flat_source() -> (
     None
 ):
-    """审查边界回归：resolve_earliest_farm_due_ms 同步校验配置指纹，且指纹读取不按哈希数值取 max。"""
+    """审查边界回归：农田唤醒查询同步校验配置指纹，且指纹读取不按哈希数值取 max。"""
     assets = load_static_asset_bundle()
     cfg_custom = assets.clone_default_desired_config()
     cfg_custom["island"]["farm"]["enabled"] = True
@@ -562,22 +569,25 @@ def test_farm_due_ms_respects_cfg_sig_and_hash_reader_prefers_authoritative_flat
         }
     }
 
-    # 1. 同配置命中持久化冷却；切换 plantMode 后 resolve_earliest_farm_due_ms 同步穿透返回 None
-    assert (
-        resolve_earliest_farm_due_ms(
-            None,
+    # 1. 同配置命中持久化冷却；切换 plantMode 后农田唤醒查询同步穿透返回 None
+    farm_mod = IslandFarmModule()
+    cand_custom = farm_mod.resolve_next_wakeup(
+        WakeupQueryView(
+            now_ms=now_ms,
             runtime_state=rt_mismatch,
             desired_config=cfg_custom,
-            now_ms=now_ms,
+            independent_module_loops=True,
         )
-        == now_ms + 720_000
     )
+    assert cand_custom is not None and cand_custom.wake_at_ms == now_ms + 720_000
     assert (
-        resolve_earliest_farm_due_ms(
-            None,
-            runtime_state=rt_mismatch,
-            desired_config=cfg_demand,
-            now_ms=now_ms,
+        farm_mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                runtime_state=rt_mismatch,
+                desired_config=cfg_demand,
+                independent_module_loops=True,
+            )
         )
         is None
     )

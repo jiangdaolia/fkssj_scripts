@@ -1,7 +1,7 @@
 """居民订单最小冷却持久化、冷启动水合、人工退让/手动暂停保留、休眠唤醒与热更/直启穿透回归测试（ADR-0038 / #326）。
 
 测试接缝：
-1. `backend.engine.three_module_loop`：`resolve_earliest_resident_due_ms` 与 `compute_shortest_production_wake_at_ms` 多唤醒源取 `min(...)`；
+1. `IslandResidentModule.resolve_next_wakeup(view)` 与 `select_earliest_wakeup` 多唤醒源取 `min(...)`；
 2. `RealExecutionEngine` + 真实 SQLite `StateStore` + `EngineSink`：
    - 跨重启冷启动水合 `cooldowns_json`；
    - `independent_module_loops` / `use_shortest_production_wakeup` / 默认 3 条休眠唤醒计算分支接入；
@@ -16,16 +16,17 @@ from pathlib import Path
 
 import pytest
 
-from backend.engine.core.contracts import TaskState
+from backend.engine.core.contracts import (
+    CycleLoopPolicy,
+    TaskState,
+    WakeupCandidate,
+    WakeupQueryView,
+    select_earliest_wakeup,
+)
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.modules.island.resident import IslandResidentModule
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
-from backend.engine.three_module_loop import (
-    CycleLoopPolicy,
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_resident_due_ms,
-)
 from backend.schema.assets import load_static_asset_bundle
 from backend.store.database import StateStore
 from backend.vision.templates import VisionTemplateStore
@@ -34,54 +35,51 @@ from tests.helpers.task_contract_matrix import synthesize_clean_hud_frame
 
 
 def test_resolve_earliest_resident_due_and_shortest_wakeup_min_selection() -> None:
-    """`resolve_earliest_resident_due_ms` 读取持久化冷却并参与 `compute_shortest_production_wake_at_ms` 取最小值。"""
+    """`IslandResidentModule.resolve_next_wakeup` 读取持久化冷却并参与 `select_earliest_wakeup` 取最小值。"""
     now_ms = 1_765_600_000_000
     resident_due = now_ms + 147_000
     factory_due = now_ms + 420_000
     cfg = load_static_asset_bundle().clone_default_desired_config()
     cfg["island"]["resident"]["enabled"] = True
 
+    res_mod = IslandResidentModule()
     rt_state = {"cooldowns": {"island.resident:refresh_next_due_at": resident_due}}
-    assert (
-        resolve_earliest_resident_due_ms(
-            None,
-            runtime_state=rt_state,
-            desired_config=cfg,
-            now_ms=now_ms,
-        )
-        == resident_due
+    res_cand = res_mod.resolve_next_wakeup(
+        WakeupQueryView(now_ms=now_ms, desired_config=cfg, runtime_state=rt_state)
     )
+    assert res_cand is not None and res_cand.wake_at_ms == resident_due
 
     # 开关关闭时不参与休眠唤醒
     cfg_off = load_static_asset_bundle().clone_default_desired_config()
     cfg_off["island"]["resident"]["enabled"] = False
     assert (
-        resolve_earliest_resident_due_ms(
-            None,
-            runtime_state=rt_state,
-            desired_config=cfg_off,
-            now_ms=now_ms,
+        res_mod.resolve_next_wakeup(
+            WakeupQueryView(now_ms=now_ms, desired_config=cfg_off, runtime_state=rt_state)
         )
         is None
     )
 
     # 多唤醒源取 min(...)：居民订单更早时选居民订单，工厂更早时选工厂
-    wake_ms, source = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=factory_due,
-        earliest_resident_ms=resident_due,
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=factory_due, source="factory_shortest"),
+            res_cand,
+        ]
     )
-    assert wake_ms == resident_due
-    assert source == "resident_due"
+    assert winner is not None
+    assert winner.wake_at_ms == resident_due
+    assert winner.source == "resident_due"
 
     earlier_factory = now_ms + 90_000
-    wake_ms2, source2 = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=earlier_factory,
-        earliest_resident_ms=resident_due,
+    winner2 = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=earlier_factory, source="factory_shortest"),
+            res_cand,
+        ]
     )
-    assert wake_ms2 == earlier_factory
-    assert source2 == "factory_shortest"
+    assert winner2 is not None
+    assert winner2.wake_at_ms == earlier_factory
+    assert winner2.source == "factory_shortest"
 
     # dailyCap == 0 时默认有效上限为 40：当日已满 40 单后不再返回唤醒时间
     from backend.engine.core.context import CycleContext
@@ -97,11 +95,8 @@ def test_resolve_earliest_resident_due_and_shortest_wakeup_min_selection() -> No
         runtime_state=rt_state,
     )
     assert (
-        resolve_earliest_resident_due_ms(
-            ctx_40,
-            runtime_state=rt_state,
-            desired_config=cfg,
-            now_ms=now_ms,
+        res_mod.resolve_next_wakeup(
+            WakeupQueryView.from_context(ctx_40, now_ms=now_ms)
         )
         is None
     )
