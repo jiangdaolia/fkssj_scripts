@@ -1,5 +1,6 @@
-"""真实执行引擎运行期正交协作者子包（Spec #330 / #348）。"""
+"""真实执行引擎运行期正交协作者子包（Spec #330 / #348 / #364）。"""
 
+from backend.engine.runtime.command_control import EngineCommandController
 from backend.engine.runtime.duty_cycle_driver import DutyCycleDriver, drive_duty_loop
 from backend.engine.runtime.platform_overlay_bridge import PlatformOverlayBridge
 from backend.engine.runtime.session import (
@@ -13,6 +14,7 @@ from backend.engine.runtime.session import (
     extract_hosting_time,
     set_session_startup_buffer,
 )
+from backend.engine.runtime.session_lifecycle import SessionLifecycleManager
 from backend.engine.runtime.snapshot_wave_streamer import SnapshotWaveStreamer
 from backend.engine.runtime.wakeup_aggregator import WakeupAggregator
 from backend.engine.runtime.window_mutex import (
@@ -33,11 +35,13 @@ __all__ = [
     "DEFAULT_STARTUP_DELAY_S",
     "DEFAULT_WINDOW_LOCK_FILENAME",
     "DutyCycleDriver",
+    "EngineCommandController",
     "FakeWindowLockProbe",
     "FileWindowLockProbe",
     "PlatformOverlayBridge",
     "RealAccountSession",
     "RealSchedulerConfig",
+    "SessionLifecycleManager",
     "SnapshotWaveStreamer",
     "WakeupAggregator",
     "WindowLockHandle",
