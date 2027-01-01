@@ -18,9 +18,17 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from tests.helpers.ast_architecture import (
+    REPO_ROOT,
+    find_module_import_cycles,
+    has_retired_python_source,
+    iter_import_records as _iter_import_records,
+    module_name_for_path as _module_name_for_path,
+)
+
 VISION_ROOT = REPO_ROOT / "backend" / "vision"
 ENGINE_ROOT = REPO_ROOT / "backend" / "engine"
+RUNTIME_ROOT = ENGINE_ROOT / "runtime"
 CORE_ROOT = ENGINE_ROOT / "core"
 SHARED_ROOT = ENGINE_ROOT / "shared"
 MODULES_ROOT = ENGINE_ROOT / "modules"
@@ -134,96 +142,11 @@ ISLAND_SUPPLY_ALLOWED_EXPORTS: frozenset[str] = frozenset(
 )
 
 
-def _module_name_for_path(py_path: Path, repo_root: Path = REPO_ROOT) -> str:
-    rel = py_path.resolve().relative_to(repo_root.resolve())
-    parts = list(rel.with_suffix("").parts)
-    if parts and parts[-1] == "__init__":
-        parts = parts[:-1]
-    return ".".join(parts)
-
-
-def _resolve_import_from_target(
-    current_module: str,
-    *,
-    is_package_init: bool,
-    module: str | None,
-    level: int,
-) -> str:
-    """将 `ast.ImportFrom`（含相对导入）解析为全限定基础模块路径。"""
-    if level == 0:
-        return module or ""
-    pkg_parts = (
-        current_module.split(".")
-        if is_package_init
-        else current_module.split(".")[:-1]
-    )
-    up = level - 1
-    if up > len(pkg_parts):
-        base_parts: list[str] = []
-    elif up > 0:
-        base_parts = pkg_parts[:-up]
-    else:
-        base_parts = list(pkg_parts)
-    if module:
-        return ".".join([*base_parts, module])
-    return ".".join(base_parts)
-
-
 def _matches_any_prefix(target: str, prefixes: tuple[str, ...]) -> bool:
     for prefix in prefixes:
         if target == prefix or target.startswith(f"{prefix}."):
             return True
     return False
-
-
-def _iter_import_records(
-    source: str,
-    *,
-    module_name: str,
-    is_package_init: bool = False,
-    filename: str = "<memory>",
-) -> list[tuple[int, tuple[str, ...], str, str | None]]:
-    """提取源码中全部导入记录 `(lineno, scope_stack, target_module, imported_symbol)`。"""
-    tree = ast.parse(source, filename=filename)
-    records: list[tuple[int, tuple[str, ...], str, str | None]] = []
-
-    class _Visitor(ast.NodeVisitor):
-        def __init__(self) -> None:
-            self._scope: list[str] = []
-
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self._scope.append(node.name)
-            self.generic_visit(node)
-            self._scope.pop()
-
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self._scope.append(node.name)
-            self.generic_visit(node)
-            self._scope.pop()
-
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            self._scope.append(f"class:{node.name}")
-            self.generic_visit(node)
-            self._scope.pop()
-
-        def visit_Import(self, node: ast.Import) -> None:
-            scope = tuple(self._scope)
-            for alias in node.names:
-                records.append((node.lineno, scope, alias.name, None))
-
-        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-            scope = tuple(self._scope)
-            resolved = _resolve_import_from_target(
-                module_name,
-                is_package_init=is_package_init,
-                module=node.module,
-                level=node.level,
-            )
-            for alias in node.names:
-                records.append((node.lineno, scope, resolved, alias.name))
-
-    _Visitor().visit(tree)
-    return records
 
 
 def find_prefix_import_violations(
@@ -262,46 +185,7 @@ def find_shared_import_cycles(
     module_sources: dict[str, tuple[str, bool]],
 ) -> list[list[str]]:
     """对 `backend.engine.shared` 内部模块依赖图执行三色 DFS 环检测，返回发现的环路径列表。"""
-    known_modules = set(module_sources.keys())
-    graph: dict[str, set[str]] = {mod: set() for mod in known_modules}
-
-    for mod, (src, is_init) in module_sources.items():
-        for _lineno, _scope, target, sym in _iter_import_records(
-            src,
-            module_name=mod,
-            is_package_init=is_init,
-            filename=mod,
-        ):
-            dep: str | None = None
-            if sym and sym != "*":
-                candidate = f"{target}.{sym}" if target else sym
-                if candidate in known_modules:
-                    dep = candidate
-            if dep is None and target in known_modules:
-                dep = target
-            if dep is not None:
-                graph[mod].add(dep)
-
-    state: dict[str, int] = {mod: 0 for mod in known_modules}  # 0=unvisited, 1=visiting, 2=done
-    stack: list[str] = []
-    cycles: list[list[str]] = []
-
-    def _dfs(node: str) -> None:
-        state[node] = 1
-        stack.append(node)
-        for nxt in sorted(graph[node]):
-            if state[nxt] == 1:
-                idx = stack.index(nxt)
-                cycles.append([*stack[idx:], nxt])
-            elif state[nxt] == 0:
-                _dfs(nxt)
-        stack.pop()
-        state[node] = 2
-
-    for mod in sorted(known_modules):
-        if state[mod] == 0:
-            _dfs(mod)
-    return cycles
+    return find_module_import_cycles(module_sources)
 
 
 def find_cross_domain_private_import_violations(
@@ -399,25 +283,44 @@ def find_retired_three_module_symbol_violations(
     return violations
 
 
+REAL_ENGINE_WAKEUP_AGGREGATION_METHOD_NAMES: frozenset[str] = frozenset(
+    {
+        "compute_quiescent_cooldown_window",
+        "resolve_independent_group_wake_ms",
+        "collect_registered_module_wakeups",
+        "build_wakeup_query_view",
+    }
+)
+
+
 def find_real_engine_hardcoded_wakeup_violations(
     source: str,
     *,
     filename: str = "backend/engine/real_engine.py",
 ) -> list[str]:
-    """检出 `real_engine.py` 按具体玩法名硬编码唤醒解析方法或在统一唤醒汇聚中硬编码玩法分支的违例。"""
+    """检出 `real_engine.py` 与 `runtime/**/*.py` 按具体玩法名硬编码唤醒解析方法或在统一唤醒汇聚中硬编码玩法分支的违例。"""
     tree = ast.parse(source, filename=filename)
     violations: list[str] = []
 
     def _is_hardcoded_wakeup_def(name: str) -> bool:
-        if name == "_resolve_farm_wake_context":
+        bare = name.lstrip("_")
+        if bare == "resolve_farm_wake_context":
             return True
-        if name.startswith("_resolve_") and (
-            "_earliest_" in name and name.endswith("_ms")
-        ):
+        if bare.startswith("resolve_") and "_earliest_" in bare and bare.endswith("_ms"):
             return True
-        if name.startswith("resolve_earliest_") and name.endswith("_ms"):
+        if bare.startswith("resolve_earliest_") and bare.endswith("_ms"):
             return True
         return False
+
+    def _is_wakeup_aggregation_fn(name: str) -> bool:
+        bare = name.lstrip("_")
+        if bare in REAL_ENGINE_WAKEUP_AGGREGATION_METHOD_NAMES:
+            return True
+        return (
+            "wakeup" in bare
+            or "quiescent_cooldown" in bare
+            or "independent_group_wake" in bare
+        )
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -425,21 +328,18 @@ def find_real_engine_hardcoded_wakeup_violations(
                 violations.append(
                     f"{filename}:{node.lineno}: hardcoded wakeup method {node.name}"
                 )
-            if node.name in {
-                "_compute_quiescent_cooldown_window",
-                "_resolve_independent_group_wake_ms",
-            }:
+            if _is_wakeup_aggregation_fn(node.name):
                 for sub in ast.walk(node):
                     if isinstance(sub, ast.Name) and (
                         sub.id in REAL_ENGINE_FORBIDDEN_WAKEUP_CONSTANTS
-                        or sub.id.startswith("resolve_earliest_")
+                        or sub.id.lstrip("_").startswith("resolve_earliest_")
                     ):
                         violations.append(
                             f"{filename}:{sub.lineno} ({node.name}): forbidden wakeup ref {sub.id}"
                         )
                     elif isinstance(sub, ast.Attribute) and (
                         _is_hardcoded_wakeup_def(sub.attr)
-                        or sub.attr.startswith("resolve_earliest_")
+                        or sub.attr.lstrip("_").startswith("resolve_earliest_")
                     ):
                         violations.append(
                             f"{filename}:{sub.lineno} ({node.name}): forbidden wakeup call .{sub.attr}"
@@ -614,6 +514,32 @@ def test_layered_ast_guards_catch_synthetic_violations_across_all_rules() -> Non
     )
     assert len(engine_hits) == 5, f"Expected 5 hardcoded engine wakeup hits, got: {engine_hits}"
 
+    # Rule 7b: runtime/ 协作者公开方法名硬编码分支同样必须被 AST 守护拦截
+    runtime_wakeup_bad = "\n".join(
+        [
+            "class FakeWakeupAggregator:",
+            "    def resolve_radar_earliest_due_ms(self, session, *, now_ms):",
+            "        return None",
+            "    def collect_registered_module_wakeups(self, session, *, now_ms, independent_module_loops):",
+            "        if session.kind == 'world.radar':",
+            "            return [self.resolve_radar_earliest_due_ms(session, now_ms=now_ms)]",
+            "        return []",
+            "    def resolve_independent_group_wake_ms(self, session, gid, ctx, now_ms):",
+            "        if gid == FACTORY_LOOP_GROUP_ID or gid == 'island.farm':",
+            "            return (now_ms, 'bad')",
+            "        return (now_ms, 'fallback_5m')",
+            "    def compute_quiescent_cooldown_window(self, session, *, now_ms):",
+            "        return resolve_earliest_museum_due_ms(session)",
+        ]
+    )
+    runtime_hits = find_real_engine_hardcoded_wakeup_violations(
+        runtime_wakeup_bad,
+        filename="backend/engine/runtime/wakeup_aggregator.py",
+    )
+    assert len(runtime_hits) == 6, (
+        f"Expected 6 hardcoded runtime wakeup hits, got: {runtime_hits}"
+    )
+
 
 # ---------------------------------------------------------------------------
 # 2. 全仓五大单向分层静态 AST 守护
@@ -744,7 +670,9 @@ def test_rule5_top_level_pure_domain_planners_forbid_modules_imports() -> None:
 def test_retired_legacy_parasitic_modules_deleted_and_zero_repo_imports() -> None:
     """全部已被 `backend/engine/shared/` 替代的旧寄生辅助模块已彻底物理删除且全仓零导入残留。"""
     still_present = [
-        rel for rel in RETIRED_LEGACY_MODULE_PATHS if (REPO_ROOT / rel).exists()
+        rel
+        for rel in RETIRED_LEGACY_MODULE_PATHS
+        if has_retired_python_source(REPO_ROOT / rel)
     ]
     assert still_present == [], (
         "以下旧寄生私有/重复模块必须彻底删除（零双轨兼容壳）：\n"
@@ -861,12 +789,20 @@ def test_three_module_loop_retired_and_real_engine_zero_hardcoded_wakeups() -> N
         + "\n".join(backend_retired_hits)
     )
 
-    real_engine_path = ENGINE_ROOT / "real_engine.py"
-    engine_hits = find_real_engine_hardcoded_wakeup_violations(
-        real_engine_path.read_text(encoding="utf-8"),
-        filename=real_engine_path.relative_to(REPO_ROOT).as_posix(),
-    )
+    assert RUNTIME_ROOT.is_dir(), f"缺少 runtime 协作者子包：{RUNTIME_ROOT}"
+    runtime_py_files = sorted(RUNTIME_ROOT.rglob("*.py"))
+    assert len(runtime_py_files) >= 5
+
+    wakeup_scan_targets = [ENGINE_ROOT / "real_engine.py", *runtime_py_files]
+    engine_hits: list[str] = []
+    for target_path in wakeup_scan_targets:
+        engine_hits.extend(
+            find_real_engine_hardcoded_wakeup_violations(
+                target_path.read_text(encoding="utf-8"),
+                filename=target_path.relative_to(REPO_ROOT).as_posix(),
+            )
+        )
     assert engine_hits == [], (
-        "backend/engine/real_engine.py 严禁按具体玩法名硬编码单模块唤醒解析分支：\n"
+        "backend/engine/real_engine.py 与 backend/engine/runtime/**/*.py 严禁按具体玩法名硬编码单模块唤醒解析分支：\n"
         + "\n".join(engine_hits)
     )

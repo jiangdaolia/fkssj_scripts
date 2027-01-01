@@ -14,6 +14,7 @@ from backend.engine.runtime.session import (
     set_session_startup_buffer,
 )
 from backend.engine.runtime.snapshot_wave_streamer import SnapshotWaveStreamer
+from backend.engine.runtime.wakeup_aggregator import WakeupAggregator
 
 __all__ = [
     "DEFAULT_MANUAL_TRIGGER_DELAY_S",
@@ -24,6 +25,7 @@ __all__ = [
     "RealAccountSession",
     "RealSchedulerConfig",
     "SnapshotWaveStreamer",
+    "WakeupAggregator",
     "default_clock_ms",
     "default_platform_ports_factory",
     "drive_duty_loop",

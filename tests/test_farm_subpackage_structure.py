@@ -17,9 +17,13 @@ import pytest
 
 from backend.engine.pipeline_types import FarmHarvestSnapshot, FarmPlantingRecord, FarmReplantResult
 from backend.schema.assets import load_static_asset_bundle
+from tests.helpers.ast_architecture import (
+    REPO_ROOT,
+    find_graph_cycles,
+    has_retired_python_source,
+)
 from tests.helpers.task_contract_matrix import build_contract_offline_context
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 ISLAND_DIR = REPO_ROOT / "backend/engine/modules/island"
 FARM_PKG_DIR = ISLAND_DIR / "farm"
 
@@ -98,7 +102,7 @@ def _iter_farm_internal_imports(
 
 def test_farm_legacy_monolith_and_flat_helpers_deleted() -> None:
     """旧单体 `island/farm.py` 与平铺 `island/_farm_*.py` 必须彻底删除，`island/farm/` 子包齐全。"""
-    assert not (ISLAND_DIR / "farm.py").exists(), "旧 island/farm.py 必须删除"
+    assert not has_retired_python_source(ISLAND_DIR / "farm.py"), "旧 island/farm.py 必须删除"
     flat_farm_files = sorted(p.name for p in ISLAND_DIR.glob("_farm_*.py"))
     assert flat_farm_files == [], f"旧平铺 _farm_*.py 必须迁入 farm/ 子包并删除: {flat_farm_files}"
 
@@ -144,26 +148,7 @@ def test_farm_subpackage_strict_unidirectional_dag_and_zero_lazy_reverse_imports
     assert layer_violations == [], "island/farm/ 违反单向分层拓扑序：\n" + "\n".join(layer_violations)
 
     # 额外独立图环检测（DFS 三色法），确保无任何隐性环
-    visiting: set[str] = set()
-    visited: set[str] = set()
-    cycles: list[list[str]] = []
-
-    def _dfs(node: str, stack: list[str]) -> None:
-        visiting.add(node)
-        stack.append(node)
-        for nxt in sorted(graph.get(node, ())):
-            if nxt in visiting:
-                idx = stack.index(nxt)
-                cycles.append([*stack[idx:], nxt])
-            elif nxt not in visited:
-                _dfs(nxt, stack)
-        stack.pop()
-        visiting.remove(node)
-        visited.add(node)
-
-    for mod in sorted(graph):
-        if mod not in visited:
-            _dfs(mod, [])
+    cycles = find_graph_cycles(graph)
     assert cycles == [], f"island/farm/ 存在循环依赖: {cycles}"
 
 

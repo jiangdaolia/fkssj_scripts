@@ -23,7 +23,7 @@ from backend.engine.core import (
     build_static_scheduler_snapshot,
     resolve_effective_task_registry,
 )
-from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.core.time_window import format_shanghai_day
 from backend.engine.protocol import EngineSink
 from backend.engine.runtime.session import RealAccountSession
 from backend.engine.scheduling_projector import SchedulingProjection

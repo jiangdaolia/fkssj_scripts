@@ -6,6 +6,7 @@ from collections.abc import Mapping
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.shared.time_utils import format_shanghai_hhmmss
 from backend.engine.modules.world.treasure_loot.vision import (
     LOOT_COOLDOWN_KEY,
@@ -112,24 +113,16 @@ def build_treasure_loot_card(
         f"小型 {small_rem if small_rem is not None else '-'}"
     )
 
-    return CardContribution(
-        card_name=WORLD_CARD_NAME,
-        module_id=module_id,
-        updated_at=now_ms,
-        latest={
-            "ts": now_ms,
-            "status": status,
-            "title": title,
-            "desc": desc,
-        },
-        header_stats=[
-            {"label": "货轮领奖余次", "value": str(daily_rem) if daily_rem is not None else "--"},
-            {"label": "下次抢船唤醒", "value": format_shanghai_hhmmss(next_due_ms)},
-        ],
-        kv_list=[
-            {"label": "搁浅货轮存量", "value": remain_summary},
-        ],
-        sections=[
+    builder = (
+        CardBuilder(WORLD_CARD_NAME, module_id=module_id, updated_at=now_ms)
+        .latest(status, title, desc)
+        .add_header_stat(
+            "货轮领奖余次",
+            str(daily_rem) if daily_rem is not None else "--",
+        )
+        .add_header_stat("下次抢船唤醒", format_shanghai_hhmmss(next_due_ms))
+        .add_kv("搁浅货轮存量", remain_summary)
+        .add_section(
             {
                 "id": "world_treasure_loot",
                 "title": "搁浅的货轮",
@@ -144,12 +137,14 @@ def build_treasure_loot_card(
                     {"label": "下次唤醒", "value": format_shanghai_hhmmss(next_due_ms)},
                 ],
             }
-        ],
-        tables=(
-            [{"title": "货轮最近出征", "rows": recent_ops[:10]}] if recent_ops else []
-        ),
-        meta={
-            "treasureLootNextDueAtMs": next_due_ms,
-            "treasureLootDailyRewardsRemaining": daily_rem,
-        },
+        )
+        .update_meta(
+            {
+                "treasureLootNextDueAtMs": next_due_ms,
+                "treasureLootDailyRewardsRemaining": daily_rem,
+            }
+        )
     )
+    if recent_ops:
+        builder.add_table({"title": "货轮最近出征", "rows": recent_ops[:10]})
+    return builder.build()

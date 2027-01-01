@@ -330,3 +330,50 @@ def test_card_builder_composes_and_extends_existing_card_without_mutation() -> N
     assert len(extended.header_stats) == 2
     assert len(extended.kv_list) == 2
     assert extended.alert == {"level": "warning", "message": "模拟提示"}
+
+
+def test_card_builder_supports_raw_layout_and_custom_alert_text_key() -> None:
+    now_ms = _ts_ms(2026, 12, 27, 13, 0, 0)
+    raw_layout = {"schemaVersion": 2, "projection": {"world": {"schemaVersion": 1}}}
+    card = (
+        card_builder.CardBuilder("世界", module_id="world.radar", updated_at=now_ms)
+        .latest("info", "联盟情报", "待巡检")
+        .set_raw_layout(raw_layout)
+        .set_alert("warning", "家园工坊：局部降级", text_key="text")
+        .build()
+    )
+    assert card.raw_layout == raw_layout
+    assert card.raw_layout is not raw_layout  # deep-copied
+    assert card.alert == {"level": "warning", "text": "家园工坊：局部降级"}
+
+
+def test_business_domain_card_builders_reuse_shared_card_builder() -> None:
+    """至少 5 个同构业务域卡片构建器直接复用 `backend.engine.shared.card_builder.CardBuilder`。"""
+    from tests.helpers.ast_architecture import REPO_ROOT, iter_import_records, module_name_for_path
+
+    expected_card_modules = (
+        "backend/engine/modules/world/radar/card.py",
+        "backend/engine/modules/world/treasure_loot/card.py",
+        "backend/engine/modules/island/cargo/card.py",
+        "backend/engine/modules/island/homeland/card.py",
+        "backend/engine/modules/activity/_week_order_card.py",
+    )
+    missing_reuse: list[str] = []
+    for rel in expected_card_modules:
+        py_path = REPO_ROOT / rel
+        records = iter_import_records(
+            py_path.read_text(encoding="utf-8"),
+            module_name=module_name_for_path(py_path),
+            is_package_init=False,
+            filename=rel,
+        )
+        uses_builder = any(
+            target == "backend.engine.shared.card_builder" and sym == "CardBuilder"
+            for _lineno, _scope, target, sym in records
+        )
+        if not uses_builder:
+            missing_reuse.append(rel)
+    assert missing_reuse == [], (
+        "以下业务域卡片构建器尚未复用 shared.card_builder.CardBuilder：\n"
+        + "\n".join(missing_reuse)
+    )

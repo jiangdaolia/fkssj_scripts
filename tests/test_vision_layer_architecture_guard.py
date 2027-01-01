@@ -12,9 +12,14 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
-from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from tests.helpers.ast_architecture import (
+    REPO_ROOT,
+    has_retired_python_source,
+    module_name_for_path as _module_name_for_path,
+    resolve_import_from_target as _resolve_import_from_target,
+)
+
 VISION_ROOT = REPO_ROOT / "backend" / "vision"
 CLI_ROOT = REPO_ROOT / "backend" / "cli"
 
@@ -40,37 +45,6 @@ EXPECTED_CLI_SUBMODULES: frozenset[str] = frozenset(
         "run_task.py",
     }
 )
-
-
-def _module_name_for_path(py_path: Path, repo_root: Path = REPO_ROOT) -> str:
-    rel = py_path.resolve().relative_to(repo_root.resolve())
-    parts = list(rel.with_suffix("").parts)
-    if parts and parts[-1] == "__init__":
-        parts = parts[:-1]
-    return ".".join(parts)
-
-
-def _resolve_import_from_target(
-    current_module: str,
-    *,
-    is_package_init: bool,
-    module: str | None,
-    level: int,
-) -> str:
-    """将 `ast.ImportFrom`（含相对导入）解析为全限定模块名。"""
-    if level == 0:
-        return module or ""
-    pkg_parts = current_module.split(".") if is_package_init else current_module.split(".")[:-1]
-    up = level - 1
-    if up > len(pkg_parts):
-        base_parts: list[str] = []
-    elif up > 0:
-        base_parts = pkg_parts[:-up]
-    else:
-        base_parts = list(pkg_parts)
-    if module:
-        return ".".join([*base_parts, module])
-    return ".".join(base_parts)
 
 
 def _matches_forbidden_layer(target: str) -> bool:
@@ -155,7 +129,7 @@ def test_ast_guard_catches_absolute_and_relative_reverse_imports() -> None:
 def test_vision_layer_has_zero_reverse_dependencies_and_no_legacy_cli() -> None:
     """backend/vision/ 下全部 .py 文件零反向依赖 engine/store/routes/api/app/cli，且已彻底移除 cli.py。"""
     assert VISION_ROOT.is_dir(), f"Missing vision package: {VISION_ROOT}"
-    assert not (VISION_ROOT / "cli.py").exists(), (
+    assert not has_retired_python_source(VISION_ROOT / "cli.py"), (
         "backend/vision/cli.py 必须彻底移除，不得保留长期双轨反向导入壳"
     )
 

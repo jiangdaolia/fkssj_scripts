@@ -22,7 +22,7 @@ from backend.engine.core.contracts import (
 from backend.engine.core.demand_table import ModuleDemandTable
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.core.scheduler import resolve_configured_task_priorities
-from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.core.time_window import format_shanghai_day
 from backend.engine.scheduling_projector import (
     SchedulingProjection,
     project_scheduling_config,

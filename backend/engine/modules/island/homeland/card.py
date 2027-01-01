@@ -20,6 +20,7 @@ from backend.engine.modules.island.homeland.task import (
     is_homeland_workshop_enabled,
     read_homeland_workshop_next_due_ms,
 )
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.shared.time_utils import format_shanghai_md_hhmm
 
 
@@ -72,7 +73,7 @@ class IslandHomelandModule(BaseGameplayModule):
             status = "warning"
             title = "家园工坊局部降级"
             desc = result.degraded_reason
-            alert = {"level": "warning", "text": f"家园工坊：{result.degraded_reason}"}
+            alert_text: str | None = f"家园工坊：{result.degraded_reason}"
         elif result is not None and result.made_progress:
             status = "success"
             title = "家园工坊本轮已完成"
@@ -80,12 +81,12 @@ class IslandHomelandModule(BaseGameplayModule):
                 result.summary
                 or f"下次 10 小时周期：{format_shanghai_md_hhmm(next_due_ms)}"
             )
-            alert = None
+            alert_text = None
         elif in_cooldown:
             status = "waiting"
             title = f"家园工坊休眠中（下次 {format_shanghai_md_hhmm(next_due_ms)}）"
             desc = "固定 10 小时持久化周期冷却中，满 10 小时自动进场"
-            alert = None
+            alert_text = None
         else:
             status = "info"
             title = "家园工坊待巡检"
@@ -94,14 +95,14 @@ class IslandHomelandModule(BaseGameplayModule):
                 if result is not None and result.summary
                 else "已启用无钻家园工坊 10 小时固定周期自动化"
             )
-            alert = None
+            alert_text = None
 
         metrics = dict(result.metrics) if result is not None else {}
         kv_items = [
             {
                 "label": "家园工坊",
                 "value": "局部降级"
-                if alert
+                if alert_text
                 else ("休眠冷却" if in_cooldown else "就绪"),
             },
             {
@@ -147,29 +148,30 @@ class IslandHomelandModule(BaseGameplayModule):
                     "value": f"{int(metrics.get('emptyCells', 0))} 格",
                 }
             )
-        return CardContribution(
-            card_name=HOMELAND_TARGET_CARD,
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            latest={"ts": now_ms, "status": status, "title": title, "desc": desc},
-            header_stats=[
-                {
-                    "label": "家园工坊",
-                    "value": format_shanghai_md_hhmm(next_due_ms)
-                    if in_cooldown
-                    else "待巡检",
-                    "color": "blue" if in_cooldown else "green",
-                }
-            ],
-            kv_list=kv_items,
-            sections=[
-                {
-                    "title": "家园工坊（10 小时周期）",
-                    "items": kv_items,
-                }
-            ],
-            alert=alert,
+        builder = (
+            CardBuilder(
+                HOMELAND_TARGET_CARD,
+                module_id=self.descriptor.module_id,
+                updated_at=now_ms,
+            )
+            .latest(status, title, desc)
+            .add_header_stat(
+                "家园工坊",
+                format_shanghai_md_hhmm(next_due_ms) if in_cooldown else "待巡检",
+                color="blue" if in_cooldown else "green",
+            )
         )
+        for kv in kv_items:
+            builder.add_kv(kv["label"], kv["value"])
+        builder.add_section(
+            {
+                "title": "家园工坊（10 小时周期）",
+                "items": kv_items,
+            }
+        )
+        if alert_text is not None:
+            builder.set_alert("warning", alert_text, text_key="text")
+        return builder.build()
 
 
 __all__ = [

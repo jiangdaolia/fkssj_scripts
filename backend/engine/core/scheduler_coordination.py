@@ -35,8 +35,10 @@ from backend.engine.core.scheduler_policy import (
     TaskSlot,
     derive_slot_state,
 )
-from backend.engine.core.time_window import current_city_war_window_end_ms
-from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.core.time_window import (
+    current_city_war_window_end_ms,
+    format_shanghai_day,
+)
 
 _FACT_BLOCK_REASON_LABELS: dict[str, str] = {
     "fact_provider_disabled": "提供者未开启",

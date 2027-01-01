@@ -8,10 +8,13 @@ from __future__ import annotations
 import asyncio
 import random
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any, Callable, Literal, Mapping
 
-from backend.engine.core.time_window import SHANGHAI_TZ
+from backend.engine.core.time_window import (
+    SHANGHAI_TZ as SHANGHAI_TZ,
+    format_shanghai_day as format_shanghai_day,
+    format_shanghai_hhmmss as format_shanghai_hhmmss,
+)
 from backend.engine.minigame_recovery import DEFAULT_PERIODIC_RELOAD_AVOID_FIRST_MINUTES
 from backend.vision.artifacts import RollingJsonlTrajectoryLogger
 from backend.vision.hud_gate import FaultCode
@@ -69,16 +72,6 @@ DISCONNECT_KEYWORDS: tuple[str, ...] = (
     "掉线",
     "请求超时",
 )
-
-
-def format_shanghai_hhmmss(ts_ms: int) -> str:
-    """将毫秒时间戳格式化为北京时间 `HH:MM:SS`（保留与旧 SafetyRuntime 行为一致）。"""
-    return datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%H:%M:%S")
-
-
-def format_shanghai_day(ts_ms: int) -> str:
-    """将毫秒时间戳格式化为北京时间自然日 `YYYY-MM-DD`。"""
-    return datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=SHANGHAI_TZ).strftime("%Y-%m-%d")
 
 
 @dataclass(frozen=True)

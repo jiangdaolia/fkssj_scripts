@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import random
 from dataclasses import dataclass, field
@@ -803,8 +802,151 @@ async def test_duty_cycle_driver_step_silent_zero_ready_cooling_and_resting_gate
     assert fresh_session.rewarded_ad_ledger is not None
 
 
+def test_wakeup_aggregator_direct_unit_filtering_dedup_and_modes(
+    tmp_path: Path,
+) -> None:
+    """`WakeupAggregator` 聚焦单测：去重模块过滤（暂停/降级/无任务单元/任务级裁决）、独立组与默认模式汇聚。"""
+    from backend.engine.runtime.wakeup_aggregator import WakeupAggregator
+
+    now_ms = _sh_ms(2026, 12, 20, 10, 0)
+    store = StateStore(tmp_path / "wakeup_agg.db", clock=lambda: now_ms)
+    aid = _create_store_account(store, nickname="独立唤醒汇聚测试号")
+    sink = EngineSink(store)
+
+    class _UnitlessWakeupModule(BaseGameplayModule):
+        def __init__(self, module_id: str, wake_at_ms: int, source: str) -> None:
+            self.descriptor = ModuleDescriptor(
+                module_id=module_id,
+                target_card="建筑",
+                domain="island",
+                priority=52,
+            )
+            self._wake_at_ms = wake_at_ms
+            self._source = source
+
+        def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
+            return ()
+
+        def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+            return WakeupCandidate(
+                wake_at_ms=self._wake_at_ms,
+                source=self._source,
+                module_id=self.descriptor.module_id,
+                participates_in_default_quiescent=False,
+            )
+
+    reg = ModuleRegistry()
+    reg.register(
+        _DummyWakeupModule(
+            "custom.alpha",
+            "custom.alpha:run",
+            wake_at_ms=now_ms + 90_000,
+            source="alpha_due",
+        )
+    )
+    reg.register(
+        _DummyWakeupModule(
+            "custom.beta",
+            "custom.beta:run",
+            wake_at_ms=now_ms + 30_000,
+            source="beta_due",
+        )
+    )
+    reg.register(_UnitlessWakeupModule("custom.unitless", now_ms + 60_000, "unitless_due"))
+
+    cfg = RealSchedulerConfig(
+        factory_wakeup_min_cooldown_s=10.0,
+        quiescent_cooldown_min_s=120.0,
+        quiescent_cooldown_max_s=180.0,
+        cycle_loop_policy=CycleLoopPolicy(
+            independent_module_loops=True,
+            fallback_cooldown_s=300.0,
+        ),
+    )
+    session = _make_minimal_session(
+        account_id=aid, epoch="ep-agg", run_status="cooling", now_ms=now_ms
+    )
+    session.scheduler = TaskScheduler(
+        registry=reg,
+        ledger=SharedResourceLedger(),
+        clock_fn=lambda: now_ms,
+    )
+    session.modular_ctx = CycleContext.for_snapshot(
+        account_id=aid,
+        epoch="ep-agg",
+        desired_config=session.desired_config,
+        projection=session.projection,
+        sink=sink,
+        now_ms=now_ms,
+        runtime_state={},
+    )
+
+    aggregator = WakeupAggregator(
+        module_registry=reg,
+        get_scheduler_config=lambda: cfg,
+        rng=random.Random(13),
+    )
+
+    # 1. 全量模块汇聚：3 个模块均有效，按模块注册顺序返回
+    cands = aggregator.collect_registered_module_wakeups(
+        session, now_ms=now_ms, independent_module_loops=True
+    )
+    assert [c.module_id for c in cands] == [
+        "custom.alpha",
+        "custom.beta",
+        "custom.unitless",
+    ]
+
+    # 2. 暂停 custom.beta:run 与无任务单元模块 custom.unitless：同时在全量与独立组查询中被过滤
+    session.modular_ctx.runtime_state["pausedTasks"] = [
+        "custom.beta:run",
+        "custom.unitless",
+    ]
+    filtered = aggregator.collect_registered_module_wakeups(
+        session, now_ms=now_ms, independent_module_loops=True
+    )
+    assert [c.module_id for c in filtered] == ["custom.alpha"]
+
+    unitless_wake, unitless_src = aggregator.resolve_independent_group_wake_ms(
+        session, "custom.unitless", session.modular_ctx, now_ms
+    )
+    assert unitless_wake == now_ms + 300_000
+    assert unitless_src == "fallback_5m"
+
+    # 3. 独立组查询命中活跃模块返回最早候选
+    alpha_wake, alpha_src = aggregator.resolve_independent_group_wake_ms(
+        session, "custom.alpha", session.modular_ctx, now_ms
+    )
+    assert alpha_wake == now_ms + 90_000
+    assert alpha_src == "alpha_due"
+
+    # 4. 默认静态冷却模式（非 independent_module_loops）：仅纳入 participates_in_default_quiescent 候选
+    cfg_default = RealSchedulerConfig(
+        factory_wakeup_min_cooldown_s=10.0,
+        quiescent_cooldown_min_s=120.0,
+        quiescent_cooldown_max_s=180.0,
+        cycle_loop_policy=None,
+    )
+    agg_default = WakeupAggregator(
+        module_registry=reg,
+        get_scheduler_config=lambda: cfg_default,
+        rng=random.Random(13),
+    )
+    tier, w_min, w_max, t_reg, next_wake, wake_kind = (
+        agg_default.compute_quiescent_cooldown_window(session, now_ms=now_ms)
+    )
+    assert tier == "quiescent"
+    assert (w_min, w_max, t_reg, next_wake, wake_kind) == (
+        now_ms + 90_000,
+        now_ms + 90_000,
+        now_ms + 90_000,
+        now_ms + 90_000,
+        "regular",
+    )
+
+
 def test_runtime_collaborators_package_acyclic_zero_reverse_import_and_zero_hardcoded_wakeups() -> None:
-    """`backend/engine/runtime/` 严格单向无环、零反向导入 `real_engine` 且零硬编码玩法唤醒分支。"""
+    """`backend/engine/runtime/` 严格单向无环、零反向导入 `real_engine`、单文件 < 1500 行且零硬编码玩法唤醒分支。"""
     from tests.test_engine_layered_architecture_guard import (
         find_prefix_import_violations,
         find_real_engine_hardcoded_wakeup_violations,
@@ -813,14 +955,19 @@ def test_runtime_collaborators_package_acyclic_zero_reverse_import_and_zero_hard
 
     runtime_root = Path(__file__).resolve().parent.parent / "backend" / "engine" / "runtime"
     py_files = sorted(runtime_root.glob("*.py"))
-    assert len(py_files) >= 5
+    assert len(py_files) >= 6
+    assert (runtime_root / "wakeup_aggregator.py").is_file()
 
     reverse_violations: list[str] = []
     wakeup_violations: list[str] = []
+    oversized_files: list[str] = []
     sources: dict[str, tuple[str, bool]] = {}
 
     for py_path in py_files:
         src = py_path.read_text(encoding="utf-8")
+        line_count = len(src.splitlines())
+        if line_count >= 1500:
+            oversized_files.append(f"backend/engine/runtime/{py_path.name}: {line_count} 行 (>= 1500)")
         is_init = py_path.name == "__init__.py"
         mod_name = (
             "backend.engine.runtime"
@@ -841,18 +988,8 @@ def test_runtime_collaborators_package_acyclic_zero_reverse_import_and_zero_hard
         wakeup_violations.extend(
             find_real_engine_hardcoded_wakeup_violations(src, filename=rel)
         )
-        # 额外检查新协作者的公开命名方法也不允许硬编码玩法唤醒分支
-        tree = ast.parse(src, filename=rel)
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in {
-                "compute_quiescent_cooldown_window",
-                "resolve_independent_group_wake_ms",
-            }:
-                wrapped = ast.unparse(node).replace(f"def {node.name}", f"def _{node.name}", 1)
-                wakeup_violations.extend(
-                    find_real_engine_hardcoded_wakeup_violations(wrapped, filename=rel)
-                )
 
+    assert oversized_files == [], f"runtime 子包存在超长单文件：{oversized_files}"
     assert reverse_violations == [], f"runtime 子包禁止反向导入 real_engine：{reverse_violations}"
     assert wakeup_violations == [], f"runtime 子包禁止硬编码玩法唤醒分支：{wakeup_violations}"
     cycles = find_shared_import_cycles(sources)

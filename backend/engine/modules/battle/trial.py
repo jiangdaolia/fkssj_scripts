@@ -2,7 +2,7 @@
 
 职责边界：
 - 归属九大玩法域 `battle`，暴露一等自治任务单元 `battle.trial:sweep`（`P3` / `daily` / `preemptible=True`）；
-- 自包含试炼抽屉、三本页签、纯免费扫荡按钮与恭喜获得关闭坐标（全部经 `_vision_helpers.safe_click` 走 10 类付费硬黑名单护栏）；
+- 自包含试炼抽屉、三本页签、纯免费扫荡按钮与恭喜获得关闭坐标（全部经 `shared.vision_io.safe_click` 走 10 类付费硬黑名单护栏）；
 - 严守零钻石/零广告红线与防假阳性三档裁决：
   1. 进场必做目标试炼面板正交验真（仍处主界面或缺失试炼特征直接失败转降级，严禁进入 execute）；
   2. 仅在目标试炼界面正交验真通过且正向识别到明确耗尽/钻石/广告替代文案时方经 `daily_commit_fn` 写当日耗尽并判 `FinishScope.DAILY`；
