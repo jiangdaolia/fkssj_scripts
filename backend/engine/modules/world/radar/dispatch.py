@@ -436,7 +436,8 @@ def _execute_cta_dispatch(
     返回 `(dispatched_ok, timer_progressed, skip_reason, recoverable_skip, return_seed_frame)`。
     """
     ports = require_ports(ctx)
-    cta_issuer = getattr(ports.vision, "issue_world_target_cta_proof", None)
+    world_safety = getattr(ports.vision, "world_safety", None)
+    cta_issuer = getattr(world_safety, "issue_world_target_cta_proof", None)
     ctx_clicker = getattr(ports.input_driver, "click_with_context_proof", None)
     cta_proof = (
         cta_issuer(

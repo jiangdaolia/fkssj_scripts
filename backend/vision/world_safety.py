@@ -1,7 +1,8 @@
-"""世界 / 全屏海图安全上下文视觉判定（ADR-0013，Issue #102）。
+"""世界 / 全屏海图安全上下文视觉判定协作者（ADR-0013 / ADR-0040 / #362）。
 
-由 `OpenCVVisionPipeline` 以 mixin 形式承载，确保两类强上下文证明（`radar_fullscreen_map`、
-`world_target_cta`）**仅能**由视觉管线基于当前实时帧多锚点正向验真后签发：
+由 `OpenCVVisionPipeline` 显式组合于 `pipeline.world_safety`，确保两类强上下文证明
+（`radar_fullscreen_map`、`world_target_cta`）与舰队免费维修证明**仅能**由视觉验真器基于
+当前实时帧多锚点正向验真后签发：
 
 1. `verify_radar_fullscreen_map` / `issue_radar_fullscreen_map_proof`：同帧验明「非基地 clean_hud +
    非缺货弹窗 + 顶栏浅紫标题带与 `联盟情报 N级` +（红返回 / 展开底卡 / 刷新倒计时）」，目标点限定 `y ∈ [300, 1320]`；
@@ -30,18 +31,24 @@ from backend.vision.calibration import (
     REF_WIN_H,
     REF_WIN_W,
     WORLD_CTA_ACTION_WORDS,
-    LayerAHazardBoard,
     LiveLayerAHazard,
     StrongContextProof,
     _issue_strong_context_proof,
-    crop_ref,
-    forbidden_zone_layer,
+)
+from backend.vision.primitives import (
+    CORE_PAID_KEYWORDS,
+    DIAMOND_BUY_KEYWORDS,
+    DIAMOND_FEATURE_KEYWORDS,
+    SHORTAGE_MODAL_TITLE_ROI,
+    AbsOcrLine,
+    clamp_ref_bbox,
+    normalize_ocr_text as normalize_ocr_text,
+    probe_red_back_button,
+    roi_hsv_pixel_ratio,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
-    from backend.vision.calibration import VisionCalibration
-    from backend.vision.ports import HudAnchorCheckResult, OcrLine, TemplateMatchResult
-    from backend.vision.templates import VisionTemplateStore
+    from backend.vision.pipeline import OpenCVVisionPipeline
 
 # ---------------------------------------------------------------------------
 # ROI（894×1674 基准，实测自 world_radar_probe_85/86）
@@ -58,9 +65,8 @@ RADAR_BOTTOM_CARD_ROI: tuple[int, int, int, int] = (20, 1345, 870, 1660)
 WORLD_POPUP_SCAN_ROI: tuple[int, int, int, int] = (90, 180, 860, 1460)
 FLEET_SELECT_TITLE_ROI: tuple[int, int, int, int] = (340, 325, 550, 395)
 FLEET_DETAIL_TITLE_ROI: tuple[int, int, int, int] = (480, 415, 700, 472)
-_RED_BACK_ROI: tuple[int, int, int, int] = (20, 1515, 130, 1615)
 
-# 世界安全上下文判定涉及的 OCR ROI（roi_name -> 矩形；缺货弹窗标题 ROI 由 pipeline 合并）
+# 世界安全上下文判定涉及的 OCR ROI（roi_name -> 矩形）
 WORLD_CONTEXT_OCR_ROIS: dict[str, tuple[int, int, int, int]] = {
     "radar_title": RADAR_TITLE_ROI,
     "radar_refresh_top": RADAR_REFRESH_TOP_ROI,
@@ -69,6 +75,10 @@ WORLD_CONTEXT_OCR_ROIS: dict[str, tuple[int, int, int, int]] = {
     "world_popup_scan": WORLD_POPUP_SCAN_ROI,
     "fleet_select_title": FLEET_SELECT_TITLE_ROI,
     "fleet_detail_title": FLEET_DETAIL_TITLE_ROI,
+}
+WORLD_SAFETY_OCR_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "shortage_modal_title": SHORTAGE_MODAL_TITLE_ROI,
+    **WORLD_CONTEXT_OCR_ROIS,
 }
 
 # 海图顶栏浅紫标题带（实测 HSV 中值≈(120, 36, 240)；世界/基地/弹窗态 S>=100 或 V<=172）
@@ -97,9 +107,9 @@ _YELLOW_BUTTON_HSV_HI = (32, 255, 255)
 _RADAR_TITLE_RE = re.compile(r"情报\s*([0-9]{1,2})\s*级")
 _COUNTDOWN_RE = re.compile(r"[0-9Oo]{1,2}\s*[:：]\s*[0-9Oo]{2}\s*[:：]\s*[0-9Oo]{2}")
 _RULES_CARD_KEYWORDS: tuple[str, ...] = ("【联盟情报】", "自动执行", "联盟情报会在")
-_PAID_FEATURE_KEYWORDS: tuple[str, ...] = ("购买", "💎", "钻石", "所需产品不足", "产品不足")
-_DIAMOND_BUY_KEYWORDS: tuple[str, ...] = ("购买", "💎", "钻石")
-_DIAMOND_FEATURE_KEYWORDS: tuple[str, ...] = ("💎", "钻石")
+_PAID_FEATURE_KEYWORDS: tuple[str, ...] = CORE_PAID_KEYWORDS
+_DIAMOND_BUY_KEYWORDS: tuple[str, ...] = DIAMOND_BUY_KEYWORDS
+_DIAMOND_FEATURE_KEYWORDS: tuple[str, ...] = DIAMOND_FEATURE_KEYWORDS
 _REFUGEE_SOURCE_CONTEXT_KEYWORDS: tuple[str, ...] = ("前往获取", "解救难民", "解救需求", "生产获得", "拥有")
 _PAID_SUBCARD_EXCLUSION_KEYWORDS: tuple[str, ...] = (
     "恭喜获得",
@@ -194,43 +204,8 @@ class WorldOverlayClassification:
     hazards: tuple[LiveLayerAHazard, ...] = ()
 
 
-@dataclass(frozen=True)
-class _AbsOcrLine:
-    text: str
-    confidence: float
-    bbox: tuple[int, int, int, int]
-
-    @property
-    def center(self) -> tuple[float, float]:
-        x1, y1, x2, y2 = self.bbox
-        return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
-
-    @property
-    def norm(self) -> str:
-        return normalize_ocr_text(self.text)
-
-
-def normalize_ocr_text(text: str) -> str:
-    """剔除空白与常见标点，供动作词 / 标题模糊匹配。"""
-    return re.sub(r"[\s\.。,，:：!！·\-_|()（）\[\]【】]", "", str(text or ""))
-
-
 def _score(value: float) -> float:
     return round(min(1.0, max(0.01, float(value))), 4)
-
-
-def _hsv_ratio(
-    frame_ref: np.ndarray,
-    roi: tuple[int, int, int, int],
-    lo: tuple[int, int, int],
-    hi: tuple[int, int, int],
-) -> float:
-    patch = crop_ref(frame_ref, *roi)
-    if patch.size == 0:
-        return 0.0
-    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array(lo), np.array(hi))
-    return float(cv2.countNonZero(mask)) / float(mask.shape[0] * mask.shape[1])
 
 
 def _best_component(
@@ -271,99 +246,34 @@ def _best_component(
     return best
 
 
-def _clamp_bbox(x1: float, y1: float, x2: float, y2: float) -> tuple[int, int, int, int]:
-    return (
-        max(0, int(round(x1))),
-        max(0, int(round(y1))),
-        min(REF_WIN_W, int(round(x2))),
-        min(REF_WIN_H, int(round(y2))),
-    )
+class WorldSafetyVerifier:
+    """显式组合于 `pipeline.world_safety` 的世界/海图安全上下文判定与强上下文证明签发协作者。"""
 
-
-class WorldSafetyContextMixin:
-    """`OpenCVVisionPipeline` 的世界/海图安全上下文判定与强上下文证明签发能力。"""
-
-    # 以下成员由 OpenCVVisionPipeline 提供
-    template_store: "VisionTemplateStore"
-    _hazard_board: LayerAHazardBoard | None
-
-    if TYPE_CHECKING:  # pragma: no cover
-
-        @property
-        def calibration(self) -> "VisionCalibration": ...
-
-        def check_clean_hud(self, frame_ref: np.ndarray) -> "HudAnchorCheckResult": ...
-
-        def detect_shortage_modal(self, frame_ref: np.ndarray, *, frame_id: str | None = None) -> tuple[bool, str]: ...
-
-        def match_ui_anchor(
-            self, frame_ref: np.ndarray, anchor_name: str, *, threshold: float | None = None
-        ) -> "TemplateMatchResult": ...
-
-        def ocr_roi(
-            self,
-            frame_ref: np.ndarray,
-            roi: tuple[int, int, int, int],
-            *,
-            frame_id: str | None = None,
-            roi_name: str | None = None,
-        ) -> list["OcrLine"]: ...
-
-    @property
-    def hazard_board(self) -> LayerAHazardBoard | None:
-        return self._hazard_board
-
-    def set_hazard_board(self, board: LayerAHazardBoard | None) -> None:
-        self._hazard_board = board
+    def __init__(self, pipeline: OpenCVVisionPipeline) -> None:
+        self._pipeline = pipeline
 
     # ------------------------------------------------------------------
     # 基础感知
     # ------------------------------------------------------------------
 
-    def _ocr_abs_lines(
-        self,
-        frame_ref: np.ndarray,
-        roi: tuple[int, int, int, int],
-        *,
-        frame_id: str,
-        roi_name: str,
-    ) -> list[_AbsOcrLine]:
-        """对 ROI 执行 OCR 并把相对 bbox 换算为基准绝对坐标（无 OCR 后端时抛 RuntimeError）。"""
-        lines = self.ocr_roi(frame_ref, roi, frame_id=frame_id, roi_name=roi_name)
-        rx1, ry1 = int(roi[0]), int(roi[1])
-        out: list[_AbsOcrLine] = []
-        for line in lines:
-            x1, y1, x2, y2 = line.bbox
-            if x2 <= x1 or y2 <= y1:
-                bbox = (int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]))
-            else:
-                bbox = (rx1 + int(x1), ry1 + int(y1), rx1 + int(x2), ry1 + int(y2))
-            out.append(_AbsOcrLine(text=str(line.text), confidence=float(line.confidence), bbox=bbox))
-        return out
-
     def radar_title_band_ratio(self, frame_ref: np.ndarray) -> float:
         """海图顶栏浅紫标题带像素占比（全屏海图≈ 0.9+，基地/世界/弹窗态≈ 0）。"""
-        return _hsv_ratio(frame_ref, RADAR_TITLE_BAND_ROI, _RADAR_BAND_HSV_LO, _RADAR_BAND_HSV_HI)
+        return roi_hsv_pixel_ratio(
+            frame_ref, RADAR_TITLE_BAND_ROI, _RADAR_BAND_HSV_LO, _RADAR_BAND_HSV_HI
+        )
 
     def _red_back_probe(self, frame_ref: np.ndarray) -> tuple[float, bool]:
         """返回 `(红返回得分, 模板是否命中)`；严格收紧纯红 Hue 避开橙色奖励卡片误触发。"""
-        roi = crop_ref(frame_ref, *_RED_BACK_ROI)
-        pixel_score = 0.0
-        if roi.size:
-            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-            m1 = cv2.inRange(hsv, np.array([0, 110, 110]), np.array([7, 255, 255]))
-            m2 = cv2.inRange(hsv, np.array([168, 110, 110]), np.array([180, 255, 255]))
-            ratio = float(cv2.countNonZero(cv2.bitwise_or(m1, m2))) / float(roi.shape[0] * roi.shape[1])
-            if ratio > 0.12:
-                pixel_score = min(1.0, ratio / 0.24)
-        template_score = 0.0
-        template_matched = False
-        if "red_back_btn" in self.template_store.list_ui_anchor_names():
-            match = self.match_ui_anchor(frame_ref, "red_back_btn")
-            if match.matched:
-                template_score = float(match.score)
-                template_matched = True
-        return round(max(pixel_score, template_score), 4), template_matched
+        match_fn = (
+            self._pipeline.match_ui_anchor
+            if "red_back_btn" in self._pipeline.template_store.list_ui_anchor_names()
+            else None
+        )
+        return probe_red_back_button(
+            frame_ref,
+            match_anchor_fn=match_fn,
+            strict_hue=True,
+        )
 
     def _red_back_score(self, frame_ref: np.ndarray) -> float:
         score, _ = self._red_back_probe(frame_ref)
@@ -381,21 +291,30 @@ class WorldSafetyContextMixin:
     ) -> RadarMapVerification:
         """同帧正向验明「非基地 clean_hud + 非缺货弹窗 + 顶栏 `联盟情报 N级` +（红返回 / 底卡 / 刷新倒计时）」。"""
         fid = str(frame_id)
-        if self.check_clean_hud(frame_ref).is_clean_hud:
+        if self._pipeline.check_clean_hud(frame_ref).is_clean_hud:
             return RadarMapVerification(verified=False, frame_id=fid, reasons=("clean_hud",))
         try:
-            shortage, _ = self.detect_shortage_modal(frame_ref, frame_id=fid)
-            title_lines = self._ocr_abs_lines(frame_ref, RADAR_TITLE_ROI, frame_id=fid, roi_name="radar_title")
-            refresh_lines = self._ocr_abs_lines(
+            shortage, _ = self._pipeline.detect_shortage_modal(frame_ref, frame_id=fid)
+            title_lines = self._pipeline.ocr_abs_lines(
+                frame_ref, RADAR_TITLE_ROI, frame_id=fid, roi_name="radar_title"
+            )
+            refresh_lines = self._pipeline.ocr_abs_lines(
                 frame_ref, RADAR_REFRESH_TOP_ROI, frame_id=fid, roi_name="radar_refresh_top"
             )
             if not any("刷新" in ln.text and _COUNTDOWN_RE.search(ln.text) for ln in refresh_lines):
-                refresh_lines = self._ocr_abs_lines(
-                    frame_ref, RADAR_REFRESH_CENTER_ROI, frame_id=fid, roi_name="radar_refresh_center"
+                refresh_lines = self._pipeline.ocr_abs_lines(
+                    frame_ref,
+                    RADAR_REFRESH_CENTER_ROI,
+                    frame_id=fid,
+                    roi_name="radar_refresh_center",
                 )
-            rules_ratio = _hsv_ratio(frame_ref, RADAR_RULES_CARD_ROI, _RULES_CARD_HSV_LO, _RULES_CARD_HSV_HI)
+            rules_ratio = roi_hsv_pixel_ratio(
+                frame_ref, RADAR_RULES_CARD_ROI, _RULES_CARD_HSV_LO, _RULES_CARD_HSV_HI
+            )
             rules_lines = (
-                self._ocr_abs_lines(frame_ref, RADAR_RULES_CARD_ROI, frame_id=fid, roi_name="radar_rules_card")
+                self._pipeline.ocr_abs_lines(
+                    frame_ref, RADAR_RULES_CARD_ROI, frame_id=fid, roi_name="radar_rules_card"
+                )
                 if rules_ratio >= _RADAR_RULES_CARD_MIN_RATIO
                 else []
             )
@@ -423,7 +342,9 @@ class WorldSafetyContextMixin:
             reasons.append("title_missing")
 
         red_score, red_tpl_matched = self._red_back_probe(frame_ref)
-        bottom_ratio = _hsv_ratio(frame_ref, RADAR_BOTTOM_CARD_ROI, _LAVENDER_CARD_HSV_LO, _LAVENDER_CARD_HSV_HI)
+        bottom_ratio = roi_hsv_pixel_ratio(
+            frame_ref, RADAR_BOTTOM_CARD_ROI, _LAVENDER_CARD_HSV_LO, _LAVENDER_CARD_HSV_HI
+        )
         # 底卡展开态淡紫色大卡片会完全遮盖左下红返回键；仅在模板未命中且底卡已铺满底部时优先判为底卡展开，防止橙色首张奖励卡误判为红返回
         if bottom_ratio >= _RADAR_BOTTOM_CARD_MIN_RATIO and not red_tpl_matched:
             red_visible = False
@@ -456,12 +377,6 @@ class WorldSafetyContextMixin:
             rules_card_text_confirmed=rules_text_hit and rules_ratio >= _RADAR_RULES_CARD_MIN_RATIO,
         )
 
-    def _exempted_zones_for_target(self, x: float, y: float) -> frozenset[str] | None:
-        zones = self.calibration.zones_containing(x, y)
-        if any(forbidden_zone_layer(name) == "A" for name in zones):
-            return None
-        return frozenset(zones)
-
     def issue_radar_fullscreen_map_proof(
         self,
         frame_ref: np.ndarray,
@@ -486,7 +401,7 @@ class WorldSafetyContextMixin:
             return None
         if hazards:
             return None
-        exempted = self._exempted_zones_for_target(tx, ty)
+        exempted = self._pipeline.exempted_zones_for_target(tx, ty)
         if exempted is None:
             return None
         return _issue_strong_context_proof(
@@ -506,9 +421,9 @@ class WorldSafetyContextMixin:
         self,
         frame_ref: np.ndarray,
         frame_id: str,
-        scan_lines: Sequence[_AbsOcrLine],
+        scan_lines: Sequence[AbsOcrLine],
     ) -> bool:
-        def _hit(line: _AbsOcrLine) -> bool:
+        def _hit(line: AbsOcrLine) -> bool:
             return "选择舰队" in line.norm or ("选择" in line.norm and "舰" in line.norm)
 
         if any(_hit(line) for line in scan_lines):
@@ -517,7 +432,7 @@ class WorldSafetyContextMixin:
         norms = {line.norm for line in scan_lines}
         if "出征" in norms and "舰队详情" in norms:
             return True
-        title_lines = self._ocr_abs_lines(
+        title_lines = self._pipeline.ocr_abs_lines(
             frame_ref, FLEET_SELECT_TITLE_ROI, frame_id=frame_id, roi_name="fleet_select_title"
         )
         return any(_hit(line) for line in title_lines)
@@ -526,7 +441,7 @@ class WorldSafetyContextMixin:
     def _hazards_from_lines(
         frame_ref: np.ndarray,
         frame_id: str,
-        lines: Sequence[_AbsOcrLine],
+        lines: Sequence[AbsOcrLine],
         *,
         fleet_select_open: bool,
     ) -> tuple[LiveLayerAHazard, ...]:
@@ -545,18 +460,18 @@ class WorldSafetyContextMixin:
                 )
                 if comp is not None and comp[1] >= 1500:
                     bx1, by1, bx2, by2 = comp[0]
-                    bbox = _clamp_bbox(bx1 - 12, by1 - 12, bx2 + 12, by2 + 12)
+                    bbox = clamp_ref_bbox(bx1 - 12, by1 - 12, bx2 + 12, by2 + 12)
                     detail = f"{line.text}（黄色钻石直购按钮）"
                 else:
-                    bbox = _clamp_bbox(x1 - 90, y1 - 40, x2 + 90, y2 + 70)
+                    bbox = clamp_ref_bbox(x1 - 90, y1 - 40, x2 + 90, y2 + 70)
                     detail = line.text
                 hazards.append(LiveLayerAHazard("refugee_item_diamond_buy", *bbox, frame_id=frame_id, detail=detail))
             if norm.startswith("维修") and "消耗" not in norm:
                 kind = "fleet_select_repair_speedup" if fleet_select_open else "fleet_repair_button"
-                bbox = _clamp_bbox(x1 - 50, y1 - 30, x2 + 50, y2 + 30)
+                bbox = clamp_ref_bbox(x1 - 50, y1 - 30, x2 + 50, y2 + 30)
                 hazards.append(LiveLayerAHazard(kind, *bbox, frame_id=frame_id, detail=line.text))
             if "加速" in norm:
-                bbox = _clamp_bbox(cx - 70, y1 - 120, cx + 70, y2 + 25)
+                bbox = clamp_ref_bbox(cx - 70, y1 - 120, cx + 70, y2 + 25)
                 hazards.append(LiveLayerAHazard("march_ring_speedup", *bbox, frame_id=frame_id, detail=line.text))
         if fleet_select_open:
             hazards.append(
@@ -574,12 +489,15 @@ class WorldSafetyContextMixin:
 
     def _scan_world_popup(
         self, frame_ref: np.ndarray, *, frame_id: str
-    ) -> tuple[list[_AbsOcrLine], bool, tuple[LiveLayerAHazard, ...]]:
-        lines = self._ocr_abs_lines(frame_ref, WORLD_POPUP_SCAN_ROI, frame_id=frame_id, roi_name="world_popup_scan")
+    ) -> tuple[list[AbsOcrLine], bool, tuple[LiveLayerAHazard, ...]]:
+        lines = self._pipeline.ocr_abs_lines(
+            frame_ref, WORLD_POPUP_SCAN_ROI, frame_id=frame_id, roi_name="world_popup_scan"
+        )
         fleet_open = self._fleet_select_title_present(frame_ref, frame_id, lines)
         hazards = self._hazards_from_lines(frame_ref, frame_id, lines, fleet_select_open=fleet_open)
-        if self._hazard_board is not None:
-            self._hazard_board.publish(frame_id, hazards)
+        board = self._pipeline.hazard_board
+        if board is not None:
+            board.publish(frame_id, hazards)
         return lines, fleet_open, hazards
 
     def detect_layer_a_hazards(
@@ -613,7 +531,7 @@ class WorldSafetyContextMixin:
     @staticmethod
     def _locate_action_button(
         frame_ref: np.ndarray,
-        line: _AbsOcrLine,
+        line: AbsOcrLine,
         *,
         lo: tuple[int, int, int],
         hi: tuple[int, int, int],
@@ -638,7 +556,7 @@ class WorldSafetyContextMixin:
         self,
         frame_ref: np.ndarray,
         fid: str,
-        lines: Sequence[_AbsOcrLine],
+        lines: Sequence[AbsOcrLine],
         card: tuple[tuple[int, int, int, int], float],
         *,
         words: tuple[str, ...],
@@ -729,7 +647,7 @@ class WorldSafetyContextMixin:
                 min(REF_WIN_H, by2 + 6),
             )
             try:
-                btn_lines = self._ocr_abs_lines(
+                btn_lines = self._pipeline.ocr_abs_lines(
                     frame_ref, tight_roi, frame_id=fid, roi_name="world_popup_cta_btn"
                 )
             except RuntimeError:
@@ -773,12 +691,12 @@ class WorldSafetyContextMixin:
         def _fail(*reasons: str) -> WorldTargetCtaVerification:
             return WorldTargetCtaVerification(verified=False, frame_id=fid, reasons=tuple(reasons))
 
-        if self.check_clean_hud(frame_ref).is_clean_hud:
+        if self._pipeline.check_clean_hud(frame_ref).is_clean_hud:
             return _fail("clean_hud")
         if self.radar_title_band_ratio(frame_ref) >= _RADAR_BAND_MIN_RATIO:
             return _fail("radar_fullscreen_map")
         try:
-            shortage, _ = self.detect_shortage_modal(frame_ref, frame_id=fid)
+            shortage, _ = self._pipeline.detect_shortage_modal(frame_ref, frame_id=fid)
             lines, fleet_open, hazards = self._scan_world_popup(frame_ref, frame_id=fid)
         except RuntimeError:
             return _fail("ocr_unavailable")
@@ -820,7 +738,7 @@ class WorldSafetyContextMixin:
         if not verification.verified or verification.target is None:
             return None
         tx, ty = verification.target
-        exempted = self._exempted_zones_for_target(tx, ty)
+        exempted = self._pipeline.exempted_zones_for_target(tx, ty)
         if exempted is None:
             return None
         return _issue_strong_context_proof(
@@ -854,13 +772,15 @@ class WorldSafetyContextMixin:
         idx = int(row_index)
         if not fid or idx < 0 or idx >= 3:
             return None
-        if self.check_clean_hud(frame_ref).is_clean_hud:
+        if self._pipeline.check_clean_hud(frame_ref).is_clean_hud:
             return None
         try:
-            shortage, _ = self.detect_shortage_modal(frame_ref, frame_id=fid)
+            shortage, _ = self._pipeline.detect_shortage_modal(frame_ref, frame_id=fid)
             if shortage:
                 return None
-            lines = self._ocr_abs_lines(frame_ref, WORLD_POPUP_SCAN_ROI, frame_id=fid, roi_name="world_popup_scan")
+            lines = self._pipeline.ocr_abs_lines(
+                frame_ref, WORLD_POPUP_SCAN_ROI, frame_id=fid, roi_name="world_popup_scan"
+            )
         except RuntimeError:
             return None
         if not self._fleet_select_title_present(frame_ref, fid, lines):
@@ -911,12 +831,13 @@ class WorldSafetyContextMixin:
         if fill < 0.45:
             return None
         tx, ty = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
-        exempted = self._exempted_zones_for_target(tx, ty)
+        exempted = self._pipeline.exempted_zones_for_target(tx, ty)
         if exempted is None:
             return None
 
         # 其余舰队行右侧列继续保留 Layer A 硬阻断（绝不放行任何 `>>` 加速按钮）
-        if self._hazard_board is not None:
+        board = self._pipeline.hazard_board
+        if board is not None:
             other_hazards: list[LiveLayerAHazard] = []
             for other_idx in range(3):
                 if other_idx == idx:
@@ -933,7 +854,7 @@ class WorldSafetyContextMixin:
                         detail=f"选择舰队第 {other_idx + 1} 行右侧 >> / 加速列",
                     )
                 )
-            self._hazard_board.publish(fid, other_hazards)
+            board.publish(fid, other_hazards)
 
         return _issue_strong_context_proof(
             context_kind="world_fleet_free_repair",
@@ -967,7 +888,7 @@ class WorldSafetyContextMixin:
             y = float(y2) + 70.0
         if y > _WORLD_POPUP_BLANK_MAX_Y:
             return None
-        if self.calibration.check_forbidden_click(x, y) is not None:
+        if self._pipeline.calibration.check_forbidden_click(x, y) is not None:
             return None
         if any(h.contains(x, y) for h in hazards):
             return None
@@ -976,7 +897,7 @@ class WorldSafetyContextMixin:
     @staticmethod
     def _match_paid_hazard_subcard(
         frame_ref: np.ndarray,
-        lines: Sequence[_AbsOcrLine],
+        lines: Sequence[AbsOcrLine],
         card_bbox: tuple[int, int, int, int],
     ) -> str | None:
         """在已验明的世界卡片内校验真实难民/物品来源 `购买 💎` 付费子卡（须具备购买 + 钻石/直购双特征）。"""
@@ -1056,7 +977,7 @@ class WorldSafetyContextMixin:
     ) -> WorldOverlayClassification | None:
         """对 5 类已实证零付费世界/海图浮层做正向白名单分类；`购买 💎` 子卡归入 `paid_hazard_subcard`。"""
         fid = str(frame_id)
-        if self.check_clean_hud(frame_ref).is_clean_hud:
+        if self._pipeline.check_clean_hud(frame_ref).is_clean_hud:
             return None
 
         if self.radar_title_band_ratio(frame_ref) >= _RADAR_BAND_MIN_RATIO:
@@ -1086,10 +1007,10 @@ class WorldSafetyContextMixin:
         card = self._world_card_bbox(frame_ref)
         if card is None:
             try:
-                title_lines = self._ocr_abs_lines(
+                title_lines = self._pipeline.ocr_abs_lines(
                     frame_ref, _CITY_WAR_MODAL_TITLE_ROI, frame_id=fid, roi_name="city_war_modal_title"
                 )
-                header_lines = self._ocr_abs_lines(
+                header_lines = self._pipeline.ocr_abs_lines(
                     frame_ref, _CITY_WAR_MODAL_HEADER_ROI, frame_id=fid, roi_name="city_war_modal_header"
                 )
             except RuntimeError:
@@ -1132,7 +1053,7 @@ class WorldSafetyContextMixin:
             )
         detail_hit = any("远征舰队" in ln.norm for ln in lines) or any(
             "远征舰队" in ln.norm
-            for ln in self._ocr_abs_lines(
+            for ln in self._pipeline.ocr_abs_lines(
                 frame_ref, FLEET_DETAIL_TITLE_ROI, frame_id=fid, roi_name="fleet_detail_title"
             )
         )
@@ -1192,7 +1113,7 @@ class WorldSafetyContextMixin:
                 min(REF_WIN_H, by2 + 6),
             )
             try:
-                btn_lines = self._ocr_abs_lines(
+                btn_lines = self._pipeline.ocr_abs_lines(
                     frame_ref, tight_roi, frame_id=fid, roi_name="world_popup_cta_btn"
                 )
             except RuntimeError:

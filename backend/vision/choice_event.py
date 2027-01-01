@@ -19,10 +19,16 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-import cv2
 import numpy as np
 
-from backend.vision.calibration import REF_TITLE_H, REF_WIN_H, REF_WIN_W, check_forbidden_click, crop_ref
+from backend.vision.calibration import REF_TITLE_H, REF_WIN_H, REF_WIN_W, check_forbidden_click
+from backend.vision.primitives import (
+    PAID_REDLINE_KEYWORDS,
+    REWARDED_AD_KEYWORDS,
+    contains_any_keyword,
+    mean_hsv_v,
+    roi_hsv_pixel_ratio,
+)
 
 # 894×1674 基准坐标系下的二选一随机事件正交 ROI
 CHOICE_EVENT_TITLE_ROI: tuple[int, int, int, int] = (85, 443, 810, 568)
@@ -35,28 +41,17 @@ CHOICE_EVENT_RIGHT_BTN_ROI: tuple[int, int, int, int] = (510, 1138, 800, 1238)
 CHOICE_EVENT_LEFT_BTN_PT: tuple[float, float] = (240.0, 1188.0)
 CHOICE_EVENT_RIGHT_BTN_PT: tuple[float, float] = (655.0, 1188.0)
 
-# 严守零付费/零钻石/零广告红线：任一关键词命中即拒绝按随机事件自动点击
-CHOICE_EVENT_HAZARD_KEYWORDS: tuple[str, ...] = (
-    "所需产品不足",
-    "购买",
-    "钻石",
-    "花费",
-    "充值",
-    "首充",
-    "特权",
-    "月卡",
-    "VIP",
-    "¥",
-    "￥",
-    "看广告",
-    "观看",
-    "看视频",
-    "广告",
-    "加速",
-    "秒完",
-    "消耗",
-    "商城",
-    "礼包",
+# 严守零付费/零钻石/零广告红线：基于视觉层统一付费词表组合，任一关键词命中即拒绝按随机事件自动点击
+CHOICE_EVENT_HAZARD_KEYWORDS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            *PAID_REDLINE_KEYWORDS,
+            *REWARDED_AD_KEYWORDS,
+            "花费",
+            "观看",
+            "消耗",
+        )
+    )
 )
 
 # 按托管台「基地 › 随机事件」说明内置推荐偏好，其余所有随机事件安全二选一（默认右钮优先）
@@ -108,50 +103,27 @@ def has_choice_event_card_geometry(frame_bgr: np.ndarray) -> bool:
     if w < 820 or h < 1260:
         return False
 
-    def _stats(roi: tuple[int, int, int, int]) -> tuple[float, float, float, float]:
-        patch = crop_ref(ref_img, *roi)
-        if patch.size == 0:
-            return (0.0, 0.0, 0.0, 255.0)
-        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-        h_ch = hsv[:, :, 0]
-        s_ch = hsv[:, :, 1]
-        v_ch = hsv[:, :, 2]
-        blue_ratio = float(
-            np.mean((h_ch >= 90) & (h_ch <= 120) & (s_ch >= 70) & (v_ch >= 95))
-        )
-        parch_ratio = float(
-            np.mean(
-                (h_ch >= 10) & (h_ch <= 36) & (s_ch >= 18) & (s_ch <= 120) & (v_ch >= 145)
-            )
-        )
-        steel_ratio = float(
-            np.mean(
-                (h_ch >= 88) & (h_ch <= 120) & (s_ch >= 35) & (s_ch <= 150) & (v_ch >= 95)
-            )
-        )
-        mean_v = float(np.mean(v_ch))
-        return (blue_ratio, parch_ratio, steel_ratio, mean_v)
+    _BLUE_HSV = ((90, 70, 95), (120, 255, 255))
+    _PARCH_HSV = ((10, 18, 145), (36, 120, 255))
+    _STEEL_HSV = ((88, 35, 95), (120, 150, 255))
 
-    left_blue, _, _, _ = _stats(CHOICE_EVENT_LEFT_BTN_ROI)
-    if left_blue < 0.35:
+    if roi_hsv_pixel_ratio(ref_img, CHOICE_EVENT_LEFT_BTN_ROI, *_BLUE_HSV) < 0.35:
         return False
-    right_blue, _, _, _ = _stats(CHOICE_EVENT_RIGHT_BTN_ROI)
-    if right_blue < 0.35:
+    if roi_hsv_pixel_ratio(ref_img, CHOICE_EVENT_RIGHT_BTN_ROI, *_BLUE_HSV) < 0.35:
         return False
 
-    _, left_parch, _, _ = _stats(CHOICE_EVENT_LEFT_PARCHMENT_ROI)
-    if left_parch < 0.35:
+    if roi_hsv_pixel_ratio(ref_img, CHOICE_EVENT_LEFT_PARCHMENT_ROI, *_PARCH_HSV) < 0.35:
         return False
-    _, right_parch, _, _ = _stats(CHOICE_EVENT_RIGHT_PARCHMENT_ROI)
-    if right_parch < 0.35:
+    if roi_hsv_pixel_ratio(ref_img, CHOICE_EVENT_RIGHT_PARCHMENT_ROI, *_PARCH_HSV) < 0.35:
         return False
 
-    gap_blue, gap_parch, _, gap_v = _stats(CHOICE_EVENT_CENTER_GAP_ROI)
+    gap_v = mean_hsv_v(ref_img, CHOICE_EVENT_CENTER_GAP_ROI)
+    gap_parch = roi_hsv_pixel_ratio(ref_img, CHOICE_EVENT_CENTER_GAP_ROI, *_PARCH_HSV)
+    gap_blue = roi_hsv_pixel_ratio(ref_img, CHOICE_EVENT_CENTER_GAP_ROI, *_BLUE_HSV)
     if gap_v > 95.0 or gap_parch >= 0.15 or gap_blue >= 0.15:
         return False
 
-    _, _, title_steel, _ = _stats(CHOICE_EVENT_TITLE_ROI)
-    if title_steel < 0.25:
+    if roi_hsv_pixel_ratio(ref_img, CHOICE_EVENT_TITLE_ROI, *_STEEL_HSV) < 0.25:
         return False
 
     return True
@@ -240,7 +212,7 @@ def detect_resident_choice_event(
         return None
 
     combined = f"{title_text} {left_text} {right_text}"
-    if any(kw in combined for kw in CHOICE_EVENT_HAZARD_KEYWORDS):
+    if contains_any_keyword(combined, CHOICE_EVENT_HAZARD_KEYWORDS):
         return None
 
     left_candidate = (

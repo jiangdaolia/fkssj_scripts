@@ -28,7 +28,7 @@ from backend.vision.artifacts import RollingJsonlTrajectoryLogger
 from backend.vision.calibration import REF_TITLE_H, VerifiedAnchorProof
 from backend.vision.choice_event import detect_resident_choice_event
 from backend.vision.humanized_input import HumanizedInputDriver
-from backend.vision.pipeline import has_red_back_btn
+from backend.vision.primitives import has_red_back_btn, sleep_clock_interruptible
 from backend.vision.ports import (
     CapturedFrame,
     HudAnchorCheckResult,
@@ -300,10 +300,8 @@ class HudGate:
             raise OperationInterruptedError(reason, signal_kind=reason)
 
     def _sleep_interruptible(self, duration_s: float) -> None:
-        if duration_s <= 0.0:
-            self._raise_if_interrupted()
-            return
-        self.ports.clock.sleep_interruptible(
+        sleep_clock_interruptible(
+            self.ports.clock,
             duration_s,
             interrupt_check=self._check_interrupt,
             slice_s=self.config.wait_slice_s,
@@ -510,7 +508,8 @@ class HudGate:
     def _classify_world_overlay(
         self, frame: CapturedFrame
     ) -> WorldOverlayClassification | None:
-        classifier = getattr(self.ports.vision, "classify_world_overlay", None)
+        world_safety = getattr(self.ports.vision, "world_safety", None)
+        classifier = getattr(world_safety, "classify_world_overlay", None)
         if not callable(classifier):
             return None
         return classifier(frame.frame_bgr, frame_id=frame.frame_id)

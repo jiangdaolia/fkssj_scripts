@@ -324,9 +324,10 @@ def _republish_fleet_select_layer_a_hazards(
     frame: CapturedFrame,
 ) -> None:
     ports = getattr(ctx, "ports", None)
+    world_safety = getattr(ports.vision, "world_safety", None) if ports is not None else None
     detector = (
-        getattr(ports.vision, "detect_layer_a_hazards", None)
-        if ports is not None
+        getattr(world_safety, "detect_layer_a_hazards", None)
+        if world_safety is not None
         else None
     )
     if callable(detector):
@@ -369,9 +370,10 @@ def repair_fleets_in_select_modal(
         )
 
     ports = getattr(ctx, "ports", None)
+    world_safety = getattr(ports.vision, "world_safety", None) if ports is not None else None
     issuer = (
-        getattr(ports.vision, "issue_fleet_free_repair_proof", None)
-        if ports is not None
+        getattr(world_safety, "issue_fleet_free_repair_proof", None)
+        if world_safety is not None
         else None
     )
     clicker = (

@@ -122,7 +122,7 @@ def test_radar_proof_lets_pin_inside_layer_b_or_c_be_clicked_once_with_jsonl_aud
     with pytest.raises(ForbiddenClickError):
         driver.click(*pin, label="plain_pin")
 
-    proof = bundle.vision.issue_radar_fullscreen_map_proof(
+    proof = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(
         frame.frame_bgr, frame_id=frame_id, target=pin
     )
     assert proof is not None
@@ -168,7 +168,7 @@ def test_context_proof_cannot_be_hand_built_or_tampered_or_replayed(tmp_path: Pa
             nonce="forged",
         )
 
-    proof = bundle.vision.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id=frame_id, target=(792.0, 520.0))
+    proof = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id=frame_id, target=(792.0, 520.0))
     assert proof is not None
     moved = dataclasses.replace(proof, x=800.0, y=980.0)
     with pytest.raises(ContextProofRejectedError):
@@ -183,16 +183,16 @@ def test_context_proof_cannot_be_hand_built_or_tampered_or_replayed(tmp_path: Pa
         driver.click_with_context_proof(proof, label="replay")
 
     # 同帧多枚证明：任一被消费后同帧其余证明一并作废（单帧单次消费）
-    p1 = bundle.vision.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id="radar_1", target=(792.0, 520.0))
-    p2 = bundle.vision.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id="radar_1", target=(668.0, 955.0))
+    p1 = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id="radar_1", target=(792.0, 520.0))
+    p2 = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id="radar_1", target=(668.0, 955.0))
     assert p1 is not None and p2 is not None
     driver.click_with_context_proof(p1, label="radar_1_first")
     with pytest.raises(ContextProofRejectedError):
         driver.click_with_context_proof(p2, label="radar_1_sibling")
 
     # 新帧签发即作废旧帧未消费证明（单帧绑定）
-    stale = bundle.vision.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id="radar_2", target=(792.0, 520.0))
-    fresh = bundle.vision.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id="radar_3", target=(792.0, 520.0))
+    stale = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id="radar_2", target=(792.0, 520.0))
+    fresh = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id="radar_3", target=(792.0, 520.0))
     assert stale is not None and fresh is not None
     with pytest.raises(ContextProofRejectedError):
         driver.click_with_context_proof(stale, label="stale_frame")
@@ -209,18 +209,18 @@ def test_context_proof_rejects_out_of_tolerance_target_and_missing_audit_sink(tm
     frame = bundle.window.capture_frame()
     driver = bundle.humanized_input
 
-    proof = bundle.vision.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id=frame_id, target=(792.0, 520.0))
+    proof = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id=frame_id, target=(792.0, 520.0))
     assert proof is not None
     with pytest.raises(ContextProofRejectedError):
         driver.click_with_context_proof(proof, x=792.0, y=537.0, label="too_far")
 
-    within = bundle.vision.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id="radar_b", target=(792.0, 520.0))
+    within = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id="radar_b", target=(792.0, 520.0))
     assert within is not None
     driver.click_with_context_proof(within, x=800.0, y=530.0, label="within_16px")
     assert [(c.x, c.y) for c in bundle.raw_input.clicks] == [(800.0, 530.0)]
 
     driver.set_context_click_audit_sink(None)
-    unaudited = bundle.vision.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id="radar_c", target=(792.0, 520.0))
+    unaudited = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id="radar_c", target=(792.0, 520.0))
     assert unaudited is not None
     with pytest.raises(ContextProofRejectedError):
         driver.click_with_context_proof(unaudited, label="no_audit")
@@ -242,7 +242,7 @@ def test_context_proof_click_jitter_stays_inside_16px_and_never_leaves_exempted_
     bundle.ocr.register(None, "radar_title", [OcrLine("联盟情报7级", 0.99)])
     bundle.ocr.register(None, "radar_refresh_top", [OcrLine("下次刷新时间 00:40:30", 0.99)])
     for idx in range(20):
-        proof = bundle.vision.issue_radar_fullscreen_map_proof(frame, frame_id=f"jitter_{idx}", target=(668.0, 955.0))
+        proof = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame, frame_id=f"jitter_{idx}", target=(668.0, 955.0))
         assert proof is not None
         bundle.humanized_input.click_with_context_proof(proof, safe_radius_px=40.0, label="jitter")
     for click in bundle.raw_input.clicks:
@@ -266,7 +266,7 @@ def test_context_proof_jitter_near_unexempted_zone_boundary_resamples_safely(tmp
     bundle.ocr.register(None, "radar_title", [OcrLine("联盟情报9级", 0.99)])
     bundle.ocr.register(None, "radar_refresh_top", [OcrLine("下次刷新时间 00:40:30", 0.99)])
     for idx in range(50):
-        proof = bundle.vision.issue_radar_fullscreen_map_proof(
+        proof = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(
             frame, frame_id=f"edge_jitter_{idx}", target=(670.0, 656.0)
         )
         assert proof is not None
@@ -314,7 +314,7 @@ def test_radar_proof_is_refused_on_non_matching_frames_or_targets(
     if case == "shortage_modal":
         bundle.ocr.register(case, "shortage_modal_title", [OcrLine("所需产品不足", 0.99)])
 
-    assert bundle.vision.issue_radar_fullscreen_map_proof(frame, frame_id=case, target=target) is None
+    assert bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame, frame_id=case, target=target) is None
 
 
 # ---------------------------------------------------------------------------
@@ -356,7 +356,7 @@ def test_world_cta_proof_targets_blue_action_button_and_is_audited(tmp_path: Pat
         [("打捞资源", (148, 425, 290, 465)), ("打捞奖励", (148, 505, 250, 535)), ("打捞", (400, 790, 490, 840))],
     )
 
-    proof = bundle.vision.issue_world_target_cta_proof(frame, frame_id="salvage")
+    proof = bundle.vision.world_safety.issue_world_target_cta_proof(frame, frame_id="salvage")
     assert proof is not None
     assert proof.context_kind == "world_target_cta"
     assert proof.action_word == "打捞"
@@ -387,7 +387,7 @@ def test_world_cta_proof_lets_dynamic_button_inside_layer_c_through_once(tmp_pat
         bundle.humanized_input.click(445.0, 1247.0, label="plain_cta")
     assert plain.value.zone_name == "shortage_modal_buy_diamond"
 
-    proof = bundle.vision.issue_world_target_cta_proof(frame, frame_id="occupy_low")
+    proof = bundle.vision.world_safety.issue_world_target_cta_proof(frame, frame_id="occupy_low")
     assert proof is not None
     assert proof.exempted_zones == frozenset({"shortage_modal_buy_diamond"})
     bundle.humanized_input.click_with_context_proof(proof, label="occupy_cta")
@@ -440,8 +440,8 @@ def test_world_cta_proof_is_refused_for_paid_or_non_matching_popups(
         lines = [("打捞", (400, 790, 490, 840))]
     bundle = _world_bundle(tmp_path, frame, case, lines)
 
-    assert bundle.vision.issue_world_target_cta_proof(frame, frame_id=case) is None
-    verification = bundle.vision.locate_world_target_cta(frame, frame_id=case)
+    assert bundle.vision.world_safety.issue_world_target_cta_proof(frame, frame_id=case) is None
+    verification = bundle.vision.world_safety.locate_world_target_cta(frame, frame_id=case)
     if expected_reason is None:
         # 弹窗本身验真通过，但动作钮落在 Layer A（顶栏钻石栏）内 -> 任何证明永不豁免
         assert verification.verified is True
@@ -468,7 +468,7 @@ def test_live_layer_a_hazards_block_every_click_even_where_no_static_zone_exists
         "hazard",
         [("购买", (283, 881, 346, 918)), ("前往获取", (525, 897, 650, 934)), ("加速", (472, 971, 521, 999))],
     )
-    hazards = bundle.vision.detect_layer_a_hazards(hazard_frame, frame_id="hazard")
+    hazards = bundle.vision.world_safety.detect_layer_a_hazards(hazard_frame, frame_id="hazard")
     kinds = {h.kind for h in hazards}
     assert kinds == {"refugee_item_diamond_buy", "march_ring_speedup"}
 
@@ -481,12 +481,12 @@ def test_live_layer_a_hazards_block_every_click_even_where_no_static_zone_exists
 
     idle = make_world_map_idle_frame(store)
     bundle.ocr.register("idle", "world_popup_scan", [])
-    assert bundle.vision.detect_layer_a_hazards(idle, frame_id="idle") == ()
+    assert bundle.vision.world_safety.detect_layer_a_hazards(idle, frame_id="idle") == ()
     bundle.humanized_input.click(316.0, 915.0, label="after_clear")
     assert len(bundle.raw_input.clicks) == 1
 
     # 回到基地干净主界面（四锚点正向验真）同样使世界场景在场付费区公告失效，绝不误伤基地点击
-    bundle.vision.detect_layer_a_hazards(hazard_frame, frame_id="hazard_again")
+    bundle.vision.world_safety.detect_layer_a_hazards(hazard_frame, frame_id="hazard_again")
     with pytest.raises(ForbiddenClickError):
         bundle.humanized_input.click(316.0, 915.0, label="hazard_again")
     assert bundle.vision.check_clean_hud(make_clean_hud_frame(store)).is_clean_hud is True
@@ -504,7 +504,7 @@ def test_context_click_audit_can_be_merged_into_account_rolling_trajectory(tmp_p
         TrajectoryContextClickAuditSink(logger, account_id=7, epoch="ep-1")
     )
     frame = bundle.window.capture_frame()
-    proof = bundle.vision.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id=frame_id, target=(792.0, 520.0))
+    proof = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame.frame_bgr, frame_id=frame_id, target=(792.0, 520.0))
     assert proof is not None
     bundle.humanized_input.click_with_context_proof(proof, label="radar_pin")
 
@@ -534,7 +534,7 @@ def test_reward_overlay_with_garbled_title_and_diamond_card_not_flagged_as_paid_
             ("购买", (310, 520, 390, 560)),
         ],
     )
-    overlay = bundle.vision.classify_world_overlay(frame, frame_id="reward_diamond")
+    overlay = bundle.vision.world_safety.classify_world_overlay(frame, frame_id="reward_diamond")
     assert overlay is None or overlay.kind != "paid_hazard_subcard"
 
 
@@ -549,7 +549,7 @@ def test_orange_reward_card_on_radar_bottom_card_does_not_spoof_red_back_button(
     # 在左下角绘制与实机橙色品质卡片一致的橙色（HSV H=11, S=210, V=220）覆盖 _RED_BACK_ROI 大部区域
     orange_bgr = cv2.cvtColor(np.uint8([[[11, 210, 220]]]), cv2.COLOR_HSV2BGR)[0, 0].tolist()
     cv2.rectangle(frame, (52, 1512), (168, 1632), tuple(int(c) for c in orange_bgr), thickness=-1)
-    ver = bundle.vision.verify_radar_fullscreen_map(frame, frame_id=frame_id)
+    ver = bundle.vision.world_safety.verify_radar_fullscreen_map(frame, frame_id=frame_id)
     assert ver.verified is True
     assert ver.bottom_card_open is True
     assert ver.red_back_visible is False
@@ -579,13 +579,13 @@ def test_world_cta_tight_button_ocr_recovers_garbled_full_scan_and_rejects_paid(
         [OcrLine("打捞", 1.0, (90, 24, 165, 68))],
     )
 
-    proof = bundle.vision.issue_world_target_cta_proof(frame, frame_id="salvage_garbled")
+    proof = bundle.vision.world_safety.issue_world_target_cta_proof(frame, frame_id="salvage_garbled")
     assert proof is not None
     assert proof.action_word == "打捞"
     assert proof.x == pytest.approx(444.5, abs=2.0)
     assert proof.y == pytest.approx(1120.5, abs=2.0)
 
-    overlay = bundle.vision.classify_world_overlay(frame, frame_id="salvage_garbled")
+    overlay = bundle.vision.world_safety.classify_world_overlay(frame, frame_id="salvage_garbled")
     assert overlay is not None
     assert overlay.kind == "world_target_popup"
     assert overlay.dismiss_pt is not None
@@ -602,8 +602,8 @@ def test_world_cta_tight_button_ocr_recovers_garbled_full_scan_and_rejects_paid(
         "world_popup_cta_btn",
         [OcrLine("购买", 0.99, (90, 24, 165, 68))],
     )
-    assert bundle_paid.vision.issue_world_target_cta_proof(frame, frame_id="salvage_paid_btn") is None
-    assert bundle_paid.vision.classify_world_overlay(frame, frame_id="salvage_paid_btn") is None
+    assert bundle_paid.vision.world_safety.issue_world_target_cta_proof(frame, frame_id="salvage_paid_btn") is None
+    assert bundle_paid.vision.world_safety.classify_world_overlay(frame, frame_id="salvage_paid_btn") is None
 
 
 def test_radar_title_roi_covers_two_digit_level_without_clipping_progress_bar(tmp_path: Path) -> None:
@@ -621,9 +621,9 @@ def test_radar_title_roi_covers_two_digit_level_without_clipping_progress_bar(tm
     bundle.ocr.register(None, "radar_title", [OcrLine("联盟情报12级", 0.5)])
     frame = bundle.window.capture_frame().frame_bgr
 
-    ver = bundle.vision.verify_radar_fullscreen_map(frame, frame_id=frame_id)
+    ver = bundle.vision.world_safety.verify_radar_fullscreen_map(frame, frame_id=frame_id)
     assert ver.verified is True
     assert ver.level == 12
     assert ver.reasons == ()
-    proof = bundle.vision.issue_radar_fullscreen_map_proof(frame, frame_id=frame_id, target=(420.0, 620.0))
+    proof = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame, frame_id=frame_id, target=(420.0, 620.0))
     assert proof is not None

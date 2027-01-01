@@ -375,10 +375,11 @@ class ActivityWeekOrderDeliverTask(BaseAutonomousTask):
                 },
             )
 
-        entry_verifier = getattr(ports.vision, "verify_activity_week_order_entry", None)
-        scroll_verifier = getattr(ports.vision, "verify_world_right_col_scroll", None)
+        right_col = getattr(ports.vision, "right_col", None)
+        entry_verifier = getattr(right_col, "verify_week_order_entry", None)
+        scroll_verifier = getattr(right_col, "verify_scroll", None)
         diag_getter = getattr(
-            ports.vision, "get_last_week_order_entry_diagnostics", None
+            right_col, "get_last_week_order_diagnostics", None
         )
         clicker = getattr(ports.input_driver, "click_with_context_proof", None)
         dragger = getattr(ports.input_driver, "drag_with_context_proof", None)

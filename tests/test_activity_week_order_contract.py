@@ -24,8 +24,11 @@ from backend.engine.modules.activity.week_order import (
 )
 from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
-from backend.vision.pipeline import _load_week_order_entry_template
 from backend.vision.ports import CapturedFrame, OcrLine
+from backend.vision.right_col_entry import (
+    WEEK_ORDER_ENTRY_SPEC,
+    load_right_col_entry_template,
+)
 from backend.vision.templates import VisionTemplateStore
 from tests.helpers.task_contract_matrix import (
     CONTRACT_MATRIX_CASE_IDS,
@@ -79,7 +82,7 @@ def _build_week_order_contract_harness(
     clean_hud = make_clean_hud_frame(tpl_store)
     hud_with_entry = clean_hud.copy()
     if event_open:
-        loaded_tpl = _load_week_order_entry_template()
+        loaded_tpl = load_right_col_entry_template(WEEK_ORDER_ENTRY_SPEC)
         assert loaded_tpl is not None
         tpl, _edges, _fg = loaded_tpl
         th, tw = tpl.shape[:2]

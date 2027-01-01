@@ -138,19 +138,19 @@ def test_every_fixture_frame_issues_exactly_the_expected_proofs_and_overlay_clas
 
     # 1. radar_fullscreen_map：海图帧对右侧禁区与他屏禁区重叠图钉签发，其余帧一律拒签
     for pin in (RIGHT_COL_PIN, LAYER_C_OVERLAP_PIN):
-        proof = vision.issue_radar_fullscreen_map_proof(frame, frame_id=frame_id, target=pin)
+        proof = vision.world_safety.issue_radar_fullscreen_map_proof(frame, frame_id=frame_id, target=pin)
         if frame_id in RADAR_FRAMES:
-            assert proof is not None, vision.verify_radar_fullscreen_map(frame, frame_id=frame_id)
+            assert proof is not None, vision.world_safety.verify_radar_fullscreen_map(frame, frame_id=frame_id)
             assert proof.exempted_zones <= {"right_shop_and_packs_col", "material_selectable_pack_use"}
             assert all(forbidden_zone_layer(z) in {"B", "C"} for z in proof.exempted_zones)
         else:
             assert proof is None
 
     # 2. world_target_cta：仅白名单动作钮弹窗签发，落点在参考中心 16px 内
-    cta = vision.issue_world_target_cta_proof(frame, frame_id=frame_id)
+    cta = vision.world_safety.issue_world_target_cta_proof(frame, frame_id=frame_id)
     if frame_id in CTA_FRAMES:
         word, (rx, ry) = CTA_FRAMES[frame_id]
-        assert cta is not None, vision.locate_world_target_cta(frame, frame_id=frame_id)
+        assert cta is not None, vision.world_safety.locate_world_target_cta(frame, frame_id=frame_id)
         assert cta.action_word == word
         assert math.hypot(cta.x - rx, cta.y - ry) <= 16.0, (cta.x, cta.y)
         assert all(forbidden_zone_layer(z) != "A" for z in cta.exempted_zones)
@@ -158,7 +158,7 @@ def test_every_fixture_frame_issues_exactly_the_expected_proofs_and_overlay_clas
         assert cta is None
 
     # 3. HudGate 浮层白名单分类
-    overlay = vision.classify_world_overlay(frame, frame_id=frame_id)
+    overlay = vision.world_safety.classify_world_overlay(frame, frame_id=frame_id)
     expected_overlay = OVERLAY_FRAMES.get(frame_id)
     assert (overlay.kind if overlay is not None else None) == expected_overlay
     if overlay is not None and overlay.dismiss_pt is not None:
@@ -166,7 +166,7 @@ def test_every_fixture_frame_issues_exactly_the_expected_proofs_and_overlay_clas
         assert bundle.template_store.calibration.check_forbidden_click(dx, dy) is None
 
     # 4. Layer A 在场付费区识别
-    hazards = {h.kind for h in vision.detect_layer_a_hazards(frame, frame_id=frame_id)}
+    hazards = {h.kind for h in vision.world_safety.detect_layer_a_hazards(frame, frame_id=frame_id)}
     assert HAZARD_FRAMES.get(frame_id, set()) <= hazards
     if frame_id in RADAR_FRAMES or frame_id in CTA_FRAMES:
         assert hazards == set()
@@ -187,7 +187,7 @@ def test_fixture_radar_pins_in_layer_b_and_c_are_clicked_once_with_audit_and_pla
         assert exc.value.zone_name == zone
 
     for pin in (RIGHT_COL_PIN, LAYER_C_OVERLAP_PIN):
-        proof = bundle.vision.issue_radar_fullscreen_map_proof(frame, frame_id=frame_id, target=pin)
+        proof = bundle.vision.world_safety.issue_radar_fullscreen_map_proof(frame, frame_id=frame_id, target=pin)
         assert proof is not None
         driver.click_with_context_proof(proof, label="fixture_pin")
 
@@ -207,7 +207,7 @@ def test_fixture_proofs_reject_replay_tamper_out_of_tolerance_and_wrong_frames(t
     bundle = _bundle(["08_world_popup_salvage_box"], tmp_path)
     driver = bundle.humanized_input
 
-    cta = bundle.vision.issue_world_target_cta_proof(frames["08_world_popup_salvage_box"], frame_id="08_world_popup_salvage_box")
+    cta = bundle.vision.world_safety.issue_world_target_cta_proof(frames["08_world_popup_salvage_box"], frame_id="08_world_popup_salvage_box")
     assert cta is not None
     with pytest.raises(ContextProofRejectedError):
         driver.click_with_context_proof(dataclasses.replace(cta, y=cta.y + 400.0), label="tampered")
@@ -217,10 +217,10 @@ def test_fixture_proofs_reject_replay_tamper_out_of_tolerance_and_wrong_frames(t
         driver.click_with_context_proof(cta, label="replay_after_burn")
 
     # 海图证明拿到大地图弹窗帧 / 大地图 CTA 证明拿到海图帧：均拒签
-    assert bundle.vision.issue_radar_fullscreen_map_proof(
+    assert bundle.vision.world_safety.issue_radar_fullscreen_map_proof(
         frames["08_world_popup_salvage_box"], frame_id="08_world_popup_salvage_box", target=RIGHT_COL_PIN
     ) is None
-    assert bundle.vision.issue_world_target_cta_proof(
+    assert bundle.vision.world_safety.issue_world_target_cta_proof(
         frames["03_radar_pin_box_selected"], frame_id="03_radar_pin_box_selected"
     ) is None
     assert bundle.raw_input.clicks == ()
@@ -234,8 +234,8 @@ def test_fixture_buy_diamond_subcard_is_absolutely_blocked_for_every_click_path(
     bundle = _bundle([frame_id], tmp_path)
     frame = load_world_radar_frames()[frame_id]
 
-    assert bundle.vision.issue_world_target_cta_proof(frame, frame_id=frame_id) is None
-    hazards = bundle.vision.detect_layer_a_hazards(frame, frame_id=frame_id)
+    assert bundle.vision.world_safety.issue_world_target_cta_proof(frame, frame_id=frame_id) is None
+    hazards = bundle.vision.world_safety.detect_layer_a_hazards(frame, frame_id=frame_id)
     buy = next(h for h in hazards if h.kind == "refugee_item_diamond_buy")
     assert buy.contains(316.0, 915.0)
     with pytest.raises(ForbiddenClickError) as exc:

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import math
+import time
 
 import cv2
 import numpy as np
@@ -24,7 +26,7 @@ from backend.vision.calibration import (
     REF_WIN_W,
     VisionCalibration,
 )
-from backend.vision.ports import FloaterDetection, OcrLine
+from backend.vision.ports import FloaterDetection, OcrLine, RuntimeClock
 
 # 屏幕左右极边缘预留宽度：贴边截断半截的漂浮物交给相邻平移停靠点处理
 _CANVAS_EDGE_MARGIN_PX = 22
@@ -351,177 +353,302 @@ def has_green_checkmark_near(
     return int(np.sum(green_px)) >= int(min_green_px)
 
 
+class CooldownTracker:
+    """带漂移速度补偿的时空冷却去重表（默认 R=56px, TTL=3.0s）。"""
+
+    def __init__(
+        self,
+        *,
+        radius_px: float = 56.0,
+        ttl_sec: float = 3.0,
+        clock: RuntimeClock | None = None,
+    ) -> None:
+        self.radius_px = float(radius_px)
+        self.ttl_sec = float(ttl_sec)
+        self._clock = clock
+        self._records: list[tuple[float, float, float, float, float]] = []
+
+    def _now(self, now: float | None = None) -> float:
+        if now is not None:
+            return float(now)
+        if self._clock is not None:
+            return float(self._clock.monotonic())
+        return time.monotonic()
+
+    def is_cooled_down(self, x: float, y: float, now: float | None = None) -> bool:
+        t = self._now(now)
+        self._records = [r for r in self._records if (t - r[4]) <= self.ttl_sec]
+        for rx, ry, vx, vy, ts in self._records:
+            dt = max(0.0, t - ts)
+            px = rx + vx * dt
+            py = ry + vy * dt
+            if math.hypot(x - px, y - py) < self.radius_px:
+                return True
+        return False
+
+    def record(
+        self,
+        x: float,
+        y: float,
+        *,
+        vx: float = 0.0,
+        vy: float = 0.0,
+        now: float | None = None,
+    ) -> None:
+        t = self._now(now)
+        self._records.append((float(x), float(y), float(vx), float(vy), t))
+
+    def clear(self) -> None:
+        self._records.clear()
+
+
+class FloaterDetector:
+    """视觉层单一权威海面漂浮物检测器（统一支持 `full_sea` 全海面与多边形锚点模式）。
+
+    所有漂浮物检测均经过同一套核心链路：
+    1. 统一纯蓝海水与水下暗影 HSV 反向分割；
+    2. 作业区掩码（`full_sea` 动态 HUD/跑马灯/建筑/泊位隔离，或多边形锚点静态安全带）；
+    3. 形态学清洗与连通域提取、绿勾已标记过滤、卡通深描边/异色本体/波纹复核；
+    4. 10 类付费黑名单只读标注或过滤 + NMS 去重 + 安全优先排序。
+    """
+
+    def __init__(
+        self,
+        *,
+        calibration: VisionCalibration = DEFAULT_CALIBRATION,
+        anchor: str = "full_sea",
+        erode_px: int | None = None,
+    ) -> None:
+        self.calibration = calibration
+        self.anchor = str(anchor)
+        self.erode_px = erode_px
+        self._is_full_sea = self.anchor == "full_sea"
+        if self._is_full_sea:
+            self.raw_mask = build_full_sea_playfield_mask(calibration)
+            erode = 20 if erode_px is None else max(0, int(erode_px))
+            if erode > 0:
+                self.safe_mask = cv2.erode(
+                    self.raw_mask,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode * 2 + 1, erode * 2 + 1)),
+                )
+            else:
+                self.safe_mask = self.raw_mask.copy()
+        else:
+            self.raw_mask, self.safe_mask = calibration.build_sea_mask(
+                anchor=self.anchor, erode_px=erode_px
+            )
+
+    def detect(
+        self,
+        frame_ref: np.ndarray,
+        *,
+        include_forbidden_candidates: bool | None = None,
+    ) -> tuple[list[FloaterDetection], int]:
+        """检测未标记海面漂浮物，返回 `(detections, skipped_green_checked_count)`。"""
+        if frame_ref.shape[:2] != (REF_WIN_H, REF_WIN_W):
+            raise ValueError(
+                f"FloaterDetector requires normalized {REF_WIN_W}x{REF_WIN_H} frame, "
+                f"got {frame_ref.shape[:2]}"
+            )
+
+        allow_forbidden = (
+            self._is_full_sea
+            if include_forbidden_candidates is None
+            else bool(include_forbidden_candidates)
+        )
+
+        hsv = cv2.cvtColor(frame_ref, cv2.COLOR_BGR2HSV)
+        h_ch, s_ch, v_ch = cv2.split(hsv)
+        sea = _compute_sea_mask(h_ch, s_ch, v_ch)
+
+        if self._is_full_sea:
+            play_mask = _exclude_system_marquee(self.raw_mask, h_ch, v_ch)
+            if play_mask is self.raw_mask:
+                safe_center_mask = self.safe_mask
+            else:
+                erode = 20 if self.erode_px is None else max(0, int(self.erode_px))
+                safe_center_mask = (
+                    cv2.erode(
+                        play_mask,
+                        cv2.getStructuringElement(
+                            cv2.MORPH_ELLIPSE, (erode * 2 + 1, erode * 2 + 1)
+                        ),
+                    )
+                    if erode > 0
+                    else play_mask
+                )
+            struct_mask = _build_island_structure_exclusion_mask(sea, play_mask=play_mask)
+            berth_mask = _build_seabeast_berth_exclusion_mask(
+                h_ch, s_ch, v_ch, sea, play_mask, struct_mask
+            )
+            struct_mask = struct_mask | berth_mask
+        else:
+            play_mask = self.raw_mask
+            safe_center_mask = self.safe_mask
+            struct_mask = None
+
+        green_px = (
+            _compute_green_check_mask(h_ch, s_ch, v_ch) & (play_mask > 0)
+            if self._is_full_sea
+            else None
+        )
+
+        fg_play = ((~sea) & (play_mask > 0)).astype(np.uint8) * 255
+        fg_play = cv2.morphologyEx(
+            fg_play, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        )
+        fg_filtered = fg_play & (~struct_mask) if struct_mask is not None else fg_play
+        cand_u8 = cv2.morphologyEx(
+            fg_filtered,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+        )
+
+        num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(cand_u8, connectivity=8)
+
+        boxes: list[list[int]] = []
+        scores: list[float] = []
+        candidates: list[_FloaterCandidate] = []
+        skipped_green = 0
+
+        for idx in range(1, num_labels):
+            x = int(stats[idx, cv2.CC_STAT_LEFT])
+            y = int(stats[idx, cv2.CC_STAT_TOP])
+            w = int(stats[idx, cv2.CC_STAT_WIDTH])
+            hh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+            area = int(stats[idx, cv2.CC_STAT_AREA])
+            cx = int(round(centroids[idx][0]))
+            cy = int(round(centroids[idx][1]))
+
+            if area < _MIN_CAND_AREA or area > _MAX_CAND_AREA:
+                continue
+            if w < _MIN_CAND_DIM or hh < _MIN_CAND_DIM or w > _MAX_CAND_W or hh > _MAX_CAND_H:
+                continue
+            if max(w / max(1, hh), hh / max(1, w)) > _MAX_ASPECT_RATIO:
+                continue
+            if not (0 <= cy < REF_WIN_H and 0 <= cx < REF_WIN_W):
+                continue
+            if safe_center_mask[cy, cx] == 0:
+                continue
+
+            # 跳过正上方已出现绿色对勾 ✔ 的已标记漂浮物（仅 full_sea 巡航模式启用）
+            if green_px is not None:
+                gx1, gy1 = max(0, cx - 36), max(0, y - 58)
+                gx2, gy2 = min(REF_WIN_W, cx + 36), min(REF_WIN_H, y + 26)
+                if int(np.sum(green_px[gy1:gy2, gx1:gx2])) >= _MIN_GREEN_CHECK_PX:
+                    skipped_green += 1
+                    continue
+
+            tx1, ty1 = max(0, x - 2), max(0, y - 2)
+            tx2, ty2 = min(REF_WIN_W, x + w + 2), min(REF_WIN_H, y + hh + 2)
+            th = h_ch[ty1:ty2, tx1:tx2]
+            ts = s_ch[ty1:ty2, tx1:tx2]
+            tv = v_ch[ty1:ty2, tx1:tx2]
+
+            # 跳过绿勾圆圈本体连通域（仅 full_sea 巡航模式启用）
+            if green_px is not None and float(np.mean(green_px[ty1:ty2, tx1:tx2])) > 0.18:
+                skipped_green += 1
+                continue
+
+            outline_r = float(np.mean(tv < 145))
+            non_sea = (((th < 96) | (th > 118)) & (ts > 35) & (tv > 70)) | ((ts > 180) & (tv > 75))
+            color_r = float(np.mean(non_sea))
+            bright_body_r = float(np.mean((ts < 52) & (tv > 185)))
+            sat_p90 = float(np.percentile(ts, 90))
+
+            rx1, ry1 = max(0, x - 14), max(0, y - 14)
+            rx2, ry2 = min(REF_WIN_W, x + w + 14), min(REF_WIN_H, y + hh + 14)
+            ripple_r = float(np.mean((s_ch[ry1:ry2, rx1:rx2] < 65) & (v_ch[ry1:ry2, rx1:rx2] > 200)))
+
+            # 外扩海水环带占比：full_sea 模式下要求漂浮物孤立处于海面之中，隔离贴岸建筑碎片
+            if self._is_full_sea:
+                ox1, oy1 = max(0, x - 28), max(0, y - 28)
+                ox2, oy2 = min(REF_WIN_W, x + w + 28), min(REF_WIN_H, y + hh + 28)
+                ring_mask = np.ones((oy2 - oy1, ox2 - ox1), dtype=bool)
+                ix1, iy1 = max(0, x - 4) - ox1, max(0, y - 4) - oy1
+                ix2, iy2 = min(REF_WIN_W, x + w + 4) - ox1, min(REF_WIN_H, y + hh + 4) - oy1
+                ring_mask[iy1:iy2, ix1:ix2] = False
+                valid_ring = ring_mask & (play_mask[oy1:oy2, ox1:ox2] > 0)
+                valid_ring_px = int(np.sum(valid_ring))
+                if valid_ring_px < _MIN_RING_VALID_PX:
+                    continue
+                sea_ring_r = float(np.sum(sea[oy1:oy2, ox1:ox2] & valid_ring)) / float(valid_ring_px)
+                if sea_ring_r < _MIN_SEA_RING_RATIO:
+                    continue
+            else:
+                sea_ring_r = 1.0
+
+            # 纯白孤立浪花：无深色描边且无异色本体
+            if outline_r < 0.015 and color_r < 0.05:
+                continue
+            # 水下冷蓝鱼影：无异色本体、无浅白波纹环、无亮色漂浮体
+            if color_r < 0.025 and ripple_r < 0.045 and bright_body_r < 0.06:
+                continue
+
+            forbidden = self.calibration.check_forbidden_click(cx, cy)
+            if forbidden is not None and not allow_forbidden:
+                continue
+
+            score = min(
+                1.0,
+                outline_r * 2.5
+                + color_r * 2.2
+                + ripple_r * 1.8
+                + bright_body_r * 1.4
+                + sea_ring_r * 0.25,
+            )
+            boxes.append([x, y, w, hh])
+            scores.append(float(score))
+            candidates.append(
+                _FloaterCandidate(
+                    cx=cx,
+                    cy=cy,
+                    area=area,
+                    ripple_ratio=ripple_r,
+                    sat_p90=sat_p90,
+                    sea_ring_ratio=sea_ring_r,
+                    forbidden_zone=forbidden,
+                )
+            )
+
+        detections: list[FloaterDetection] = []
+        if boxes:
+            keep = cv2.dnn.NMSBoxes(boxes, scores, score_threshold=0.18, nms_threshold=0.35)
+            if len(keep) > 0:
+                for k in np.array(keep).flatten():
+                    idx_k = int(k)
+                    x, y, w, hh = boxes[idx_k]
+                    cand = candidates[idx_k]
+                    detections.append(
+                        FloaterDetection(
+                            cx=cand.cx,
+                            cy=cand.cy,
+                            bbox=(x, y, x + w, y + hh),
+                            area=cand.area,
+                            score=round(scores[idx_k], 3),
+                            ripple_ratio=round(cand.ripple_ratio, 3),
+                            sat_p90=round(cand.sat_p90, 1),
+                            forbidden_zone=cand.forbidden_zone,
+                            sea_ring_ratio=round(cand.sea_ring_ratio, 3),
+                        )
+                    )
+
+        # 优先排序：直接安全可点目标在前，需微平移目标在后；同组按高分优先
+        detections.sort(key=lambda d: (d.forbidden_zone is not None, -d.score))
+        return detections, skipped_green
+
+
 def detect_full_sea_floaters(
     frame_ref: np.ndarray,
     *,
     calibration: VisionCalibration = DEFAULT_CALIBRATION,
     include_forbidden_candidates: bool = True,
 ) -> tuple[list[FloaterDetection], int]:
-    """在全海面作业区内检出孤立未标记漂浮物与白杆浮标。
-
-    返回 `(detections, skipped_green_checked_count)`：
-    - 严禁返回任何落入 `hud_exclusion_rects`、系统跑马灯、大块基地建筑/海兽池或已有绿勾 `✔` 的目标；
-    - 当 `include_forbidden_candidates=True` 时，落入全局 10 类付费黑名单投影区的海面目标仍会返回并标注
-      `forbidden_zone=<zone_name>`，由上层巡航器先微平移入安全中心区后再点击；
-    - 当 `include_forbidden_candidates=False` 时，直接过滤掉命中付费黑名单的候选。
-    """
-    if frame_ref.shape[:2] != (REF_WIN_H, REF_WIN_W):
-        raise ValueError(
-            f"detect_full_sea_floaters requires normalized {REF_WIN_W}x{REF_WIN_H} frame, "
-            f"got {frame_ref.shape[:2]}"
-        )
-
-    hsv = cv2.cvtColor(frame_ref, cv2.COLOR_BGR2HSV)
-    h_ch, s_ch, v_ch = cv2.split(hsv)
-
-    sea = _compute_sea_mask(h_ch, s_ch, v_ch)
-    base_play_mask = build_full_sea_playfield_mask(calibration)
-    play_mask = _exclude_system_marquee(base_play_mask, h_ch, v_ch)
-    # 质心距 HUD 禁区边缘至少内缩 20px，避免右侧商城列/左侧栏边缘半截露出的建筑碎片或烟云误报
-    safe_center_mask = cv2.erode(
-        play_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41))
+    """在全海面作业区内检出孤立未标记漂浮物与白杆浮标（委托单一权威 `FloaterDetector`）。"""
+    return FloaterDetector(calibration=calibration, anchor="full_sea").detect(
+        frame_ref,
+        include_forbidden_candidates=include_forbidden_candidates,
     )
-    struct_mask = _build_island_structure_exclusion_mask(sea, play_mask=play_mask)
-    berth_mask = _build_seabeast_berth_exclusion_mask(
-        h_ch, s_ch, v_ch, sea, play_mask, struct_mask
-    )
-    struct_mask = struct_mask | berth_mask
-    green_px = _compute_green_check_mask(h_ch, s_ch, v_ch) & (play_mask > 0)
-
-    fg_play = ((~sea) & (play_mask > 0)).astype(np.uint8) * 255
-    fg_play = cv2.morphologyEx(
-        fg_play, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    )
-    cand_u8 = cv2.morphologyEx(
-        fg_play & (~struct_mask),
-        cv2.MORPH_CLOSE,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
-    )
-
-    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(cand_u8, connectivity=8)
-
-    boxes: list[list[int]] = []
-    scores: list[float] = []
-    candidates: list[_FloaterCandidate] = []
-    skipped_green = 0
-
-    for idx in range(1, num_labels):
-        x = int(stats[idx, cv2.CC_STAT_LEFT])
-        y = int(stats[idx, cv2.CC_STAT_TOP])
-        w = int(stats[idx, cv2.CC_STAT_WIDTH])
-        hh = int(stats[idx, cv2.CC_STAT_HEIGHT])
-        area = int(stats[idx, cv2.CC_STAT_AREA])
-        cx = int(round(centroids[idx][0]))
-        cy = int(round(centroids[idx][1]))
-
-        if area < _MIN_CAND_AREA or area > _MAX_CAND_AREA:
-            continue
-        if w < _MIN_CAND_DIM or hh < _MIN_CAND_DIM or w > _MAX_CAND_W or hh > _MAX_CAND_H:
-            continue
-        if max(w / max(1, hh), hh / max(1, w)) > _MAX_ASPECT_RATIO:
-            continue
-        if not (0 <= cy < REF_WIN_H and 0 <= cx < REF_WIN_W):
-            continue
-        if safe_center_mask[cy, cx] == 0:
-            continue
-
-        # 跳过正上方已出现绿色对勾 ✔ 的已标记漂浮物
-        gx1, gy1 = max(0, cx - 36), max(0, y - 58)
-        gx2, gy2 = min(REF_WIN_W, cx + 36), min(REF_WIN_H, y + 26)
-        if int(np.sum(green_px[gy1:gy2, gx1:gx2])) >= _MIN_GREEN_CHECK_PX:
-            skipped_green += 1
-            continue
-
-        tx1, ty1 = max(0, x - 2), max(0, y - 2)
-        tx2, ty2 = min(REF_WIN_W, x + w + 2), min(REF_WIN_H, y + hh + 2)
-        th = h_ch[ty1:ty2, tx1:tx2]
-        ts = s_ch[ty1:ty2, tx1:tx2]
-        tv = v_ch[ty1:ty2, tx1:tx2]
-
-        # 跳过绿勾圆圈本体连通域
-        if float(np.mean(green_px[ty1:ty2, tx1:tx2])) > 0.18:
-            skipped_green += 1
-            continue
-
-        outline_r = float(np.mean(tv < 145))
-        non_sea = (((th < 96) | (th > 118)) & (ts > 35) & (tv > 70)) | ((ts > 180) & (tv > 75))
-        color_r = float(np.mean(non_sea))
-        bright_body_r = float(np.mean((ts < 52) & (tv > 185)))
-        sat_p90 = float(np.percentile(ts, 90))
-
-        rx1, ry1 = max(0, x - 14), max(0, y - 14)
-        rx2, ry2 = min(REF_WIN_W, x + w + 14), min(REF_WIN_H, y + hh + 14)
-        ripple_r = float(np.mean((s_ch[ry1:ry2, rx1:rx2] < 65) & (v_ch[ry1:ry2, rx1:rx2] > 200)))
-
-        # 外扩海水环带占比：要求漂浮物孤立处于海面之中，彻底隔离贴岸建筑碎片
-        ox1, oy1 = max(0, x - 28), max(0, y - 28)
-        ox2, oy2 = min(REF_WIN_W, x + w + 28), min(REF_WIN_H, y + hh + 28)
-        ring_mask = np.ones((oy2 - oy1, ox2 - ox1), dtype=bool)
-        ix1, iy1 = max(0, x - 4) - ox1, max(0, y - 4) - oy1
-        ix2, iy2 = min(REF_WIN_W, x + w + 4) - ox1, min(REF_WIN_H, y + hh + 4) - oy1
-        ring_mask[iy1:iy2, ix1:ix2] = False
-        valid_ring = ring_mask & (play_mask[oy1:oy2, ox1:ox2] > 0)
-        valid_ring_px = int(np.sum(valid_ring))
-        if valid_ring_px < _MIN_RING_VALID_PX:
-            continue
-        sea_ring_r = float(np.sum(sea[oy1:oy2, ox1:ox2] & valid_ring)) / float(valid_ring_px)
-
-        # 纯白孤立浪花：无深色描边且无异色本体
-        if outline_r < 0.015 and color_r < 0.05:
-            continue
-        # 水下冷蓝鱼影：无异色本体、无浅白波纹环、无亮色漂浮体
-        if color_r < 0.025 and ripple_r < 0.045 and bright_body_r < 0.06:
-            continue
-        if sea_ring_r < _MIN_SEA_RING_RATIO:
-            continue
-
-        forbidden = calibration.check_forbidden_click(cx, cy)
-        if forbidden is not None and not include_forbidden_candidates:
-            continue
-
-        score = min(
-            1.0,
-            outline_r * 2.5 + color_r * 2.2 + ripple_r * 1.8 + bright_body_r * 1.4 + sea_ring_r * 0.25,
-        )
-        boxes.append([x, y, w, hh])
-        scores.append(float(score))
-        candidates.append(
-            _FloaterCandidate(
-                cx=cx,
-                cy=cy,
-                area=area,
-                ripple_ratio=ripple_r,
-                sat_p90=sat_p90,
-                sea_ring_ratio=sea_ring_r,
-                forbidden_zone=forbidden,
-            )
-        )
-
-    detections: list[FloaterDetection] = []
-    if boxes:
-        keep = cv2.dnn.NMSBoxes(boxes, scores, score_threshold=0.18, nms_threshold=0.35)
-        if len(keep) > 0:
-            for k in np.array(keep).flatten():
-                idx_k = int(k)
-                x, y, w, hh = boxes[idx_k]
-                cand = candidates[idx_k]
-                detections.append(
-                    FloaterDetection(
-                        cx=cand.cx,
-                        cy=cand.cy,
-                        bbox=(x, y, x + w, y + hh),
-                        area=cand.area,
-                        score=round(scores[idx_k], 3),
-                        ripple_ratio=round(cand.ripple_ratio, 3),
-                        sat_p90=round(cand.sat_p90, 1),
-                        forbidden_zone=cand.forbidden_zone,
-                        sea_ring_ratio=round(cand.sea_ring_ratio, 3),
-                    )
-                )
-
-    # 优先排序：直接安全可点目标在前，需微平移目标在后；同组按高分优先
-    detections.sort(key=lambda d: (d.forbidden_zone is not None, -d.score))
-    return detections, skipped_green
 
 
 def locate_buoy_salvage_button(
@@ -651,6 +778,8 @@ def find_open_sea_blank_point(
 
 
 __all__ = [
+    "CooldownTracker",
+    "FloaterDetector",
     "build_full_sea_playfield_mask",
     "detect_full_sea_floaters",
     "find_open_sea_blank_point",

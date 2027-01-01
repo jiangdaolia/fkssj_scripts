@@ -200,7 +200,8 @@ def try_free_refresh_current_slot(
 ) -> tuple[bool, CapturedFrame | None, str]:
     """通过 `resident_free_refresh` 强上下文证明单次安全执行单槽免费刷新。"""
     ports = require_ports(ctx)
-    verifier = getattr(ports.vision, "verify_resident_free_refresh", None)
+    resident_safety = getattr(ports.vision, "resident_safety", None)
+    verifier = getattr(resident_safety, "verify_resident_free_refresh", None)
     clicker = getattr(ports.input_driver, "click_with_context_proof", None)
     if not callable(verifier) or not callable(clicker):
         return False, None, "context_proof_unavailable"

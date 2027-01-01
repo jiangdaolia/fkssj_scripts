@@ -573,7 +573,8 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         ports = ctx.ports
         if ports is None:
             return False
-        issuer = getattr(ports.vision, "issue_museum_form_team_duration_proof", None)
+        museum_safety = getattr(ports.vision, "museum_safety", None)
+        issuer = getattr(museum_safety, "issue_form_team_duration_proof", None)
         clicker = getattr(ports.input_driver, "click_with_context_proof", None)
         if not callable(issuer) or not callable(clicker):
             return False
