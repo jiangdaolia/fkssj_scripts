@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.island._cargo_vision import (
+from backend.engine.modules.island.cargo.vision import (
     TRADE_CLOSE_X_PT,
     TRADE_PORT_SHORTCUT_PT,
 )

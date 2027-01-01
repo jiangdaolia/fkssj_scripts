@@ -8,16 +8,16 @@ from dataclasses import dataclass, field
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence, TaskEventContribution
 from backend.engine.shared.fulfillment import record_consumer_stock_spent
-from backend.engine.modules.island._resident_item_learner import (
+from .item_learner import (
     learn_unknown_resident_items,
 )
-from backend.engine.modules.island._resident_ops import (
+from .ops import (
     calibrate_daily_ledger_from_progress,
     claim_ready_milestone_bags,
     execute_verified_free_refresh,
     select_resident_tab,
 )
-from backend.engine.modules.island._resident_vision import (
+from .vision import (
     RESIDENT_SUBMIT_BTN_PT,
     ResidentOrderSnapshot,
     is_milestone_bag_claimable,

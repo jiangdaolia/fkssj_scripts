@@ -18,7 +18,7 @@ from backend.engine.factory_progress_ledger import (
     FactoryPermanentCalibration,
     FactoryProgressStore,
 )
-from backend.engine.modules.island._resident_vision import ResidentOrderSnapshot
+from backend.engine.modules.island.resident.vision import ResidentOrderSnapshot
 from backend.engine.modules.island.resident import _evaluate_order_snapshot
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import load_static_asset_bundle
@@ -765,7 +765,7 @@ async def test_resident_15m_instant_wait_persists_across_restart_guard_and_clear
     """15 分钟秒产重检唤醒持久化集成：跨重启水合、人工退让/手动暂停保留、配置热更与手动直启穿透清理。"""
     from backend.engine.core.contracts import CycleLoopPolicy, TaskState
     from backend.engine.core.registry import ModuleRegistry
-    from backend.engine.modules.island._resident_card import persist_resident_cooldown
+    from backend.engine.modules.island.resident.card import persist_resident_cooldown
     from backend.engine.modules.island.resident import (
         RESIDENT_INSTANT_SHORTAGE_RECHECK_MS,
         IslandResidentModule,

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
 from backend.engine.shared.fulfillment import resolve_demand_recheck_cooldown_ms
-from backend.engine.modules.island._resident_vision import (
+from .vision import (
     RESIDENT_COOLDOWN_WAKE_BUFFER_MS,
     RESIDENT_MILESTONE_BAG_PT,
     RESIDENT_TAB_PTS,

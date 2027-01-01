@@ -18,7 +18,7 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
 )
-from backend.engine.modules.island._cargo_vision import (
+from .vision import (
     TRADE_CRATE_CARD_DISMISS_PT,
     TRADE_CRATE_DETAIL_ROI,
     TRADE_CRATE_LOAD_BTN_PT,

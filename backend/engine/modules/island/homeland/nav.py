@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import EntryVerificationResult
-from backend.engine.modules.island._homeland_safety import (
+from backend.engine.modules.island.homeland.safety import (
     ALL_HOMELAND_MODAL_KINDS,
     HOMELAND_MODAL_OUTSIDE_SAFE_PT,
     clear_homeland_hazards,
