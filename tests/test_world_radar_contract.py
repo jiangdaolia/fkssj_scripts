@@ -8,7 +8,7 @@
    外层硬中断零额外点击）；
 3. 默认注册表聚合 `"世界"` 卡片为 `partial`、零无效切屏诚实投影至
    `modules["世界"].layout.projection.world`（不注入冗余 `"运行状态"` 键）；
-4. `python -m backend.vision.cli run-task world.radar --dry-run --json` 离线冒烟与强上下文审计绑定校验。
+4. `python -m backend.cli run-task world.radar --dry-run --json` 离线冒烟与强上下文审计绑定校验。
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import load_static_asset_bundle
 from backend.store.database import StateStore
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
-from backend.vision.cli import main as cli_main
+from backend.cli import main as cli_main
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports

@@ -39,7 +39,7 @@ from backend.engine.modules.island._resident_vision import (
 )
 from backend.vision.artifacts import DEFAULT_REDACTION_COLOR_BGR
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W, Rect, crop_ref
-from backend.vision.cli import FIXTURE_REDACTION_RECTS_REF
+from backend.cli import FIXTURE_REDACTION_RECTS_REF
 from tests.helpers.world_radar_fixtures import (
     FIXTURE_RELATIVE_DIR,
     REPO_ROOT,
@@ -82,7 +82,7 @@ def resolve_resident_live_fixture_dir() -> Path | None:
 @lru_cache(maxsize=1)
 def load_resident_live_fixtures() -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """加载全部 21 帧脱敏实机样本与 manifest 元数据。"""
-    from backend.vision.cli import load_captured_fixture
+    from backend.cli import load_captured_fixture
 
     fixture_dir = resolve_resident_live_fixture_dir()
     if fixture_dir is None:

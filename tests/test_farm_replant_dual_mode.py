@@ -60,7 +60,7 @@ from backend.engine.recipe_dag import CropNetGap
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import load_static_asset_bundle
 from backend.store.database import StateStore
-from backend.vision.cli import main as cli_main
+from backend.cli import main as cli_main
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from tests.helpers.task_contract_matrix import (
