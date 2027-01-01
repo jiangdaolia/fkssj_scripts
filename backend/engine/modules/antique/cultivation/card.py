@@ -13,14 +13,14 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
-from backend.engine.shared.card_builder import CardBuilder
-from backend.engine.modules.antique._cultivation_policy import (
+from backend.engine.modules.antique.cultivation.policy import (
     ANTIQUE_CORE_MODULE_ID,
     ANTIQUE_CULTIVATION_TASK_ID,
     is_antique_activate_enabled,
     is_antique_cultivation_enabled,
     is_antique_upgrade_enabled,
 )
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.shared.time_utils import format_shanghai_hhmm as _fmt_hhmm
 from backend.engine.shared.weekly_policy import (
     evaluate_weekly_gating,

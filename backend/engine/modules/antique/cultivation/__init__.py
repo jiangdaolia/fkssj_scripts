@@ -1,0 +1,71 @@
+"""藏品培养单向无环子包入口（`antique.core` → `antique.core:cultivate`）。"""
+
+from __future__ import annotations
+
+from backend.engine.modules.antique.cultivation.card import (
+    ANTIQUE_CARD_NAME,
+    AntiqueCultivationOutcomeSnapshot,
+    build_antique_cultivation_card,
+)
+from backend.engine.modules.antique.cultivation.policy import (
+    ANTIQUE_CORE_MODULE_ID,
+    ANTIQUE_CULTIVATION_COOLDOWN_KEY,
+    ANTIQUE_CULTIVATION_RECHECK_COOLDOWN_S,
+    ANTIQUE_CULTIVATION_TASK_ID,
+    ANTIQUE_CULTIVATION_WEEKLY_ALIGNED_KEY,
+    ANTIQUE_TICKET_CONSERVATIVE_SCORE_PER_TICKET,
+    ANTIQUE_WEEKLY_CULTIVATION_SPEC,
+    ANTIQUE_WEEKLY_STOP_LOSS_FLOOR,
+    ANTIQUE_WEEKLY_TIER_LADDER,
+    AntiqueWeeklyDailyState,
+    AntiqueWeeklyPlan,
+    compute_antique_weekly_config_sig,
+    evaluate_antique_weekly_settled_eligibility,
+    is_antique_activate_enabled,
+    is_antique_cultivation_enabled,
+    is_antique_upgrade_enabled,
+    persist_antique_cultivation_cooldown,
+    persist_antique_weekly_daily_state,
+    plan_antique_weekly_cultivation,
+    read_antique_cultivation_next_due_ms,
+    read_antique_cultivation_weekly_aligned_due_ms,
+    read_antique_weekly_daily_state,
+    resolve_antique_cultivation_due_ms,
+)
+from backend.engine.modules.antique.cultivation.task import (
+    AntiqueCoreModule,
+    AntiqueCultivationTask,
+    MAX_SMALL_STEP_ITERATIONS,
+)
+
+__all__ = [
+    "ANTIQUE_CARD_NAME",
+    "ANTIQUE_CORE_MODULE_ID",
+    "ANTIQUE_CULTIVATION_COOLDOWN_KEY",
+    "ANTIQUE_CULTIVATION_RECHECK_COOLDOWN_S",
+    "ANTIQUE_CULTIVATION_TASK_ID",
+    "ANTIQUE_CULTIVATION_WEEKLY_ALIGNED_KEY",
+    "ANTIQUE_TICKET_CONSERVATIVE_SCORE_PER_TICKET",
+    "ANTIQUE_WEEKLY_CULTIVATION_SPEC",
+    "ANTIQUE_WEEKLY_STOP_LOSS_FLOOR",
+    "ANTIQUE_WEEKLY_TIER_LADDER",
+    "AntiqueCoreModule",
+    "AntiqueCultivationOutcomeSnapshot",
+    "AntiqueCultivationTask",
+    "AntiqueWeeklyDailyState",
+    "AntiqueWeeklyPlan",
+    "MAX_SMALL_STEP_ITERATIONS",
+    "build_antique_cultivation_card",
+    "compute_antique_weekly_config_sig",
+    "evaluate_antique_weekly_settled_eligibility",
+    "is_antique_activate_enabled",
+    "is_antique_cultivation_enabled",
+    "is_antique_upgrade_enabled",
+    "persist_antique_cultivation_cooldown",
+    "persist_antique_weekly_daily_state",
+    "plan_antique_weekly_cultivation",
+    "read_antique_cultivation_next_due_ms",
+    "read_antique_cultivation_weekly_aligned_due_ms",
+    "read_antique_weekly_daily_state",
+    "resolve_antique_cultivation_due_ms",
+]

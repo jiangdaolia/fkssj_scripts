@@ -11,7 +11,8 @@
 
 from __future__ import annotations
 
-from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT, FaultCode
+from backend.vision.ports import FaultCode
+from backend.vision.primitives import CONGRATS_SAFE_BLANK_PT
 from backend.vision.rewarded_ad.models import (
     AD_CLOSE_FENCE_RECT,
     AD_MAX_SAFE_RADIUS_PX,
@@ -46,6 +47,11 @@ from backend.vision.rewarded_ad.models import (
 )
 from backend.vision.rewarded_ad.player import RewardedAdPlayerService
 from backend.vision.rewarded_ad.residual import converge_residual_ad_for_player
+from backend.vision.rewarded_ad.stepper import (
+    RewardedAdWatchStepper,
+    WatchSessionState,
+    WatchStage,
+)
 from backend.vision.rewarded_ad.vision import (
     analyze_ad_frame_signal,
     build_white_text_mask_bgr,
@@ -82,12 +88,15 @@ __all__ = [
     "RewardedAdPlayerService",
     "RewardedAdResult",
     "RewardedAdStatus",
+    "RewardedAdWatchStepper",
     "SETTLEMENT_BLANK_FENCE_RADIUS_PX",
     "SETTLEMENT_FOOTER_ROI",
     "SETTLEMENT_HEADER_ROI",
     "SettlementMode",
     "WHITE_TEXT_MAX_S",
     "WHITE_TEXT_MIN_V",
+    "WatchSessionState",
+    "WatchStage",
     "_ExternalJumpBreak",
     "analyze_ad_frame_signal",
     "build_white_text_mask_bgr",

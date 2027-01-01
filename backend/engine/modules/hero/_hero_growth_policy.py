@@ -21,18 +21,21 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.modules.hero.sunday_cultivation import (
     HERO_GROWTH_LEDGER_MODULE_ID,
+    HERO_WEEKLY_CULTIVATION_SPEC,
     SundayHeroCultivationResult,
     read_sunday_hero_daily_state,
     run_sunday_hero_cultivation,
 )
-from backend.engine.shared.module_state import (
-    persist_module_cooldowns,
-    read_module_cooldown_ms,
-)
+from backend.engine.shared.module_state import read_module_cooldown_ms
 from backend.engine.shared.recruit import (
     BATCH_RECRUIT_RECHECK_COOLDOWN_S,
     HERO_BATCH_RECRUIT_MODULE_ID,
     persist_batch_recruit_cooldown,
+)
+from backend.engine.shared.weekly_cultivation import (
+    evaluate_weekly_cultivation_settled_eligibility,
+    persist_weekly_cultivation_cooldown,
+    resolve_weekly_cultivation_due_ms,
 )
 from backend.engine.shared.weekly_policy import (
     WeeklyGatingDecision,
@@ -97,13 +100,12 @@ async def persist_hero_starup_cooldown(
     weekly_aligned_due_at_ms: int | None = None,
 ) -> None:
     """将英雄自动升星下次唤醒时间戳持久化写入 `runtime_state` 与底层存储。"""
-    updates: dict[str, int] = {
-        HERO_STARUP_COOLDOWN_KEY: int(next_due_at_ms),
-        HERO_STARUP_WEEKLY_ALIGNED_KEY: (
-            int(weekly_aligned_due_at_ms) if weekly_aligned_due_at_ms is not None else 0
-        ),
-    }
-    await persist_module_cooldowns(ctx, HERO_GROWTH_MODULE_ID, updates)
+    await persist_weekly_cultivation_cooldown(
+        ctx,
+        HERO_WEEKLY_CULTIVATION_SPEC,
+        next_due_at_ms=next_due_at_ms,
+        weekly_aligned_due_at_ms=weekly_aligned_due_at_ms,
+    )
 
 
 def evaluate_sunday_hero_settled_eligibility(
@@ -113,29 +115,11 @@ def evaluate_sunday_hero_settled_eligibility(
     recheck_cooldown_s: int = BATCH_RECRUIT_RECHECK_COOLDOWN_S,
 ) -> TaskEligibility | None:
     """若周日英雄培育当日已达标或已触发 16,000 止损，返回对齐下周日的等待状态；否则返回 None。"""
-    if not decision.gating_active or decision.suppressed:
-        return None
-    sunday_state = read_sunday_hero_daily_state(
-        day_key=decision.day_key, view=view
-    )
-    if sunday_state is None or not (
-        sunday_state.target_reached or sunday_state.stop_loss_skipped
-    ):
-        return None
-    wake_ms = (
-        int(decision.next_window_start_ms)
-        if decision.next_window_start_ms is not None
-        else int(view.now_ms) + int(recheck_cooldown_s) * 1000
-    )
-    reason = (
-        "weekly_hero_stop_loss_16000"
-        if sunday_state.stop_loss_skipped
-        else "weekly_hero_downgraded_target_reached"
-    )
-    return TaskEligibility.waiting_schedule(
-        wake_ms,
-        reason=reason,
-        persistent=True,
+    return evaluate_weekly_cultivation_settled_eligibility(
+        view,
+        decision,
+        HERO_WEEKLY_CULTIVATION_SPEC,
+        recheck_cooldown_s=recheck_cooldown_s,
     )
 
 
@@ -274,68 +258,16 @@ def resolve_hero_growth_due_ms(
     now_ms: int | None = None,
 ) -> int | None:
     """读取英雄自动升星（`hero.growth:star_up`）下一次计划唤醒时间戳；感知周活动日门控、降档止损与冷却并取 min(...)。"""
-    cfg = desired_config
-    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
-        cfg = ctx.desired_config
-    if isinstance(cfg, Mapping) and not is_hero_starup_enabled(cfg):
-        return None
-
-    rt_map = runtime_state
-    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
-        rt_map = ctx.runtime_state
-
-    candidates: list[int] = []
-    weekly_suppressed = False
-    if now_ms is not None and isinstance(cfg, Mapping):
-        decision = evaluate_weekly_gating(
-            "hero",
-            now_ms=int(now_ms),
-            desired_config=cfg,
-            daily_ledger=daily_ledger,
-            view=view,
-            ctx=ctx,
-        )
-        if decision.gating_active and decision.suppressed:
-            weekly_suppressed = True
-            if decision.wake_at_ms is not None:
-                candidates.append(int(decision.wake_at_ms))
-        elif decision.gating_active:
-            sunday_state = read_sunday_hero_daily_state(
-                day_key=decision.day_key,
-                desired_config=cfg,
-                daily_ledger=daily_ledger,
-                view=view,
-                ctx=ctx,
-            )
-            if sunday_state is not None and (
-                sunday_state.target_reached or sunday_state.stop_loss_skipped
-            ):
-                weekly_suppressed = True
-                if decision.next_window_start_ms is not None:
-                    candidates.append(int(decision.next_window_start_ms))
-
-    if not weekly_suppressed:
-        if ctx is not None:
-            raw_out = ctx.get_module_output(HERO_STARUP_TASK_ID)
-            raw_due = getattr(raw_out, "next_due_at_ms", None)
-            if (
-                raw_due is not None
-                and not isinstance(raw_due, bool)
-                and int(raw_due) > 0
-            ):
-                candidates.append(int(raw_due))
-        stored_due = read_hero_starup_next_due_ms(rt_map)
-        if stored_due is not None:
-            aligned_due = read_hero_starup_weekly_aligned_due_ms(rt_map)
-            if aligned_due is None or stored_due != aligned_due:
-                candidates.append(stored_due)
-
-    if not candidates:
-        return None
-    if now_ms is not None:
-        future = [ts for ts in candidates if ts > int(now_ms)]
-        return min(future) if future else None
-    return min(candidates)
+    return resolve_weekly_cultivation_due_ms(
+        ctx,
+        HERO_WEEKLY_CULTIVATION_SPEC,
+        is_enabled=is_hero_starup_enabled,
+        runtime_state=runtime_state,
+        desired_config=desired_config,
+        daily_ledger=daily_ledger,
+        view=view,
+        now_ms=now_ms,
+    )
 
 
 async def persist_hero_paid_recruit_cooldown_bridge(

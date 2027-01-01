@@ -14,8 +14,11 @@ import sys
 
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
+    find_module_import_cycles,
+    find_module_import_sccs,
     find_prefix_import_violations,
     has_retired_python_source,
+    load_package_sources,
     scan_directory_prefix_violations,
 )
 
@@ -189,4 +192,23 @@ def test_vision_pipeline_uses_explicit_composition_with_zero_mixins_and_single_p
     assert has_red_back_btn.__module__ == "backend.vision.primitives"
     assert hsv_pixel_ratio.__module__ == "backend.vision.primitives"
     assert sleep_interruptible_loop.__module__ == "backend.vision.primitives"
+
+
+def test_vision_layer_zero_internal_cycles_and_file_size_limit() -> None:
+    """#363 / ADR-0040 守卫：`backend/vision/` 零包内循环依赖（零 SCC）且全包单文件 < 1200 行。"""
+    assert not has_retired_python_source(VISION_ROOT / "hud_gate.py"), (
+        "backend/vision/hud_gate.py 已拆解为 backend/vision/hud_gate/ 子包，禁止回潮"
+    )
+    vision_sources = load_package_sources(VISION_ROOT)
+    sccs = find_module_import_sccs(vision_sources, ignore_self_edges=True)
+    cycles = find_module_import_cycles(vision_sources, ignore_self_edges=True)
+    assert sccs == [] and cycles == [], (
+        f"backend/vision/ 存在包内循环依赖：SCCs={sccs}, Cycles={cycles}"
+    )
+    oversized = [
+        f"{p.relative_to(REPO_ROOT).as_posix()}: {len(p.read_text(encoding='utf-8').splitlines())} 行"
+        for p in sorted(VISION_ROOT.rglob("*.py"))
+        if len(p.read_text(encoding="utf-8").splitlines()) >= 1200
+    ]
+    assert oversized == [], "backend/vision/ 存在超长单文件（>=1200 行）：\n" + "\n".join(oversized)
 

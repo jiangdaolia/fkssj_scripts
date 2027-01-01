@@ -15,6 +15,7 @@ PyObjC / Quartz / ScreenCaptureKit / Vision / AppKit 框架。
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
 import numpy as np
@@ -34,6 +35,24 @@ from backend.vision.calibration import (
 
 class PlatformError(RuntimeError):
     """底层操作系统视觉适配异常统一端口基类（由具体平台实现继承，如 MacOSPlatformError）。"""
+
+
+class FaultCode(str, Enum):
+    """安全熔断与局部降级标准错误码（视觉与平台层单一权威定义）。"""
+
+    UNKNOWN_BLOCKING_MODAL = "UNKNOWN_BLOCKING_MODAL"
+    HUD_GATE_MAX_STEPS_EXCEEDED = "HUD_GATE_MAX_STEPS_EXCEEDED"
+    HUD_GATE_NO_FRAME_CHANGE = "HUD_GATE_NO_FRAME_CHANGE"
+    FORCED_TUTORIAL_GUIDE = "FORCED_TUTORIAL_GUIDE"
+    EMERGENCY_STOP = "EMERGENCY_STOP"
+    WINDOW_LOST_TIMEOUT = "WINDOW_LOST_TIMEOUT"
+    WINDOW_FOREGROUND_FAILED = "WINDOW_FOREGROUND_FAILED"
+    WINDOW_GEOMETRY_INVALID = "WINDOW_GEOMETRY_INVALID"
+    RECONNECT_EXHAUSTED = "RECONNECT_EXHAUSTED"
+    BUILDING_LOCATION_DEGRADED = "BUILDING_LOCATION_DEGRADED"
+    PAID_HAZARD_SUBCARD = "PAID_HAZARD_SUBCARD"
+    AD_EXTERNAL_JUMP = "AD_EXTERNAL_JUMP"
+    FORBIDDEN_CLICK_BLOCKED = "FORBIDDEN_CLICK_BLOCKED"
 
 
 class ForbiddenClickError(RuntimeError):
@@ -787,3 +806,60 @@ class PlatformPorts:
     vision: VisionPipeline
     clock: RuntimeClock
     notifier: Notifier
+
+
+class VisionSafetyHost(Protocol):
+    """安全验真协作者对底层视觉管线宿主依赖的最小协议（消除 `*safety -> pipeline` 反向导入环）。"""
+
+    @property
+    def calibration(self) -> Any: ...
+
+    @property
+    def hazard_board(self) -> Any: ...
+
+    @property
+    def template_store(self) -> Any: ...
+
+    @property
+    def ocr_backend(self) -> OcrBackend | None: ...
+
+    def check_clean_hud(self, frame_ref: np.ndarray) -> HudAnchorCheckResult: ...
+
+    def detect_shortage_modal(
+        self, frame_ref: np.ndarray, *, frame_id: str | None = None
+    ) -> tuple[bool, str]: ...
+
+    def exempted_zones_for_target(
+        self,
+        x: float,
+        y: float,
+        *,
+        end_x: float | None = None,
+        end_y: float | None = None,
+    ) -> frozenset[str]: ...
+
+    def match_ui_anchor(
+        self,
+        frame_ref: np.ndarray,
+        anchor_name: str,
+        *,
+        threshold: float | None = None,
+    ) -> TemplateMatchResult: ...
+
+    def ocr_roi(
+        self,
+        frame_ref: np.ndarray,
+        roi_ref: tuple[int, int, int, int],
+        *,
+        frame_id: str | None = None,
+        roi_name: str | None = None,
+    ) -> list[OcrLine]: ...
+
+    def ocr_abs_lines(
+        self,
+        frame_ref: np.ndarray,
+        roi_ref: tuple[int, int, int, int],
+        *,
+        frame_id: str | None = None,
+        roi_name: str | None = None,
+    ) -> list[Any]: ...

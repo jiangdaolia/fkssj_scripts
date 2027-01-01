@@ -22,6 +22,7 @@ from pathlib import Path
 
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
+    analyze_subpackage_dag,
     find_cross_domain_import_violations,
     find_module_import_cycles,
     find_module_import_sccs,
@@ -29,6 +30,7 @@ from tests.helpers.ast_architecture import (
     find_private_layer_import_violations,
     find_retired_module_import_violations,
     has_retired_python_source,
+    load_flat_subpackage_sources,
     load_package_sources,
     load_top_level_package_sources,
     module_name_for_path as _module_name_for_path,
@@ -690,7 +692,7 @@ def test_hero_domain_has_zero_internal_cycles() -> None:
 
 
 def test_engine_top_level_package_has_zero_internal_cycles() -> None:
-    """包内零环守卫：`backend/engine/` 顶层模块严格无环（零 SCC、零 DFS 环；不涉及待 #363 拆解的 `backend/vision/`）。"""
+    """包内零环守卫：`backend/engine/` 顶层模块严格无环（零 SCC、零 DFS 环）。"""
     assert ENGINE_ROOT.is_dir()
     engine_top_sources = load_top_level_package_sources(ENGINE_ROOT, include_init=True)
     assert len(engine_top_sources) >= 15
@@ -701,6 +703,57 @@ def test_engine_top_level_package_has_zero_internal_cycles() -> None:
         "backend/engine/ 顶层存在包内循环依赖：\n"
         f"  SCCs: {sccs}\n"
         f"  Cycles: {[' -> '.join(c) for c in cycles]}"
+    )
+
+
+MAX_VISION_FILE_LINES = 1200
+MAX_DECOMPOSED_VISION_SUBSYSTEM_FILE_LINES = 900
+
+
+def test_vision_package_has_zero_internal_cycles_and_file_size_ceiling() -> None:
+    """#363 / ADR-0040 守卫：`backend/vision/` 全包零包内环（零 SCC、零 DFS 环）且满足单文件体积上限红线。"""
+    assert VISION_ROOT.is_dir()
+    assert not has_retired_python_source(VISION_ROOT / "hud_gate.py"), (
+        "旧单文件 backend/vision/hud_gate.py 必须由 backend/vision/hud_gate/ 子包取代，不得回潮"
+    )
+    vision_sources = load_package_sources(VISION_ROOT)
+    assert len(vision_sources) >= 30
+
+    sccs = find_module_import_sccs(vision_sources, ignore_self_edges=True)
+    cycles = find_module_import_cycles(vision_sources, ignore_self_edges=True)
+    assert sccs == [] and cycles == [], (
+        "backend/vision/ 存在包内循环依赖：\n"
+        f"  SCCs: {sccs}\n"
+        f"  Cycles: {[' -> '.join(c) for c in cycles]}"
+    )
+
+    oversized: list[str] = []
+    subsystem_oversized: list[str] = []
+    decomposed_prefixes = (
+        "backend/vision/macos/",
+        "backend/vision/hud_gate/",
+        "backend/vision/rewarded_ad/",
+    )
+    decomposed_exact = {
+        "backend/vision/calibration.py",
+        "backend/vision/context_proofs.py",
+        "backend/vision/hazard_board.py",
+    }
+    for py_path in sorted(VISION_ROOT.rglob("*.py")):
+        rel = py_path.relative_to(REPO_ROOT).as_posix()
+        line_count = len(py_path.read_text(encoding="utf-8").splitlines())
+        if line_count >= MAX_VISION_FILE_LINES:
+            oversized.append(f"{rel}: {line_count} 行 (>= {MAX_VISION_FILE_LINES})")
+        if (rel.startswith(decomposed_prefixes) or rel in decomposed_exact) and (
+            line_count >= MAX_DECOMPOSED_VISION_SUBSYSTEM_FILE_LINES
+        ):
+            subsystem_oversized.append(
+                f"{rel}: {line_count} 行 (>= {MAX_DECOMPOSED_VISION_SUBSYSTEM_FILE_LINES})"
+            )
+
+    assert oversized == [], "backend/vision/ 存在超出单文件体积红线的模块：\n" + "\n".join(oversized)
+    assert subsystem_oversized == [], (
+        "已拆解视觉子系统存在超出 900 行单文件红线的模块：\n" + "\n".join(subsystem_oversized)
     )
 
 
@@ -1096,3 +1149,71 @@ def test_three_module_loop_retired_and_real_engine_zero_hardcoded_wakeups() -> N
         "backend/engine/real_engine.py 与 backend/engine/runtime/**/*.py 严禁按具体玩法名硬编码单模块唤醒解析分支：\n"
         + "\n".join(engine_hits)
     )
+
+
+def test_ticket_364_contracts_dag_runtime_zero_cycles_and_volume_guard() -> None:
+    """#364 验收守卫：contracts 子包严格单向 DAG 无环、runtime 零包内环、executor 零千行方法且内核/运行时单文件满足体积红线。"""
+    # 1. backend/engine/core/contracts/ 严格单向无环子包，且旧平铺 contracts.py 已物理移除
+    contracts_dir = CORE_ROOT / "contracts"
+    assert contracts_dir.is_dir(), f"缺少核心契约子包：{contracts_dir}"
+    assert not (CORE_ROOT / "contracts.py").exists(), (
+        "旧平铺 backend/engine/core/contracts.py 必须已替换为子包"
+    )
+    contracts_sources = load_flat_subpackage_sources(contracts_dir)
+    contracts_rank = {
+        "facts": 0,
+        "tasks": 1,
+        "wakeup": 1,
+        "pipeline": 2,
+        "protocols": 3,
+        "__init__": 4,
+    }
+    assert set(contracts_sources.keys()) == set(contracts_rank.keys())
+    c_cycles, c_layer_v, c_lazy_v = analyze_subpackage_dag(
+        "backend.engine.core.contracts",
+        contracts_sources,
+        contracts_rank,
+    )
+    assert c_cycles == [] and c_layer_v == [] and c_lazy_v == [], (
+        "backend/engine/core/contracts/ 违反严格单向分层 DAG：\n"
+        f"  cycles={c_cycles}\n  layer_violations={c_layer_v}\n  lazy_violations={c_lazy_v}"
+    )
+
+    # 2. backend/engine/runtime/ 零包内循环依赖
+    runtime_sources = load_package_sources(RUNTIME_ROOT)
+    assert len(runtime_sources) >= 8
+    rt_sccs = find_module_import_sccs(runtime_sources, ignore_self_edges=True)
+    rt_cycles = find_module_import_cycles(runtime_sources, ignore_self_edges=True)
+    assert rt_sccs == [] and rt_cycles == [], (
+        "backend/engine/runtime/ 存在包内循环依赖：\n"
+        f"  SCCs: {rt_sccs}\n  Cycles: {[' -> '.join(c) for c in rt_cycles]}"
+    )
+
+    # 3. TaskPipelineExecutor.run_task_unit 已按六阶段拆解，不再存在巨型方法
+    exec_tree = ast.parse(
+        (CORE_ROOT / "executor.py").read_text(encoding="utf-8"),
+        filename="backend/engine/core/executor.py",
+    )
+    run_task_spans = [
+        (node.end_lineno or node.lineno) - node.lineno + 1
+        for node in ast.walk(exec_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "run_task_unit"
+    ]
+    assert run_task_spans and max(run_task_spans) <= 220, (
+        f"TaskPipelineExecutor.run_task_unit 应已按六阶段拆解为精简编排入口，实际行数：{run_task_spans}"
+    )
+
+    # 4. 内核（core/**）、运行时（runtime/**）与 real_engine.py 单文件体积红线（<= 1,500 行）
+    oversized: list[str] = []
+    for py_path in [
+        *sorted(CORE_ROOT.rglob("*.py")),
+        *sorted(RUNTIME_ROOT.rglob("*.py")),
+        ENGINE_ROOT / "real_engine.py",
+    ]:
+        line_count = len(py_path.read_text(encoding="utf-8").splitlines())
+        if line_count > 1500:
+            oversized.append(
+                f"{py_path.relative_to(REPO_ROOT).as_posix()}: {line_count}L (> 1500L)"
+            )
+    assert oversized == [], "以下内核/运行时文件超出单文件体积红线：\n" + "\n".join(oversized)
