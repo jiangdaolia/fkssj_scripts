@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import json
 import os
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 
@@ -328,13 +330,13 @@ class CatalogProvider:
         merged_doc = _merge_override_documents(current, validated_patch)
         return self.save_overrides(merged_doc)
 
-    def get_catalog(self) -> dict[str, Any]:
+    def _ensure_cached_catalog(self) -> dict[str, Any]:
         mtime_ns = self._current_overrides_mtime_ns()
         if (
             self._cached_merged is not None
             and mtime_ns == self._cached_mtime_ns
         ):
-            return copy.deepcopy(self._cached_merged)
+            return self._cached_merged
 
         merged = {
             "catalogVersion": self._seed_catalog.get("catalogVersion", 1),
@@ -358,7 +360,14 @@ class CatalogProvider:
 
         self._cached_mtime_ns = mtime_ns
         self._cached_merged = merged
-        return copy.deepcopy(merged)
+        return merged
+
+    def get_catalog_readonly(self) -> Mapping[str, Any]:
+        """返回当前热合并词典的只读顶层视图（零深拷贝，供只读校验与未收录引用扫描使用）。"""
+        return MappingProxyType(self._ensure_cached_catalog())
+
+    def get_catalog(self) -> dict[str, Any]:
+        return copy.deepcopy(self._ensure_cached_catalog())
 
     def _current_overrides_mtime_ns(self) -> int | None:
         if self._overrides_path is None or not self._overrides_path.is_file():

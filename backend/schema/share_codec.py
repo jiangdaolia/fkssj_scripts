@@ -14,13 +14,15 @@ from typing import Any
 from backend.schema.assets import StaticAssetBundle
 from backend.schema.normalizer import (
     apply_legacy_migrations,
-    enforce_locked_schema_fields,
     validate_and_finalize_desired_config,
 )
-from backend.schema.task_priorities import (
-    format_task_priorities_summary,
-    reconcile_task_priorities_and_demand_priority,
+from backend.schema.path_utils import get_path
+from backend.schema.sync import (
+    apply_cross_field_sync,
+    compute_expanded_companion_paths,
+    enforce_locked_schema_fields,
 )
+from backend.schema.task_priorities import format_task_priorities_summary
 
 SHARE_TOKEN_PREFIX = "fkssj1."
 SHARE_TOKEN_EXTRACT_RE = re.compile(r"fkssj1\.([A-Za-z0-9_-]+)")
@@ -734,128 +736,6 @@ def _overlay_sanitized_tree(
     return copy.deepcopy(patch_node)
 
 
-def _has_dot_path(root: Any, dot_path: str) -> bool:
-    cur = root
-    for part in dot_path.split("."):
-        if isinstance(cur, dict) and part in cur:
-            cur = cur[part]
-        else:
-            return False
-    return True
-
-
-def _get_dot_path(root: Any, dot_path: str) -> Any:
-    cur = root
-    for part in dot_path.split("."):
-        if isinstance(cur, dict) and part in cur:
-            cur = cur[part]
-        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
-            cur = cur[int(part)]
-        else:
-            return None
-    return cur
-
-
-def _apply_companion_expansions_and_sync(
-    reconstructed: dict[str, Any],
-    sanitized_payload: dict[str, Any],
-    effective_tabs: set[str],
-    assets: StaticAssetBundle,
-    catalog: dict[str, Any],
-) -> None:
-    """处理工厂/农田 demandPriority 双向同步、demandSpeedUpSources 伴随裁剪、appointPriority 补全与城战指令归一。"""
-    if "island" in effective_tabs:
-        has_fac_dp = _has_dot_path(sanitized_payload, "island.factory.demandPriority")
-        has_farm_dp = _has_dot_path(sanitized_payload, "island.farm.demandPriority")
-
-        if has_fac_dp and not has_farm_dp:
-            chosen = list(sanitized_payload["island"]["factory"]["demandPriority"])
-        elif has_farm_dp and not has_fac_dp:
-            chosen = list(sanitized_payload["island"]["farm"]["demandPriority"])
-        elif has_fac_dp and has_farm_dp:
-            chosen = list(sanitized_payload["island"]["factory"]["demandPriority"])
-        else:
-            chosen = list(reconstructed["island"]["factory"].get("demandPriority", []))
-
-        known_sources = {
-            str(opt.get("value"))
-            for opt in catalog.get("options", {}).get("demandSources", [])
-            if isinstance(opt, dict) and "value" in opt
-        }
-        dedup_priority: list[str] = []
-        seen_p: set[str] = set()
-        for src in chosen:
-            s = str(src)
-            if s in known_sources and s not in seen_p:
-                seen_p.add(s)
-                dedup_priority.append(s)
-        priority_set = set(dedup_priority)
-
-        reconstructed["island"]["factory"]["demandPriority"] = list(dedup_priority)
-        reconstructed["island"]["farm"]["demandPriority"] = list(dedup_priority)
-        for branch_key in ("factory", "farm"):
-            cur_speed = reconstructed["island"][branch_key].get("demandSpeedUpSources", [])
-            if isinstance(cur_speed, list):
-                reconstructed["island"][branch_key]["demandSpeedUpSources"] = list(
-                    dict.fromkeys(str(s) for s in cur_speed if str(s) in priority_set)
-                )
-
-        # 农田「自动收割」与「开启种植」双向联动同步（绑定为单任务独立循环，分享码导入保持两开关一致）
-        farm_reconstructed = reconstructed.get("island", {}).get("farm")
-        if isinstance(farm_reconstructed, dict):
-            has_farm_harvest = _has_dot_path(sanitized_payload, "island.farm.harvest")
-            has_farm_planting = _has_dot_path(sanitized_payload, "island.farm.plantingEnabled")
-            if has_farm_harvest and not has_farm_planting:
-                linked_farm = bool(sanitized_payload["island"]["farm"]["harvest"])
-            elif has_farm_planting and not has_farm_harvest:
-                linked_farm = bool(sanitized_payload["island"]["farm"]["plantingEnabled"])
-            elif has_farm_harvest and has_farm_planting:
-                linked_farm = bool(sanitized_payload["island"]["farm"]["harvest"]) and bool(
-                    sanitized_payload["island"]["farm"]["plantingEnabled"]
-                )
-            else:
-                linked_farm = bool(farm_reconstructed.get("harvest", True)) and bool(
-                    farm_reconstructed.get("plantingEnabled", True)
-                )
-            farm_reconstructed["harvest"] = linked_farm
-            farm_reconstructed["plantingEnabled"] = linked_farm
-
-        # 上层 basic.taskPriorities 与中层 demandPriority 双向同步（双边冲突以上层为准静默对齐，绝不 422）
-        reconcile_task_priorities_and_demand_priority(
-            reconstructed,
-            sanitized_payload,
-            assets.editors,
-            previous_config=None,
-        )
-
-    if "hero" in effective_tabs:
-        default_ap = list(assets.schema["defaults"]["hero"]["appointPriority"])
-        cur_ap = reconstructed.get("hero", {}).get("appointPriority")
-        if isinstance(cur_ap, list):
-            valid_ap = list(dict.fromkeys(x for x in cur_ap if x in default_ap))
-            for item in default_ap:
-                if item not in valid_ap:
-                    valid_ap.append(item)
-            reconstructed["hero"]["appointPriority"] = valid_ap
-
-    if "cityWar" in effective_tabs:
-        cw_fleets = reconstructed.get("world", {}).get("cityWar", {}).get("fleets", [])
-        if isinstance(cw_fleets, list):
-            for fleet in cw_fleets:
-                if isinstance(fleet, dict) and isinstance(fleet.get("orders"), list):
-                    for order in fleet["orders"]:
-                        if isinstance(order, dict):
-                            if order.get("cityIds") is None:
-                                order["cityIds"] = []
-                            if order.get("excludeCityIds") is None:
-                                order["excludeCityIds"] = []
-                            if order.get("followPlayer") is None:
-                                order["followPlayer"] = ""
-
-    # 强制矫正本次导入所选页签内的声明式锁定字段（如旧分享码/补丁中的 gain=false / produce=false）
-    enforce_locked_schema_fields(reconstructed, assets, tabs=effective_tabs)
-
-
 def _format_value_text(
     val: Any,
     field: dict[str, Any] | None,
@@ -923,10 +803,10 @@ def build_grouped_diff(
                 if path.startswith("@") or path in compared_paths:
                     continue
                 compared_paths.add(path)
-                old_val = _get_dot_path(before_config, path)
-                new_val = _get_dot_path(after_config, path)
+                old_val = get_path(before_config, path)
+                new_val = get_path(after_config, path)
                 if old_val != new_val:
-                    def_val = _get_dot_path(defaults, path)
+                    def_val = get_path(defaults, path)
                     changes.append(
                         {
                             "path": path,
@@ -951,8 +831,8 @@ def build_grouped_diff(
                     order_path = f"world.cityWar.fleets.{f_idx}.orders"
                     if order_path not in compared_paths:
                         compared_paths.add(order_path)
-                        old_o = _get_dot_path(before_config, order_path)
-                        new_o = _get_dot_path(after_config, order_path)
+                        old_o = get_path(before_config, order_path)
+                        new_o = get_path(after_config, order_path)
                         if old_o != new_o:
                             changes.append(
                                 {
@@ -971,8 +851,8 @@ def build_grouped_diff(
                 diff_path = "activity.ultraTrial.manual.difficulties"
                 if diff_path not in compared_paths:
                     compared_paths.add(diff_path)
-                    old_d = _get_dot_path(before_config, diff_path)
-                    new_d = _get_dot_path(after_config, diff_path)
+                    old_d = get_path(before_config, diff_path)
+                    new_d = get_path(after_config, diff_path)
                     if old_d != new_d:
                         changes.append(
                             {
@@ -1025,50 +905,6 @@ def prepare_sanitized_import_payload(
     return scoped, stripped_paths, list(dict.fromkeys(ignored_paths))
 
 
-def _compute_expanded_companion_paths(
-    sanitized_payload: dict[str, Any],
-    share_schema: dict[str, Any],
-) -> list[str]:
-    """依据 share-schema.json['preview']['expandedPatchPaths'] 计算本次触发的伴随联动路径。"""
-    rules = share_schema.get("preview", {}).get("expandedPatchPaths", [])
-    expanded: list[str] = []
-    for rule in rules:
-        if not isinstance(rule, dict):
-            continue
-        triggers = rule.get("whenAnyPresent", [])
-        target_path = rule.get("path")
-        if not isinstance(target_path, str):
-            continue
-        if any(_has_dot_path(sanitized_payload, str(tp)) for tp in triggers):
-            expanded.append(target_path)
-    # 工厂/农田 demandPriority 与 basic.taskPriorities 双向伴随联动
-    if _has_dot_path(sanitized_payload, "basic.taskPriorities"):
-        expanded.extend(["island.factory.demandPriority", "island.farm.demandPriority"])
-    if _has_dot_path(sanitized_payload, "island.factory.demandPriority"):
-        expanded.extend(
-            [
-                "basic.taskPriorities",
-                "island.farm.demandPriority",
-                "island.factory.demandSpeedUpSources",
-                "island.farm.demandSpeedUpSources",
-            ]
-        )
-    if _has_dot_path(sanitized_payload, "island.farm.demandPriority"):
-        expanded.extend(
-            [
-                "basic.taskPriorities",
-                "island.factory.demandPriority",
-                "island.factory.demandSpeedUpSources",
-                "island.farm.demandSpeedUpSources",
-            ]
-        )
-    if _has_dot_path(sanitized_payload, "island.farm.harvest"):
-        expanded.append("island.farm.plantingEnabled")
-    if _has_dot_path(sanitized_payload, "island.farm.plantingEnabled"):
-        expanded.append("island.farm.harvest")
-    return list(dict.fromkeys(expanded))
-
-
 def preview_apply_to_target(
     target_config: dict[str, Any],
     parsed: ParsedShareInput,
@@ -1102,12 +938,13 @@ def preview_apply_to_target(
         "",
     )
 
-    _apply_companion_expansions_and_sync(
+    apply_cross_field_sync(
         reconstructed,
         sanitized_scoped_payload,
-        selected_set,
         assets,
         catalog,
+        tabs=selected_set,
+        previous_config=None,
     )
 
     # 始终保留目标角色自己的私有 proxy 配置，绝不被外来分享覆盖或清空
@@ -1120,7 +957,7 @@ def preview_apply_to_target(
     )
 
     groups, change_count = build_grouped_diff(before_copy, finalized, assets, catalog)
-    expanded_paths = _compute_expanded_companion_paths(
+    expanded_paths = compute_expanded_companion_paths(
         sanitized_scoped_payload, share_schema
     )
 

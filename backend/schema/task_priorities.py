@@ -8,6 +8,7 @@ from functools import lru_cache
 from typing import Any, Mapping, Sequence
 
 from backend.schema.assets import load_editors_asset
+from backend.schema.path_utils import get_path, has_path
 
 TASK_PRIORITY_TIERS: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 _TIER_RANK: dict[str, int] = {tier: idx for idx, tier in enumerate(TASK_PRIORITY_TIERS)}
@@ -345,26 +346,6 @@ def sync_task_priorities_from_demand_priority(
     return canonicalize_task_priorities(working, spec)
 
 
-def _has_exact_path(root: Any, parts: Sequence[str]) -> bool:
-    cur = root
-    for p in parts:
-        if isinstance(cur, Mapping) and p in cur:
-            cur = cur[p]
-        else:
-            return False
-    return True
-
-
-def _get_exact_path(root: Any, parts: Sequence[str]) -> Any:
-    cur = root
-    for p in parts:
-        if isinstance(cur, Mapping) and p in cur:
-            cur = cur[p]
-        else:
-            return None
-    return cur
-
-
 def reconcile_task_priorities_and_demand_priority(
     merged: dict[str, Any],
     raw_source: Mapping[str, Any],
@@ -382,9 +363,9 @@ def reconcile_task_priorities_and_demand_priority(
     """
     spec = load_task_priorities_spec(editors_asset)
     basic = merged.setdefault("basic", {})
-    raw_tp_present = _has_exact_path(raw_source, ("basic", "taskPriorities"))
+    raw_tp_present = has_path(raw_source, ("basic", "taskPriorities"))
     raw_tp_val = (
-        _get_exact_path(raw_source, ("basic", "taskPriorities"))
+        get_path(raw_source, ("basic", "taskPriorities"))
         if raw_tp_present
         else basic.get("taskPriorities", {})
     )
@@ -401,13 +382,13 @@ def reconcile_task_priorities_and_demand_priority(
     cur_dp = [str(s) for s in merged["island"]["factory"].get("demandPriority", [])]
 
     if previous_config is not None:
-        prev_tp_raw = _get_exact_path(previous_config, ("basic", "taskPriorities"))
+        prev_tp_raw = get_path(previous_config, ("basic", "taskPriorities"))
         prev_tp = (
             canonicalize_task_priorities(prev_tp_raw, spec)
             if is_valid_raw_task_priorities_shape(prev_tp_raw)
             else {}
         )
-        prev_dp_raw = _get_exact_path(previous_config, ("island", "factory", "demandPriority"))
+        prev_dp_raw = get_path(previous_config, ("island", "factory", "demandPriority"))
         prev_dp = [str(s) for s in prev_dp_raw] if isinstance(prev_dp_raw, list) else []
 
         tp_changed = cur_tp != prev_tp
@@ -449,8 +430,8 @@ def reconcile_task_priorities_and_demand_priority(
     # 无 previous_config（外部 JSON / 配置分享码 / 回滚导入）：
     # 1) 若上层 basic.taskPriorities 非空：以上层为准静默对齐 demandPriority（解决所有双边冲突，绝不 422）
     # 2) 若上层缺省或为 {}：保持 {}，但若导入明确携带了与默认不同顺位/缺省共有源的 demandPriority，则同步 taskPriorities
-    has_dp_in_raw = _has_exact_path(raw_source, ("island", "factory", "demandPriority")) or (
-        _has_exact_path(raw_source, ("island", "farm", "demandPriority"))
+    has_dp_in_raw = has_path(raw_source, ("island", "factory", "demandPriority")) or (
+        has_path(raw_source, ("island", "farm", "demandPriority"))
     )
     if cur_tp:
         aligned_dp = sync_demand_priority_from_task_priorities(cur_dp, cur_tp, spec)
