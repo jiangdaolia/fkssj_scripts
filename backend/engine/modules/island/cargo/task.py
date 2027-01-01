@@ -80,7 +80,6 @@ from .vision import (
     TRADE_SHORTAGE_LIST_ROI,
     _classify_berth_state,
     _dismiss_congrats_modal_if_present,
-    _dismiss_shortage_modal,
     _is_congrats_modal,
     _is_trade_enabled,
     _parse_berth_idx,
@@ -96,6 +95,7 @@ from backend.engine.shared.fulfillment import (
     resolve_demand_recheck_cooldown_ms,
     resolve_demand_table,
 )
+from backend.engine.shared.modals import dismiss_shortage_modal_if_present
 from backend.engine.shared.time_utils import live_now_ms
 from backend.engine.shared.vision_io import (
     capture_frame,
@@ -496,7 +496,13 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             else capture_frame(ctx)
         )
         probed_btn_cache: dict[int, str] = dict(panel_state.get("probed_btn_text") or {})
-        shortage_dismissed = 1 if _dismiss_shortage_modal(ctx, port_frame) else 0
+        shortage_dismissed = (
+            1
+            if dismiss_shortage_modal_if_present(
+                ctx, port_frame, label="task:trade:shortage_modal_close"
+            )
+            else 0
+        )
 
         prev_trade = ctx.get_module_output(self._module_id)
         prev_berths: dict[int, TradeBerthSnapshot] = (
@@ -1018,7 +1024,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 )
                 continue
             # 2. 消解「所需产品不足」弹窗
-            if _dismiss_shortage_modal(
+            if dismiss_shortage_modal_if_present(
                 ctx, frame, label=f"task:trade:withdraw_shortage_{step_idx}"
             ):
                 continue

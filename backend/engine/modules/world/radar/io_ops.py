@@ -39,6 +39,10 @@ from backend.engine.safety_runtime import (
     CircuitBreakerTrippedError,
     FaultCode,
 )
+from backend.engine.shared.module_state import (
+    persist_module_cooldowns,
+    read_module_cooldown_value,
+)
 from backend.engine.shared.vision_io import (
     WORLD_POST_CLICK_SETTLE_SCALE,
     capture_frame,
@@ -48,7 +52,6 @@ from backend.engine.shared.vision_io import (
     require_ports,
     safe_click_pt,
     sleep_interruptible,
-    sync_runtime_state_to_ctx,
 )
 from backend.vision.ports import CapturedFrame
 from backend.vision.world_safety import RADAR_BOTTOM_CARD_COLLAPSE_PT
@@ -440,25 +443,6 @@ async def wait_for_fleet_on_popup(
     )
 
 
-def _apply_radar_cooldown_entries(
-    target: dict[str, int],
-    *,
-    due_key: str,
-    sig_key: str,
-    next_due_at_ms: int | None,
-    cfg_sig: int | None,
-) -> None:
-    if next_due_at_ms is None:
-        target.pop(due_key, None)
-        target.pop(sig_key, None)
-        return
-    target[due_key] = int(next_due_at_ms)
-    if cfg_sig is not None:
-        target[sig_key] = int(cfg_sig)
-    else:
-        target.pop(sig_key, None)
-
-
 async def persist_radar_refresh_cooldown(
     ctx: TaskExecutionContext,
     *,
@@ -468,20 +452,16 @@ async def persist_radar_refresh_cooldown(
 ) -> None:
     """持久化写入或清理联盟情报周期刷新冷却时间戳与配置指纹（写入 `cooldowns_json` 并同步上下文）。"""
     clean_mod = str(module_id or "world.radar").strip()
-    due_ns = f"{clean_mod}:{RADAR_NEXT_REFRESH_COOLDOWN_KEY}"
-    sig_ns = f"{clean_mod}:{RADAR_NEXT_REFRESH_CFG_SIG_KEY}"
-
-    cur_rt = dict(ctx.runtime_state or {})
-    cur_flat = dict(cur_rt.get("cooldowns") or {})
-    cur_mods = dict(cur_rt.get("moduleCooldowns") or {})
-    cur_mod_map = dict(cur_mods.get(clean_mod) or {})
-
     if next_due_at_ms is None:
         has_any = (
-            due_ns in cur_flat
-            or sig_ns in cur_flat
-            or RADAR_NEXT_REFRESH_COOLDOWN_KEY in cur_mod_map
-            or RADAR_NEXT_REFRESH_CFG_SIG_KEY in cur_mod_map
+            read_module_cooldown_value(
+                ctx.runtime_state, clean_mod, RADAR_NEXT_REFRESH_COOLDOWN_KEY
+            )
+            is not None
+            or read_module_cooldown_value(
+                ctx.runtime_state, clean_mod, RADAR_NEXT_REFRESH_CFG_SIG_KEY
+            )
+            is not None
         )
         if not has_any:
             return
@@ -497,41 +477,7 @@ async def persist_radar_refresh_cooldown(
             ),
         }
 
-    _apply_radar_cooldown_entries(
-        cur_flat,
-        due_key=due_ns,
-        sig_key=sig_ns,
-        next_due_at_ms=next_due_at_ms,
-        cfg_sig=cfg_sig,
-    )
-    _apply_radar_cooldown_entries(
-        cur_mod_map,
-        due_key=RADAR_NEXT_REFRESH_COOLDOWN_KEY,
-        sig_key=RADAR_NEXT_REFRESH_CFG_SIG_KEY,
-        next_due_at_ms=next_due_at_ms,
-        cfg_sig=cfg_sig,
-    )
-
-    cur_mods[clean_mod] = cur_mod_map
-    cur_rt["cooldowns"] = cur_flat
-    cur_rt["moduleCooldowns"] = cur_mods
-    sync_runtime_state_to_ctx(ctx, cur_rt)
-
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(clean_mod, patch)
-            if ctx.sink is None:
-                rt_after = dict(ctx.runtime_state or {})
-                flat_after = dict(rt_after.get("cooldowns") or {})
-                _apply_radar_cooldown_entries(
-                    flat_after,
-                    due_key=due_ns,
-                    sig_key=sig_ns,
-                    next_due_at_ms=next_due_at_ms,
-                    cfg_sig=cfg_sig,
-                )
-                rt_after["cooldowns"] = flat_after
-                sync_runtime_state_to_ctx(ctx, rt_after)
+    await persist_module_cooldowns(ctx, clean_mod, patch)
 
 
 __all__ = [

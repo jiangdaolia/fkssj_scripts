@@ -21,6 +21,7 @@ import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.modules.island._supply_helpers import EQUIP_SHORTCUT_PT
+from backend.engine.shared.time_utils import parse_duration_seconds_detail
 from backend.engine.shared.vision_io import ocr_roi
 from backend.vision.hud_gate import MODAL_UPPER_HEADER_ROI
 from backend.vision.ports import CapturedFrame, OcrLine
@@ -253,8 +254,6 @@ class EquipForgeResult:
 _GOLD_NUM_RE = re.compile(r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*([万亿])?")
 _FRACTION_RE = re.compile(r"(\d+)?\s*[/／]\s*(\d+)")
 _LEVEL_RE = re.compile(r"锻造等级\s*[:：]?\s*(\d+)")
-_HMS_RE = re.compile(r"(\d{1,2})\s*[:： ]\s*(\d{2})\s*[:： ]\s*(\d{2})")
-_MS_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)")
 _INT_RE = re.compile(r"\d+")
 
 
@@ -326,22 +325,12 @@ def parse_equip_gold(text: str | None) -> int | None:
 
 def parse_equip_countdown_s(text: str | None) -> int | None:
     """解析装备打造耗时或剩余倒计时（容错全角冒号与 OCR 丢冒号空格）。"""
-    clean = str(text or "").strip()
-    if not clean:
-        return None
-    m = _HMS_RE.search(clean)
-    if m is not None:
-        h, mi, s = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        if 0 <= mi < 60 and 0 <= s < 60:
-            total = h * 3600 + mi * 60 + s
-            return total if total > 0 else None
-    m2 = _MS_RE.search(clean)
-    if m2 is not None:
-        mi, s = int(m2.group(1)), int(m2.group(2))
-        if 0 <= s < 60:
-            total = mi * 60 + s
-            return total if total > 0 else None
-    return None
+    parsed, _ = parse_duration_seconds_detail(
+        text,
+        allow_cn_units=False,
+        allow_en_units=False,
+    )
+    return parsed if (parsed is not None and parsed > 0) else None
 
 
 _EQUIP_TYPE_OCR_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (

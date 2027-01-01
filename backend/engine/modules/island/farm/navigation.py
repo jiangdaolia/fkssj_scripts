@@ -13,12 +13,11 @@ from backend.engine.modules.island._supply_helpers import (
     parse_factory_title,
     reset_stage1_equip_camera,
 )
+from backend.engine.shared.modals import dismiss_shortage_modal_if_present
 from backend.engine.shared.time_utils import parse_named_counts
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
-    SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
-    click_verified_modal_control,
     is_clean_hud_frame,
     match_ui_anchor,
     ocr_roi,
@@ -136,23 +135,10 @@ def _dismiss_shortage_modal_farm(
     *,
     label: str = "stage_shortage_modal_close",
 ) -> bool:
-    ports = require_ports(ctx)  # type: ignore[arg-type]
-    try:
-        triggered, _ = ports.vision.detect_shortage_modal(
-            frame.frame_bgr, frame_id=frame.frame_id
-        )
-    except RuntimeError:
-        triggered = False
-    if not triggered:
-        return False
-    return click_verified_modal_control(
-        ctx,  # type: ignore[arg-type]
+    return dismiss_shortage_modal_if_present(
+        ctx,
         frame,
-        anchor_name="shortage_modal_close_x",
-        expected_pt=SHORTAGE_MODAL_CLOSE_X_PT,
-        panel_verified=True,
         label=label,
-        safe_radius_px=4.0,
         settle_s=_post_click_settle_s(ctx),
     )
 

@@ -21,6 +21,7 @@ from typing import Any
 from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
+from backend.engine.shared.module_state import persist_module_cooldowns
 from backend.engine.shared.vision_io import (
     WORLD_POST_CLICK_SETTLE_SCALE,
     capture_frame,
@@ -29,7 +30,6 @@ from backend.engine.shared.vision_io import (
     raise_if_interrupted,
     safe_click_pt,
     sleep_interruptible,
-    sync_runtime_state_to_ctx,
 )
 from backend.engine.shared.world_fleet.fleet_service import CheckboxState, WorldFleetService
 from backend.engine.shared.world_fleet.fleet_solver import FleetState
@@ -515,20 +515,14 @@ async def persist_world_module_cooldowns(
     updates: Mapping[str, int],
     runtime_extras: Mapping[str, Any] | None = None,
 ) -> None:
-    """共享冷却持久化：原子写入 EngineSink 并同步刷新当前与 legacy runtime_state 镜像。"""
+    """共享冷却持久化：委托 `shared.module_state.persist_module_cooldowns` 原子落盘并同步双视图。"""
     normalized = {str(k): int(v) for k, v in updates.items()}
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(module_id, normalized)
-    updated_rt = dict(ctx.runtime_state)
-    merged_cds = dict(updated_rt.get("cooldowns") or {})
-    for k, v in normalized.items():
-        merged_cds[f"{module_id}:{k}"] = v
-    updated_rt["cooldowns"] = merged_cds
-    if runtime_extras:
-        for ek, ev in runtime_extras.items():
-            updated_rt[str(ek)] = ev
-    sync_runtime_state_to_ctx(ctx, updated_rt)
+    await persist_module_cooldowns(
+        ctx,
+        module_id,
+        normalized,
+        runtime_extras=runtime_extras,
+    )
 
 
 def close_world_fleet_detail_if_open(

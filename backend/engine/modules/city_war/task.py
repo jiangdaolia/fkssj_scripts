@@ -43,6 +43,7 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.modules.city_war.layout import (
     CITY_POPUP_ACTION_RING_ROI,
     CITY_POPUP_TITLE_ROI,
@@ -1029,46 +1030,48 @@ class CityWarModule(BaseGameplayModule):
         has_action = bool(
             stats.dispatched_count or stats.repaired_count or stats.chests_claimed
         )
-        return CardContribution(
-            card_name=CITY_WAR_TARGET_CARD,
-            module_id=CITY_WAR_MODULE_ID,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": "success" if has_action else "info",
-                "title": summary,
-                "desc": (
+        return (
+            CardBuilder(
+                CITY_WAR_TARGET_CARD,
+                module_id=CITY_WAR_MODULE_ID,
+                updated_at=now_ms,
+            )
+            .latest(
+                "success" if has_action else "info",
+                summary,
+                (
                     f"交战中 · 出征 {stats.dispatched_count} / 免费维修 {stats.repaired_count} / 宝箱 {stats.chests_claimed}"
                     if stats.war_active
                     else summary
                 ),
-            },
-            header_stats=[
+            )
+            .add_header_stat(
+                "城战状态",
+                "交战进行中" if stats.war_active else "筹备待命",
+                color="green" if stats.war_active else "slate",
+            )
+            .set_raw_layout(
                 {
-                    "label": "城战状态",
-                    "value": "交战进行中" if stats.war_active else "筹备待命",
-                    "color": "green" if stats.war_active else "slate",
-                },
-            ],
-            raw_layout={
-                "schemaVersion": 2,
-                "projection": {
-                    "world": {
-                        "cityWar": {
-                            "known": True,
-                            "data": {
-                                "phase": "active" if stats.war_active else "standby",
-                                "nextOpenAt": stats.next_wake_at_ms,
-                                "dispatchedCount": stats.dispatched_count,
-                                "repairedCount": stats.repaired_count,
-                                "chestsClaimed": stats.chests_claimed,
-                                "observedAtMs": stats.observed_at_ms,
-                                "fleets": [],
-                            },
+                    "schemaVersion": 2,
+                    "projection": {
+                        "world": {
+                            "cityWar": {
+                                "known": True,
+                                "data": {
+                                    "phase": "active" if stats.war_active else "standby",
+                                    "nextOpenAt": stats.next_wake_at_ms,
+                                    "dispatchedCount": stats.dispatched_count,
+                                    "repairedCount": stats.repaired_count,
+                                    "chestsClaimed": stats.chests_claimed,
+                                    "observedAtMs": stats.observed_at_ms,
+                                    "fleets": [],
+                                },
+                            }
                         }
-                    }
-                },
-            },
+                    },
+                }
+            )
+            .build()
         )
 
 

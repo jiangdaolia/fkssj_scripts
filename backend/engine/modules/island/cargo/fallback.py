@@ -23,7 +23,6 @@ from .vision import (
     TRADE_CRATE_DETAIL_ROI,
     TRADE_CRATE_LOAD_BTN_PT,
     TRADE_CRATE_XS,
-    _dismiss_shortage_modal,
     _parse_trade_crate_card,
     _save_unknown_item_crop_best_effort,
     is_trade_crate_checked,
@@ -34,6 +33,7 @@ from backend.engine.shared.fulfillment import (
     record_consumer_stock_spent,
     set_consumer_demands,
 )
+from backend.engine.shared.modals import dismiss_shortage_modal_if_present
 from backend.engine.shared.time_utils import live_now_ms
 from backend.engine.shared.vision_io import (
     capture_frame,
@@ -132,7 +132,9 @@ async def execute_single_crate_fallback(
         )
         panel_state["card_open"] = True
         card_frame = capture_frame(ctx)
-        if _dismiss_shortage_modal(ctx, card_frame):
+        if dismiss_shortage_modal_if_present(
+            ctx, card_frame, label="task:trade:shortage_modal_close"
+        ):
             panel_state["card_open"] = False
             shortage_dismissed += 1
             crate_snaps.append(TradeCrateSnapshot(crate_index=c_idx, state="shortage"))
@@ -174,7 +176,9 @@ async def execute_single_crate_fallback(
             post_frame = capture_frame(ctx)
             panel_state["latest_port_frame"] = post_frame
             latest_frame = post_frame
-            if _dismiss_shortage_modal(ctx, post_frame):
+            if dismiss_shortage_modal_if_present(
+                ctx, post_frame, label="task:trade:shortage_modal_close"
+            ):
                 panel_state["card_open"] = False
                 shortage_dismissed += 1
                 still_unloaded_needs[item_name] = still_unloaded_needs.get(item_name, 0) + need

@@ -19,6 +19,7 @@ from backend.engine.modules.island.cargo.vision import (
     TRADE_PORT_SHORTCUT_PT,
 )
 from backend.engine.modules.island._supply_helpers import invalidate_stage1_camera_reset
+from backend.engine.shared.time_utils import parse_duration_seconds_detail
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     capture_frame,
@@ -202,10 +203,6 @@ MUSEUM_COOLDOWN_KEY: str = "explore_next_due_at"
 
 _IDLE_SLOT_KEYWORDS: tuple[str, ...] = ("空闲", "派遣", "可派遣", "待命", "+")
 
-_COUNTDOWN_RE = re.compile(
-    r"(?<!\d)(\d{1,2})(?:\s*[:：]\s*(\d{2})\s*[:：.\s]\s*|\s+(\d{2})\s*[:：]\s*)(\d{2})(?!\d)"
-)
-_CN_DURATION_RE = re.compile(r"(?:(\d+)\s*[小时时hH])?\s*(?:(\d+)\s*[分钟分mM])?")
 _SUPPLY_RATIO_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
 
 _HALL_KEYWORDS: tuple[str, ...] = ("寻宝", "文物", "展品", "人气")
@@ -330,25 +327,16 @@ def observe_form_team_selected_factor(frame: CapturedFrame) -> int | None:
 
 def parse_countdown_seconds(text: str) -> int | None:
     """从 OCR 文本解析 `HH:MM:SS` 或中文时长为总秒数（无法解析返回 None）。"""
-    cleaned = str(text or "").strip()
-    if not cleaned:
+    parsed, has_seconds = parse_duration_seconds_detail(
+        text,
+        allow_mmss=False,
+        allow_en_units=False,
+    )
+    if parsed is None:
         return None
-    m = _COUNTDOWN_RE.search(cleaned)
-    if m:
-        hours = int(m.group(1))
-        raw_min = m.group(2) if m.group(2) is not None else m.group(3)
-        minutes = int(raw_min)
-        seconds = int(m.group(4))
-        if minutes < 60 and seconds < 60:
-            return hours * 3600 + minutes * 60 + seconds
-    m_cn = _CN_DURATION_RE.search(cleaned)
-    if m_cn and (m_cn.group(1) or m_cn.group(2)):
-        hours = int(m_cn.group(1) or 0)
-        minutes = int(m_cn.group(2) or 0)
-        total = hours * 3600 + minutes * 60
-        if total > 0:
-            return total
-    return None
+    if not has_seconds and parsed <= 0:
+        return None
+    return parsed
 
 
 def read_museum_retry_interval_ms(cfg_source: Any) -> int:

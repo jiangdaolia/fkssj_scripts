@@ -233,8 +233,10 @@ def close_shortage_modal_verified(
     frame: CapturedFrame,
     *,
     label: str = "task:shortage_modal_close",
+    settle_s: float | None = None,
 ) -> bool:
     """基于实时帧签发 `VerifiedAnchorProof` 后安全点击右上角 `shortage_modal_close_x` 关闭弹窗。"""
+    eff_settle = post_click_settle_s(ctx) if settle_s is None else max(0.0, float(settle_s))
     return click_verified_modal_control(
         ctx,
         frame,
@@ -243,7 +245,7 @@ def close_shortage_modal_verified(
         panel_verified=True,
         label=label,
         safe_radius_px=4.0,
-        settle_s=post_click_settle_s(ctx),
+        settle_s=eff_settle,
     )
 
 
@@ -252,11 +254,12 @@ def dismiss_shortage_modal_if_present(
     frame: CapturedFrame,
     *,
     label: str = "stage_shortage_modal_close",
+    settle_s: float | None = None,
 ) -> bool:
     """实时防误触熔断：若检测到「所需产品不足」标题，立即签发锚点证明点击右上角安全 ✕ 关闭。"""
     if not is_shortage_modal_open(ctx, frame):
         return False
-    return close_shortage_modal_verified(ctx, frame, label=label)
+    return close_shortage_modal_verified(ctx, frame, label=label, settle_s=settle_s)
 
 
 def is_congrats_modal(

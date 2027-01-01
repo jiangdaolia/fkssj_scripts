@@ -17,6 +17,10 @@ from typing import Any
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
 from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.module_state import (
+    extract_positive_int as _parse_positive_int,
+    read_module_cooldown_ms,
+)
 from backend.engine.shared.time_utils import SHANGHAI_TZ, format_shanghai_hhmmss
 
 ACTIVITY_CARD_NAME: str = "活动"
@@ -91,16 +95,6 @@ class WeekOrderRunResult:
         }
 
 
-def _parse_positive_int(raw: Any) -> int | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if val > 0 else None
-
-
 def read_week_order_stored_cooldown(
     runtime_state: Mapping[str, Any] | None,
     *,
@@ -119,27 +113,10 @@ def read_week_order_stored_cooldown(
         due_ms = _parse_positive_int(module_cooldowns.get(WEEK_ORDER_COOLDOWN_KEY))
         kind_code = _parse_positive_int(module_cooldowns.get(WEEK_ORDER_COOLDOWN_KIND_KEY))
 
-    if isinstance(runtime_state, Mapping):
-        cooldowns = runtime_state.get("cooldowns")
-        if isinstance(cooldowns, Mapping):
-            if due_ms is None:
-                due_ms = _parse_positive_int(
-                    cooldowns.get(f"{module_id}:{WEEK_ORDER_COOLDOWN_KEY}")
-                )
-            if kind_code is None:
-                kind_code = _parse_positive_int(
-                    cooldowns.get(f"{module_id}:{WEEK_ORDER_COOLDOWN_KIND_KEY}")
-                )
-        raw_mod_cds = runtime_state.get("moduleCooldowns")
-        if isinstance(raw_mod_cds, Mapping):
-            mod_map = raw_mod_cds.get(module_id)
-            if isinstance(mod_map, Mapping):
-                if due_ms is None:
-                    due_ms = _parse_positive_int(mod_map.get(WEEK_ORDER_COOLDOWN_KEY))
-                if kind_code is None:
-                    kind_code = _parse_positive_int(
-                        mod_map.get(WEEK_ORDER_COOLDOWN_KIND_KEY)
-                    )
+    if due_ms is None:
+        due_ms = read_module_cooldown_ms(runtime_state, module_id, WEEK_ORDER_COOLDOWN_KEY)
+    if kind_code is None:
+        kind_code = read_module_cooldown_ms(runtime_state, module_id, WEEK_ORDER_COOLDOWN_KIND_KEY)
 
     return due_ms, kind_code
 

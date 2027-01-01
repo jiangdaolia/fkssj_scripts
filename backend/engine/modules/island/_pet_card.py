@@ -7,6 +7,8 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.module_state import read_module_cooldown_ms
 from backend.engine.shared.time_utils import (
     format_duration_hhmmss,
     format_shanghai_hhmmss,
@@ -130,16 +132,8 @@ def build_pet_breed_card(
     if result is not None and result.gene_slots:
         gene_slots.update(result.gene_slots)
 
-    cooldowns = ctx.runtime_state.get("cooldowns")
-    stored_due_raw = (
-        cooldowns.get(f"{module_id}:{PET_BREED_COOLDOWN_KEY}")
-        if isinstance(cooldowns, Mapping)
-        else None
-    )
-    stored_due_ms = (
-        int(stored_due_raw)
-        if isinstance(stored_due_raw, (int, float)) and not isinstance(stored_due_raw, bool)
-        else None
+    stored_due_ms = read_module_cooldown_ms(
+        ctx.runtime_state, module_id, PET_BREED_COOLDOWN_KEY
     )
     next_due_ms = (
         result.next_due_at_ms
@@ -412,19 +406,12 @@ def build_pet_breed_card(
             }
         )
 
-    return CardContribution(
-        card_name=PET_CARD_NAME,
-        module_id=module_id,
-        updated_at=now_ms,
-        latest={
-            "ts": now_ms,
-            "status": status,
-            "title": title,
-            "desc": summary,
-        },
-        header_stats=stats,
-        kv_list=details,
-        grid=(
+    return (
+        CardBuilder(PET_CARD_NAME, module_id=module_id, updated_at=now_ms)
+        .latest(status, title, summary)
+        .set_header_stats(stats)
+        .set_kv_list(details)
+        .set_grid(
             {
                 "label": "培育槽位",
                 "columns": max(1, len(slot_grid_items)),
@@ -432,15 +419,18 @@ def build_pet_breed_card(
             }
             if slot_grid_items
             else None
-        ),
-        tables=tables,
-        meta={
-            "nextDueAtMs": next_due_ms,
-            "dailyBreedDone": daily_done,
-            "weeklyGatingActive": weekly_decision.gating_active,
-            "weeklyPhase": weekly_decision.phase,
-            "weeklyScore": weekly_decision.effective_score,
-            "weeklyScoreSource": weekly_decision.score_source,
-            "weeklyTargetScore": weekly_decision.target_score,
-        },
+        )
+        .set_tables(tables)
+        .update_meta(
+            {
+                "nextDueAtMs": next_due_ms,
+                "dailyBreedDone": daily_done,
+                "weeklyGatingActive": weekly_decision.gating_active,
+                "weeklyPhase": weekly_decision.phase,
+                "weeklyScore": weekly_decision.effective_score,
+                "weeklyScoreSource": weekly_decision.score_source,
+                "weeklyTargetScore": weekly_decision.target_score,
+            }
+        )
+        .build()
     )

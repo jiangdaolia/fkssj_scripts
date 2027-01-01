@@ -19,7 +19,6 @@ from backend.engine.shared.modals import (
     CONGRATS_TITLE_ROI as TRADE_CONGRATS_TITLE_ROI,
     SHORTAGE_LIST_ROI as TRADE_SHORTAGE_LIST_ROI,
     SHORTAGE_TRAD_TO_SIMP,
-    close_shortage_modal_verified as _shared_close_shortage_modal_verified,
     dismiss_congrats_modal_if_present as _shared_dismiss_congrats_modal_if_present,
     is_congrats_modal as _shared_is_congrats_modal,
     is_shortage_modal_open as _is_shortage_modal_open,
@@ -27,7 +26,6 @@ from backend.engine.shared.modals import (
     save_unknown_item_crop_best_effort as _save_unknown_item_crop_best_effort,
 )
 from backend.engine.shared.time_utils import parse_duration_seconds
-from backend.engine.shared.modals import dismiss_shortage_modal_if_present
 from backend.engine.shared.vision_io import (
     ocr_roi,
     post_click_settle_s as _settle_s,
@@ -177,24 +175,6 @@ def _load_all_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
     return max(wait_s, 1.2)
 
 
-def _close_shortage_modal_verified(
-    ctx: TaskExecutionContext | CycleContext,
-    frame: CapturedFrame,
-    *,
-    label: str = "task:trade:shortage_modal_close",
-) -> bool:
-    return _shared_close_shortage_modal_verified(ctx, frame, label=label)
-
-
-def _dismiss_shortage_modal(
-    ctx: TaskExecutionContext | CycleContext,
-    frame: CapturedFrame,
-    *,
-    label: str = "task:trade:shortage_modal_close",
-) -> bool:
-    return dismiss_shortage_modal_if_present(ctx, frame, label=label)
-
-
 def _is_congrats_modal(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
@@ -335,9 +315,7 @@ __all__ = [
     "TRADE_PORT_TITLE_ROI",
     "TRADE_SHORTAGE_LIST_ROI",
     "_classify_berth_state",
-    "_close_shortage_modal_verified",
     "_dismiss_congrats_modal_if_present",
-    "_dismiss_shortage_modal",
     "_is_congrats_modal",
     "_is_shortage_modal_open",
     "_is_trade_enabled",

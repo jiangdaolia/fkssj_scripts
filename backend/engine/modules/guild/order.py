@@ -44,6 +44,7 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.shared.fulfillment import (
     build_demand_recheck_waiting_draft,
     build_modal_table_demands,
@@ -58,6 +59,7 @@ from backend.engine.shared.modals import (
     is_shortage_modal_open,
     read_shortage_modal_deficits,
 )
+from backend.engine.shared.navigation import withdraw_via_red_back_to_clean_hud
 from backend.engine.shared.time_utils import live_now_ms
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
@@ -120,15 +122,6 @@ FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
 DEFAULT_GUILD_DAILY_LIMIT = 5
 
 _FRACTION_TOKEN_RE = re.compile(r"(\d[\d,，]*)\s*[/／]\s*(\d[\d,，]*)")
-
-
-def _dismiss_shortage_modal(
-    ctx: TaskExecutionContext | CycleContext,
-    frame: CapturedFrame,
-    *,
-    label: str = "task:guild:shortage_modal_close",
-) -> bool:
-    return dismiss_shortage_modal_if_present(ctx, frame, label=label)
 
 
 def _resolve_guild_settings(view_or_ctx: Any) -> dict[str, Any]:
@@ -368,7 +361,7 @@ def _parse_and_close_shortage_modal(
     )
     closed = close_shortage_modal_verified(ctx, modal_frame, label=close_label)
     if not closed:
-        closed = _dismiss_shortage_modal(ctx, modal_frame, label=close_label)
+        closed = dismiss_shortage_modal_if_present(ctx, modal_frame, label=close_label)
     return deficits, invalid_entries, closed
 
 
@@ -633,7 +626,13 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             if isinstance(ps.get("recruit_frame"), CapturedFrame)
             else capture_frame(ctx)
         )
-        shortage_dismissed = 1 if _dismiss_shortage_modal(ctx, current_frame) else 0
+        shortage_dismissed = (
+            1
+            if dismiss_shortage_modal_if_present(
+                ctx, current_frame, label="task:guild:shortage_modal_close"
+            )
+            else 0
+        )
         cached_slots: list[GuildSlotSnapshot] | None = (
             list(ps["probed_slots"])
             if (shortage_dismissed == 0 and isinstance(ps.get("probed_slots"), list))
@@ -713,7 +712,9 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 current_frame = post_frame
                 if is_shortage_modal_open(ctx, post_frame):
                     if all_items_identified:
-                        if _dismiss_shortage_modal(ctx, post_frame):
+                        if dismiss_shortage_modal_if_present(
+                            ctx, post_frame, label="task:guild:shortage_modal_close"
+                        ):
                             shortage_dismissed += 1
                         pending_needed_totals = dict(known_needed_totals)
                     else:
@@ -1032,37 +1033,46 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        if ctx.ports is None:
-            return
         wait_s = _settle_s(ctx)
-        # 自内向外多层弹窗幂等撤退：缺货弹窗 → 募兵弹窗 ✕ → 城市列表 ✕ → 联盟大厅红返回
-        for step_idx in range(6):
-            raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            if _is_clean_hud(ctx, frame):
-                return
-            if _dismiss_shortage_modal(ctx, frame, label=f"task:guild:withdraw_shortage_{step_idx}"):
-                continue
+
+        def _handle_inner_modal(frame: CapturedFrame, step_idx: int) -> bool:
+            if dismiss_shortage_modal_if_present(
+                ctx, frame, label=f"task:guild:withdraw_shortage_{step_idx}"
+            ):
+                return True
             if _match_anchor(ctx, frame, "modal_close_x"):
-                closed = click_verified_modal_control(
+                return click_verified_modal_control(
                     ctx,
                     frame,
                     anchor_name="modal_close_x",
                     expected_pt=ALLIANCE_CITIES_CLOSE_X_PT,
                     panel_verified=True,
-                    label=f"task:guild:close_recruit_{step_idx}" if step_idx > 0 else "task:guild:close_recruit",
+                    label=(
+                        f"task:guild:close_recruit_{step_idx}"
+                        if step_idx > 0
+                        else "task:guild:close_recruit"
+                    ),
                     safe_radius_px=4.0,
                     settle_s=wait_s,
                 )
-                if closed:
-                    continue
-            safe_click(
-                ctx,
-                RED_BACK_PT[0],
-                RED_BACK_PT[1],
-                label=f"task:guild:exit_alliance_{step_idx}" if step_idx > 0 else "task:guild:exit_alliance",
-                settle_s=wait_s,
-            )
+            return False
+
+        # 自内向外多层弹窗幂等撤退：缺货弹窗 → 募兵弹窗 ✕ → 城市列表 ✕ → 联盟大厅红返回
+        withdraw_via_red_back_to_clean_hud(
+            ctx,
+            label_prefix="task:guild",
+            max_steps=6,
+            back_pt=RED_BACK_PT,
+            safe_radius_px=None,
+            settle_s=wait_s,
+            on_non_clean_frame=_handle_inner_modal,
+            label_fn=lambda step_idx: (
+                f"task:guild:exit_alliance_{step_idx}"
+                if step_idx > 0
+                else "task:guild:exit_alliance"
+            ),
+            verify_final_frame=False,
+        )
 
 
 class GuildOrderModule(BaseGameplayModule):
@@ -1176,40 +1186,36 @@ class GuildOrderModule(BaseGameplayModule):
                 {"label": "联盟互助/科技/城战", "value": "尚未实现（仅同步联盟募兵）"}
             )
 
-        return CardContribution(
-            card_name="联盟",
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": (
+        return (
+            CardBuilder("联盟", module_id=self.descriptor.module_id, updated_at=now_ms)
+            .latest(
+                (
                     "success"
                     if submitted_now
                     else ("running" if gr.enabled else "waiting")
                 ),
-                "title": (
+                (
                     f"联盟募兵本轮已提交（今日 {today_done}/{gr.effective_daily_limit}）"
                     if submitted_now
                     else ("联盟募兵子模块已接入" if gr.enabled else "联盟募兵未开启")
                 ),
-                "desc": sec_status,
-            },
-            overview_kind="guild",
-            sections=sections,
-            header_stats=[
-                {
-                    "label": "今日募兵",
-                    "value": f"{today_done}/{gr.effective_daily_limit}",
-                    "color": "green" if submitted_now else "blue",
-                },
-                {
-                    "label": "上限来源",
-                    "value": "安全熔断兜底" if gr.using_default_circuit_breaker else "网页设定",
-                },
-                {"label": "缺货策略", "value": gr.shortage_action},
-            ],
-            kv_list=kv_list,
-            meta={"schedulingProjection": ctx.projection_summary["guildRecruitment"]},
+                sec_status,
+            )
+            .set_overview_kind("guild")
+            .set_sections(sections)
+            .add_header_stat(
+                "今日募兵",
+                f"{today_done}/{gr.effective_daily_limit}",
+                color="green" if submitted_now else "blue",
+            )
+            .add_header_stat(
+                "上限来源",
+                "安全熔断兜底" if gr.using_default_circuit_breaker else "网页设定",
+            )
+            .add_header_stat("缺货策略", gr.shortage_action)
+            .set_kv_list(kv_list)
+            .set_meta("schedulingProjection", ctx.projection_summary["guildRecruitment"])
+            .build()
         )
 
 

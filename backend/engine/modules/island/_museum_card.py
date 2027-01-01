@@ -7,6 +7,8 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.module_state import read_module_cooldown_ms
 from backend.engine.shared.time_utils import (
     format_duration_hhmmss,
     format_shanghai_hhmmss,
@@ -49,13 +51,7 @@ def build_museum_card(
         else configured_factor
     )
     cycle_hours = MUSEUM_FACTOR_HOURS[cycle_factor]
-    cooldowns = ctx.runtime_state.get("cooldowns")
-    stored_due_raw = (
-        cooldowns.get(f"{module_id}:{MUSEUM_COOLDOWN_KEY}")
-        if isinstance(cooldowns, dict)
-        else None
-    )
-    stored_due_ms = int(stored_due_raw) if isinstance(stored_due_raw, (int, float)) else None
+    stored_due_ms = read_module_cooldown_ms(ctx.runtime_state, module_id, MUSEUM_COOLDOWN_KEY)
     next_due_ms = (
         result.next_due_at_ms
         if result is not None and result.next_due_at_ms is not None
@@ -63,67 +59,59 @@ def build_museum_card(
     )
 
     if not enabled:
-        return CardContribution(
-            card_name=MUSEUM_CARD_NAME,
-            module_id=module_id,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": "waiting",
-                "title": "博物馆自动探宝未开启",
-                "desc": f"可在「基地 → 博物馆 → 自动探宝」启用 {cycle_hours} 小时循环收奖与英雄派遣",
-            },
-            header_stats=[
-                {"label": "自动探宝", "value": "已关闭", "color": "gray"},
-            ],
-            kv_list=[
-                {"label": "自动探宝", "value": "关闭"},
-            ],
-            overview={
-                "schemaVersion": 1,
-                "kind": "museum",
-                "serverTime": now_ms // 1000,
-                "maps": [],
-                "teams": [],
-            },
-            overview_kind="museum",
+        return (
+            CardBuilder(MUSEUM_CARD_NAME, module_id=module_id, updated_at=now_ms)
+            .latest(
+                "waiting",
+                "博物馆自动探宝未开启",
+                f"可在「基地 → 博物馆 → 自动探宝」启用 {cycle_hours} 小时循环收奖与英雄派遣",
+            )
+            .add_header_stat("自动探宝", "已关闭", color="gray")
+            .add_kv("自动探宝", "关闭")
+            .set_overview(
+                {
+                    "schemaVersion": 1,
+                    "kind": "museum",
+                    "serverTime": now_ms // 1000,
+                    "maps": [],
+                    "teams": [],
+                },
+                kind="museum",
+            )
+            .build()
         )
 
     if result is None:
         in_cooldown = next_due_ms is not None and now_ms < next_due_ms
-        return CardContribution(
-            card_name=MUSEUM_CARD_NAME,
-            module_id=module_id,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": "waiting" if in_cooldown else "info",
-                "title": (
+        return (
+            CardBuilder(MUSEUM_CARD_NAME, module_id=module_id, updated_at=now_ms)
+            .latest(
+                "waiting" if in_cooldown else "info",
+                (
                     f"探索中，下次检查 {format_shanghai_hhmmss(next_due_ms)}"
                     if in_cooldown
                     else "等待本轮进入博物馆巡检探宝小队"
                 ),
-                "desc": f"每 {cycle_hours} 小时或返航到期后自动进馆收奖并重新委派空闲英雄",
-            },
-            header_stats=[
+                f"每 {cycle_hours} 小时或返航到期后自动进馆收奖并重新委派空闲英雄",
+            )
+            .add_header_stat(
+                "下次检查",
+                format_shanghai_hhmmss(next_due_ms) if in_cooldown else "待巡检",
+                color="blue" if in_cooldown else "gray",
+            )
+            .add_kv("循环周期", f"{cycle_hours} 小时 / 返航倒计时驱动")
+            .add_kv("下次检查", format_shanghai_hhmmss(next_due_ms))
+            .set_overview(
                 {
-                    "label": "下次检查",
-                    "value": format_shanghai_hhmmss(next_due_ms) if in_cooldown else "待巡检",
-                    "color": "blue" if in_cooldown else "gray",
+                    "schemaVersion": 1,
+                    "kind": "museum",
+                    "serverTime": now_ms // 1000,
+                    "maps": [],
+                    "teams": [],
                 },
-            ],
-            kv_list=[
-                {"label": "循环周期", "value": f"{cycle_hours} 小时 / 返航倒计时驱动"},
-                {"label": "下次检查", "value": format_shanghai_hhmmss(next_due_ms)},
-            ],
-            overview={
-                "schemaVersion": 1,
-                "kind": "museum",
-                "serverTime": now_ms // 1000,
-                "maps": [],
-                "teams": [],
-            },
-            overview_kind="museum",
+                kind="museum",
+            )
+            .build()
         )
 
     retry_interval_ms = read_museum_retry_interval_ms(ctx)
@@ -220,37 +208,41 @@ def build_museum_card(
         if m.unlocked
     ]
 
-    return CardContribution(
-        card_name=MUSEUM_CARD_NAME,
-        module_id=module_id,
-        updated_at=now_ms,
-        latest={
-            "ts": now_ms,
-            "status": status,
-            "title": title,
-            "desc": desc,
-        },
-        header_stats=[
-            {"label": "本轮领奖", "value": result.claimed_count, "color": "green" if result.claimed_count > 0 else "gray"},
-            {"label": "本轮派遣", "value": result.dispatched_count, "color": "blue" if result.dispatched_count > 0 else "gray"},
-            {"label": "探索中", "value": result.exploring_count, "color": "blue" if result.exploring_count > 0 else "gray"},
-            {"label": "下次检查", "value": format_shanghai_hhmmss(next_due_ms)},
-        ],
-        kv_list=[
-            {"label": "本轮领奖", "value": f"{result.claimed_count} 队"},
-            {"label": "本轮派遣", "value": f"{result.dispatched_count} 队"},
-            {"label": "探索中队列", "value": f"{result.exploring_count} 队"},
-            {"label": "最短剩余", "value": format_duration_hhmmss(result.min_remaining_s)},
-            {"label": "下次检查", "value": format_shanghai_hhmmss(next_due_ms)},
-        ],
-        overview={
-            "schemaVersion": 1,
-            "kind": "museum",
-            "serverTime": now_ms // 1000,
-            "maps": maps_payload,
-            "teams": teams_payload,
-        },
-        overview_kind="museum",
+    return (
+        CardBuilder(MUSEUM_CARD_NAME, module_id=module_id, updated_at=now_ms)
+        .latest(status, title, desc)
+        .add_header_stat(
+            "本轮领奖",
+            result.claimed_count,
+            color="green" if result.claimed_count > 0 else "gray",
+        )
+        .add_header_stat(
+            "本轮派遣",
+            result.dispatched_count,
+            color="blue" if result.dispatched_count > 0 else "gray",
+        )
+        .add_header_stat(
+            "探索中",
+            result.exploring_count,
+            color="blue" if result.exploring_count > 0 else "gray",
+        )
+        .add_header_stat("下次检查", format_shanghai_hhmmss(next_due_ms))
+        .add_kv("本轮领奖", f"{result.claimed_count} 队")
+        .add_kv("本轮派遣", f"{result.dispatched_count} 队")
+        .add_kv("探索中队列", f"{result.exploring_count} 队")
+        .add_kv("最短剩余", format_duration_hhmmss(result.min_remaining_s))
+        .add_kv("下次检查", format_shanghai_hhmmss(next_due_ms))
+        .set_overview(
+            {
+                "schemaVersion": 1,
+                "kind": "museum",
+                "serverTime": now_ms // 1000,
+                "maps": maps_payload,
+                "teams": teams_payload,
+            },
+            kind="museum",
+        )
+        .build()
     )
 
 
