@@ -649,7 +649,7 @@ def test_consumer_modules_ast_guard_forbids_legacy_ledger_and_waiting_resource()
     repo_root = Path(__file__).resolve().parents[1]
     targets = (
         *sorted((repo_root / "backend/engine/modules/island/resident").glob("*.py")),
-        repo_root / "backend/engine/modules/guild/order.py",
+        *sorted((repo_root / "backend/engine/modules/guild/order").glob("*.py")),
         *sorted((repo_root / "backend/engine/modules/island/cargo").glob("*.py")),
     )
     forbidden_symbols = {
