@@ -988,6 +988,7 @@ class WakeupCandidate:
     module_id: str = ""
     task_id: str = ""
     allow_immediate: bool = False
+    participates_in_default_quiescent: bool = True
 
     def __post_init__(self) -> None:
         if isinstance(self.wake_at_ms, bool):
@@ -1010,6 +1011,11 @@ class WakeupCandidate:
         object.__setattr__(self, "module_id", str(self.module_id or "").strip())
         object.__setattr__(self, "task_id", str(self.task_id or "").strip())
         object.__setattr__(self, "allow_immediate", bool(self.allow_immediate))
+        object.__setattr__(
+            self,
+            "participates_in_default_quiescent",
+            bool(self.participates_in_default_quiescent),
+        )
 
     def with_defaults(
         self,
@@ -1042,6 +1048,7 @@ class WakeupCandidate:
             module_id=resolved_mod,
             task_id=resolved_task,
             allow_immediate=self.allow_immediate,
+            participates_in_default_quiescent=self.participates_in_default_quiescent,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1052,6 +1059,7 @@ class WakeupCandidate:
             "moduleId": self.module_id,
             "taskId": self.task_id,
             "allowImmediate": self.allow_immediate,
+            "participatesInDefaultQuiescent": self.participates_in_default_quiescent,
         }
 
 

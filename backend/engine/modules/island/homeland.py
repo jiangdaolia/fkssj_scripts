@@ -35,6 +35,8 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.shared.time_utils import format_shanghai_md_hhmm, live_now_ms
@@ -55,6 +57,9 @@ from backend.engine.modules.island._homeland_safety import (
 )
 from backend.engine.modules.island._homeland_templates import HomelandIconStore
 from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
+from backend.engine.modules.island._wakeup_helpers import (
+    resolve_module_cooldown_due_ms,
+)
 from backend.engine.shared.vision_io import (
     capture_frame,
     raise_if_interrupted,
@@ -317,6 +322,28 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
                 persistent=True,
             )
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        if not view.is_task_allowed(self._module_id, self.descriptor.task_id):
+            return None
+        if not is_homeland_workshop_enabled(view):
+            return None
+        due = resolve_module_cooldown_due_ms(
+            view,
+            module_id=self._module_id,
+            output_key=HOMELAND_OUTPUT_KEY,
+            cooldown_key=HOMELAND_WORKSHOP_COOLDOWN_KEY,
+            filter_future=True,
+        )
+        if due is None:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=due,
+            source="homeland_workshop_due",
+            reason="家园工坊周期冷却到期唤醒",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     async def enter(
         self,

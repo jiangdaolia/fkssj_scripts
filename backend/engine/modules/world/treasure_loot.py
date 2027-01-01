@@ -49,6 +49,8 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.shared.navigation import has_red_back_button
@@ -511,6 +513,60 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     persistent=True,
                 )
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报搁浅货轮抢船下次最早唤醒时刻（含允许整点对齐与冷启动非允许整点唤醒）。"""
+        plans = parse_fleet_loot_plans(view.desired_config)
+        active_plans = tuple(
+            p for p in plans if p.enabled and p.levels and p.max_personal_progress > 0
+        )
+        if not active_plans:
+            return None
+
+        candidates: list[int] = []
+        raw_out = view.get_module_output(self.descriptor.task_id)
+        raw_due_out = getattr(raw_out, "next_due_at_ms", None)
+        if raw_due_out is not None and not isinstance(raw_due_out, bool):
+            try:
+                due_out = int(raw_due_out)
+            except (TypeError, ValueError):
+                due_out = 0
+            if due_out > 0:
+                candidates.append(due_out)
+
+        rt_candidates: list[int] = []
+        flat_cd = view.get_flat_cooldown(f"{self._module_id}:{LOOT_COOLDOWN_KEY}")
+        if flat_cd is not None:
+            rt_candidates.append(flat_cd)
+        nested_cd = view.get_module_cooldowns(self._module_id).get(LOOT_COOLDOWN_KEY)
+        if nested_cd is not None and nested_cd > 0:
+            rt_candidates.append(nested_cd)
+        if rt_candidates:
+            candidates.append(max(rt_candidates))
+
+        future = [ts for ts in candidates if ts > view.now_ms]
+        if future:
+            aligned_due = align_loot_wake_to_allowed_hours(min(future), active_plans)
+            if aligned_due > view.now_ms:
+                return WakeupCandidate(
+                    wake_at_ms=aligned_due,
+                    source="treasure_loot_due",
+                    reason="搁浅的货轮抢船冷却到期",
+                    module_id=self._module_id,
+                    task_id=self.descriptor.task_id,
+                )
+
+        if not any(is_hour_allowed_for_plan(p, view.now_ms) for p in active_plans):
+            next_hr = compute_next_allowed_hour_ms(active_plans, view.now_ms)
+            if next_hr is not None and next_hr > view.now_ms:
+                return WakeupCandidate(
+                    wake_at_ms=next_hr,
+                    source="treasure_loot_due",
+                    reason="搁浅的货轮下个允许整点唤醒",
+                    module_id=self._module_id,
+                    task_id=self.descriptor.task_id,
+                )
+        return None
 
     async def enter(
         self,

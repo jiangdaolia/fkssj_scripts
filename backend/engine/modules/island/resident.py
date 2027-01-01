@@ -39,6 +39,8 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.factory_progress_bridge import (
@@ -47,6 +49,9 @@ from backend.engine.factory_progress_bridge import (
 from backend.engine.shared.fulfillment import (
     clear_consumer_demands,
     compute_consumer_forbidden_items,
+)
+from backend.engine.modules.island._wakeup_helpers import (
+    resolve_module_cooldown_due_ms,
 )
 from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.modules.island._resident_card import (
@@ -380,6 +385,37 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
 
     def __init__(self, *, module_id: str = RESIDENT_MODULE_ID) -> None:
         self._module_id = module_id
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        if not view.is_task_allowed(self._module_id, self.descriptor.task_id):
+            return None
+        res_cfg = view.get_config_slice("island", "resident")
+        if not (isinstance(res_cfg, Mapping) and bool(res_cfg.get("enabled", False))):
+            return None
+        try:
+            daily_cap = max(0, int(res_cfg.get("dailyCap", 0) or 0))
+        except (TypeError, ValueError):
+            daily_cap = 0
+        effective_daily_cap = resolve_effective_resident_daily_cap(daily_cap)
+        completed = int(view.daily_ledger.get("residentOrdersCompleted", 0) or 0)
+        if completed >= effective_daily_cap:
+            return None
+        due = resolve_module_cooldown_due_ms(
+            view,
+            module_id=self._module_id,
+            output_key=self._module_id,
+            cooldown_key=RESIDENT_COOLDOWN_KEY,
+            filter_future=True,
+        )
+        if due is None:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=due,
+            source="resident_due",
+            reason="居民订单刷新冷却到期唤醒",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         res_cfg = _resolve_resident_settings(view)

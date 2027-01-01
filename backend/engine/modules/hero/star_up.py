@@ -30,12 +30,15 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.modules.hero._hero_growth_policy import (
     evaluate_sunday_hero_settled_eligibility,
     execute_sunday_hero_cultivation_for_task,
     persist_hero_paid_recruit_cooldown_bridge,
+    resolve_hero_growth_due_ms,
 )
 from backend.engine.modules.hero.sunday_cultivation import (
     HERO_GROWTH_LEDGER_MODULE_ID,
@@ -222,6 +225,26 @@ class HeroStarUpTask(BaseAutonomousTask):
                 persistent=True,
             )
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报英雄自动升星下次最早唤醒时刻（含周活动日门控、周日降档止损与冷却取 min）。"""
+        due_ms = resolve_hero_growth_due_ms(
+            view.ctx,
+            runtime_state=view.runtime_state,
+            desired_config=view.desired_config,
+            daily_ledger=view.daily_ledger,
+            view=view,
+            now_ms=view.now_ms,
+        )
+        if due_ms is None or due_ms <= view.now_ms:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=due_ms,
+            source="hero_growth_due",
+            reason="英雄自动升星冷却/周活动唤醒",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     async def enter(
         self,

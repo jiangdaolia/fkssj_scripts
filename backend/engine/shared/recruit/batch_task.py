@@ -16,6 +16,8 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskEventContribution,
     TaskExecutionDraft,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.shared.card_builder import CardBuilder
@@ -34,6 +36,7 @@ from backend.engine.shared.time_utils import format_shanghai_hhmm
 from backend.engine.shared.vision_io import raise_if_interrupted
 from backend.engine.shared.weekly_policy import (
     HERO_RECRUIT_CARD_WEEKLY_SCORE,
+    WeeklyGatingDecision,
     WeeklySubKey,
     align_due_with_weekly_window,
     evaluate_weekly_gating,
@@ -194,6 +197,87 @@ class BaseBatchRecruitTask(BaseAutonomousTask):
     def _should_claim_task_chest(self, ctx: TaskExecutionContext) -> bool:
         _ = ctx
         return False
+
+    def _resolve_weekly_settled_wakeup(
+        self,
+        view: WakeupQueryView,
+        decision: WeeklyGatingDecision,
+    ) -> tuple[bool, int | None, str]:
+        """子类覆写钩子：在活动日窗口内若当日已达标或触发整包止损，返回 `(True, wake_at_ms, reason)`。"""
+        _ = (view, decision)
+        return False, None, ""
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报付费批量招募下次最早唤醒时刻（含周活动门控、活动日结案对齐与常规冷却）。"""
+        if not self._is_enabled(view.desired_config):
+            return None
+
+        weekly_decision = evaluate_weekly_gating(
+            self.weekly_sub_key,
+            now_ms=view.now_ms,
+            desired_config=view.desired_config,
+            daily_ledger=view.daily_ledger,
+            view=view,
+            ctx=view.ctx,
+        )
+        if weekly_decision.gating_active and weekly_decision.suppressed:
+            wake_ms = weekly_decision.wake_at_ms
+            if wake_ms is not None and int(wake_ms) > view.now_ms:
+                return WakeupCandidate(
+                    wake_at_ms=int(wake_ms),
+                    source="free_recruit_due",
+                    reason=weekly_decision.reason,
+                    module_id=self._module_id,
+                    task_id=self.descriptor.task_id,
+                )
+            return None
+
+        if weekly_decision.gating_active:
+            settled, settled_wake, settled_reason = self._resolve_weekly_settled_wakeup(
+                view, weekly_decision
+            )
+            if settled:
+                if settled_wake is not None and int(settled_wake) > view.now_ms:
+                    return WakeupCandidate(
+                        wake_at_ms=int(settled_wake),
+                        source="free_recruit_due",
+                        reason=settled_reason or weekly_decision.reason,
+                        module_id=self._module_id,
+                        task_id=self.descriptor.task_id,
+                    )
+                return None
+
+        candidates: list[int] = []
+        raw_paid_out = view.get_module_output(self.descriptor.task_id)
+        raw_paid_due = getattr(raw_paid_out, "next_due_at_ms", None)
+        if raw_paid_due is not None and not isinstance(raw_paid_due, bool):
+            try:
+                paid_due_out = int(raw_paid_due)
+            except (TypeError, ValueError):
+                paid_due_out = 0
+            if paid_due_out > 0:
+                candidates.append(paid_due_out)
+
+        stored_paid_due = read_batch_recruit_next_due_ms(
+            view.runtime_state, self._module_id
+        )
+        if stored_paid_due is not None:
+            aligned_paid_due = read_batch_recruit_weekly_aligned_due_ms(
+                view.runtime_state, self._module_id
+            )
+            if aligned_paid_due is None or stored_paid_due != aligned_paid_due:
+                candidates.append(stored_paid_due)
+
+        future = [ts for ts in candidates if ts > view.now_ms]
+        if not future:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=min(future),
+            source="free_recruit_due",
+            reason=f"{self.target_label}冷却到期",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         if not self._is_enabled(view):
