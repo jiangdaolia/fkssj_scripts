@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 from typing import Any, Literal, Protocol, TypeVar
 
@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 
 from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.module_state import read_module_cooldown_ms
 from backend.engine.shared.time_utils import parse_duration_seconds_detail
 from backend.engine.shared.weekly_policy import (
     WeeklyGatingDecision,
@@ -534,6 +535,53 @@ def append_matrix_card_tables(
     return builder
 
 
+def read_weekly_aligned_due_ms(
+    runtime_state: Mapping[str, Any] | None,
+    module_id: str,
+    *,
+    cooldown_key: str,
+    snapshot_key: str,
+) -> int | None:
+    """读取周活动门控跨日/跨周对齐的下次执行时刻（优先冷却键，其次运行快照镜像）。"""
+    from_cd = read_module_cooldown_ms(runtime_state, module_id, cooldown_key)
+    if from_cd is not None:
+        return from_cd
+    if not isinstance(runtime_state, Mapping):
+        return None
+    raw_snap = runtime_state.get(snapshot_key)
+    if not isinstance(raw_snap, Mapping):
+        return None
+    raw = raw_snap.get("weeklyGatingAlignedDueAt")
+    if not isinstance(raw, bool) and raw is not None:
+        try:
+            val = int(raw)
+            return val if val > 0 else None
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def sync_universal_for_quality(
+    slots: dict[tuple[str, str], Any],
+    *,
+    quality_code: str,
+    universal_stock: int | None,
+    categories: Sequence[str] | None = None,
+) -> None:
+    """同一品质档的万能图纸在同族类别/品种间共享，读取一次后同步补齐缺失槽位。"""
+    if universal_stock is None:
+        return
+    keys = (
+        [(cat, quality_code) for cat in categories]
+        if categories is not None
+        else [key for key in list(slots.keys()) if key[1] == quality_code]
+    )
+    for key in keys:
+        slot = slots.get(key)
+        if slot is not None and slot.universal_stock is None:
+            slots[key] = replace(slot, universal_stock=universal_stock)
+
+
 __all__ = [
     "MatrixCandidateSelection",
     "MatrixSlotLike",
@@ -549,9 +597,11 @@ __all__ = [
     "parse_cn_gold",
     "parse_hms_countdown_s",
     "parse_stock_fraction",
+    "read_weekly_aligned_due_ms",
     "resolve_quality_card_center",
     "restore_cached_matrix_slots",
     "roi_line_center",
     "rotate_after_last",
     "select_matrix_candidate",
+    "sync_universal_for_quality",
 ]

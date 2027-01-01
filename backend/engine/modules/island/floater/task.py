@@ -33,22 +33,21 @@ from backend.engine.core.time_window import (
 from backend.engine.modules.island._wakeup_helpers import extract_positive_int
 from backend.engine.modules.island.floater.patrol import run_sea_patrol_salvage
 from backend.engine.modules.island.gather.materials import (
-    RAW_MATERIAL_BAR_ROI,
     build_basic_material_grid,
     build_resource_card_base_header_stats,
-    parse_basic_material_bar,
 )
-from backend.engine.modules.island.hud_facts import HudBaselineFactProvider
+from backend.engine.modules.island.hud_facts import (
+    HudBaselineFactProvider,
+    sample_raw_owned_map,
+)
 from backend.engine.pipeline_types import BasicMaterialStatus, FloaterScanResult
 from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.shared.time_utils import format_shanghai_hhmmss
 from backend.engine.shared.vision_io import (
-    ocr_roi,
     raise_if_interrupted,
     require_ports,
     sync_runtime_state_to_ctx,
 )
-from backend.vision.ports import CapturedFrame
 
 FLOATER_COOLDOWN_MS = 3 * 60 * 60 * 1000
 FLOATER_STREAM_FPS = 6.0
@@ -115,27 +114,6 @@ def _resolve_material_statuses(
         if isinstance(val, Mapping) and val:
             return dict(val)
     return {}
-
-
-def _sample_raw_owned_map(
-    ctx: TaskExecutionContext, frame: CapturedFrame | None
-) -> dict[str, int]:
-    if frame is None:
-        return {}
-    bar_lines = ocr_roi(
-        ctx, frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
-    )
-    if not bar_lines:
-        return {}
-    cached_caps = ctx.material_cap_cache.get_caps(epoch=ctx.epoch)
-    statuses = parse_basic_material_bar(
-        bar_lines,
-        frame_bgr=frame.frame_bgr,
-        cached_caps=cached_caps,
-    )
-    return {
-        mat: int(st.owned) for mat, st in statuses.items() if st.owned is not None
-    }
 
 
 class IslandFloaterScanTask(BaseAutonomousTask):
@@ -288,11 +266,11 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 claimed_made_progress=False,
             )
 
-        before_owned = _sample_raw_owned_map(ctx, ctx.last_clean_hud_frame)
+        before_owned = sample_raw_owned_map(ctx, ctx.last_clean_hud_frame)
         patrol = run_sea_patrol_salvage(
             ctx,
             before_owned=before_owned,
-            sample_owned_fn=_sample_raw_owned_map,
+            sample_owned_fn=sample_raw_owned_map,
             stream_fps=FLOATER_STREAM_FPS,
             stream_timeout_s=FLOATER_STREAM_TIMEOUT_S,
             click_settle_s=FLOATER_CLICK_SETTLE_S,

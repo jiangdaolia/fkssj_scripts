@@ -17,7 +17,10 @@ from backend.engine.runtime.command_control import EngineCommandController
 from backend.engine.runtime.duty_cycle_driver import DutyCycleDriver
 from backend.engine.runtime.platform_overlay_bridge import PlatformOverlayBridge
 from backend.engine.runtime.session import RealAccountSession, RealSchedulerConfig
-from backend.engine.runtime.session_lifecycle import SessionLifecycleManager
+from backend.engine.runtime.session_lifecycle import (
+    SessionLifecycleDeps,
+    SessionLifecycleManager,
+)
 from backend.engine.runtime.snapshot_wave_streamer import SnapshotWaveStreamer
 from backend.engine.runtime.window_mutex import FakeWindowLockProbe
 from backend.engine.scheduling_projector import project_scheduling_config
@@ -166,24 +169,26 @@ def _build_runtime_pair(tmp_path: Path, *, now_ms: int = 1_765_000_000_000):
         }
 
     lifecycle = SessionLifecycleManager(
-        sink=sink,  # type: ignore[arg-type]
-        module_registry=registry,
-        platform_bridge=bridge,
-        snapshot_streamer=streamer,
-        duty_driver=driver,
-        sessions=sessions,
-        window_lock=window_lock,
-        get_scheduler_config=lambda: sched_cfg,
-        rng=rng,
-        runtime_artifacts_dir=tmp_path / "artifacts",
-        factory_progress_state_dir=None,
-        auto_bind_platform_ports=False,
-        enable_background_loop=False,
-        project_for_config=_project,
-        now_ms=lambda: now_ms,
-        refresh_context_for_snapshot=lambda sess, *, now_ms: (SimpleNamespace(), None),  # type: ignore[return-value]
-        push_session_snapshot=_push_snap,
-        start_duty_loop=lambda aid, ep: asyncio.sleep(0),
+        SessionLifecycleDeps(
+            sink=sink,  # type: ignore[arg-type]
+            module_registry=registry,
+            platform_bridge=bridge,
+            snapshot_streamer=streamer,
+            duty_driver=driver,
+            window_lock=window_lock,
+            get_scheduler_config=lambda: sched_cfg,
+            rng=rng,
+            runtime_artifacts_dir=tmp_path / "artifacts",
+            factory_progress_state_dir=None,
+            auto_bind_platform_ports=False,
+            enable_background_loop=False,
+            project_for_config=_project,
+            now_ms=lambda: now_ms,
+            refresh_context_for_snapshot=lambda sess, *, now_ms: (SimpleNamespace(), None),  # type: ignore[return-value]
+            push_session_snapshot=_push_snap,
+            start_duty_loop=lambda aid, ep: asyncio.sleep(0),
+            get_sessions=lambda: sessions,
+        )
     )
 
     controller = EngineCommandController(

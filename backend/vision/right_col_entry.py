@@ -21,7 +21,9 @@ import numpy as np
 from backend.vision.calibration import (
     ContextKind,
     StrongContextProof,
+    StrongContextRule,
     _issue_strong_context_proof,
+    register_strong_context_rule,
 )
 from backend.vision.primitives import (
     PAID_CASH_AND_VIP_KEYWORDS,
@@ -141,6 +143,9 @@ BUILTIN_RIGHT_COL_ENTRY_SPECS: dict[str, RightColumnEntrySpec] = {
     TREASURE_LOOT_ENTRY_SPEC.name: TREASURE_LOOT_ENTRY_SPEC,
     WEEK_ORDER_ENTRY_SPEC.name: WEEK_ORDER_ENTRY_SPEC,
 }
+
+for _builtin_spec in BUILTIN_RIGHT_COL_ENTRY_SPECS.values():
+    register_strong_context_rule(StrongContextRule(kind=_builtin_spec.context_kind))
 
 
 @lru_cache(maxsize=16)

@@ -183,7 +183,9 @@ def test_calibration_splits_context_proofs_authority_and_hazard_board() -> None:
     assert hazard_board.LayerAHazardBoard.__module__ == "backend.vision.hazard_board"
     assert calibration.VisionCalibration.__module__ == "backend.vision.calibration"
 
-    # 验证单次消费签发与核销语义完整保留
+    # 验证单次消费签发与核销语义完整保留（导入 homeland_safety 触发声明式规则注册）
+    import backend.vision.homeland_safety  # noqa: F401
+
     proof = context_proofs._issue_strong_context_proof(
         context_kind="homeland_workshop",
         frame_id="f_363_1",

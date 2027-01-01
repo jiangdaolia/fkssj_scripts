@@ -395,16 +395,28 @@ async def test_standalone_runner_and_scheduler_use_injected_module_fact_provider
     assert ctx.fact_store.registered_provider_ids() == ("demo.custom.provider",)
 
 
-def test_core_time_window_city_war_helpers_match_module_reexports() -> None:
-    """城战纯时间窗判定已下沉至 core/time_window.py，city_war/loop_logic.py 保持完全等价重导出。"""
+def test_core_time_window_is_business_agnostic_and_city_war_owns_window_helpers() -> None:
+    """`core/time_window.py` 100% 业务无关，城战专属时间窗与配置判据归属 `city_war/loop_logic.py`。"""
     from datetime import datetime
 
     from backend.engine.core import time_window as core_tw
     from backend.engine.modules.city_war import loop_logic as cw_ll
 
-    assert cw_ll.is_city_war_exclusive_active is core_tw.is_city_war_exclusive_active
-    assert cw_ll.current_city_war_window_end_ms is core_tw.current_city_war_window_end_ms
-    assert cw_ll.is_within_city_war_window is core_tw.is_within_city_war_window
+    for forbidden_sym in (
+        "CITY_WAR_WINDOW_START_MIN",
+        "CITY_WAR_WINDOW_END_MIN",
+        "resolve_enabled_city_war_fleet_indices",
+        "is_within_city_war_window",
+        "is_city_war_exclusive_active",
+        "current_city_war_window_end_ms",
+    ):
+        assert not hasattr(core_tw, forbidden_sym), (
+            f"core/time_window.py 不得残留城战业务符号 {forbidden_sym}"
+        )
+
+    assert cw_ll.is_city_war_exclusive_active.__module__ == "backend.engine.modules.city_war.loop_logic"
+    assert cw_ll.current_city_war_window_end_ms.__module__ == "backend.engine.modules.city_war.loop_logic"
+    assert cw_ll.is_within_city_war_window.__module__ == "backend.engine.modules.city_war.loop_logic"
 
     in_window_ms = int(
         datetime(2026, 7, 1, 20, 15, 0, tzinfo=core_tw.SHANGHAI_TZ).timestamp() * 1000
@@ -417,6 +429,6 @@ def test_core_time_window_city_war_helpers_match_module_reexports() -> None:
     )
     cfg = {"world": {"cityWar": {"enabled": True, "online": True, "fleets": []}}}
 
-    assert core_tw.is_city_war_exclusive_active(cfg, in_window_ms) is True
-    assert core_tw.is_city_war_exclusive_active(cfg, out_window_ms) is False
-    assert core_tw.current_city_war_window_end_ms(in_window_ms) == expected_end_ms
+    assert cw_ll.is_city_war_exclusive_active(cfg, in_window_ms) is True
+    assert cw_ll.is_city_war_exclusive_active(cfg, out_window_ms) is False
+    assert cw_ll.current_city_war_window_end_ms(in_window_ms) == expected_end_ms

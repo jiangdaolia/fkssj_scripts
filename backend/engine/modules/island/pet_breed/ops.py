@@ -8,9 +8,9 @@ from typing import Any
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.modules.island.pet_breed.state import (
     format_op_time,
-    sync_universal_for_quality,
     update_gene_slots_from_obs,
 )
+from backend.engine.shared.matrix_panel import sync_universal_for_quality
 from backend.engine.modules.island.pet_breed.vision import (
     PET_CLAIM_CARD_SAFE_PT,
     PET_CONGRATS_FOOTER_ROI,

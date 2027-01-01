@@ -212,7 +212,7 @@ def judge_task_draft(
     elif (
         draft.unmet_goal_without_progress or no_change_limit_hit
     ) and not final_made_progress:
-        notes.append("存在明确目标或需求缺口但无净增量，归口 no_progress 收敛")
+        notes.append("存在明确目标或待满足需求但无净增量，归口 no_progress 收敛")
 
     if final_status is TaskOutcomeStatus.COMPLETED:
         outcome = TaskExecutionOutcome.completed(

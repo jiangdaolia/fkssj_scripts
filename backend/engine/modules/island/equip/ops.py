@@ -22,9 +22,9 @@ from backend.engine.modules.island.equip.vision import (
     is_universal_checkbox_checked,
     observe_equip_panel,
     resolve_card_center,
-    sync_universal_for_quality,
     update_slots_from_obs,
 )
+from backend.engine.shared.matrix_panel import sync_universal_for_quality
 from backend.engine.shared.navigation import has_red_back_button
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,

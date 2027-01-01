@@ -125,7 +125,7 @@ class FreshWaterProjection:
 
 @dataclass(frozen=True)
 class FactoryProjection:
-    """基地工厂排产投影。"""
+    """生产建筑排产投影。"""
 
     enabled: bool
     gain_enabled: bool

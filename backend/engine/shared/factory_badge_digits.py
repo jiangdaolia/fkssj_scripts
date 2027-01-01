@@ -21,7 +21,7 @@ import numpy as np
 import yaml
 
 DEFAULT_FACTORY_DIGIT_ASSET_DIR = (
-    Path(__file__).resolve().parents[1] / "assets" / "vision" / "factory_digits"
+    Path(__file__).resolve().parents[2] / "assets" / "vision" / "factory_digits"
 )
 
 DEFAULT_MIN_SCORE: float = 0.78

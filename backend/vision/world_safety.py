@@ -27,13 +27,13 @@ import cv2
 import numpy as np
 
 from backend.vision.calibration import (
-    RADAR_PIN_ZONE_Y_RANGE,
     REF_WIN_H,
     REF_WIN_W,
-    WORLD_CTA_ACTION_WORDS,
     LiveLayerAHazard,
     StrongContextProof,
+    StrongContextRule,
     _issue_strong_context_proof,
+    register_strong_context_rule,
 )
 from backend.vision.primitives import (
     CORE_PAID_KEYWORDS,
@@ -49,6 +49,25 @@ from backend.vision.primitives import (
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
     from backend.vision.ports import VisionSafetyHost
+
+# 全屏海图有效图钉区（含右侧禁区图钉如 (792, 520) 与他屏局部禁区重叠位如 (668, 955)）
+RADAR_PIN_ZONE_Y_RANGE: tuple[float, float] = (300.0, 1320.0)
+# 世界大地图目标弹窗动态动作按钮白名单动作词
+WORLD_CTA_ACTION_WORDS: tuple[str, ...] = ("打捞", "占领", "征收", "攻击", "探查", "解救", "救助")
+
+register_strong_context_rule(
+    StrongContextRule(
+        kind="radar_fullscreen_map",
+        y_bounds=RADAR_PIN_ZONE_Y_RANGE,
+    )
+)
+register_strong_context_rule(
+    StrongContextRule(
+        kind="world_target_cta",
+        allowed_action_words=WORLD_CTA_ACTION_WORDS,
+    )
+)
+register_strong_context_rule(StrongContextRule(kind="world_fleet_free_repair"))
 
 # ---------------------------------------------------------------------------
 # ROI（894×1674 基准，实测自 world_radar_probe_85/86）

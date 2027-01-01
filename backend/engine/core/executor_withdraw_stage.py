@@ -66,6 +66,43 @@ class WithdrawAndExitResult:
     degraded_snapshot_path: str | None
 
 
+@dataclass(frozen=True)
+class _WithdrawRunContext:
+    """单次 Stage 6 执行共享的不可变上下文参数对象（收口子步骤间的 Data Clump）。"""
+
+    unit: AutonomousTaskUnit
+    task_ctx: TaskExecutionContext
+    entry_result: EntryVerificationResult
+    recoverable_exc: Exception | None
+    session: PanelBatchSession | None
+    dry_run: bool
+    module_card: str
+    recorder: PipelineStageRecorder
+
+    @property
+    def task_id(self) -> str:
+        return self.unit.descriptor.task_id
+
+
+@dataclass
+class _WithdrawExitState:
+    """Stage 6 退场门禁与复采终裁期间演进的可变收口状态（消除多字段元组来回拆包）。"""
+
+    outcome: TaskExecutionOutcome
+    evidence_report: TaskEvidenceReport
+    peer_outcomes: dict[str, TaskExecutionOutcome]
+    peer_reports: dict[str, TaskPipelineReport]
+    pending_daily_commit: Callable[[], Any] | None
+    pending_peer_daily_commits: list[tuple[str, Callable[[], Any]]]
+    degraded_reason_to_report: str | None
+    degraded_stage_to_report: str
+    degraded_exc_type: str
+    degraded_snapshot_path: str | None
+    exit_gate_fallback_used: bool = False
+    is_black_screen_recovery: bool = False
+    black_screen_pardoned: bool = False
+
+
 class WithdrawAndExitGateStage:
     """Stage 6: 幂等规范撤退四规则、退场强门禁、`post_withdraw_sync` 与日台账延迟落盘。"""
 
@@ -237,20 +274,28 @@ class WithdrawAndExitGateStage:
         t0 = task_ctx.now_ms()
         self._runtime.raise_if_hard_interrupted(task_ctx)
 
-        outcome = judged.outcome
-        evidence_report = judged.evidence_report
-        peer_outcomes = judged.peer_outcomes
-        peer_reports = judged.peer_reports
-        pending_daily_commit = judged.pending_daily_commit
-        pending_peer_daily_commits = judged.pending_peer_daily_commits
-        degraded_reason_to_report = judged.degraded_reason_to_report
-        degraded_stage_to_report = judged.degraded_stage_to_report
-        degraded_exc_type = judged.degraded_exc_type
-        degraded_snapshot_path = judged.degraded_snapshot_path
-
-        exit_gate_fallback_used = False
-        is_black_screen_recovery = False
-        black_screen_pardoned = False
+        run_ctx = _WithdrawRunContext(
+            unit=unit,
+            task_ctx=task_ctx,
+            entry_result=entry_result,
+            recoverable_exc=recoverable_exc,
+            session=session,
+            dry_run=dry_run,
+            module_card=module_card,
+            recorder=recorder,
+        )
+        state = _WithdrawExitState(
+            outcome=judged.outcome,
+            evidence_report=judged.evidence_report,
+            peer_outcomes=judged.peer_outcomes,
+            peer_reports=judged.peer_reports,
+            pending_daily_commit=judged.pending_daily_commit,
+            pending_peer_daily_commits=judged.pending_peer_daily_commits,
+            degraded_reason_to_report=judged.degraded_reason_to_report,
+            degraded_stage_to_report=judged.degraded_stage_to_report,
+            degraded_exc_type=judged.degraded_exc_type,
+            degraded_snapshot_path=judged.degraded_snapshot_path,
+        )
 
         if self._runtime.config.enforce_hud_gates and task_ctx.ports is not None:
             is_clean_after, after_frame = (
@@ -263,33 +308,12 @@ class WithdrawAndExitGateStage:
                     initial_frame=after_frame,
                 )
                 if gate_res.passed:
-                    (
-                        outcome,
-                        evidence_report,
-                        pending_daily_commit,
-                        pending_peer_daily_commits,
-                        degraded_reason_to_report,
-                        degraded_stage_to_report,
-                        degraded_snapshot_path,
-                        exit_gate_fallback_used,
-                        is_black_screen_recovery,
-                        black_screen_pardoned,
-                    ) = await self._handle_exit_gate_recovery(
-                        task_id=task_id,
-                        task_ctx=task_ctx,
-                        entry_result=entry_result,
+                    await self._handle_exit_gate_recovery(
+                        run_ctx,
+                        state,
                         gate_res=gate_res,
                         after_frame=after_frame,
                         t0=t0,
-                        outcome=outcome,
-                        evidence_report=evidence_report,
-                        peer_reports=peer_reports,
-                        pending_daily_commit=pending_daily_commit,
-                        pending_peer_daily_commits=pending_peer_daily_commits,
-                        degraded_reason_to_report=degraded_reason_to_report,
-                        degraded_stage_to_report=degraded_stage_to_report,
-                        degraded_snapshot_path=degraded_snapshot_path,
-                        recorder=recorder,
                     )
                 else:
                     recorder.record_timing(
@@ -326,125 +350,85 @@ class WithdrawAndExitGateStage:
             )
 
         # 规则 ④ 后半段：退回干净 HUD 后允许零点击增量/事实回写与延迟证据终裁
-        (
-            outcome,
-            evidence_report,
-            pending_daily_commit,
-            degraded_reason_to_report,
-            degraded_stage_to_report,
-        ) = await self._run_post_withdraw_sync(
-            unit=unit,
-            task_ctx=task_ctx,
-            entry_result=entry_result,
-            recoverable_exc=recoverable_exc,
+        await self._run_post_withdraw_sync(
+            run_ctx,
+            state,
             withdraw_reason=wd_res.withdraw_reason,
-            session=session,
-            dry_run=dry_run,
-            module_card=module_card,
-            exit_gate_fallback_used=exit_gate_fallback_used,
-            black_screen_pardoned=black_screen_pardoned,
-            outcome=outcome,
-            evidence_report=evidence_report,
-            peer_outcomes=peer_outcomes,
-            pending_daily_commit=pending_daily_commit,
-            degraded_reason_to_report=degraded_reason_to_report,
-            degraded_stage_to_report=degraded_stage_to_report,
-            recorder=recorder,
         )
 
         # 仅在 withdraw + exit_gate 完整通过、未发生硬中断/熔断/兜底降级且最终仍为 DAILY 或持久化长冷却时落盘台账
-        if not dry_run and not exit_gate_fallback_used:
+        if not dry_run and not state.exit_gate_fallback_used:
             await self._commit_pending_daily_ledgers(
                 task_ctx=task_ctx,
-                outcome=outcome,
-                peer_outcomes=peer_outcomes,
-                pending_daily_commit=pending_daily_commit,
-                pending_peer_daily_commits=pending_peer_daily_commits,
+                outcome=state.outcome,
+                peer_outcomes=state.peer_outcomes,
+                pending_daily_commit=state.pending_daily_commit,
+                pending_peer_daily_commits=state.pending_peer_daily_commits,
             )
 
         if (
-            not is_black_screen_recovery
-            and outcome.status is not TaskOutcomeStatus.DEGRADED
+            not state.is_black_screen_recovery
+            and state.outcome.status is not TaskOutcomeStatus.DEGRADED
         ):
             self._runtime.consecutive_black_screen_retries.pop(
                 (task_ctx.epoch, task_id), None
             )
 
-        if degraded_reason_to_report is not None:
+        if state.degraded_reason_to_report is not None:
             await self._runtime.record_degraded(
                 task_ctx,
                 descriptor=desc,
-                reason=degraded_reason_to_report,
-                stage=degraded_stage_to_report,
+                reason=state.degraded_reason_to_report,
+                stage=state.degraded_stage_to_report,
                 module_card=module_card,
-                exception_type=degraded_exc_type,
-                snapshot_path=degraded_snapshot_path,
+                exception_type=state.degraded_exc_type,
+                snapshot_path=state.degraded_snapshot_path,
             )
 
         return WithdrawAndExitResult(
-            outcome=outcome,
-            evidence_report=evidence_report,
-            peer_reports=peer_reports,
+            outcome=state.outcome,
+            evidence_report=state.evidence_report,
+            peer_reports=state.peer_reports,
             withdraw_reason=wd_res.withdraw_reason,
             withdraw_called=wd_res.withdraw_called,
             withdraw_timed_out=wd_res.withdraw_timed_out,
-            exit_gate_fallback_used=exit_gate_fallback_used,
-            degraded_reason_to_report=degraded_reason_to_report,
-            degraded_stage_to_report=degraded_stage_to_report,
-            degraded_exc_type=degraded_exc_type,
-            degraded_snapshot_path=degraded_snapshot_path,
+            exit_gate_fallback_used=state.exit_gate_fallback_used,
+            degraded_reason_to_report=state.degraded_reason_to_report,
+            degraded_stage_to_report=state.degraded_stage_to_report,
+            degraded_exc_type=state.degraded_exc_type,
+            degraded_snapshot_path=state.degraded_snapshot_path,
         )
 
     async def _handle_exit_gate_recovery(
         self,
+        run_ctx: _WithdrawRunContext,
+        state: _WithdrawExitState,
         *,
-        task_id: str,
-        task_ctx: TaskExecutionContext,
-        entry_result: EntryVerificationResult,
         gate_res: HudGateResult,
         after_frame: CapturedFrame,
         t0: int,
-        outcome: TaskExecutionOutcome,
-        evidence_report: TaskEvidenceReport,
-        peer_reports: dict[str, TaskPipelineReport],
-        pending_daily_commit: Callable[[], Any] | None,
-        pending_peer_daily_commits: list[tuple[str, Callable[[], Any]]],
-        degraded_reason_to_report: str | None,
-        degraded_stage_to_report: str,
-        degraded_snapshot_path: str | None,
-        recorder: PipelineStageRecorder,
-    ) -> tuple[
-        TaskExecutionOutcome,
-        TaskEvidenceReport,
-        Callable[[], Any] | None,
-        list[tuple[str, Callable[[], Any]]],
-        str | None,
-        str,
-        str | None,
-        bool,
-        bool,
-        bool,
-    ]:
-        exit_gate_fallback_used = False
-        is_black_screen_recovery = False
-        black_screen_pardoned = False
+    ) -> None:
+        task_id = run_ctx.task_id
+        task_ctx = run_ctx.task_ctx
+        entry_result = run_ctx.entry_result
+        recorder = run_ctx.recorder
         black_screen_streak_exceeded = False
         black_screen_streak = 0
 
         if is_black_screen_reload_recovery(gate_res):
-            is_black_screen_recovery = True
+            state.is_black_screen_recovery = True
             streak_key = (task_ctx.epoch, task_id)
             retries_map = self._runtime.consecutive_black_screen_retries
             black_screen_streak = retries_map.get(streak_key, 0) + 1
             max_retries = self._runtime.config.max_consecutive_black_screen_retries
             if black_screen_streak <= max_retries:
                 retries_map[streak_key] = black_screen_streak
-                if outcome.status is TaskOutcomeStatus.DEGRADED:
-                    black_screen_pardoned = True
-                    degraded_reason_to_report = None
-                    degraded_snapshot_path = None
-                    pending_daily_commit = None
-                    pending_peer_daily_commits = []
+                if state.outcome.status is TaskOutcomeStatus.DEGRADED:
+                    state.black_screen_pardoned = True
+                    state.degraded_reason_to_report = None
+                    state.degraded_snapshot_path = None
+                    state.pending_daily_commit = None
+                    state.pending_peer_daily_commits = []
                     retry_wake_at_ms = task_ctx.now_ms() + int(
                         round(self._runtime.config.black_screen_retry_delay_s * 1000.0)
                     )
@@ -453,23 +437,23 @@ class WithdrawAndExitGateStage:
                         f"（第 {black_screen_streak}/{max_retries} 次），稍后自动重试"
                     )
                     pardoned_peers = self._pardon_degraded_peers(
-                        outcome.peer_outcomes,
-                        peer_reports=peer_reports,
+                        state.outcome.peer_outcomes,
+                        peer_reports=state.peer_reports,
                         retry_wake_at_ms=retry_wake_at_ms,
                         retry_wait_summary=retry_wait_summary,
                     )
-                    outcome = TaskExecutionOutcome.waiting_schedule(
+                    state.outcome = TaskExecutionOutcome.waiting_schedule(
                         wake_at_ms=retry_wake_at_ms,
                         persistent=False,
                         wait_summary=retry_wait_summary,
-                        made_progress=outcome.made_progress,
-                        event=outcome.event,
+                        made_progress=state.outcome.made_progress,
+                        event=state.outcome.event,
                         peer_outcomes=pardoned_peers,
                     )
-                    evidence_report = TaskEvidenceReport(
+                    state.evidence_report = TaskEvidenceReport(
                         entry_verified=entry_result.verified,
                         entry_target=entry_result.target_name,
-                        action_evidences=evidence_report.action_evidences,
+                        action_evidences=state.evidence_report.action_evidences,
                         verified_noop=True,
                         verified_noop_reason=retry_wait_summary,
                     )
@@ -532,11 +516,11 @@ class WithdrawAndExitGateStage:
             )
 
         if (
-            (not is_black_screen_recovery or black_screen_streak_exceeded)
+            (not state.is_black_screen_recovery or black_screen_streak_exceeded)
             and not is_external_system_popup_only(gate_res)
             and not is_zero_click_hud_settled(gate_res)
         ):
-            exit_gate_fallback_used = True
+            state.exit_gate_fallback_used = True
             exit_gate_dirty_snapshot = await self._runtime.capture_degraded_snapshot(
                 task_ctx,
                 stage=f"exit_gate:{task_id}",
@@ -555,19 +539,19 @@ class WithdrawAndExitGateStage:
                 )
             recorder.add_warning(warn_msg)
             logger.warning(warn_msg)
-            resolved_snap = exit_gate_dirty_snapshot or degraded_snapshot_path
-            degraded_snapshot_path = resolved_snap
-            outcome = TaskExecutionOutcome(
+            resolved_snap = exit_gate_dirty_snapshot or state.degraded_snapshot_path
+            state.degraded_snapshot_path = resolved_snap
+            state.outcome = TaskExecutionOutcome(
                 status=TaskOutcomeStatus.DEGRADED,
                 finish_scope=None,
-                made_progress=outcome.made_progress,
+                made_progress=state.outcome.made_progress,
                 error_reason=warn_msg,
                 snapshot_path=resolved_snap,
-                event=outcome.event,
-                peer_outcomes=dict(outcome.peer_outcomes),
+                event=state.outcome.event,
+                peer_outcomes=dict(state.outcome.peer_outcomes),
             )
-            degraded_reason_to_report = warn_msg
-            degraded_stage_to_report = "exit_gate"
+            state.degraded_reason_to_report = warn_msg
+            state.degraded_stage_to_report = "exit_gate"
             recorder.record_timing(
                 stage="exit_gate",
                 started_ms=t0,
@@ -579,19 +563,6 @@ class WithdrawAndExitGateStage:
                     else "hud_gate_fallback_recovered_and_degraded"
                 ),
             )
-
-        return (
-            outcome,
-            evidence_report,
-            pending_daily_commit,
-            pending_peer_daily_commits,
-            degraded_reason_to_report,
-            degraded_stage_to_report,
-            degraded_snapshot_path,
-            exit_gate_fallback_used,
-            is_black_screen_recovery,
-            black_screen_pardoned,
-        )
 
     @staticmethod
     def _pardon_degraded_peers(
@@ -635,49 +606,24 @@ class WithdrawAndExitGateStage:
 
     async def _run_post_withdraw_sync(
         self,
+        run_ctx: _WithdrawRunContext,
+        state: _WithdrawExitState,
         *,
-        unit: AutonomousTaskUnit,
-        task_ctx: TaskExecutionContext,
-        entry_result: EntryVerificationResult,
-        recoverable_exc: Exception | None,
         withdraw_reason: WithdrawReason,
-        session: PanelBatchSession | None,
-        dry_run: bool,
-        module_card: str,
-        exit_gate_fallback_used: bool,
-        black_screen_pardoned: bool,
-        outcome: TaskExecutionOutcome,
-        evidence_report: TaskEvidenceReport,
-        peer_outcomes: dict[str, TaskExecutionOutcome],
-        pending_daily_commit: Callable[[], Any] | None,
-        degraded_reason_to_report: str | None,
-        degraded_stage_to_report: str,
-        recorder: PipelineStageRecorder,
-    ) -> tuple[
-        TaskExecutionOutcome,
-        TaskEvidenceReport,
-        Callable[[], Any] | None,
-        str | None,
-        str,
-    ]:
-        desc = unit.descriptor
+    ) -> None:
+        desc = run_ctx.unit.descriptor
         task_id = desc.task_id
-        post_sync_fn = getattr(unit, "post_withdraw_sync", None)
-        if not callable(post_sync_fn) or dry_run:
-            return (
-                outcome,
-                evidence_report,
-                pending_daily_commit,
-                degraded_reason_to_report,
-                degraded_stage_to_report,
-            )
+        task_ctx = run_ctx.task_ctx
+        post_sync_fn = getattr(run_ctx.unit, "post_withdraw_sync", None)
+        if not callable(post_sync_fn) or run_ctx.dry_run:
+            return
 
         self._runtime.raise_if_hard_interrupted(task_ctx)
         try:
             maybe_sync = post_sync_fn(
                 task_ctx,
                 reason=withdraw_reason,
-                session=session,
+                session=run_ctx.session,
             )
             post_sync_result = (
                 await maybe_sync if inspect.isawaitable(maybe_sync) else maybe_sync
@@ -690,28 +636,28 @@ class WithdrawAndExitGateStage:
                 exc,
                 stage="post_withdraw_sync",
                 task_id=task_id,
-                module_card=module_card,
+                module_card=run_ctx.module_card,
             )
             post_sync_result = None
             warn_msg = f"任务 {task_id} post_withdraw_sync 异常: {exc}"
-            recorder.add_warning(warn_msg)
+            run_ctx.recorder.add_warning(warn_msg)
             logger.warning(warn_msg, exc_info=True)
 
         if (
             isinstance(post_sync_result, TaskExecutionDraft)
-            and recoverable_exc is None
-            and entry_result.verified
-            and not exit_gate_fallback_used
-            and not black_screen_pardoned
-            and outcome.status is not TaskOutcomeStatus.DEGRADED
+            and run_ctx.recoverable_exc is None
+            and run_ctx.entry_result.verified
+            and not state.exit_gate_fallback_used
+            and not state.black_screen_pardoned
+            and state.outcome.status is not TaskOutcomeStatus.DEGRADED
         ):
             post_outcome, post_evidence, post_should_commit_daily = judge_task_draft(
                 desc,
-                entry_result,
+                run_ctx.entry_result,
                 post_sync_result,
                 max_consecutive_no_change=self._runtime.config.max_consecutive_no_change,
             )
-            if peer_outcomes:
+            if state.peer_outcomes:
                 post_outcome = TaskExecutionOutcome(
                     status=post_outcome.status,
                     finish_scope=post_outcome.finish_scope,
@@ -722,31 +668,23 @@ class WithdrawAndExitGateStage:
                     error_reason=post_outcome.error_reason,
                     event=post_outcome.event,
                     resume_context=copy.deepcopy(post_outcome.resume_context),
-                    peer_outcomes=peer_outcomes,
+                    peer_outcomes=state.peer_outcomes,
                 )
-            outcome = post_outcome
-            evidence_report = post_evidence
+            state.outcome = post_outcome
+            state.evidence_report = post_evidence
             if (
                 post_should_commit_daily
                 and post_sync_result.daily_commit_fn is not None
             ):
-                pending_daily_commit = post_sync_result.daily_commit_fn
+                state.pending_daily_commit = post_sync_result.daily_commit_fn
             elif not post_should_commit_daily:
-                pending_daily_commit = None
+                state.pending_daily_commit = None
 
-            if outcome.status is TaskOutcomeStatus.DEGRADED:
-                degraded_reason_to_report = (
-                    outcome.error_reason or "退场复采证据裁决降级"
+            if state.outcome.status is TaskOutcomeStatus.DEGRADED:
+                state.degraded_reason_to_report = (
+                    state.outcome.error_reason or "退场复采证据裁决降级"
                 )
-                degraded_stage_to_report = "post_withdraw_sync"
-
-        return (
-            outcome,
-            evidence_report,
-            pending_daily_commit,
-            degraded_reason_to_report,
-            degraded_stage_to_report,
-        )
+                state.degraded_stage_to_report = "post_withdraw_sync"
 
     async def _commit_pending_daily_ledgers(
         self,

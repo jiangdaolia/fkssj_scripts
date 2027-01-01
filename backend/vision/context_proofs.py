@@ -13,6 +13,7 @@ import itertools
 import math
 import secrets
 import threading
+from collections.abc import KeysView
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal, Mapping
@@ -159,16 +160,7 @@ def forbidden_zone_layer(name: str) -> ForbiddenZoneLayer:
 # 强上下文证明与单帧单次消费签发核销机构
 # ---------------------------------------------------------------------------
 
-ContextKind = Literal[
-    "radar_fullscreen_map",
-    "world_target_cta",
-    "homeland_workshop",
-    "world_fleet_free_repair",
-    "museum_form_team_duration",
-    "world_treasure_loot_entry",
-    "activity_week_order_entry",
-    "resident_free_refresh",
-]
+ContextKind = str
 
 
 @dataclass(frozen=True)
@@ -180,40 +172,31 @@ class StrongContextRule:
     allowed_action_words: tuple[str, ...] | None = None
 
 
-# 全屏海图有效图钉区（含右侧禁区图钉如 (792, 520) 与他屏局部禁区重叠位如 (668, 955)）
-RADAR_PIN_ZONE_Y_RANGE: tuple[float, float] = (300.0, 1320.0)
-# 世界大地图目标弹窗动态动作按钮白名单动作词
-WORLD_CTA_ACTION_WORDS: tuple[str, ...] = ("打捞", "占领", "征收", "攻击", "探查", "解救", "救助")
-
-STRONG_CONTEXT_RULES: dict[str, StrongContextRule] = {
-    "radar_fullscreen_map": StrongContextRule(
-        kind="radar_fullscreen_map",
-        y_bounds=RADAR_PIN_ZONE_Y_RANGE,
-    ),
-    "world_target_cta": StrongContextRule(
-        kind="world_target_cta",
-        allowed_action_words=WORLD_CTA_ACTION_WORDS,
-    ),
-    "homeland_workshop": StrongContextRule(kind="homeland_workshop"),
-    "world_fleet_free_repair": StrongContextRule(kind="world_fleet_free_repair"),
-    "museum_form_team_duration": StrongContextRule(kind="museum_form_team_duration"),
-    "world_treasure_loot_entry": StrongContextRule(kind="world_treasure_loot_entry"),
-    "activity_week_order_entry": StrongContextRule(kind="activity_week_order_entry"),
-    "resident_free_refresh": StrongContextRule(kind="resident_free_refresh"),
-}
-
-STRONG_CONTEXT_KINDS: frozenset[str] = frozenset(STRONG_CONTEXT_RULES.keys())
+# 通用强上下文规则注册表：具体玩法/验真器通过 `register_strong_context_rule()` 声明式注册
+STRONG_CONTEXT_RULES: dict[str, StrongContextRule] = {}
+# 动态只读视图：与 `STRONG_CONTEXT_RULES` 实时同步，调用 `register_strong_context_rule()` 后即时生效
+STRONG_CONTEXT_KINDS: KeysView[str] = STRONG_CONTEXT_RULES.keys()
 CONTEXT_PROOF_MAX_OFFSET_PX: float = 16.0
 
 
 def register_strong_context_rule(rule: StrongContextRule) -> None:
-    """注册或更新一条强上下文证明校验规则。"""
+    """注册或更新一条强上下文证明校验规则（实时同步 `STRONG_CONTEXT_KINDS`）。"""
     STRONG_CONTEXT_RULES[rule.kind] = rule
+
+
+def unregister_strong_context_rule(context_kind: str) -> StrongContextRule | None:
+    """注销一条强上下文证明校验规则（主要用于测试隔离与清理）。"""
+    return STRONG_CONTEXT_RULES.pop(context_kind, None)
 
 
 def get_strong_context_rule(context_kind: str) -> StrongContextRule | None:
     """查询指定 `context_kind` 对应的声明式强上下文规则。"""
     return STRONG_CONTEXT_RULES.get(context_kind)
+
+
+def is_strong_context_kind(context_kind: str) -> bool:
+    """动态判定 `context_kind` 是否已在强上下文规则表中注册。"""
+    return context_kind in STRONG_CONTEXT_RULES
 
 
 class ContextProofRejectedError(PermissionError):
@@ -276,6 +259,11 @@ class StrongContextProof:
             lo, hi = rule.y_bounds
             if not (lo <= float(self.y) <= hi):
                 raise ValueError(f"{self.context_kind} 目标点 y={self.y} 超出有效区 [{lo}, {hi}]")
+        if rule.allowed_action_words is not None:
+            if self.action_word not in rule.allowed_action_words:
+                raise ValueError(
+                    f"{self.context_kind} 动作词 {self.action_word!r} 不在允许集合 {rule.allowed_action_words!r} 内"
+                )
         object.__setattr__(self, "exempted_zones", zones)
         object.__setattr__(
             self,
@@ -449,7 +437,6 @@ __all__ = [
     "LAYER_B_SHADOWABLE_ZONES",
     "LAYER_C_LOCAL_PAID_ZONES",
     "MODAL_RIGHT_COL_ANCHOR_NAMES",
-    "RADAR_PIN_ZONE_Y_RANGE",
     "REQUIRED_FORBIDDEN_ZONE_NAMES",
     "SHADOWABLE_BACKGROUND_ZONE",
     "STRONG_CONTEXT_KINDS",
@@ -457,7 +444,6 @@ __all__ = [
     "StrongContextProof",
     "StrongContextRule",
     "VerifiedAnchorProof",
-    "WORLD_CTA_ACTION_WORDS",
     "_CONTEXT_PROOF_AUTHORITY",
     "_StrongContextProofAuthority",
     "_issue_strong_context_proof",
@@ -465,7 +451,9 @@ __all__ = [
     "forbidden_zone_layer",
     "get_strong_context_rule",
     "is_authentic_strong_context_proof",
+    "is_strong_context_kind",
     "is_valid_verified_anchor_proof",
     "redeem_strong_context_proof",
     "register_strong_context_rule",
+    "unregister_strong_context_rule",
 ]

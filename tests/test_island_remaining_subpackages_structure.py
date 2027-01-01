@@ -75,6 +75,7 @@ MUSEUM_LAYER_RANK: dict[str, int] = {
     "vision": 0,
     "nav": 1,
     "card": 1,
+    "safety": 1,
     "ops": 2,
     "task": 3,
     "__init__": 4,

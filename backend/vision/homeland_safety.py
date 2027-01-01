@@ -25,8 +25,10 @@ from backend.vision.calibration import (
     REF_WIN_W,
     LiveLayerAHazard,
     StrongContextProof,
+    StrongContextRule,
     _issue_strong_context_proof,
     forbidden_zone_layer,
+    register_strong_context_rule,
 )
 from backend.vision.primitives import (
     DIAMOND_FEATURE_KEYWORDS,
@@ -37,6 +39,8 @@ from backend.vision.primitives import (
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
     from backend.vision.ports import OcrLine, VisionSafetyHost
+
+register_strong_context_rule(StrongContextRule(kind="homeland_workshop"))
 
 # ---------------------------------------------------------------------------
 # 工坊正交锚点与模态检测 ROI（894×1674 基准，实测对齐 ADR-0032）

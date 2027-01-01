@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from dataclasses import dataclass
 import math
 import random
 from pathlib import Path
@@ -55,63 +56,61 @@ from backend.vision.artifacts import (
 from backend.vision.ports import PlatformPorts
 
 
+@dataclass(frozen=True)
+class SessionLifecycleDeps:
+    """`SessionLifecycleManager` 运行期依赖与回调打包对象（消除 20 参 Data Clump 与重复 `sessions`/`get_sessions`）。"""
+
+    sink: EngineSink
+    module_registry: ModuleRegistry
+    platform_bridge: PlatformOverlayBridge
+    snapshot_streamer: SnapshotWaveStreamer
+    duty_driver: DutyCycleDriver
+    window_lock: asyncio.Lock
+    get_scheduler_config: Callable[[], RealSchedulerConfig]
+    rng: random.Random
+    runtime_artifacts_dir: Path
+    factory_progress_state_dir: Path | None
+    auto_bind_platform_ports: bool
+    enable_background_loop: bool
+    project_for_config: Callable[[Mapping[str, Any]], SchedulingProjection]
+    now_ms: Callable[[], int]
+    refresh_context_for_snapshot: (
+        Callable[[RealAccountSession, int], tuple[CycleContext, dict[str, Any] | None]]
+        | Any
+    )
+    push_session_snapshot: Callable[..., Awaitable[None]]
+    start_duty_loop: Callable[[int, str], Awaitable[None]]
+    get_sessions: Callable[[], dict[int, RealAccountSession]]
+
+
 class SessionLifecycleManager:
     """真实执行引擎会话装配、安全运行时构建与启停/暂停/恢复生命周期协作者。"""
 
-    def __init__(
-        self,
-        *,
-        sink: EngineSink,
-        module_registry: ModuleRegistry,
-        platform_bridge: PlatformOverlayBridge,
-        snapshot_streamer: SnapshotWaveStreamer,
-        duty_driver: DutyCycleDriver,
-        window_lock: asyncio.Lock,
-        get_scheduler_config: Callable[[], RealSchedulerConfig],
-        rng: random.Random,
-        runtime_artifacts_dir: Path,
-        factory_progress_state_dir: Path | None,
-        auto_bind_platform_ports: bool,
-        enable_background_loop: bool,
-        project_for_config: Callable[[Mapping[str, Any]], SchedulingProjection],
-        now_ms: Callable[[], int],
-        refresh_context_for_snapshot: Callable[
-            [RealAccountSession, int], tuple[CycleContext, dict[str, Any] | None]
-        ]
-        | Any,
-        push_session_snapshot: Callable[..., Awaitable[None]],
-        start_duty_loop: Callable[[int, str], Awaitable[None]],
-        sessions: dict[int, RealAccountSession] | None = None,
-        get_sessions: Callable[[], dict[int, RealAccountSession]] | None = None,
-    ) -> None:
-        self._sink = sink
-        self._module_registry = module_registry
-        self._platform_bridge = platform_bridge
-        self._snapshot_streamer = snapshot_streamer
-        self._duty_driver = duty_driver
-        self._window_lock = window_lock
-        self._get_scheduler_config = get_scheduler_config
-        self._rng = rng
-        self._runtime_artifacts_dir = runtime_artifacts_dir
-        self._factory_progress_state_dir = factory_progress_state_dir
-        self._auto_bind_platform_ports = bool(auto_bind_platform_ports)
-        self._enable_background_loop = bool(enable_background_loop)
-        self._project_for_config = project_for_config
-        self._now_ms = now_ms
-        self._refresh_context_for_snapshot = refresh_context_for_snapshot
-        self._push_session_snapshot = push_session_snapshot
-        self._start_duty_loop = start_duty_loop
-        self._sessions_fallback: dict[int, RealAccountSession] = (
-            sessions if sessions is not None else {}
-        )
-        self._get_sessions = get_sessions
+    def __init__(self, deps: SessionLifecycleDeps) -> None:
+        self._deps = deps
+        self._sink = deps.sink
+        self._module_registry = deps.module_registry
+        self._platform_bridge = deps.platform_bridge
+        self._snapshot_streamer = deps.snapshot_streamer
+        self._duty_driver = deps.duty_driver
+        self._window_lock = deps.window_lock
+        self._get_scheduler_config = deps.get_scheduler_config
+        self._rng = deps.rng
+        self._runtime_artifacts_dir = deps.runtime_artifacts_dir
+        self._factory_progress_state_dir = deps.factory_progress_state_dir
+        self._auto_bind_platform_ports = bool(deps.auto_bind_platform_ports)
+        self._enable_background_loop = bool(deps.enable_background_loop)
+        self._project_for_config = deps.project_for_config
+        self._now_ms = deps.now_ms
+        self._refresh_context_for_snapshot = deps.refresh_context_for_snapshot
+        self._push_session_snapshot = deps.push_session_snapshot
+        self._start_duty_loop = deps.start_duty_loop
+        self._get_sessions = deps.get_sessions
         self._epoch_seq: int = 0
 
     @property
     def _sessions(self) -> dict[int, RealAccountSession]:
-        if self._get_sessions is not None:
-            return self._get_sessions()
-        return self._sessions_fallback
+        return self._get_sessions()
 
     def next_epoch(self, account_id: int, now_ms: int) -> str:
         self._epoch_seq += 1
@@ -980,4 +979,4 @@ class SessionLifecycleManager:
             )
 
 
-__all__ = ["SessionLifecycleManager"]
+__all__ = ["SessionLifecycleDeps", "SessionLifecycleManager"]

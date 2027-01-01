@@ -61,7 +61,7 @@ from backend.engine.shared.vision_io import (
     ocr_roi,
 )
 from backend.engine.recipe_dag import RecipeNode
-from backend.vision.factory_badge_digits import (
+from backend.engine.shared.factory_badge_digits import (
     BadgeDigitReadResult,
     read_factory_badge_stocks,
 )

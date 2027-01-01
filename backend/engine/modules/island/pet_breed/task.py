@@ -43,6 +43,7 @@ from backend.engine.modules.island.pet_breed.ops import (
     sync_universal_checkbox,
 )
 from backend.engine.modules.island.pet_breed.state import (
+    PET_BREED_RUNTIME_SNAPSHOT_KEY,
     compute_pet_finish_schedule,
     compute_pet_post_window_wake_ms,
     compute_pet_weekly_suppressed_wake_ms,
@@ -55,7 +56,6 @@ from backend.engine.modules.island.pet_breed.state import (
     read_pending_claim_pets as _read_pending_claim_pets,
     read_snapshot_dict as _read_snapshot_dict,
     read_stored_next_due_ms as _read_stored_next_due_ms,
-    read_weekly_aligned_due_ms as _read_weekly_aligned_due_ms,
     today_shanghai_str as _today_shanghai_str,
 )
 from backend.engine.modules.island.pet_breed.vision import (
@@ -75,6 +75,9 @@ from backend.engine.modules.island.pet_breed.vision import (
     observe_pet_breed_panel,
     resolve_allowed_pet_qualities,
     resolve_rotated_pet_species,
+)
+from backend.engine.shared.matrix_panel import (
+    read_weekly_aligned_due_ms as _read_weekly_aligned_due_ms,
 )
 from backend.engine.shared.navigation import dismiss_and_withdraw_to_clean_hud
 from backend.engine.shared.time_utils import live_now_ms
@@ -328,7 +331,12 @@ class IslandPetBreedTask(BaseAutonomousTask):
             )
 
         next_due = _read_stored_next_due_ms(view.runtime_state, self._module_id)
-        aligned_due = _read_weekly_aligned_due_ms(view.runtime_state, self._module_id)
+        aligned_due = _read_weekly_aligned_due_ms(
+            view.runtime_state,
+            self._module_id,
+            cooldown_key=PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY,
+            snapshot_key=PET_BREED_RUNTIME_SNAPSHOT_KEY,
+        )
         aligned_mode = str(
             _read_snapshot_dict(view.runtime_state).get("weeklyAlignedMode") or ""
         ).strip()

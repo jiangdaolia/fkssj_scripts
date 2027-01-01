@@ -122,7 +122,7 @@ from backend.engine.modules.island.factory.navigation import (
     claim_factory_claimable_bubble,
     click_factory_recipe_slot,
     enter_factory_ring_to_building,
-    withdraw_factory_panel,
+    withdraw_factory_panel_common,
 )
 from backend.engine.modules.island.factory.produce_ops import (
     batch_instant_craft_in_place_fac,
@@ -297,5 +297,5 @@ __all__ = [
     "sync_factory_daily_calibration_fac",
     "sync_free_stock_delta_to_raw",
     "try_click_produce_once_fac",
-    "withdraw_factory_panel",
+    "withdraw_factory_panel_common",
 ]

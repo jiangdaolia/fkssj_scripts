@@ -240,14 +240,17 @@ def test_right_column_entry_verifier_supports_declarative_custom_spec_and_builti
 
 
 def test_opencv_vision_pipeline_uses_explicit_composition_with_zero_mixins_and_zero_forwarding() -> None:
-    """OpenCVVisionPipeline 须彻底拆除多重继承 Mixin 树并零透传，显式组合全部子验真器。"""
+    """OpenCVVisionPipeline 须彻底拆除多重继承 Mixin 树并零透传，且单玩法验真器与识别器已脱离 backend/vision/。"""
+    from pathlib import Path
+
+    from backend.engine.modules.island.museum.safety import MuseumSafetyVerifier
+    from backend.engine.shared.factory_badge_digits import FactoryBadgeDigitRecognizer
     from backend.vision.calibration import (
         STRONG_CONTEXT_RULES,
         StrongContextRule,
         get_strong_context_rule,
     )
     from backend.vision.homeland_safety import HomelandSafetyVerifier
-    from backend.vision.museum_safety import MuseumSafetyVerifier
     from backend.vision.pipeline import OpenCVVisionPipeline
     from backend.vision.resident_safety import ResidentSafetyVerifier
     from backend.vision.right_col_entry import RightColumnEntryVerifier
@@ -260,7 +263,15 @@ def test_opencv_vision_pipeline_uses_explicit_composition_with_zero_mixins_and_z
     assert isinstance(pipe.homeland_safety, HomelandSafetyVerifier)
     assert isinstance(pipe.resident_safety, ResidentSafetyVerifier)
     assert isinstance(pipe.right_col, RightColumnEntryVerifier)
-    assert isinstance(pipe.museum_safety, MuseumSafetyVerifier)
+    assert not hasattr(pipe, "museum_safety"), (
+        "单玩法 MuseumSafetyVerifier 已迁至 island.museum，不应挂在 OpenCVVisionPipeline 根装配"
+    )
+    assert MuseumSafetyVerifier.__module__ == "backend.engine.modules.island.museum.safety"
+    assert FactoryBadgeDigitRecognizer.__module__ == "backend.engine.shared.factory_badge_digits"
+
+    vision_dir = Path(__file__).resolve().parents[1] / "backend" / "vision"
+    assert not (vision_dir / "museum_safety.py").exists()
+    assert not (vision_dir / "factory_badge_digits.py").exists()
 
     # 根类绝不堆砌已迁移业务验真透传方法
     forbidden_root_methods = (
@@ -291,11 +302,122 @@ def test_opencv_vision_pipeline_uses_explicit_composition_with_zero_mixins_and_z
     for name in forbidden_root_methods:
         assert not hasattr(pipe, name), f"OpenCVVisionPipeline 根类不应保留透传方法 {name}"
 
-    # 强上下文规则采用声明式规则表解耦
+    # 强上下文规则采用声明式规则表由各验真器/业务模块动态注册
     radar_rule = get_strong_context_rule("radar_fullscreen_map")
     assert isinstance(radar_rule, StrongContextRule)
     assert radar_rule.y_bounds == (300.0, 1320.0)
     assert "radar_fullscreen_map" in STRONG_CONTEXT_RULES
+    assert "museum_form_team_duration" in STRONG_CONTEXT_RULES
+
+
+def test_strong_context_rule_dynamic_registration_and_allowed_action_words_enforcement() -> None:
+    """`register_strong_context_rule` 实时同步 `STRONG_CONTEXT_KINDS`，且 `StrongContextProof` 强制校验 `allowed_action_words` 与 `y_bounds`。"""
+    import ast
+    from pathlib import Path
+
+    from backend.vision.context_proofs import (
+        STRONG_CONTEXT_KINDS,
+        StrongContextRule,
+        _issue_strong_context_proof,
+        is_strong_context_kind,
+        redeem_strong_context_proof,
+        register_strong_context_rule,
+        unregister_strong_context_rule,
+    )
+
+    # 1. context_proofs.py 仅保留通用机制，不硬编码 8 类具体玩法规则名
+    cp_path = Path(__file__).resolve().parents[1] / "backend" / "vision" / "context_proofs.py"
+    cp_tree = ast.parse(cp_path.read_text(encoding="utf-8"), filename=str(cp_path))
+    gameplay_kinds = {
+        "radar_fullscreen_map",
+        "world_target_cta",
+        "homeland_workshop",
+        "world_fleet_free_repair",
+        "museum_form_team_duration",
+        "world_treasure_loot_entry",
+        "activity_week_order_entry",
+        "resident_free_refresh",
+    }
+    hardcoded_literals = [
+        node.value
+        for node in ast.walk(cp_tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value in gameplay_kinds
+    ]
+    assert hardcoded_literals == [], (
+        f"backend/vision/context_proofs.py 不得硬编码具体玩法规则名: {hardcoded_literals}"
+    )
+
+    # 2. 动态注册自定义规则后，STRONG_CONTEXT_KINDS 与 is_strong_context_kind 立即同步
+    custom_kind = "test_dynamic_custom_panel"
+    assert custom_kind not in STRONG_CONTEXT_KINDS
+    assert not is_strong_context_kind(custom_kind)
+
+    register_strong_context_rule(
+        StrongContextRule(
+            kind=custom_kind,
+            y_bounds=(400.0, 1200.0),
+            allowed_action_words=("安全确认", "免费领取"),
+        )
+    )
+    try:
+        assert custom_kind in STRONG_CONTEXT_KINDS
+        assert is_strong_context_kind(custom_kind)
+
+        # 不匹配 allowed_action_words（含空字符串或付费动作词）必须拒绝签发
+        with pytest.raises(ValueError, match="动作词"):
+            _issue_strong_context_proof(
+                context_kind=custom_kind,
+                frame_id="dyn_f1",
+                x=450.0,
+                y=800.0,
+                anchor_scores={"panel": 0.99},
+                exempted_zones=frozenset({"right_shop_and_packs_col"}),
+                action_word="钻石购买",
+            )
+        with pytest.raises(ValueError, match="动作词"):
+            _issue_strong_context_proof(
+                context_kind=custom_kind,
+                frame_id="dyn_f1",
+                x=450.0,
+                y=800.0,
+                anchor_scores={"panel": 0.99},
+                exempted_zones=frozenset({"right_shop_and_packs_col"}),
+                action_word="",
+            )
+
+        # 超出 y_bounds 必须拒绝签发
+        with pytest.raises(ValueError, match="超出有效区"):
+            _issue_strong_context_proof(
+                context_kind=custom_kind,
+                frame_id="dyn_f1",
+                x=450.0,
+                y=200.0,
+                anchor_scores={"panel": 0.99},
+                exempted_zones=frozenset({"right_shop_and_packs_col"}),
+                action_word="安全确认",
+            )
+
+        # 合法动作词且落在 y_bounds 内正常签发并可单次核销
+        proof = _issue_strong_context_proof(
+            context_kind=custom_kind,
+            frame_id="dyn_f1",
+            x=450.0,
+            y=800.0,
+            anchor_scores={"panel": 0.99},
+            exempted_zones=frozenset({"right_shop_and_packs_col"}),
+            action_word="免费领取",
+        )
+        assert proof.context_kind == custom_kind
+        assert proof.action_word == "免费领取"
+        assert redeem_strong_context_proof(proof) is proof
+    finally:
+        unregister_strong_context_rule(custom_kind)
+
+    assert custom_kind not in STRONG_CONTEXT_KINDS
+    assert not is_strong_context_kind(custom_kind)
+
 
 
 
