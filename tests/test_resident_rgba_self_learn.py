@@ -763,10 +763,10 @@ async def test_resident_unknown_item_learn_failure_and_missing_popup_degrade_to_
     monkeypatch: Any,
 ) -> None:
     """读名失败与浮层未弹出场景：安全关闭浮层、按内容哈希去重留存裁图、免费刷新不阻断且不触发安全熔断。"""
-    import backend.engine.modules.island._shortage_modal as shortage_modal_mod
+    import backend.engine.shared.modals as shared_modals_mod
 
     unknown_dir = tmp_path / "unknown_items"
-    monkeypatch.setattr(shortage_modal_mod, "_UNKNOWN_ITEM_ARTIFACT_DIR", unknown_dir)
+    monkeypatch.setattr(shared_modals_mod, "_UNKNOWN_ITEM_ARTIFACT_DIR", unknown_dir)
 
     tab_orders: dict[int, list[dict[str, Any]]] = {
         0: [
@@ -827,7 +827,7 @@ async def test_resident_unknown_item_learn_failure_and_missing_popup_degrade_to_
     assert len(saved_crops) == 1
     assert list(unknown_dir.glob("resident_tab*")) == []
     # 验证再次保存同一未知图标不产生多余文件
-    from backend.engine.modules.island._shortage_modal import save_unknown_item_crop_best_effort
+    from backend.engine.shared.modals import save_unknown_item_crop_best_effort
 
     dup_frame = _make_resident_card_frame_with_custom_items(
         store,
@@ -844,7 +844,7 @@ async def test_resident_unknown_item_learn_failure_and_missing_popup_degrade_to_
 
     # dry_run=True 下严格禁止将未知图标裁图落盘到待核查目录（直调自学习接缝与端到端均零污染）
     dry_unknown_dir = tmp_path / "unknown_items_dry_run"
-    monkeypatch.setattr(shortage_modal_mod, "_UNKNOWN_ITEM_ARTIFACT_DIR", dry_unknown_dir)
+    monkeypatch.setattr(shared_modals_mod, "_UNKNOWN_ITEM_ARTIFACT_DIR", dry_unknown_dir)
     from backend.engine.modules.island._resident_item_learner import (
         learn_unknown_resident_items,
     )
@@ -889,7 +889,7 @@ def test_resident_learner_never_persists_to_default_dir_in_dry_run_or_offline_an
 ) -> None:
     """干跑与默认覆盖目录离线夹具严禁落盘污染宿主机；模拟无实机夹具 CI 路径同样 0 skipped 全绿。"""
     from backend.engine.core.registry import ModuleRegistry
-    from backend.engine.modules.island._vision_helpers import (
+    from backend.engine.shared.vision_io import (
         should_persist_learned_item_template,
     )
     from backend.engine.modules.island.resident import IslandResidentModule

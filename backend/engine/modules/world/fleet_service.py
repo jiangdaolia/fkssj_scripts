@@ -23,7 +23,19 @@ import numpy as np
 
 from backend.engine.core.contracts import ActionEvidence
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.world import _io
+from backend.engine.shared.vision_io import (
+    WORLD_POST_CLICK_SETTLE_SCALE,
+    WorldOcrLine,
+    capture_frame,
+    crop_roi,
+    is_clean_hud_frame,
+    ocr_lines_abs,
+    ocr_lines_upscaled,
+    post_click_settle_s,
+    require_ports,
+    safe_click_pt,
+    sleep_interruptible,
+)
 from backend.engine.modules.world.fleet_ocr import (
     DEFAULT_MAX_FLEETS,
     PETROL_PER_FLEET,
@@ -140,7 +152,7 @@ def estimate_fleet_select_durability_ratio(
         _DURABILITY_BAR_X[1],
         top + _DURABILITY_CARD_BG_DY[1],
     )
-    bg_patch = _io.crop(frame_bgr, bg_roi)
+    bg_patch = crop_roi(frame_bgr, bg_roi)
     if bg_patch.size == 0:
         return None
     bg_hsv = cv2.cvtColor(bg_patch, cv2.COLOR_BGR2HSV)
@@ -154,7 +166,7 @@ def estimate_fleet_select_durability_ratio(
         _DURABILITY_BAR_X[1],
         top + _DURABILITY_BAR_DY[1],
     )
-    bar_patch = _io.crop(frame_bgr, bar_roi)
+    bar_patch = crop_roi(frame_bgr, bar_roi)
     if bar_patch.size == 0:
         return None
     hsv = cv2.cvtColor(bar_patch, cv2.COLOR_BGR2HSV)
@@ -174,7 +186,7 @@ def classify_checkbox(frame_bgr: np.ndarray, row_index: int) -> CheckboxState:
         FLEET_SELECT_CHECKBOX_X[1],
         top + FLEET_SELECT_CHECKBOX_DY[1],
     )
-    patch = _io.crop(frame_bgr, roi)
+    patch = crop_roi(frame_bgr, roi)
     if patch.size == 0:
         return CheckboxState.HIDDEN
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
@@ -187,7 +199,7 @@ def classify_checkbox(frame_bgr: np.ndarray, row_index: int) -> CheckboxState:
     return CheckboxState.HIDDEN
 
 
-def _in_band(line: _io.WorldOcrLine, band: tuple[int, int, int, int]) -> bool:
+def _in_band(line: WorldOcrLine, band: tuple[int, int, int, int]) -> bool:
     cx, cy = line.center
     return band[0] <= cx <= band[2] and band[1] <= cy <= band[3]
 
@@ -264,7 +276,7 @@ class WorldFleetService:
 
     def read_coarse_gasoline(self, ctx: TaskExecutionContext, frame: CapturedFrame) -> int | None:
         # 顶栏粗汽油字号较小（如 `65.65万`），2x 放大避免丢 `.65万` 被截断误识为 `65`
-        lines = _io.ocr_lines_upscaled(ctx, frame, WORLD_GASOLINE_ROI, roi_name=WORLD_GASOLINE_ROI_NAME, scale=2.0)
+        lines = ocr_lines_upscaled(ctx, frame, WORLD_GASOLINE_ROI, roi_name=WORLD_GASOLINE_ROI_NAME, scale=2.0)
         cached = self._cache.gasoline(ctx.epoch)
         for line in lines:
             value = parse_coarse_gasoline(line.text)
@@ -280,10 +292,10 @@ class WorldFleetService:
         self, ctx: TaskExecutionContext, frame: CapturedFrame | None = None
     ) -> WorldFleetStatus | None:
         """读取世界大地图左下「我的舰队」三态与顶栏粗汽油；未正向识别到「我的舰队」条时返回 None。"""
-        frm = frame if frame is not None else _io.capture(ctx)
-        if _io.is_clean_hud(ctx, frm):
+        frm = frame if frame is not None else capture_frame(ctx)
+        if is_clean_hud_frame(ctx, frm):
             return None
-        lines = _io.ocr_lines(ctx, frm, WORLD_FLEET_BAR_ROI, roi_name=WORLD_FLEET_BAR_ROI_NAME)
+        lines = ocr_lines_abs(ctx, frm, WORLD_FLEET_BAR_ROI, roi_name=WORLD_FLEET_BAR_ROI_NAME)
         compact = "".join(line.compact for line in lines)
         if not ("我的" in compact and "舰队" in compact):
             return None
@@ -329,10 +341,10 @@ class WorldFleetService:
         skip_focused_power: bool = False,
     ) -> FleetSelectSnapshot | None:
         """同屏解析 `选择舰队` 弹窗；正向识别失败返回 None。识别成功默认全量覆写会话缓存。"""
-        frm = frame if frame is not None else _io.capture(ctx)
-        if _io.is_clean_hud(ctx, frm):
+        frm = frame if frame is not None else capture_frame(ctx)
+        if is_clean_hud_frame(ctx, frm):
             return None
-        lines = _io.ocr_lines(ctx, frm, WORLD_POPUP_SCAN_ROI, roi_name=WORLD_POPUP_SCAN_ROI_NAME)
+        lines = ocr_lines_abs(ctx, frm, WORLD_POPUP_SCAN_ROI, roi_name=WORLD_POPUP_SCAN_ROI_NAME)
         compacts = [line.compact for line in lines]
         title_hit = any("选择舰队" in c for c in compacts)
         # `#102` 实机：标题偶发漏识别 / 被遮挡时由底部 `舰队详情` + `出征` 双按钮同屏兜底
@@ -455,7 +467,7 @@ class WorldFleetService:
     @staticmethod
     def _read_gasoline_focused(ctx: TaskExecutionContext, frame: CapturedFrame) -> str:
         """聚焦裁切并 2x 放大底部纯汽油数字区（避开左侧油桶图标），降低 6 位数首位丢字概率。"""
-        lines = _io.ocr_lines_upscaled(
+        lines = ocr_lines_upscaled(
             ctx,
             frame,
             FLEET_SELECT_GASOLINE_FOCUSED_ROI,
@@ -468,7 +480,7 @@ class WorldFleetService:
     def _read_row_power_focused(ctx: TaskExecutionContext, frame: CapturedFrame, row_index: int) -> int | None:
         """聚焦裁切并 2x 放大单行纯战力数值区（避开左侧拳头图标与右侧状态列），避免整弹窗 OCR 粘连丢小数点。"""
         roi = fleet_select_power_roi(row_index)
-        lines = _io.ocr_lines_upscaled(
+        lines = ocr_lines_upscaled(
             ctx,
             frame,
             roi,
@@ -521,7 +533,7 @@ class WorldFleetService:
     # ------------------------------------------------------------------
 
     def _publish_layer_a_hazards(self, ctx: TaskExecutionContext, frame: CapturedFrame) -> None:
-        detector = getattr(_io.require_ports(ctx).vision, "detect_layer_a_hazards", None)
+        detector = getattr(require_ports(ctx).vision, "detect_layer_a_hazards", None)
         if callable(detector):
             try:
                 detector(frame.frame_bgr, frame_id=frame.frame_id)
@@ -536,16 +548,16 @@ class WorldFleetService:
         **kwargs: Any,
     ) -> DispatchOutcome:
         label = "world_fleet:close_fleet_select_safe_outside"
-        _io.click(ctx, FLEET_SELECT_SAFE_CLOSE_PT, label=label)
+        safe_click_pt(ctx, FLEET_SELECT_SAFE_CLOSE_PT, label=label, settle_scale=WORLD_POST_CLICK_SETTLE_SCALE)
         clicks.append(label)
         return DispatchOutcome(dispatched=False, reason=reason, closed_dialog=True, clicks=tuple(clicks), **kwargs)
 
     @staticmethod
     def _is_fleet_select_open(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
         """轻量判定「选择舰队」弹窗是否仍在屏（仅 1 次弹窗 OCR，免去 3 行战力与聚焦汽油 OCR）。"""
-        if _io.is_clean_hud(ctx, frame):
+        if is_clean_hud_frame(ctx, frame):
             return False
-        lines = _io.ocr_lines(ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name=WORLD_POPUP_SCAN_ROI_NAME)
+        lines = ocr_lines_abs(ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name=WORLD_POPUP_SCAN_ROI_NAME)
         compacts = [line.compact for line in lines]
         if any("选择舰队" in c for c in compacts):
             return True
@@ -577,13 +589,13 @@ class WorldFleetService:
         外层硬中断经 `_io` 原样穿透（零额外点击）。
         """
         clicks: list[str] = []
-        frame = _io.capture(ctx)
+        frame = capture_frame(ctx)
         first = self.read_fleet_select(ctx, frame)
-        if first is None and _io.settle_s(ctx) > 0.0:
+        if first is None and post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE) > 0.0:
             # 选队弹窗动画慢半拍时稳态重抓最多 4 拍（每拍 0.20s），加快首拍命中同时覆盖动画耗时
             for _ in range(4):
-                _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.20))
-                frame = _io.capture(ctx)
+                sleep_interruptible(ctx, max(post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE), 0.20))
+                frame = capture_frame(ctx)
                 first = self.read_fleet_select(ctx, frame)
                 if first is not None:
                     break
@@ -616,10 +628,10 @@ class WorldFleetService:
         if toggles:
             for idx in toggles:
                 label = f"world_fleet:toggle_fleet_{idx + 1}"
-                _io.click(ctx, fleet_select_checkbox_pt(idx), label=label)
+                safe_click_pt(ctx, fleet_select_checkbox_pt(idx), label=label, settle_scale=WORLD_POST_CLICK_SETTLE_SCALE)
                 clicks.append(label)
 
-            frame = _io.capture(ctx)
+            frame = capture_frame(ctx)
             # 切队不改变各队战力，复核勾选与耗油时跳过 3 行 2x 放大战力 OCR 并保留先验战力
             verified = self.read_fleet_select(
                 ctx,
@@ -657,15 +669,15 @@ class WorldFleetService:
 
         assert verified.depart_pt is not None
         label = "world_fleet:depart"
-        _io.click(ctx, verified.depart_pt, label=label)
+        safe_click_pt(ctx, verified.depart_pt, label=label, settle_scale=WORLD_POST_CLICK_SETTLE_SCALE)
         clicks.append(label)
-        after = _io.capture(ctx)
+        after = capture_frame(ctx)
         still_open = self._is_fleet_select_open(ctx, after)
-        if still_open and _io.settle_s(ctx) > 0.0:
+        if still_open and post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE) > 0.0:
             # 实机选队弹窗关闭动画耗时 ~0.5~0.8s，缩短轮询步长（0.16s × 5 拍）加快关窗确认
             for _ in range(5):
-                _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.16))
-                after = _io.capture(ctx)
+                sleep_interruptible(ctx, max(post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE), 0.16))
+                after = capture_frame(ctx)
                 still_open = self._is_fleet_select_open(ctx, after)
                 if not still_open:
                     break

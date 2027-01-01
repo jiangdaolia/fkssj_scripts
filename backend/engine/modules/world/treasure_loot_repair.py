@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
@@ -30,8 +29,7 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.island._supply_helpers import live_now_ms
+from backend.engine.shared.time_utils import live_now_ms, shanghai_hour_key
 from backend.engine.modules.world._treasure_loot_card import WORLD_CARD_NAME
 from backend.engine.modules.world.fleet_repair import (
     close_world_fleet_detail_if_open,
@@ -60,12 +58,6 @@ from backend.engine.modules.world.treasure_loot_vision import (
 WORLD_TREASURE_LOOT_REPAIR_TASK_ID = "world.treasureLoot:repair"
 _WORLD_TREASURE_LOOT_MODULE_ID = "world.treasureLoot"
 _WORLD_TREASURE_LOOT_PRIORITY_GROUP = "world.treasureLoot:loot"
-
-
-def shanghai_hour_key(now_ms: int) -> int:
-    """将毫秒时间戳转为北京时间小时整数键（如 `2026122713`）。"""
-    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
-    return int(dt.strftime("%Y%m%d%H"))
 
 
 def encode_fleet_index_mask(indices: tuple[int, ...] | list[int]) -> int:

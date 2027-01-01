@@ -44,11 +44,11 @@ from backend.engine.core.contracts import (
 from backend.engine.factory_progress_bridge import (
     resolve_effective_crafted_instant_items,
 )
-from backend.engine.modules.island._fulfillment_helpers import (
-    RED_BACK_PT,
+from backend.engine.shared.fulfillment import (
     clear_consumer_demands,
     compute_consumer_forbidden_items,
 )
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.modules.island._resident_card import (
     RESIDENT_COOLDOWN_KEY,
     RESIDENT_DELIVER_TASK_ID,
@@ -99,10 +99,10 @@ from backend.engine.modules.island._resident_vision import (
     read_resident_order_snapshot,
     resident_submit_settle_s,
 )
-from backend.engine.modules.island._supply_helpers import live_now_ms
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.time_utils import live_now_ms
+from backend.engine.shared.modals import dismiss_shortage_modal_if_present
+from backend.engine.shared.vision_io import (
     capture_frame,
-    dismiss_shortage_modal_if_present,
     is_clean_hud_frame as _is_clean_hud,
     match_ui_anchor as _match_anchor,
     ocr_roi,

@@ -6,7 +6,11 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.world import _io
+from backend.engine.shared.vision_io import (
+    capture_frame,
+    sleep_interruptible,
+    sync_runtime_state_to_ctx,
+)
 from backend.engine.modules.world.fleet_service import PrecheckVerdict, WorldFleetService
 from backend.engine.modules.world.fleet_solver import DispatchMission, FleetState
 from backend.engine.modules.world.fleet_state import WorldFleetStatus
@@ -95,7 +99,7 @@ async def wait_for_fleet_on_popup(
             if slice_s <= 0.0:
                 break
             slice_start_ms = ctx.now_ms()
-            _io.sleep_hard_interruptible(ctx, slice_s)
+            sleep_interruptible(ctx, slice_s)
             elapsed_s = max(slice_s, (ctx.now_ms() - slice_start_ms) / 1000.0)
             waited_s += elapsed_s
             budget = max(0.0, budget - elapsed_s)
@@ -113,7 +117,7 @@ async def wait_for_fleet_on_popup(
                 )
 
         recheck_start_ms = ctx.now_ms()
-        cur_frame = _io.capture(ctx)
+        cur_frame = capture_frame(ctx)
         ov = classify_overlay(ctx, cur_frame)
         if ov is not None and getattr(ov, "kind", None) == "paid_hazard_subcard":
             await on_paid_hazard(ctx, cur_frame, str(getattr(ov, "detail", None) or "购买💎"))
@@ -271,10 +275,7 @@ async def persist_radar_refresh_cooldown(
     cur_mods[clean_mod] = cur_mod_map
     cur_rt["cooldowns"] = cur_flat
     cur_rt["moduleCooldowns"] = cur_mods
-    ctx.runtime_state = cur_rt
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.runtime_state = dict(cur_rt)
+    sync_runtime_state_to_ctx(ctx, cur_rt)
 
     if hasattr(ctx, "update_module_cooldowns"):
         if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
@@ -290,9 +291,7 @@ async def persist_radar_refresh_cooldown(
                     cfg_sig=cfg_sig,
                 )
                 rt_after["cooldowns"] = flat_after
-                ctx.runtime_state = rt_after
-                if legacy is not None:
-                    legacy.runtime_state = dict(rt_after)
+                sync_runtime_state_to_ctx(ctx, rt_after)
 
 
 __all__ = [

@@ -36,14 +36,17 @@ from backend.engine.core.contracts import (
     TaskExecutionDraft,
     TaskRole,
 )
-from backend.engine.modules.island._supply_helpers import (
-    capture_frame,
+from backend.engine.shared.time_utils import (
     format_shanghai_hhmmss,
     live_now_ms,
+)
+from backend.engine.shared.vision_io import (
+    capture_frame,
     ocr_roi,
     raise_if_interrupted,
     require_ports,
     safe_click,
+    sync_runtime_state_to_ctx,
 )
 from backend.engine.modules.island.gather.materials import (
     RAW_MATERIAL_BAR_ROI,
@@ -543,9 +546,7 @@ class IslandBuildingFacilityBubblesTask(BaseAutonomousTask):
             rt_copy["trainingBubbleLastClaimedAt"] = ts_ms
             rt_copy["trainingBubbleNextDueAt"] = new_next_due
             ctx.runtime_state = rt_copy
-        legacy = ctx.as_legacy_cycle_context()
-        if legacy is not None:
-            legacy.runtime_state = dict(ctx.runtime_state)
+        sync_runtime_state_to_ctx(ctx, ctx.runtime_state)
 
         res = FacilityBubbleResult(
             enabled=True,

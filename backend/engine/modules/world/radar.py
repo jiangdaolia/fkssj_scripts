@@ -40,7 +40,17 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.modules.world import _io
+from backend.engine.shared.vision_io import (
+    WORLD_POST_CLICK_SETTLE_SCALE,
+    capture_frame,
+    is_clean_hud_frame,
+    ocr_lines_abs,
+    post_click_settle_s,
+    raise_if_interrupted,
+    require_ports,
+    safe_click_pt,
+    sleep_interruptible,
+)
 from backend.engine.modules.world.fleet_service import WorldFleetService
 from backend.engine.modules.world.fleet_solver import (
     DispatchKind,
@@ -366,7 +376,7 @@ class WorldRadarTask(BaseAutonomousTask):
         *,
         label: str,
     ) -> bool:
-        ports = _io.require_ports(ctx)
+        ports = require_ports(ctx)
         issuer = getattr(ports.vision, "issue_radar_fullscreen_map_proof", None)
         clicker = getattr(ports.input_driver, "click_with_context_proof", None)
         if not callable(issuer) or not callable(clicker):
@@ -374,19 +384,19 @@ class WorldRadarTask(BaseAutonomousTask):
         proof = issuer(frame.frame_bgr, frame_id=frame.frame_id, target=(float(pt[0]), float(pt[1])))
         if proof is None:
             return False
-        _io.raise_if_interrupted(ctx)
+        raise_if_interrupted(ctx)
         clicker(proof, label=label)
-        _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+        sleep_interruptible(ctx, post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE))
         return True
 
     @staticmethod
     def _classify_overlay(ctx: TaskExecutionContext, frame: CapturedFrame) -> Any:
-        fn = getattr(_io.require_ports(ctx).vision, "classify_world_overlay", None)
+        fn = getattr(require_ports(ctx).vision, "classify_world_overlay", None)
         return fn(frame.frame_bgr, frame_id=frame.frame_id) if callable(fn) else None
 
     @staticmethod
     def _detect_hazards(ctx: TaskExecutionContext, frame: CapturedFrame) -> tuple[Any, ...]:
-        fn = getattr(_io.require_ports(ctx).vision, "detect_layer_a_hazards", None)
+        fn = getattr(require_ports(ctx).vision, "detect_layer_a_hazards", None)
         if not callable(fn):
             return ()
         try:
@@ -396,7 +406,7 @@ class WorldRadarTask(BaseAutonomousTask):
 
     @staticmethod
     def _verify_radar(ctx: TaskExecutionContext, frame: CapturedFrame) -> Any:
-        fn = getattr(_io.require_ports(ctx).vision, "verify_radar_fullscreen_map", None)
+        fn = getattr(require_ports(ctx).vision, "verify_radar_fullscreen_map", None)
         return fn(frame.frame_bgr, frame_id=frame.frame_id) if callable(fn) else None
 
     @staticmethod
@@ -444,8 +454,8 @@ class WorldRadarTask(BaseAutonomousTask):
             return None
 
     def _collapse_bottom_card(self, ctx: TaskExecutionContext) -> CapturedFrame:
-        _io.click(ctx, RADAR_BOTTOM_CARD_COLLAPSE_PT, label="world_radar:collapse_bottom_card")
-        return _io.capture(ctx)
+        safe_click_pt(ctx, RADAR_BOTTOM_CARD_COLLAPSE_PT, label="world_radar:collapse_bottom_card", settle_scale=WORLD_POST_CLICK_SETTLE_SCALE)
+        return capture_frame(ctx)
 
     def _dismiss_reward_overlay(
         self,
@@ -458,7 +468,7 @@ class WorldRadarTask(BaseAutonomousTask):
         cur = frame
         dx, dy = RADAR_REWARD_DISMISS_PT
         for _ in range(MAX_REWARD_DISMISS_CLICKS):
-            _io.raise_if_interrupted(ctx)
+            raise_if_interrupted(ctx)
             overlay = self._classify_overlay(ctx, cur)
             if overlay is not None and overlay.kind == "paid_hazard_subcard":
                 return cur
@@ -467,9 +477,9 @@ class WorldRadarTask(BaseAutonomousTask):
                 return cur
             if hazards and not is_reward_overlay(ctx, cur):
                 return cur
-            _io.click(ctx, RADAR_REWARD_DISMISS_PT, label=label)
-            cur = _io.capture(ctx)
-            if _io.is_clean_hud(ctx, cur):
+            safe_click_pt(ctx, RADAR_REWARD_DISMISS_PT, label=label, settle_scale=WORLD_POST_CLICK_SETTLE_SCALE)
+            cur = capture_frame(ctx)
+            if is_clean_hud_frame(ctx, cur):
                 return cur
             v_radar = self._verify_radar(ctx, cur)
             if v_radar is not None and v_radar.verified:
@@ -489,7 +499,7 @@ class WorldRadarTask(BaseAutonomousTask):
         initial_frame: CapturedFrame | None = None,
     ) -> CapturedFrame | None:
         """从大地图目标弹窗 / 世界大地图安全返回全屏海图；若遇高危付费子卡立即返回 None 交外层熔断。"""
-        base_settle = _io.settle_s(ctx)
+        base_settle = post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE)
         reopen_settle = max(base_settle, RADAR_OPEN_SETTLE_MIN_S) if base_settle > 0.0 else 0.0
         seed = initial_frame
         for _ in range(6):
@@ -497,28 +507,28 @@ class WorldRadarTask(BaseAutonomousTask):
                 frame = seed
                 seed = None
             else:
-                frame = _io.capture(ctx)
+                frame = capture_frame(ctx)
             radar = self._verify_radar(ctx, frame)
             if radar is not None and radar.verified:
                 if radar.bottom_card_open:
-                    _io.click(ctx, RADAR_BOTTOM_CARD_COLLAPSE_PT, label="world_radar:collapse_bottom_card")
+                    safe_click_pt(ctx, RADAR_BOTTOM_CARD_COLLAPSE_PT, label="world_radar:collapse_bottom_card", settle_scale=WORLD_POST_CLICK_SETTLE_SCALE)
                     continue
                 return frame
             overlay = self._classify_overlay(ctx, frame)
             if overlay is not None:
                 if overlay.kind == "paid_hazard_subcard" or overlay.dismiss_pt is None:
                     return None
-                _io.click(ctx, overlay.dismiss_pt, label=f"world_radar:dismiss_{overlay.kind}")
+                safe_click_pt(ctx, overlay.dismiss_pt, label=f"world_radar:dismiss_{overlay.kind}", settle_scale=WORLD_POST_CLICK_SETTLE_SCALE)
                 continue
-            if self._navigator.is_world_map(ctx, frame) or _io.is_clean_hud(ctx, frame):
-                _io.click(ctx, RADAR_SHORTCUT_PT, label="world_radar:reopen_radar_shortcut", settle=reopen_settle)
+            if self._navigator.is_world_map(ctx, frame) or is_clean_hud_frame(ctx, frame):
+                safe_click_pt(ctx, RADAR_SHORTCUT_PT, label="world_radar:reopen_radar_shortcut", settle_s=reopen_settle)
                 continue
             # 真机大地图镜头飞移 / 弹窗展开过渡帧可能短暂未命中任一稳态锚点：等待一次 settle 后复检，离线零延迟直接退出
             if base_settle > 0.0:
-                _io.sleep_hard_interruptible(ctx, base_settle)
+                sleep_interruptible(ctx, base_settle)
                 continue
             break
-        final = _io.capture(ctx)
+        final = capture_frame(ctx)
         radar = self._verify_radar(ctx, final)
         return final if (radar is not None and radar.verified) else None
 
@@ -601,7 +611,7 @@ class WorldRadarTask(BaseAutonomousTask):
         session: Any = None,
     ) -> TaskExecutionDraft:
         _ = session
-        _io.raise_if_interrupted(ctx)
+        raise_if_interrupted(ctx)
         self._session_state.clear_hud_badge_woken()
         await persist_radar_refresh_cooldown(
             ctx,
@@ -618,7 +628,7 @@ class WorldRadarTask(BaseAutonomousTask):
         if self._last_entry is not None and self._last_entry.frame is not None and self._last_entry.frame.frame_id == entry.frame_id:
             map_frame = self._last_entry.frame
         else:
-            map_frame = _io.capture(ctx)
+            map_frame = capture_frame(ctx)
         self._last_entry = None
 
         scan = scan_radar_map(ctx, map_frame)
@@ -706,7 +716,7 @@ class WorldRadarTask(BaseAutonomousTask):
                     if claimed_total >= MAX_CLAIMS_PER_RUN:
                         claim_cap_hit = True
                         break
-                    _io.raise_if_interrupted(ctx)
+                    raise_if_interrupted(ctx)
 
                     claimed_ok = False
                     for attempt in range(MAX_SAME_PIN_CLAIM_NO_CHANGE):
@@ -725,7 +735,7 @@ class WorldRadarTask(BaseAutonomousTask):
                                 warnings.append(f"坐标 {pin.slot_key} 未能签发海图领奖证明，跳过该图钉")
                             continue
 
-                        after_click = _io.capture(ctx)
+                        after_click = capture_frame(ctx)
                         saw_reward = is_reward_overlay(ctx, after_click)
                         if saw_reward:
                             map_frame = self._dismiss_reward_overlay(ctx, after_click)
@@ -812,7 +822,7 @@ class WorldRadarTask(BaseAutonomousTask):
                             )
 
                     # 安全检查点：每枚图钉回到海图后立即检查外硬内软中断
-                    _io.raise_if_interrupted(ctx)
+                    raise_if_interrupted(ctx)
                     if ctx.should_preempt():
                         _publish_output(scan)
                         return rounds_done, TaskExecutionDraft.preempted(
@@ -833,8 +843,8 @@ class WorldRadarTask(BaseAutonomousTask):
                 if claim_cap_hit:
                     break
                 if claimed_this_round > 0 and round_idx + 1 < max_rounds:
-                    _io.sleep_hard_interruptible(ctx, REFILL_SETTLE_S)
-                    map_frame = _io.capture(ctx)
+                    sleep_interruptible(ctx, REFILL_SETTLE_S)
+                    map_frame = capture_frame(ctx)
                     scan = scan_radar_map(ctx, map_frame)
             return rounds_done, None
 
@@ -996,7 +1006,7 @@ class WorldRadarTask(BaseAutonomousTask):
             for pin in unknown_idle:
                 if self._session_state.is_unknown_skipped(cycle_key, pin.slot_key):
                     continue
-                _io.raise_if_interrupted(ctx)
+                raise_if_interrupted(ctx)
                 sel = self._navigator.select_pin(ctx, (pin.x, pin.y), frame=map_frame)
                 if not sel.selected or sel.frame is None:
                     transient_pin_skip = True
@@ -1027,7 +1037,7 @@ class WorldRadarTask(BaseAutonomousTask):
 
                 map_frame = self._collapse_bottom_card(ctx)
                 scan = scan_radar_map(ctx, map_frame)
-                _io.raise_if_interrupted(ctx)
+                raise_if_interrupted(ctx)
                 if ctx.should_preempt():
                     _publish_output(scan)
                     return TaskExecutionDraft.preempted(
@@ -1064,7 +1074,7 @@ class WorldRadarTask(BaseAutonomousTask):
                 if live_pin is None:
                     continue
 
-                _io.raise_if_interrupted(ctx)
+                raise_if_interrupted(ctx)
                 sel = self._navigator.select_pin(ctx, (live_pin.x, live_pin.y), frame=map_frame)
                 if not sel.selected or sel.frame is None:
                     transient_pin_skip = True
@@ -1121,17 +1131,17 @@ class WorldRadarTask(BaseAutonomousTask):
                     scan = scan_radar_map(ctx, map_frame)
                     continue
 
-                popup_frame = _io.capture(ctx)
+                popup_frame = capture_frame(ctx)
                 # 三级故障隔离：检出高危 `购买 💎` 付费子卡直接穿透安全熔断（绝不盲点退出）
                 overlay = self._classify_overlay(ctx, popup_frame)
-                max_go_settle_polls = 6 if _io.settle_s(ctx) > 0.0 else 2
+                max_go_settle_polls = 6 if post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE) > 0.0 else 2
                 for _ in range(max_go_settle_polls):
                     if overlay is not None and overlay.kind != "radar_bottom_card":
                         break
                     # 首次从基地切世界大地图或加载特殊目标（如路易斯）时渲染可冻结 1.5~2.2s，缩短步长加快首拍命中
-                    if _io.settle_s(ctx) > 0.0:
-                        _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.25))
-                    popup_frame = _io.capture(ctx)
+                    if post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE) > 0.0:
+                        sleep_interruptible(ctx, max(post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE), 0.25))
+                    popup_frame = capture_frame(ctx)
                     overlay = self._classify_overlay(ctx, popup_frame)
                 if overlay is not None and overlay.kind == "paid_hazard_subcard":
                     await self._trip_paid_hazard_breaker(ctx, popup_frame, overlay.detail or "购买💎")
@@ -1150,7 +1160,7 @@ class WorldRadarTask(BaseAutonomousTask):
                         # 收底卡瞬间游戏延迟切出了大地图：绝不将大地图误扫为 0 图钉海图，也不写入本轮不可跳转剪枝
                         returned_late = self._return_to_radar_map(ctx)
                         if returned_late is None:
-                            cur_f = _io.capture(ctx)
+                            cur_f = capture_frame(ctx)
                             ov = self._classify_overlay(ctx, cur_f)
                             if ov is not None and ov.kind == "paid_hazard_subcard":
                                 await self._trip_paid_hazard_breaker(ctx, cur_f, ov.detail or "购买💎")
@@ -1168,7 +1178,7 @@ class WorldRadarTask(BaseAutonomousTask):
                             )
                         map_frame = returned_late
                         scan = scan_radar_map(ctx, map_frame)
-                    _io.raise_if_interrupted(ctx)
+                    raise_if_interrupted(ctx)
                     if ctx.should_preempt():
                         _publish_output(scan)
                         return TaskExecutionDraft.preempted(
@@ -1193,7 +1203,7 @@ class WorldRadarTask(BaseAutonomousTask):
                     if timer_tracker.record_world_status(world_status, ctx.now_ms()):
                         wave_timer_progressed = True
 
-                popup_lines = _io.ocr_lines(ctx, popup_frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
+                popup_lines = ocr_lines_abs(ctx, popup_frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
 
                 skip_reason: str | None = None
                 mission: DispatchMission | None = None
@@ -1328,7 +1338,7 @@ class WorldRadarTask(BaseAutonomousTask):
                 # 通过预检：签发 `world_target_cta` 强证明点击白名单动作钮并走 `WorldFleetService.dispatch`
                 return_seed_frame: CapturedFrame | None = None
                 if skip_reason is None and mission is not None:
-                    ports = _io.require_ports(ctx)
+                    ports = require_ports(ctx)
                     cta_issuer = getattr(ports.vision, "issue_world_target_cta_proof", None)
                     ctx_clicker = getattr(ports.input_driver, "click_with_context_proof", None)
                     cta_proof = (
@@ -1345,9 +1355,9 @@ class WorldRadarTask(BaseAutonomousTask):
                         if waited_on_popup:
                             recoverable_skip = True
                     else:
-                        _io.raise_if_interrupted(ctx)
+                        raise_if_interrupted(ctx)
                         ctx_clicker(cta_proof, label=f"world_radar:cta:{cta_proof.action_word}")
-                        _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+                        sleep_interruptible(ctx, post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE))
                         outcome = self._fleet.dispatch(ctx, mission)
                         if outcome.snapshot is not None:
                             if outcome.snapshot.gasoline_balance is not None:
@@ -1367,7 +1377,7 @@ class WorldRadarTask(BaseAutonomousTask):
                             # 复用出征关窗确认帧读取世界大地图舰队条，并结合刚弹出的选队框顺手确认剩余空闲船数，
                             # 决定接下来是否继续做下一个图钉（0 空闲船时不再白点下一枚图钉前往）
                             post_frame = (
-                                outcome.after_frame if outcome.after_frame is not None else _io.capture(ctx)
+                                outcome.after_frame if outcome.after_frame is not None else capture_frame(ctx)
                             )
                             return_seed_frame = post_frame
                             post_ws = self._fleet.read_world_status(ctx, post_frame)
@@ -1439,7 +1449,7 @@ class WorldRadarTask(BaseAutonomousTask):
                 # 非阻塞：每枚处理完毕立即回到海图继续下一枚，并在安全检查点检测软抢占
                 returned = self._return_to_radar_map(ctx, initial_frame=return_seed_frame)
                 if returned is None:
-                    cur_f = _io.capture(ctx)
+                    cur_f = capture_frame(ctx)
                     ov = self._classify_overlay(ctx, cur_f)
                     if ov is not None and ov.kind == "paid_hazard_subcard":
                         await self._trip_paid_hazard_breaker(ctx, cur_f, ov.detail or "购买💎")
@@ -1458,7 +1468,7 @@ class WorldRadarTask(BaseAutonomousTask):
                 map_frame = returned
                 scan = scan_radar_map(ctx, map_frame)
 
-                _io.raise_if_interrupted(ctx)
+                raise_if_interrupted(ctx)
                 if ctx.should_preempt():
                     _publish_output(scan)
                     return TaskExecutionDraft.preempted(
@@ -1559,10 +1569,10 @@ class WorldRadarTask(BaseAutonomousTask):
                     if step_s <= 0.0:
                         break
                     poll_start_ms = ctx.now_ms()
-                    _io.sleep_hard_interruptible(ctx, step_s)
+                    sleep_interruptible(ctx, step_s)
                     if ctx.should_preempt():
                         return _preempted_draft()
-                    poll_frame = _io.capture(ctx)
+                    poll_frame = capture_frame(ctx)
                     v_poll = self._verify_radar(ctx, poll_frame)
                     if v_poll is not None and not v_poll.verified:
                         ov = self._classify_overlay(ctx, poll_frame)
@@ -1771,10 +1781,10 @@ class WorldRadarTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        _io.raise_if_interrupted(ctx)
+        raise_if_interrupted(ctx)
         # 若领奖结算遮罩恰巧残留，先点安全空白有界关闭再走 WorldNavigator 幂等分层退路
-        frame = _io.capture(ctx)
-        if not _io.is_clean_hud(ctx, frame) and is_reward_overlay(ctx, frame):
+        frame = capture_frame(ctx)
+        if not is_clean_hud_frame(ctx, frame) and is_reward_overlay(ctx, frame):
             self._dismiss_reward_overlay(ctx, frame, label="world_radar:withdraw_dismiss_reward")
         self._navigator.withdraw(ctx)
 

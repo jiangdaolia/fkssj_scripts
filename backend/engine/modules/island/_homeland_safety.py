@@ -18,7 +18,7 @@ import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     capture_frame,
     ocr_roi,
     post_click_settle_s,

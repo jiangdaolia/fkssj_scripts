@@ -6,7 +6,7 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
-from backend.engine.modules.island._fulfillment_helpers import resolve_demand_table
+from backend.engine.shared.fulfillment import resolve_demand_table
 from backend.engine.pipeline_types import TradeFulfillmentResult
 
 

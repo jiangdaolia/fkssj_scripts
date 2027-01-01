@@ -99,27 +99,34 @@ def dismiss_and_withdraw_to_clean_hud(
     safe_radius_px: float | None = 4.0,
     settle_s: float | None = None,
     stop_if: Callable[[CapturedFrame, int], bool] | None = None,
+    back_label_suffix: str = "back",
+    dismiss_label_suffix: str = "dismiss",
+    step_index_base: int = 0,
+    verify_final_frame: bool = True,
 ) -> tuple[bool, CapturedFrame | None]:
     """混合浮层消解与红返回键规范撤退闭环：有红返回点红返回，无红返回点安全空白消解。"""
     if getattr(ctx, "ports", None) is None:
         return False, None
     wait_s = post_click_settle_s(ctx) if settle_s is None else float(settle_s)
     steps = max(1, int(max_steps))
+    last_frame: CapturedFrame | None = None
 
     for step_idx in range(steps):
         raise_if_interrupted(ctx)
         frame = capture_frame(ctx)
+        last_frame = frame
         clean_hud, has_back = _probe_hud_flags(ctx, frame)
         if clean_hud:
             return True, frame
         if stop_if is not None and stop_if(frame, step_idx):
             return False, frame
+        label_idx = step_idx + int(step_index_base)
         if has_back:
             safe_click(
                 ctx,
                 back_pt[0],
                 back_pt[1],
-                label=f"{label_prefix}_back_{step_idx}",
+                label=f"{label_prefix}_{back_label_suffix}_{label_idx}",
                 safe_radius_px=safe_radius_px,
                 settle_s=wait_s,
             )
@@ -128,11 +135,13 @@ def dismiss_and_withdraw_to_clean_hud(
                 ctx,
                 dismiss_pt[0],
                 dismiss_pt[1],
-                label=f"{label_prefix}_dismiss_{step_idx}",
+                label=f"{label_prefix}_{dismiss_label_suffix}_{label_idx}",
                 safe_radius_px=safe_radius_px,
                 settle_s=wait_s,
             )
 
+    if not verify_final_frame:
+        return False, last_frame
     raise_if_interrupted(ctx)
     final_frame = capture_frame(ctx)
     return is_clean_hud_frame(ctx, final_frame), final_frame

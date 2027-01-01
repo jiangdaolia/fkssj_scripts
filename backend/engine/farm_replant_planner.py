@@ -21,15 +21,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 import math
 from typing import TYPE_CHECKING, Literal
 
-from backend.engine.modules.island._farm_vision import (
-    compute_dynamic_crop_caps,
-    judge_crop_full,
-)
 from backend.engine.recipe_dag import (
     CANONICAL_CROP_ORDER,
     CropNetGap,
@@ -42,6 +38,59 @@ if TYPE_CHECKING:
     from backend.engine.scheduling_projector import SchedulingProjection
 
 ReplantStrategy = Literal["none", "mixed_per_plot", "single_crop_z_sweep"]
+
+
+def compute_dynamic_crop_caps(
+    seed_stock_cap: int | None,
+    *,
+    yield_per_plot: int = DEFAULT_CROP_YIELD_PER_PLOT,
+    default_seed_stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
+    crops: Sequence[str] = CANONICAL_CROP_ORDER,
+) -> dict[str, int]:
+    """按「选种厂实时读取的种子库存上限 × 单块产出」推导各品种农作物动态满仓上限。
+
+    `seed_stock_cap` 缺省（None / 非正）时保守回退至 `default_seed_stock_cap × yield_per_plot`
+    （当前 50 × 5 = 250），随建筑升级动态跟随。
+    """
+    live_cap = int(seed_stock_cap) if seed_stock_cap is not None else 0
+    base_cap = max(1, live_cap) if live_cap > 0 else max(1, int(default_seed_stock_cap))
+    per_plot = max(1, int(yield_per_plot))
+    return {str(crop): base_cap * per_plot for crop in crops}
+
+
+def judge_crop_full(
+    crop_name: str,
+    *,
+    crop_owned: int,
+    red_bar_full: bool | Mapping[str, bool] | None = None,
+    crop_cap: int | None = None,
+    seed_stock_cap: int | None = None,
+    yield_per_plot: int = DEFAULT_CROP_YIELD_PER_PLOT,
+    default_seed_stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
+) -> bool:
+    """双判满仓信号：红条命中 或 库存量 >= 动态上限，任一命中即判定该作物已满仓。
+
+    `red_bar_full` 可为该作物布尔判定，也可为 `detect_topleft_crop_bar_full_crops` 的输出映射；
+    `crop_cap` 优先于按 `seed_stock_cap` 动态推导；两者均缺省时回退 `50 × yield_per_plot`。
+    """
+    if isinstance(red_bar_full, Mapping):
+        if bool(red_bar_full.get(crop_name, False)):
+            return True
+    elif bool(red_bar_full):
+        return True
+
+    effective_cap: int
+    if crop_cap is not None:
+        effective_cap = max(1, int(crop_cap))
+    else:
+        caps = compute_dynamic_crop_caps(
+            seed_stock_cap,
+            yield_per_plot=yield_per_plot,
+            default_seed_stock_cap=default_seed_stock_cap,
+            crops=(crop_name,),
+        )
+        effective_cap = caps[crop_name]
+    return max(0, int(crop_owned)) >= effective_cap
 
 
 @dataclass(frozen=True)
@@ -412,5 +461,7 @@ def plan_farm_replant(
 __all__ = [
     "FarmReplantPlan",
     "ReplantStrategy",
+    "compute_dynamic_crop_caps",
+    "judge_crop_full",
     "plan_farm_replant",
 ]

@@ -44,7 +44,7 @@ _SHORTAGE_HEADER_RE = re.compile(r"^([^\d:：]+?)\s*还需\s*[:：]?\s*$")
 _SHORTAGE_INT_RE = re.compile(r"^[^\w\u4e00-\u9fff]*(\d+)[^\w\u4e00-\u9fff]*$")
 _SHORTAGE_NOISE_TOKENS: frozenset[str] = frozenset({"所需产品不足", "获取", "购买"})
 
-_SHORTAGE_TRAD_TO_SIMP = str.maketrans(
+SHORTAGE_TRAD_TO_SIMP = str.maketrans(
     {
         "箏": "筝",
         "風": "风",
@@ -87,6 +87,7 @@ _SHORTAGE_TRAD_TO_SIMP = str.maketrans(
         "種": "种",
     }
 )
+_SHORTAGE_TRAD_TO_SIMP = SHORTAGE_TRAD_TO_SIMP
 
 
 def parse_shortage_modal_deficits(
@@ -324,6 +325,7 @@ __all__ = [
     "SHORTAGE_LIST_ROI",
     "SHORTAGE_MODAL_CLOSE_X_PT",
     "SHORTAGE_TEXT_ROI",
+    "SHORTAGE_TRAD_TO_SIMP",
     "close_shortage_modal_verified",
     "dismiss_congrats_modal_if_present",
     "dismiss_shortage_modal_if_present",

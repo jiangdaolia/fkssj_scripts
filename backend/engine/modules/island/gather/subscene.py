@@ -45,7 +45,7 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
-from backend.engine.modules.island._supply_helpers import (
+from backend.engine.shared.vision_io import (
     capture_frame,
     click_verified_modal_control,
     ocr_roi,
@@ -54,6 +54,7 @@ from backend.engine.modules.island._supply_helpers import (
     safe_click,
     sleep_interruptible,
     sleep_preemptible,
+    sync_runtime_state_to_ctx,
 )
 from backend.engine.modules.island.gather.materials import (
     RESOURCE_STORAGE_CLOSE_X_PT,
@@ -579,14 +580,7 @@ def _get_verified_auto_gather_scenes(
             raw_scenes = loaded.get("verifiedAutoGatherScenes", ())
             rt_copy = dict(rt) if isinstance(rt, Mapping) else {}
             rt_copy["verifiedAutoGatherScenes"] = list(raw_scenes or ())
-            ctx.runtime_state = rt_copy
-            legacy = (
-                ctx.as_legacy_cycle_context()
-                if hasattr(ctx, "as_legacy_cycle_context")
-                else None
-            )
-            if legacy is not None:
-                legacy.runtime_state = dict(rt_copy)
+            sync_runtime_state_to_ctx(ctx, rt_copy)
     if raw_scenes is None or isinstance(raw_scenes, (str, bytes)):
         return set()
     return {str(item or "").strip() for item in raw_scenes if str(item or "").strip()}
@@ -615,13 +609,7 @@ async def _mark_scene_auto_verified(
         rt_copy = dict(ctx.runtime_state or {})
         rt_copy["verifiedAutoGatherScenes"] = sorted({*existing, clean_key})
         ctx.runtime_state = rt_copy
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(ctx.runtime_state)
+    sync_runtime_state_to_ctx(ctx, ctx.runtime_state)
     return list(ctx.runtime_state.get("verifiedAutoGatherScenes") or ())
 
 

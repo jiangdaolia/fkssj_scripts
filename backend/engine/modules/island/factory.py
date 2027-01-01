@@ -83,25 +83,34 @@ from backend.engine.modules.island._factory_stock_scan import (
 )
 from backend.engine.modules.island._supply_helpers import (
     FACTORY_TITLE_ROI,
+    parse_factory_title,
+    reset_stage1_equip_camera,
+)
+from backend.engine.shared.modals import is_shortage_modal_open
+from backend.engine.shared.navigation import has_red_back_button
+from backend.engine.shared.time_utils import (
+    live_now_ms,
+    parse_duration_seconds,
+    parse_duration_seconds_optional,
+    parse_named_counts,
+)
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
     click_verified_modal_control,
-    live_now_ms,
+    frame_mad,
+    is_clean_hud_frame,
     ocr_roi,
-    parse_duration_seconds,
-    parse_duration_seconds_optional,
-    parse_factory_title,
-    reset_stage1_equip_camera,
-    parse_named_counts,
     pause_instant_craft,
     raise_if_interrupted,
     require_ports,
     safe_click,
     safe_drag,
     sleep_interruptible,
+    sleep_preemptible,
+    sync_daily_ledger_to_ctx,
 )
-from backend.engine.modules.island._vision_helpers import frame_mad, sleep_preemptible
 from backend.engine.pipeline_types import (
     FactoryBuildingSnapshot,
     FixedReductionCalibration,
@@ -624,15 +633,6 @@ def recipe_slot_point(
     return (FACTORY_RECIPE_SLOT_XS[col], FACTORY_RECIPE_SLOT_YS[row])
 
 
-def _legacy_ctx_fac(ctx: TaskExecutionContext | CycleContext) -> CycleContext | None:
-    if isinstance(ctx, CycleContext):
-        return ctx
-    getter = getattr(ctx, "as_legacy_cycle_context", None)
-    if callable(getter):
-        return getter()
-    return None
-
-
 def _post_click_settle_s_fac(ctx: TaskExecutionContext | CycleContext) -> float:
     """工厂专属点击稳定等待：默认收紧至 `DEFAULT_FACTORY_POST_CLICK_SETTLE_S` (0.10s)，离线 0.0 仍保持 0.0。"""
     if hasattr(ctx, "factory_post_click_settle_s"):
@@ -746,14 +746,7 @@ def _dismiss_shortage_modal_fac(
     *,
     label: str = "stage_shortage_modal_close",
 ) -> bool:
-    ports = require_ports(ctx)  # type: ignore[arg-type]
-    try:
-        triggered, _ = ports.vision.detect_shortage_modal(
-            frame.frame_bgr, frame_id=frame.frame_id
-        )
-    except RuntimeError:
-        triggered = False
-    if not triggered:
+    if not is_shortage_modal_open(ctx, frame):
         return False
     return _click_verified_fac(
         ctx,
@@ -770,13 +763,9 @@ def _frame_has_red_back_fac(
     ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
 ) -> bool:
     """判定当前画面是否处于带左下角红色返回键的子面板（绝不在无红返主城误点左下角闯关）。"""
-    ports = require_ports(ctx)  # type: ignore[arg-type]
-    try:
-        hud_check = ports.vision.check_clean_hud(frame.frame_bgr)
-        if hud_check.has_red_back_button:
-            return True
-    except RuntimeError:
-        pass
+    require_ports(ctx)  # type: ignore[arg-type]
+    if has_red_back_button(ctx, frame):
+        return True
     return bool(has_red_back_btn(frame.frame_bgr))
 
 
@@ -793,11 +782,7 @@ def _ensure_stage1_camera_reset_fac(ctx: TaskExecutionContext | CycleContext) ->
 def _is_frame_clean_hud_fac(
     ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
 ) -> bool:
-    ports = require_ports(ctx)  # type: ignore[arg-type]
-    try:
-        return bool(ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud)
-    except RuntimeError:
-        return False
+    return is_clean_hud_frame(ctx, frame)
 
 
 def _resolve_effective_instant_items(
@@ -1533,7 +1518,6 @@ async def _append_observed_instant_items(
     clean_items = sorted({str(x).strip() for x in items if str(x).strip()})
     if not clean_items:
         return
-    legacy = _legacy_ctx_fac(ctx)
     if ctx.sink is not None:
         saved_ledger = dict(
             await ctx.sink.append_observed_instant_items(
@@ -1543,17 +1527,13 @@ async def _append_observed_instant_items(
                 now_ms=live_now_ms(ctx),  # type: ignore[arg-type]
             )
         )
-        ctx.daily_ledger = saved_ledger
-        if legacy is not None and legacy is not ctx:
-            legacy.daily_ledger = saved_ledger
+        sync_daily_ledger_to_ctx(ctx, saved_ledger)
     else:
         dl = dict(ctx.daily_ledger or {})
         existing = list(dl.get("observedInstantItems") or ())
         merged = sorted(set(existing) | set(clean_items))
         dl["observedInstantItems"] = merged
-        ctx.daily_ledger = dl
-        if legacy is not None and legacy is not ctx:
-            legacy.daily_ledger = dl
+        sync_daily_ledger_to_ctx(ctx, dl)
 
 
 def check_recipe_detail_precondition(

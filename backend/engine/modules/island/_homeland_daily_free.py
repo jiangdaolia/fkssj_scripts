@@ -21,7 +21,7 @@ import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
-from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.shared.time_utils import format_shanghai_day
 from backend.engine.modules.island._homeland_safety import (
     HOMELAND_MODAL_OUTSIDE_SAFE_PT,
     HomelandPhaseOutcome,
@@ -44,8 +44,8 @@ from backend.engine.modules.island._homeland_vision import (
     detect_modal,
     read_stamina,
 )
-from backend.engine.modules.island._supply_helpers import live_now_ms
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.time_utils import live_now_ms
+from backend.engine.shared.vision_io import (
     capture_frame,
     frame_mad,
     post_click_settle_s,

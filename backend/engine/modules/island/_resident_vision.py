@@ -10,8 +10,8 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
-from backend.engine.modules.island._supply_helpers import parse_duration_seconds_optional
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.time_utils import parse_duration_seconds_optional
+from backend.engine.shared.vision_io import (
     ocr_roi,
     post_click_settle_s as _settle_s,
     require_ports,

@@ -19,7 +19,7 @@ from backend.engine.modules.island._cargo_vision import (
     TRADE_PORT_SHORTCUT_PT,
 )
 from backend.engine.modules.island._supply_helpers import invalidate_stage1_camera_reset
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     capture_frame,
     click_verified_modal_control,

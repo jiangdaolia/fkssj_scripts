@@ -97,6 +97,14 @@ def format_shanghai_hhmmss(ts_ms: int | None) -> str:
     return dt.strftime("%H:%M:%S")
 
 
+def format_shanghai_md_hhmm(ts_ms: int | None) -> str:
+    """将毫秒时间戳格式化为北京时间 `MM-DD HH:MM`（缺失或非正数返回 `'--'`）。"""
+    if not ts_ms or ts_ms <= 0:
+        return "--"
+    dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=SHANGHAI_TZ)
+    return dt.strftime("%m-%d %H:%M")
+
+
 def format_shanghai_datetime(ts_ms: int | None) -> str:
     """将毫秒时间戳格式化为北京时间 `YYYY/MM/DD HH:MM:SS`（缺失或非正数返回 `'--'`）。"""
     if not ts_ms or ts_ms <= 0:
@@ -212,6 +220,7 @@ __all__ = [
     "format_shanghai_day_int",
     "format_shanghai_hhmm",
     "format_shanghai_hhmmss",
+    "format_shanghai_md_hhmm",
     "is_in_second_half_hour",
     "live_now_ms",
     "next_shanghai_midnight_ms",

@@ -1879,13 +1879,15 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
         salvage as gather_salvage,
         subscene as gather_subscene,
     )
+    from backend.engine.shared import modals as shared_modals
+    from backend.engine.shared import vision_io as shared_vision_io
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
     from backend.vision.calibration import check_forbidden_click
 
     # --- 1. 架构隔离与静态付费硬黑名单全量坐标审计 ---
-    assert _supply_helpers.safe_click is _vision_helpers.safe_click
-    assert _supply_helpers.click_verified_modal_control is _vision_helpers.click_verified_modal_control
-    assert _supply_helpers.dismiss_shortage_modal_if_present is _vision_helpers.dismiss_shortage_modal_if_present
+    assert _supply_helpers.safe_click is shared_vision_io.safe_click
+    assert _supply_helpers.click_verified_modal_control is shared_vision_io.click_verified_modal_control
+    assert _supply_helpers.dismiss_shortage_modal_if_present is shared_modals.dismiss_shortage_modal_if_present
     assert _fulfillment_helpers.click_point is _vision_helpers.safe_click
     assert _fulfillment_helpers.click_verified_modal_control is _vision_helpers.click_verified_modal_control
     assert _fulfillment_helpers.dismiss_shortage_modal_if_present is _vision_helpers.dismiss_shortage_modal_if_present

@@ -28,7 +28,7 @@ from backend.engine.modules.island._equip_vision import (
     parse_equip_countdown_s,
     parse_equip_gold,
 )
-from backend.engine.modules.island._vision_helpers import ocr_roi
+from backend.engine.shared.vision_io import ocr_roi
 from backend.vision.ports import CapturedFrame, OcrLine
 
 # ---------------------------------------------------------------------------

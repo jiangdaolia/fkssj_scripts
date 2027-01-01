@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
-from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.shared.time_utils import format_shanghai_hhmmss
 from backend.engine.modules.world.treasure_loot_vision import (
     LOOT_COOLDOWN_KEY,
     TreasureLootResult,
@@ -15,12 +14,6 @@ from backend.engine.modules.world.treasure_loot_vision import (
 
 WORLD_CARD_NAME = "世界"
 LOOT_RUNTIME_SNAPSHOT_KEY = "worldTreasureLootSnapshot"
-
-
-def _format_hhmmss(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    return datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%H:%M:%S")
 
 
 def build_treasure_loot_card(
@@ -100,17 +93,17 @@ def build_treasure_loot_card(
         if reward_labels:
             desc = (
                 f"命中奖励：{'、'.join(reward_labels[:5])} · "
-                f"下次巡检 {_format_hhmmss(next_due_ms)}"
+                f"下次巡检 {format_shanghai_hhmmss(next_due_ms)}"
             )
         else:
-            desc = f"下次巡检 {_format_hhmmss(next_due_ms)}"
+            desc = f"下次巡检 {format_shanghai_hhmmss(next_due_ms)}"
     else:
         status = "info"
         title = "搁浅的货轮待命中"
         desc = (
             result.skipped_reason
             if (result is not None and result.skipped_reason)
-            else f"下次整点/刷新唤醒 {_format_hhmmss(next_due_ms)}"
+            else f"下次整点/刷新唤醒 {format_shanghai_hhmmss(next_due_ms)}"
         )
 
     remain_summary = (
@@ -131,7 +124,7 @@ def build_treasure_loot_card(
         },
         header_stats=[
             {"label": "货轮领奖余次", "value": str(daily_rem) if daily_rem is not None else "--"},
-            {"label": "下次抢船唤醒", "value": _format_hhmmss(next_due_ms)},
+            {"label": "下次抢船唤醒", "value": format_shanghai_hhmmss(next_due_ms)},
         ],
         kv_list=[
             {"label": "搁浅货轮存量", "value": remain_summary},
@@ -148,7 +141,7 @@ def build_treasure_loot_card(
                         "label": "今日可领奖",
                         "value": f"{daily_rem} 次" if daily_rem is not None else "--",
                     },
-                    {"label": "下次唤醒", "value": _format_hhmmss(next_due_ms)},
+                    {"label": "下次唤醒", "value": format_shanghai_hhmmss(next_due_ms)},
                 ],
             }
         ],

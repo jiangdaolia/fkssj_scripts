@@ -25,7 +25,7 @@ from backend.engine.factory_progress_bridge import (
 from backend.engine.modules.island._factory_stock_scan import (
     refresh_building_stock_after_claim,
 )
-from backend.engine.modules.island._supply_helpers import raise_if_interrupted
+from backend.engine.shared.vision_io import raise_if_interrupted
 from backend.engine.modules.island.factory_unified.click_ops import (
     _FactoryRingNavigator,
 )

@@ -121,6 +121,7 @@ def test_parse_shortage_modal_deficits_handles_inline_multiline_trad_and_invalid
     assert deficits == {"面包": 2, "鱼皮风筝": 3}
     assert any("未知奇物还需: 5" in entry for entry in invalid)
     assert any("木板还需:<缺失数字>" in entry for entry in invalid)
+    assert "魚皮風箏".translate(modals.SHORTAGE_TRAD_TO_SIMP) == "鱼皮风筝"
 
 
 def test_dismiss_shortage_and_congrats_modals() -> None:
@@ -272,6 +273,27 @@ def test_navigation_red_back_withdraw_and_dismiss_loops() -> None:
     )
     assert reached3 is True
     assert ctx_mixed.ports.input_driver.click.call_count == 2
+
+    # Custom label suffixes, 1-based indexing, and verify_final_frame=False
+    ctx_custom = _make_vision_ctx(
+        frames=[_dummy_frame("modal"), _dummy_frame("panel")],
+        clean_hud_seq=[False, False],
+        red_back_seq=[False, True],
+    )
+    reached4, last4 = navigation.dismiss_and_withdraw_to_clean_hud(
+        ctx_custom,  # type: ignore[arg-type]
+        label_prefix="equip:withdraw",
+        max_steps=2,
+        safe_radius_px=None,
+        back_label_suffix="red_back",
+        dismiss_label_suffix="dismiss",
+        step_index_base=1,
+        verify_final_frame=False,
+    )
+    assert reached4 is False
+    assert last4 is not None and last4.frame_id == "panel"
+    labels = [call.kwargs["label"] for call in ctx_custom.ports.input_driver.click.call_args_list]
+    assert labels == ["equip:withdraw_dismiss_1", "equip:withdraw_red_back_2"]
 
 
 # ---------------------------------------------------------------------------

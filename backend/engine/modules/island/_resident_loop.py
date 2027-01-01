@@ -7,9 +7,7 @@ from dataclasses import dataclass, field
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence, TaskEventContribution
-from backend.engine.modules.island._fulfillment_helpers import (
-    record_consumer_stock_spent,
-)
+from backend.engine.shared.fulfillment import record_consumer_stock_spent
 from backend.engine.modules.island._resident_item_learner import (
     learn_unknown_resident_items,
 )
@@ -25,11 +23,11 @@ from backend.engine.modules.island._resident_vision import (
     is_milestone_bag_claimable,
     read_resident_order_snapshot,
 )
-from backend.engine.modules.island._shortage_modal import is_shortage_modal_open
-from backend.engine.modules.island._supply_helpers import live_now_ms
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.modals import is_shortage_modal_open
+from backend.engine.shared.time_utils import live_now_ms
+from backend.engine.shared.modals import dismiss_shortage_modal_if_present
+from backend.engine.shared.vision_io import (
     capture_frame,
-    dismiss_shortage_modal_if_present,
     frame_mad,
     raise_if_interrupted,
     safe_click,

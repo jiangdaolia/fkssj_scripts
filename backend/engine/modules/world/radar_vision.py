@@ -22,7 +22,11 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.world import _io
+from backend.engine.shared.vision_io import (
+    WorldOcrLine,
+    crop_roi,
+    ocr_lines_abs,
+)
 from backend.engine.modules.world.fleet_ocr import parse_fleet_power
 from backend.engine.modules.world.layout import (
     RADAR_BOTTOM_CARD_OCR_ROI,
@@ -330,7 +334,7 @@ def classify_radar_title(raw_title: str) -> tuple[RadarEventType, str]:
     return RadarEventType.UNKNOWN, norm
 
 
-def parse_recommended_power(lines: Sequence[_io.WorldOcrLine | object]) -> int | None:
+def parse_recommended_power(lines: Sequence[WorldOcrLine | object]) -> int | None:
     """从世界大地图目标弹窗 OCR 行中提取战斗类 `推荐战力` 数值。"""
     for ln in lines:
         text = str(getattr(ln, "text", "") or "")
@@ -423,7 +427,7 @@ def _match_icon_bitmap(mask: np.ndarray | None) -> tuple[str, float]:
 def detect_radar_pins(frame_bgr: np.ndarray) -> tuple[RadarPin, ...]:
     """在全屏海图有效区（`y ∈ [300, 1320]`）检测全部可见图钉并判定坐标、品质、三态与图标类别。"""
     rx1, ry1, rx2, ry2 = RADAR_PIN_SCAN_ROI
-    zone = _io.crop(frame_bgr, RADAR_PIN_SCAN_ROI)
+    zone = crop_roi(frame_bgr, RADAR_PIN_SCAN_ROI)
     if zone.size == 0:
         return ()
     hsv = cv2.cvtColor(zone, cv2.COLOR_BGR2HSV)
@@ -521,14 +525,14 @@ def scan_radar_map(
     """单帧解析全屏羊皮卷海图：等级、升级进度、双 ROI 刷新倒计时与全部可见图钉。"""
     ts = ctx.now_ms() if now_ms is None else int(now_ms)
     level: int | None = None
-    for ln in _io.ocr_lines(ctx, frame, RADAR_TITLE_ROI, roi_name=RADAR_TITLE_ROI_NAME):
+    for ln in ocr_lines_abs(ctx, frame, RADAR_TITLE_ROI, roi_name=RADAR_TITLE_ROI_NAME):
         m = _RADAR_LEVEL_RE.search(normalize_ocr_text(ln.text))
         if m is not None:
             level = int(m.group(1))
             break
 
     level_progress: LevelProgress | None = None
-    for ln in _io.ocr_lines(ctx, frame, RADAR_LEVEL_PROGRESS_ROI, roi_name=RADAR_LEVEL_PROGRESS_ROI_NAME):
+    for ln in ocr_lines_abs(ctx, frame, RADAR_LEVEL_PROGRESS_ROI, roi_name=RADAR_LEVEL_PROGRESS_ROI_NAME):
         parsed_prog = parse_level_progress(ln.text)
         if parsed_prog is not None:
             level_progress = parsed_prog
@@ -539,7 +543,7 @@ def scan_radar_map(
         (RADAR_REFRESH_TOP_ROI, RADAR_REFRESH_TOP_ROI_NAME),
         (RADAR_REFRESH_CENTER_ROI, RADAR_REFRESH_CENTER_ROI_NAME),
     ):
-        for ln in _io.ocr_lines(ctx, frame, roi, roi_name=roi_name):
+        for ln in ocr_lines_abs(ctx, frame, roi, roi_name=roi_name):
             if "刷新" in ln.text or ":" in ln.text or "：" in ln.text:
                 parsed_cd = parse_refresh_countdown_s(ln.text)
                 if parsed_cd is not None:
@@ -570,7 +574,7 @@ def parse_bottom_card(
     near: tuple[float, float] | None = None,
 ) -> BottomCardInfo:
     """解析海图展开底卡标题、进行中状态及原地圆形 `前往` 按钮中心。"""
-    card_lines = _io.ocr_lines(ctx, frame, RADAR_BOTTOM_CARD_OCR_ROI, roi_name=RADAR_BOTTOM_CARD_ROI_NAME)
+    card_lines = ocr_lines_abs(ctx, frame, RADAR_BOTTOM_CARD_OCR_ROI, roi_name=RADAR_BOTTOM_CARD_ROI_NAME)
     in_progress = any("进行中" in ln.compact for ln in card_lines)
 
     raw_title = ""
@@ -599,7 +603,7 @@ def parse_bottom_card(
             chosen = selected_pins[0]
         go_pt = (chosen.x, chosen.y)
     if go_pt is None:
-        scan_lines = _io.ocr_lines(ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
+        scan_lines = ocr_lines_abs(ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
         go_candidates = [ln.center for ln in scan_lines if ln.compact == "前往" and 300.0 <= ln.center[1] <= 1320.0]
         if go_candidates:
             if near is not None:
@@ -620,14 +624,14 @@ def parse_bottom_card(
 
 def is_reward_overlay(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
     """识别领奖 `恭喜获得` 结算遮罩（兼容 Apple Vision `恭喜获锝`/`茄喜获得`/`茄喜获误` 与底部 `点击空白区域关闭`）。"""
-    scan_lines = _io.ocr_lines(ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
+    scan_lines = ocr_lines_abs(ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
     for ln in scan_lines:
         compact = ln.compact
         if "恭喜获" in compact or "恭喜获得" in compact or "喜获得" in compact:
             return True
         if "喜获" in compact and ln.center[1] < 460.0:
             return True
-    footer_lines = _io.ocr_lines(ctx, frame, (180, 1440, 720, 1650), roi_name="modal_footer")
+    footer_lines = ocr_lines_abs(ctx, frame, (180, 1440, 720, 1650), roi_name="modal_footer")
     return any(
         kw in ln.compact
         for ln in footer_lines
@@ -637,7 +641,7 @@ def is_reward_overlay(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
 
 def assess_refugee_popup_sufficiency(
     frame_bgr: np.ndarray,
-    scan_lines: Sequence[_io.WorldOcrLine | object],
+    scan_lines: Sequence[WorldOcrLine | object],
 ) -> RefugeeDemandAssessment:
     """救援难民大地图弹窗库存正向亮绿白名单直判（`H∈[45,70], S>=140, red_px==0`），严禁点击物品图标。"""
     y1, y2 = REFUGEE_DEMAND_DIGIT_DEFAULT_Y
@@ -657,7 +661,7 @@ def assess_refugee_popup_sufficiency(
     verdicts: list[tuple[int, bool, str]] = []
     for slot_idx, (x1, x2) in enumerate(REFUGEE_DEMAND_SLOT_X_BANDS):
         icon_roi = (x1 + 10, max(0, y1 - 100), x2 - 10, max(1, y1 - 5))
-        icon_patch = _io.crop(frame_bgr, icon_roi)
+        icon_patch = crop_roi(frame_bgr, icon_roi)
         if icon_patch.size == 0:
             continue
         ihsv = cv2.cvtColor(icon_patch, cv2.COLOR_BGR2HSV)
@@ -666,7 +670,7 @@ def assess_refugee_popup_sufficiency(
         if non_bg_ratio < _REFUGEE_ICON_OCCUPIED_MIN_RATIO:
             continue
 
-        digit_patch = _io.crop(frame_bgr, (x1, y1, x2, y2))
+        digit_patch = crop_roi(frame_bgr, (x1, y1, x2, y2))
         if digit_patch.size == 0:
             verdicts.append((slot_idx, False, "数字区越界"))
             continue

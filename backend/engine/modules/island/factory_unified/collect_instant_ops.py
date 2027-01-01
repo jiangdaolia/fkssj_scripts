@@ -9,7 +9,7 @@ from backend.engine.modules.island._factory_stock_scan import (
     read_detail_card_snapshot,
     sync_detail_card_truth,
 )
-from backend.engine.modules.island._supply_helpers import (
+from backend.engine.shared.vision_io import (
     capture_frame,
     ocr_roi,
 )

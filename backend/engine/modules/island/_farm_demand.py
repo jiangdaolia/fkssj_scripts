@@ -26,15 +26,6 @@ from backend.engine.recipe_dag import (
 from backend.engine.scheduling_projector import SchedulingProjection
 
 
-def _legacy_ctx(ctx: TaskExecutionContext | CycleContext) -> CycleContext | None:
-    if isinstance(ctx, CycleContext):
-        return ctx
-    getter = getattr(ctx, "as_legacy_cycle_context", None)
-    if callable(getter):
-        return getter()
-    return None
-
-
 def extract_physical_stock_farm(
     ctx: TaskExecutionContext | CycleContext,
 ) -> dict[str, int]:
@@ -43,13 +34,6 @@ def extract_physical_stock_farm(
         return {
             str(k): max(0, int(v))
             for k, v in ctx.ledger.stock.items()
-            if str(k).strip()
-        }
-    legacy = _legacy_ctx(ctx)
-    if legacy is not None and legacy.ledger is not None and getattr(legacy.ledger, "stock", None):
-        return {
-            str(k): max(0, int(v))
-            for k, v in legacy.ledger.stock.items()
             if str(k).strip()
         }
     return {}
