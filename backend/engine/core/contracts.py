@@ -1978,6 +1978,10 @@ class BaseGameplayModule:
             return tuple(self.tasks)
         return ()
 
+    def fact_providers(self) -> tuple[Any, ...]:
+        """声明本玩法模块在装配期注册到 `FactStore` 的前置事实提供者（默认为空）。"""
+        return ()
+
     def on_guard_recovered(
         self,
         ctx: CycleContext,

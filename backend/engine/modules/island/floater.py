@@ -54,6 +54,7 @@ from backend.engine.modules.island.gather.materials import (
     build_resource_card_base_header_stats,
     parse_basic_material_bar,
 )
+from backend.engine.modules.island.hud_facts import HudBaselineFactProvider
 from backend.engine.pipeline_types import BasicMaterialStatus, FloaterScanResult
 from backend.vision.ports import CapturedFrame
 
@@ -441,6 +442,9 @@ class IslandFloaterModule(BaseGameplayModule):
 
     def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
         return self.tasks
+
+    def fact_providers(self) -> tuple[HudBaselineFactProvider, ...]:
+        return (HudBaselineFactProvider(),)
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()

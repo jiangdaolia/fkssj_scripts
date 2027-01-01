@@ -14,7 +14,7 @@ from backend.engine.core.context import (
     SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY,
     CycleContext,
 )
-from backend.engine.modules.city_war.loop_logic import (
+from backend.engine.core.time_window import (
     current_city_war_window_end_ms,
     is_city_war_exclusive_active,
 )
@@ -327,7 +327,10 @@ class TaskScheduler:
         self._fact_store: FactStore = (
             fact_store
             if fact_store is not None
-            else FactStore.with_builtin_providers(clock_fn=clock_fn)
+            else FactStore(
+                clock_fn=clock_fn,
+                providers=registry.fact_providers(),
+            )
         )
         self._executor: TaskPipelineExecutor = (
             executor

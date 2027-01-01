@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.core.fact_store import FactStore
+from backend.engine.assembly import build_default_fact_store
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.modules.island._floater_patrol import (
@@ -86,7 +86,7 @@ def _make_ctx(
         sink=sink,
         ports=bundle.ports,
         safety=safety,
-        fact_store=FactStore.with_builtin_providers(
+        fact_store=build_default_fact_store(
             day_key="2026-12-20", epoch="ep-pr233", clock_fn=bundle.clock.now_ms
         ),
         ledger=SharedResourceLedger(),

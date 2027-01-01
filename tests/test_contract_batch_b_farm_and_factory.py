@@ -1541,7 +1541,7 @@ async def test_farm_seed_shortage_writes_farm_row_and_completes_on_next_independ
         TaskState,
     )
     from backend.engine.core.demand_table import FARM_DEMAND_SOURCE, ModuleDemandTable
-    from backend.engine.core.fact_store import FactStore
+    from backend.engine.assembly import build_default_fact_store
     from backend.engine.core.ledger import SharedResourceLedger
     from backend.engine.core.scheduler import TaskScheduler
     from backend.engine.modules.island.factory import IslandFactoryModule
@@ -1691,7 +1691,7 @@ async def test_farm_seed_shortage_writes_farm_row_and_completes_on_next_independ
 
     reg = ModuleRegistry([IslandFarmModule(), IslandFactoryModule(), _StubCornConsumer()])
     proj = project_scheduling_config(cfg, module_registry=reg)
-    fact_store = FactStore.with_builtin_providers(clock_fn=bundle.clock.now_ms)
+    fact_store = build_default_fact_store(clock_fn=bundle.clock.now_ms)
     demand_table = ModuleDemandTable(registry=reg, epoch="ep-bidir-seed")
     ledger = SharedResourceLedger()
 

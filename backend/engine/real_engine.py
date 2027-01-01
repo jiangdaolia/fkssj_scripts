@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Literal, Mapping
 
+from backend.engine.assembly import build_default_fact_store
 from backend.engine.capabilities import CapabilityStatus
 from backend.engine.core import (
     DEFAULT_GATHER_POLL_INTERVAL_S,
@@ -76,7 +77,7 @@ from backend.engine.factory_progress_bridge import (
 )
 from backend.engine.factory_progress_ledger import FactoryProgressStore
 from backend.engine.mock_engine import format_shanghai_day, is_within_hosting_window
-from backend.engine.modules.city_war.loop_logic import (
+from backend.engine.core.time_window import (
     is_city_war_exclusive_active,
 )
 from backend.engine.modules.island.basic import (
@@ -2968,10 +2969,11 @@ class RealExecutionEngine:
             )
             self._bind_demand_table_to_degradation(session)
             session.ledger = SharedResourceLedger()
-            session.fact_store = FactStore.with_builtin_providers(
+            session.fact_store = build_default_fact_store(
                 day_key=format_shanghai_day(now_ms),
                 epoch=epoch,
                 clock_fn=self._now_ms,
+                registry=eff_task_reg,
             )
             session.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=epoch)
             session.scheduler = TaskScheduler(
@@ -3873,10 +3875,11 @@ class RealExecutionEngine:
                 session.demand_table.ensure_day_key(format_shanghai_day(now_ms))
             self._bind_demand_table_to_degradation(session)
             session.ledger = SharedResourceLedger()
-            session.fact_store = FactStore.with_builtin_providers(
+            session.fact_store = build_default_fact_store(
                 day_key=format_shanghai_day(now_ms),
                 epoch=session.epoch,
                 clock_fn=self._now_ms,
+                registry=eff_task_reg,
             )
             if session.rewarded_ad_ledger is None:
                 session.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=session.epoch)

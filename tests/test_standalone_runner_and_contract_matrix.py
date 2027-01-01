@@ -384,10 +384,15 @@ def test_standalone_runner_minimal_dependency_closure_no_deps_and_cycle_guard() 
         def task_units(self) -> tuple[Any, ...]:
             return self._units
 
+    from backend.engine.modules.island.hud_facts import HudBaselineFactProvider
+
     store = VisionTemplateStore()
     clean = _make_clean_hud_frame(store)
     reg = ModuleRegistry([_DemoDepModule()])
-    runner = StandaloneTaskRunner(registry=reg)
+    runner = StandaloneTaskRunner(
+        registry=reg,
+        fact_providers=(HudBaselineFactProvider(),),
+    )
 
     # 1. --no-deps 模式下严格零补跑并返回精准缺失诊断
     bundle_no_deps = build_offline_platform_ports(frames=[("clean", clean)], template_store=store)

@@ -10,10 +10,10 @@ import cv2
 import numpy as np
 import pytest
 
+from backend.engine.assembly import build_default_fact_store
 from backend.engine.core import (
     CycleContext,
     FactScope,
-    FactStore,
     ModuleRegistry,
     SharedResourceLedger,
     TaskScheduler,
@@ -264,7 +264,7 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
         demand_table=demand_table,
     )
     ctx.ledger = ledger
-    fact_store = FactStore.with_builtin_providers(
+    fact_store = build_default_fact_store(
         day_key=ctx.day_key,
         epoch=safety.epoch,
         clock_fn=bundle.clock.now_ms,
@@ -462,7 +462,7 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
-    fact_store_flt = FactStore.with_builtin_providers(
+    fact_store_flt = build_default_fact_store(
         day_key=ctx.day_key,
         epoch=safety.epoch,
         clock_fn=bundle.clock.now_ms,

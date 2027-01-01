@@ -31,6 +31,7 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.demand_table import ModuleDemandTable
 from backend.engine.core.executor import TaskPipelineConfig, TaskPipelineExecutor
+from backend.engine.assembly import build_default_fact_store
 from backend.engine.core.fact_store import FactStore
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry
@@ -170,9 +171,10 @@ def build_contract_offline_context(
         account_name="契约测试角色",
         sink=sink,
     )
-    fact_store = FactStore.with_builtin_providers(
+    fact_store = build_default_fact_store(
         epoch=epoch,
         clock_fn=lambda: int(bundle.clock.now_ms()),
+        registry=eff_registry,
     )
     demand_table = ModuleDemandTable(
         registry=eff_registry,

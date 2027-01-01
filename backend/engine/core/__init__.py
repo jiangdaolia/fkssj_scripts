@@ -85,7 +85,6 @@ from backend.engine.core.fact_store import (
     FactCheckResult,
     FactProvider,
     FactStore,
-    HudBaselineFactProvider,
 )
 from backend.engine.core.ledger import (
     SharedResourceLedger,
@@ -167,7 +166,6 @@ __all__ = [
     "FileWindowLockProbe",
     "FinishScope",
     "GameplayModule",
-    "HudBaselineFactProvider",
     "MissingDependencyReport",
     "HigherPriorityForbiddenCache",
     "ModuleDemandTable",
