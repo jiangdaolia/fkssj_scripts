@@ -18,7 +18,8 @@ from backend.engine.core.contracts import (
     TaskEligibilityStatus,
     TaskOutcomeStatus,
 )
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.shared.weekly_policy import (
     HERO_RECRUIT_CARD_WEEKLY_SCORE,

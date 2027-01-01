@@ -282,7 +282,7 @@ def test_museum_vision_decoupled_from_private_cargo_module() -> None:
 
 def test_resident_and_cargo_public_facades_and_template_asset_resolution() -> None:
     """`island.resident` 与 `island.cargo` 门面导出完整兼容默认注册表，且大绿勾模板路径定位正确。"""
-    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
     from backend.engine.modules.island import cargo as cargo_pkg
     from backend.engine.modules.island import resident as resident_pkg
     from backend.engine.modules.island.cargo.vision import _load_crate_checked_template

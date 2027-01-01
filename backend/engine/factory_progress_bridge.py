@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.core.time_window import format_shanghai_day
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
     FactoryDailyCalibration,
@@ -23,7 +24,6 @@ from backend.engine.factory_progress_ledger import (
     invalidate_on_human_yield,
     rollover_if_new_day,
 )
-from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.recipe_dag import (
     DEFAULT_RECIPE_CATALOG,
     normalize_factory_to_official,

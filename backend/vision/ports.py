@@ -32,6 +32,10 @@ from backend.vision.calibration import (
 )
 
 
+class PlatformError(RuntimeError):
+    """底层操作系统视觉适配异常统一端口基类（由具体平台实现继承，如 MacOSPlatformError）。"""
+
+
 class ForbiddenClickError(RuntimeError):
     """目标点击坐标（原始目标或拟人化抖动落点）命中高危付费/特权硬黑名单时抛出的安全阻断异常。"""
 

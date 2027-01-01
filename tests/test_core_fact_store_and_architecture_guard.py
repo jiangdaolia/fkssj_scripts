@@ -6,9 +6,8 @@
    `register_providers(...)`、`unregister_provider(...)`）反转依赖，不内置或导入任何具体玩法模块；
 2. 基地顶栏与 7 行基础原料零点击提供者 `HudBaselineFactProvider` 归位 `backend/engine/modules/island/hud_facts.py`，
    由基地模块（`IslandBasicModule.fact_providers()`）与引擎装配入口（`build_default_fact_store(...)`）在装配期注入；
-3. `backend/engine/core/` 下全部 `.py` 文件除明确最小函数级白名单
-   `("backend/engine/core/registry.py", "build_default_module_registry")` 外，
-   严禁以任何形式（顶层导入、函数内延迟导入、相对导入）导入 `backend.engine.modules.*`。
+3. `backend/engine/core/` 下全部 `.py` 文件严禁以任何形式（顶层导入、函数内延迟导入、相对导入）
+   导入 `backend.engine.modules.*`（ADR-0040 已彻底撤销 `core/registry.py` 白名单，默认装配归位 `backend/engine/assembly.py`）。
 """
 
 from __future__ import annotations
@@ -28,12 +27,8 @@ CORE_ROOT = REPO_ROOT / "backend" / "engine" / "core"
 
 FORBIDDEN_MODULE_PREFIX = "backend.engine.modules"
 
-# 显式最小函数级白名单：仅允许默认注册表装配函数体内延迟装配玩法模块
-CORE_MODULES_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("backend/engine/core/registry.py", "build_default_module_registry"),
-    }
-)
+# ADR-0040：彻底撤销 core -> modules 导入白名单（默认装配已迁至 backend/engine/assembly.py）
+CORE_MODULES_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
 
 def _matches_forbidden_modules(target: str) -> bool:
@@ -118,7 +113,7 @@ def find_forbidden_core_module_imports_in_source(
 
 
 def test_core_ast_guard_catches_top_level_lazy_and_relative_imports() -> None:
-    """AST 守护函数本身必须捕获绝对导入、相对导入与非白名单函数内延迟导入，且精确放行白名单函数。"""
+    """AST 守护函数本身必须捕获绝对导入、相对导入、函数内延迟导入，且不再豁免 registry.build_default_module_registry。"""
     bad_source = "\n".join(
         [
             "import backend.engine.modules.island.basic",
@@ -127,6 +122,8 @@ def test_core_ast_guard_catches_top_level_lazy_and_relative_imports() -> None:
             "from .. import modules",
             "def _lazy():",
             "    from backend.engine.modules.island.gather.materials import parse_basic_material_bar",
+            "def build_default_module_registry():",
+            "    from backend.engine.modules.island.basic import IslandBasicModule",
             "class Helper:",
             "    def build_default_module_registry(self):",
             "        from backend.engine.modules.island.basic import IslandBasicModule",
@@ -138,28 +135,11 @@ def test_core_ast_guard_catches_top_level_lazy_and_relative_imports() -> None:
         is_package_init=False,
         filename="backend/engine/core/registry.py",
     )
-    assert len(found) == 6, f"Expected 6 violations (incl. class method spoof), got: {found}"
-
-    allowed_source = "\n".join(
-        [
-            "def build_default_module_registry():",
-            "    from backend.engine.modules.island.basic import IslandBasicModule",
-            "    return IslandBasicModule",
-        ]
-    )
-    assert (
-        find_forbidden_core_module_imports_in_source(
-            allowed_source,
-            module_name="backend.engine.core.registry",
-            is_package_init=False,
-            filename="backend/engine/core/registry.py",
-        )
-        == []
-    )
+    assert len(found) == 7, f"Expected 7 violations (zero allowlist), got: {found}"
 
 
 def test_core_layer_has_zero_reverse_imports_of_gameplay_modules() -> None:
-    """backend/engine/core/ 下全部 .py 文件（除 registry.build_default_module_registry 白名单外）零导入 modules/*。"""
+    """backend/engine/core/ 下全部 .py 文件严格零导入 modules/*（零白名单）。"""
     assert CORE_ROOT.is_dir(), f"Missing core package: {CORE_ROOT}"
     py_files = sorted(CORE_ROOT.rglob("*.py"))
     assert len(py_files) >= 10, f"Unexpectedly few files under {CORE_ROOT}"
@@ -176,7 +156,7 @@ def test_core_layer_has_zero_reverse_imports_of_gameplay_modules() -> None:
             )
         )
     assert violations == [], (
-        "backend/engine/core/ 禁止直接或延迟导入 backend.engine.modules.*（仅豁免 registry.build_default_module_registry）：\n"
+        "backend/engine/core/ 禁止直接或延迟导入 backend.engine.modules.*（零白名单）：\n"
         + "\n".join(violations)
     )
 

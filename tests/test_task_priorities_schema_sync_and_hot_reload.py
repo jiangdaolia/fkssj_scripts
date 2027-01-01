@@ -946,7 +946,7 @@ async def test_cooling_sleep_hot_reload_preserves_sleep_unless_exiting_hosting_w
 def test_editors_and_fallback_task_priorities_cover_all_registered_non_bootstrap_groups() -> None:
     """防漂移守卫：editors.json 与 _FALLBACK_DEFAULT_GROUPS 必须 100% 覆盖注册表全部非 bootstrap 任务组。"""
     from backend.engine.core.contracts import TaskRole
-    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
     from backend.schema.assets import load_static_asset_bundle
     from backend.schema.task_priorities import load_task_priorities_spec
 

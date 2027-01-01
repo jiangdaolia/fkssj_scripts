@@ -27,7 +27,8 @@ from backend.engine.core.contracts import (
     EligibilityView,
     TaskEligibilityStatus,
 )
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.modules.city_war.layout import (
     CITY_WAR_BUTTON_PT,

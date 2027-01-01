@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 import pytest
 
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     BaseGameplayModule,
     CardAssembler,
@@ -32,7 +33,6 @@ from backend.engine.core import (
     TaskRole,
     TaskScheduler,
     TaskState,
-    build_default_module_registry,
 )
 from backend.engine.modules.guild.order import GuildOrderModule
 from backend.engine.modules.island.cargo import IslandCargoModule

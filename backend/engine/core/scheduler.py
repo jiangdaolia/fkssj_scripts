@@ -83,11 +83,10 @@ def detect_changed_task_targets(
     if not isinstance(prev_config, Mapping) or not isinstance(next_config, Mapping):
         return set()
     if registry is None:
-        from backend.engine.core.registry import build_default_module_registry
-
-        eff_reg = build_default_module_registry()
-    else:
-        eff_reg = registry
+        raise ValueError(
+            "detect_changed_task_targets 必须显式传入 ModuleRegistry（可通过 backend.engine.assembly.build_default_module_registry() 装配）"
+        )
+    eff_reg = registry
     changed: set[str] = set()
     for tdesc in eff_reg.all_tasks():
         if not tdesc.watched_config_paths:

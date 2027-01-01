@@ -31,6 +31,7 @@ from backend.engine.core.contracts import (
     GameplayModule,
     ModuleDescriptor,
     PriorityTier,
+    REAL_STATUS_LABELS,
     StageTiming,
     SuspendedReason,
     TaskDescriptor,
@@ -102,7 +103,7 @@ from backend.engine.core.loop_policy import (
     SINGLE_MODULE_LOOP_GROUPS,
     build_single_module_loop_policy,
 )
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.runner import (
     ActionAuditSummary,
     MissingDependencyReport,
@@ -131,15 +132,9 @@ from backend.engine.core.task_control import (
     resolve_trigger_task_target,
 )
 from backend.engine.core.window_mutex import (
-    DEFAULT_WINDOW_LOCK_FILENAME,
-    FakeWindowLockProbe,
-    FileWindowLockProbe,
     WindowLockHandle,
     WindowLockProbe,
-    WindowOccupancyConflictError,
     WindowOccupancyStatus,
-    default_window_lock_path,
-    probe_sqlite_active_vision_session,
 )
 
 __all__ = [
@@ -162,7 +157,6 @@ __all__ = [
     "DEFAULT_GATHER_POLL_INTERVAL_S",
     "DEFAULT_LOOP_FALLBACK_COOLDOWN_S",
     "DEFAULT_MAX_CONSECUTIVE_NO_CHANGE",
-    "DEFAULT_WINDOW_LOCK_FILENAME",
     "DEFAULT_WITHDRAW_TIMEOUT_S",
     "DailyCommitCallback",
     "DailyExhaustionEvidence",
@@ -188,8 +182,6 @@ __all__ = [
     "FactScope",
     "FactStore",
     "FactWakeupCoordinator",
-    "FakeWindowLockProbe",
-    "FileWindowLockProbe",
     "FinishScope",
     "GameplayModule",
     "MissingDependencyReport",
@@ -204,6 +196,7 @@ __all__ = [
     "PriorityDeductedDemandPlan",
     "PriorityPreemptionPolicy",
     "PriorityTier",
+    "REAL_STATUS_LABELS",
     "RowDeductedDemand",
     "SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY",
     "SINGLE_MODULE_LOOP_GROUPS",
@@ -236,21 +229,17 @@ __all__ = [
     "WakeupQueryView",
     "WindowLockHandle",
     "WindowLockProbe",
-    "WindowOccupancyConflictError",
     "WindowOccupancyStatus",
     "WithdrawReason",
     "apply_paused_target_mutation",
-    "build_default_module_registry",
     "build_single_module_loop_policy",
     "build_static_scheduler_snapshot",
     "compute_factory_deducted_demands",
     "compute_higher_priority_forbidden_items",
     "compute_priority_deducted_demands",
-    "default_window_lock_path",
     "detect_changed_task_targets",
     "judge_task_draft",
     "normalize_wakeup_candidate",
-    "probe_sqlite_active_vision_session",
     "resolve_active_demand_rows",
     "resolve_clear_degradation_target",
     "resolve_configured_task_priorities",

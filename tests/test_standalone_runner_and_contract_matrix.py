@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from backend.engine.core.window_mutex import (
+from backend.engine.runtime.window_mutex import (
     FakeWindowLockProbe,
     FileWindowLockProbe,
     WindowOccupancyConflictError,

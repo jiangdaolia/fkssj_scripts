@@ -466,12 +466,12 @@ def test_priority_deducted_demands_cross_row_intermediate_and_crop_plot_batching
 
 def test_demand_table_standalone_decoupled_from_ledger_and_context_propagation() -> None:
     """Contract 阶段验收：过渡期单向镜像桥接已彻底移除，`SharedResourceLedger` 与 `ModuleDemandTable` 完全解耦并透传上下文。"""
+    from backend.engine.assembly import build_default_module_registry
     from backend.engine.core import (
         CycleContext,
         ModuleDemandTable as ExportedDemandTable,
         SharedResourceLedger,
         TaskExecutionContext,
-        build_default_module_registry,
     )
 
     assert ExportedDemandTable is ModuleDemandTable

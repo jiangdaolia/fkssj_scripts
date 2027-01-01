@@ -20,7 +20,8 @@ from backend.engine.core.contracts import (
     TaskOutcomeStatus,
 )
 from backend.engine.core.fact_store import FactStore
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.scheduler import TaskScheduler
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.battle._league_common import (

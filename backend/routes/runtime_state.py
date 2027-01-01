@@ -10,6 +10,7 @@ from typing import Any, Literal, Mapping
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
+from backend.engine.assembly import get_default_module_registry
 from backend.engine.capabilities import (
     extract_engine_implemented_config_paths,
     resolve_account_card_capabilities,
@@ -263,6 +264,7 @@ async def get_account_evt_state(
                 runtime_state=runtime_state,
                 now_ms=now_ms,
                 queue_state=fallback_q,
+                registry=get_default_module_registry(),
                 pending_redeem_codes=pending_codes,
             )
 

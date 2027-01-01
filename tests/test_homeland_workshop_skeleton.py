@@ -1244,7 +1244,7 @@ def test_homeland_registry_capability_projection_app_whitelist_and_wakeup_min(
         select_earliest_wakeup,
     )
     from backend.engine.core.loop_policy import HOMELAND_ALLOWED_MODULE_IDS
-    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
     from backend.engine.modules.island.homeland import IslandHomelandModule
     from backend.engine.real_engine import RealSchedulerConfig
     from backend.schema.assets import load_static_asset_bundle

@@ -17,10 +17,10 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     ModuleRegistry,
     SharedResourceLedger,
-    build_default_module_registry,
 )
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.executor import DEFAULT_MAX_CONSECUTIVE_NO_CHANGE

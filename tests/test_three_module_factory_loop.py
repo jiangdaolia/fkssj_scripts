@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from backend.app import create_app
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     BaseAutonomousTask,
     BaseGameplayModule,
@@ -26,7 +27,6 @@ from backend.engine.core import (
     TaskExecutionDraft,
     TaskRole,
     TaskScheduler,
-    build_default_module_registry,
 )
 from backend.engine.display_sleep_guard import MacOSDisplaySleepGuard, NoopDisplaySleepGuard
 from backend.engine.factory_progress_bridge import resolve_factory_progress_state

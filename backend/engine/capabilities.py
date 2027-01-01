@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping
 
-from backend.engine.card_prefs import (
+from backend.schema.card_prefs import (
     DEFAULT_25_CARD_MODULES,
     EXCLUDED_LEGACY_CARD_NAMES,
     WORLD_9_SECTION_KEYS,
@@ -122,7 +122,7 @@ def _aggregate_composite_status(statuses: tuple[CapabilityStatus, ...]) -> Capab
 def build_default_capabilities(engine_type: str) -> dict[str, CapabilityStatus]:
     if engine_type == "mock":
         return {mod: "mock" for mod in ALL_CAPABILITY_MODULE_IDS}
-    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
 
     return build_default_module_registry().derive_capabilities()
 
@@ -205,7 +205,7 @@ def _resolve_effective_implemented_paths(
     implemented_config_paths: Iterable[str] | None = None,
 ) -> tuple[frozenset[str], frozenset[str], dict[str, CapabilityStatus]]:
     """解析生效的精确字段清单、默认注册表已注册模块集，以及默认真实模块能力映射。"""
-    from backend.engine.core.registry import (
+    from backend.engine.assembly import (
         get_default_implemented_config_paths,
         get_default_implemented_config_paths_by_capability,
         get_default_real_capabilities,
@@ -460,7 +460,7 @@ def resolve_account_card_capabilities(
             default_real_caps,
         )
     else:
-        from backend.engine.core.registry import get_default_registered_capability_ids
+        from backend.engine.assembly import get_default_registered_capability_ids
 
         default_registered_ids = get_default_registered_capability_ids()
         section_map = dict(resolved_sections)

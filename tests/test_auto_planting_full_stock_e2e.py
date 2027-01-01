@@ -42,11 +42,11 @@ import numpy as np
 import pytest
 
 from backend.app import create_app
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     ModuleRegistry,
     SharedResourceLedger,
     TaskOutcomeStatus,
-    build_default_module_registry,
 )
 from backend.engine.core.context import CycleContext
 from backend.engine.core.runner import StandaloneTaskRunner

@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     CycleContext,
     EligibilityView,
@@ -19,7 +20,6 @@ from backend.engine.core import (
     TaskRole,
     TaskScheduler,
     TaskState,
-    build_default_module_registry,
     build_static_scheduler_snapshot,
 )
 from backend.engine.core.contracts import WakeupQueryView

@@ -261,7 +261,7 @@ def load_static_asset_bundle(assets_dir: Path | None = None) -> StaticAssetBundl
         module_projections=module_projections,
     )
 
-    from backend.engine.scheduling_projector import load_and_validate_recipe_catalog
+    from backend.schema.recipes import load_and_validate_recipe_catalog
 
     recipes_path = target_dir / "recipes.yaml"
     try:

@@ -7,9 +7,9 @@ from typing import Any
 
 import pytest
 
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     TaskScheduler,
-    build_default_module_registry,
 )
 from backend.engine.modules.island.farm.vision import (
     FARM_CAMERA_PAN_START_PT,
