@@ -17,7 +17,8 @@ from backend.engine.capabilities import (
     DEFAULT_25_CARD_MODULES,
     build_default_capabilities,
 )
-from backend.engine.core import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core import ModuleRegistry
 from backend.engine.modules.island.factory import IslandFactoryModule
 from backend.engine.real_engine import RealExecutionEngine
 from backend.engine.scheduling_projector import (

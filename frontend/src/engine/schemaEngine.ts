@@ -15,6 +15,7 @@ import type {
   SearchHit,
   UnmetPrerequisite,
 } from '../types/desiredConfig'
+import { deepClone } from '../utils/shared'
 
 export const SCHEMA_TABS: SchemaTab[] = ((rawSchema as any).tabs || []) as SchemaTab[]
 export const SCHEMA_DEFAULTS: Record<string, any> = ((rawSchema as any).defaults || {}) as Record<
@@ -52,10 +53,6 @@ for (const tab of SCHEMA_TABS) {
 export const SCHEMA_FIELD_COUNT: number = ALL_SCHEMA_FIELDS.length
 export const VISIBLE_SCHEMA_FIELD_COUNT: number = VISIBLE_SCHEMA_FIELDS.length
 export const HIDDEN_SCHEMA_FIELD_COUNT: number = HIDDEN_SCHEMA_FIELDS.length
-
-function deepClone<T>(val: T): T {
-  return JSON.parse(JSON.stringify(val)) as T
-}
 
 export function cloneDefaultDesiredConfig(): Record<string, any> {
   return deepClone(SCHEMA_DEFAULTS)
@@ -631,6 +628,11 @@ function expandWildcardMatches(
   return out
 }
 
+const MIGRATION_MAPPINGS = ((rawMigrations as any).mappings || []) as Array<Record<string, any>>
+const DEPRECATED_PATHS_TO_DELETE: readonly string[] = MIGRATION_MAPPINGS.filter(
+  (m) => Array.isArray(m.from) && Array.isArray(m.to) && m.to.length === 0
+).flatMap((m) => (m.from as unknown[]).map((p) => String(p)))
+
 function deleteWildcardParts(root: any, parts: string[]): void {
   if (parts.length === 0 || root == null || typeof root !== 'object') return
   const [head, ...tail] = parts
@@ -642,6 +644,11 @@ function deleteWildcardParts(root: any, parts: string[]): void {
   }
   if (tail.length === 0) {
     if (!Array.isArray(root)) delete root[head]
+    return
+  }
+  if (Array.isArray(root) && /^\d+$/.test(head)) {
+    const idx = Number(head)
+    if (idx < root.length) deleteWildcardParts(root[idx], tail)
     return
   }
   if (head in root) deleteWildcardParts(root[head], tail)
@@ -733,8 +740,7 @@ export function migrateAndNormalizeDraftConfig(
     }
   }
 
-  const mappings = ((rawMigrations as any).mappings || []) as Array<Record<string, any>>
-  for (const m of mappings) {
+  for (const m of MIGRATION_MAPPINGS) {
     if (m.operation !== SIMPLE_RENAME_OP) continue
     if (!Array.isArray(m.from) || !Array.isArray(m.to) || m.from.length !== 1 || m.to.length !== 1)
       continue
@@ -761,6 +767,20 @@ export function migrateAndNormalizeDraftConfig(
       data.guild.merchant.boardingMode =
         fb === true || fb === 1 || fb === 'true' ? 'fallback' : 'red_first'
     }
+  }
+
+  if (data.welfare && typeof data.welfare.luckyFlip === 'object' && data.welfare.luckyFlip !== null) {
+    const lf = data.welfare.luckyFlip
+    delete data.welfare.luckyFlip
+    if (!data.welfare.uniqueLottery || typeof data.welfare.uniqueLottery !== 'object') {
+      data.welfare.uniqueLottery = {}
+    }
+    const ul = data.welfare.uniqueLottery
+    for (const k of ['enabled', 'buyTickets', 'keepTickets']) {
+      if (ul[k] === undefined && k in lf) ul[k] = lf[k]
+    }
+    if (ul.prize === undefined && 'draw' in lf) ul.prize = lf.draw
+    if (ul.reward === undefined && 'prize' in lf) ul.reward = lf.prize
   }
 
   if (data.island?.pet && data.island.pet.levelUpTargets === undefined && typeof data.island.pet.levelUpTargetLevel === 'number') {
@@ -848,6 +868,34 @@ export function migrateAndNormalizeDraftConfig(
         else if (ext?.autoClaim !== undefined) ut.autoReward = Boolean(ext.autoClaim)
       }
     }
+    const utManual = data.activity.ultraTrial?.manual
+    if (
+      utManual &&
+      typeof utManual === 'object' &&
+      utManual.difficulties === undefined &&
+      Array.isArray(utManual.affixIds) &&
+      utManual.affixIds.length > 0
+    ) {
+      const rawDiff = String(utManual.difficulty ?? 0)
+      const diffKey = rawDiff === '0' || rawDiff === '1' || rawDiff === '2' ? rawDiff : '0'
+      utManual.difficulties = {
+        '0': {
+          affixIds: diffKey === '0' ? deepClone(utManual.affixIds) : [],
+          incremental: false,
+          affixPriority: [],
+        },
+        '1': {
+          affixIds: diffKey === '1' ? deepClone(utManual.affixIds) : [],
+          incremental: false,
+          affixPriority: [],
+        },
+        '2': {
+          affixIds: diffKey === '2' ? deepClone(utManual.affixIds) : [],
+          incremental: false,
+          affixPriority: [],
+        },
+      }
+    }
   }
 
   if (Array.isArray(data.island?.resident?.blockedMaterials)) {
@@ -858,6 +906,20 @@ export function migrateAndNormalizeDraftConfig(
         )
       )
     )
+  }
+
+  if (Array.isArray(data.hero?.appointPriority)) {
+    const ap = [...data.hero.appointPriority]
+    const legacySix = new Set(['production', 'training', 'trade', 'farming', 'pet', 'equipment'])
+    if (
+      !ap.includes('building') &&
+      ap.length === 6 &&
+      ap.every((item) => legacySix.has(String(item))) &&
+      new Set(ap.map(String)).size === 6
+    ) {
+      ap.splice(3, 0, 'building')
+      data.hero.appointPriority = ap
+    }
   }
 
   if (Array.isArray(data.island?.factory?.disabledFactories)) {
@@ -876,6 +938,23 @@ export function migrateAndNormalizeDraftConfig(
     )
   }
 
+  if (Array.isArray(data.island?.building?.disabledBuildings)) {
+    const bAliasMap = new Map<string, string>()
+    for (const opt of (catalog.options.buildingTypes || []) as Array<
+      CatalogOptionItem & { buildTypes?: unknown[] }
+    >) {
+      const valStr = String(opt.value)
+      bAliasMap.set(valStr, valStr)
+      if (opt.label !== undefined) bAliasMap.set(String(opt.label), valStr)
+      for (const bt of opt.buildTypes || []) {
+        bAliasMap.set(String(bt), valStr)
+      }
+    }
+    data.island.building.disabledBuildings = Array.from(
+      new Set(data.island.building.disabledBuildings.map((x: any) => bAliasMap.get(String(x)) || String(x)))
+    )
+  }
+
   if (data.hero?.supply) {
     const sup = data.hero.supply
     if (Array.isArray(sup.production?.bags)) {
@@ -883,28 +962,116 @@ export function migrateAndNormalizeDraftConfig(
         new Set(sup.production.bags.map((b: any) => HERO_BAG_MAP[String(b)] || b))
       )
     }
+    if (sup.production?.reserves && typeof sup.production.reserves === 'object' && !Array.isArray(sup.production.reserves)) {
+      const mappedRes: Record<string, any> = {}
+      for (const [rk, rv] of Object.entries(sup.production.reserves)) {
+        mappedRes[HERO_BAG_MAP[String(rk)] || String(rk)] = rv
+      }
+      sup.production.reserves = mappedRes
+    }
     if (sup.puzzle) {
       for (const lk of ['minLevel', 'minimumLevel', 'targetLevel', 'retainMinLevel', 'retainMaxLevel']) {
         if (typeof sup.puzzle[lk] === 'string' && sup.puzzle[lk] in HERO_LEVEL_MAP) {
           sup.puzzle[lk] = HERO_LEVEL_MAP[sup.puzzle[lk]]
         }
       }
+      if (Array.isArray(sup.puzzle.excludedAttributes)) {
+        sup.puzzle.excludedAttributes = Array.from(
+          new Set(
+            sup.puzzle.excludedAttributes.map((a: any) =>
+              typeof a === 'string' && a in HERO_ATTR_MAP ? HERO_ATTR_MAP[a] : a
+            )
+          )
+        )
+      }
       if (Array.isArray(sup.puzzle.heroes)) {
-        sup.puzzle.heroes = sup.puzzle.heroes.map((h: any) => ({
-          ...h,
-          heroId: String(h?.heroId ?? ''),
-          attributes: Array.isArray(h?.attributes)
-            ? Array.from(
-                new Set(
-                  h.attributes.map((a: any) =>
-                    typeof a === 'string' && a in HERO_ATTR_MAP ? HERO_ATTR_MAP[a] : Number(a)
-                  )
-                )
-              )
-            : [],
-        }))
+        const normHeroes: Array<Record<string, any>> = []
+        const seenHeroIds = new Set<string>()
+        for (const h of sup.puzzle.heroes) {
+          if (!h || typeof h !== 'object') continue
+          const hid = String(h.heroId ?? '').trim()
+          if (!hid || seenHeroIds.has(hid)) continue
+          seenHeroIds.add(hid)
+          const mappedAttrs: number[] = []
+          const seenAttr = new Set<number>()
+          for (const a of Array.isArray(h.attributes) ? h.attributes : []) {
+            let num: number | null = null
+            if (typeof a === 'string' && a in HERO_ATTR_MAP) {
+              num = HERO_ATTR_MAP[a]
+            } else if (typeof a === 'number' && Number.isFinite(a)) {
+              num = Math.trunc(a)
+            } else if (typeof a === 'string' && /^\d+$/.test(a)) {
+              num = Number(a)
+            }
+            if (num !== null && !seenAttr.has(num)) {
+              seenAttr.add(num)
+              mappedAttrs.push(num)
+            }
+          }
+          const attrStrSet = new Set(mappedAttrs.map(String))
+          const rawThresh = h.thresholds && typeof h.thresholds === 'object' ? h.thresholds : {}
+          const mappedThresh: Record<string, any> = {}
+          for (const [tk, tv] of Object.entries(rawThresh)) {
+            const normTk = tk in HERO_ATTR_MAP ? String(HERO_ATTR_MAP[tk]) : String(tk)
+            if (attrStrSet.has(normTk)) {
+              mappedThresh[normTk] = tv
+            }
+          }
+          normHeroes.push({
+            heroId: hid,
+            attributes: mappedAttrs,
+            thresholds: mappedThresh,
+          })
+        }
+        sup.puzzle.heroes = normHeroes
       }
     }
+  }
+
+  for (const guildListPattern of [
+    'battle.arena.chaseGuilds',
+    'world.chipMine.fleets.*.chaseGuilds',
+    'world.pirate.targetGuilds',
+  ]) {
+    for (const hit of expandWildcardMatches(data, guildListPattern.split('.'))) {
+      if (Array.isArray(hit.value)) {
+        setByPathDirect(
+          data,
+          hit.concrete.join('.'),
+          Array.from(
+            new Set(
+              hit.value.map((x: any) =>
+                typeof x === 'string' && x in GUILD_NAME_MAP ? GUILD_NAME_MAP[x] : x
+              )
+            )
+          )
+        )
+      }
+    }
+  }
+  for (const hit of expandWildcardMatches(data, 'world.treasureLoot.fleets.*.avoidGuild'.split('.'))) {
+    if (typeof hit.value === 'string' && hit.value in GUILD_NAME_MAP) {
+      setByPathDirect(data, hit.concrete.join('.'), GUILD_NAME_MAP[hit.value])
+    }
+  }
+
+  for (const field of ALL_SCHEMA_FIELDS) {
+    if (field.kind !== 'timeRange') continue
+    const fParts = field.path.split('.')
+    if (!hasExactParts(data, fParts)) continue
+    const trVal = getByPathDirect(data, field.path)
+    if (Array.isArray(trVal) && trVal.length === 2) {
+      setByPathDirect(data, field.path, { start: String(trVal[0]), end: String(trVal[1]) })
+    } else if (trVal && typeof trVal === 'object' && ('startTime' in trVal || 'endTime' in trVal)) {
+      setByPathDirect(data, field.path, {
+        start: String(trVal.start ?? trVal.startTime ?? '00:00'),
+        end: String(trVal.end ?? trVal.endTime ?? '00:00'),
+      })
+    }
+  }
+
+  for (const depPattern of DEPRECATED_PATHS_TO_DELETE) {
+    deleteWildcardParts(data, depPattern.split('.'))
   }
 
   const merged = mergeWithDefaults(SCHEMA_DEFAULTS, data) as Record<string, any>

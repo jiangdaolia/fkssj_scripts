@@ -5,6 +5,7 @@ import type {
   ConfigRevisionDetailResponse,
   ConfigRevisionsListResponse,
 } from '../types/desiredConfig'
+import { fetchAccountCapabilities } from './accountCapabilitiesApi'
 import { parseJsonOrThrow } from './httpClient'
 
 const REVISION_SOURCE_LABELS: Record<string, string> = {
@@ -31,11 +32,7 @@ export function createDesiredConfigApi(fetcher: typeof fetch = globalThis.fetch)
     },
 
     async getAccountCapabilities(accountId: number): Promise<AccountCapabilitiesPayload> {
-      const resp = await fetcher(`/api/game-accounts/${accountId}/capabilities`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      })
-      return parseJsonOrThrow<AccountCapabilitiesPayload>(resp)
+      return fetchAccountCapabilities(accountId, fetcher)
     },
 
     async getAccountConfig(accountId: number): Promise<AccountConfigResponse> {

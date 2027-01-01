@@ -1703,6 +1703,7 @@ async def test_executor_dry_run_and_panel_group_batch_vs_isolation() -> None:
 async def test_registry_enforces_native_task_units_and_rejects_legacy_modules() -> None:
     """ModuleRegistry 支持原生薄宿主 task_units()、单任务直接注册、panel_group 索引，并启动期硬拒绝旧形态未实现契约模块。"""
     import backend.engine.core as core_pkg
+    from backend.engine.assembly import build_default_module_registry
     from backend.engine.core import (
         AutonomousTaskUnit,
         BaseAutonomousTask,
@@ -1711,7 +1712,6 @@ async def test_registry_enforces_native_task_units_and_rejects_legacy_modules() 
         ModuleRegistry,
         TaskOutcomeStatus,
         TaskPipelineExecutor,
-        build_default_module_registry,
     )
 
     assert hasattr(core_pkg, "TaskExecutionContext")

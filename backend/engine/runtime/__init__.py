@@ -15,20 +15,40 @@ from backend.engine.runtime.session import (
 )
 from backend.engine.runtime.snapshot_wave_streamer import SnapshotWaveStreamer
 from backend.engine.runtime.wakeup_aggregator import WakeupAggregator
+from backend.engine.runtime.window_mutex import (
+    DEFAULT_WINDOW_LOCK_FILENAME,
+    FakeWindowLockProbe,
+    FileWindowLockProbe,
+    WindowLockHandle,
+    WindowLockProbe,
+    WindowOccupancyConflictError,
+    WindowOccupancyStatus,
+    default_window_lock_path,
+    probe_sqlite_active_vision_session,
+)
 
 __all__ = [
     "DEFAULT_MANUAL_TRIGGER_DELAY_S",
     "DEFAULT_RESUME_DELAY_S",
     "DEFAULT_STARTUP_DELAY_S",
+    "DEFAULT_WINDOW_LOCK_FILENAME",
     "DutyCycleDriver",
+    "FakeWindowLockProbe",
+    "FileWindowLockProbe",
     "PlatformOverlayBridge",
     "RealAccountSession",
     "RealSchedulerConfig",
     "SnapshotWaveStreamer",
     "WakeupAggregator",
+    "WindowLockHandle",
+    "WindowLockProbe",
+    "WindowOccupancyConflictError",
+    "WindowOccupancyStatus",
     "default_clock_ms",
     "default_platform_ports_factory",
+    "default_window_lock_path",
     "drive_duty_loop",
     "extract_hosting_time",
+    "probe_sqlite_active_vision_session",
     "set_session_startup_buffer",
 ]

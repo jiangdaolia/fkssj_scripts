@@ -21,20 +21,21 @@ from backend.engine.capabilities import (
 )
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
+    REAL_STATUS_LABELS,
     CardContribution,
     GameplayModule,
 )
 from backend.engine.core.fact_store import FACT_HUD_TOP_BAR
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.mock_engine import format_shanghai_datetime
+from backend.engine.core.time_window import format_shanghai_datetime
 from backend.engine.safety_runtime import (
     CircuitBreakerTrippedError,
     EpochDegradationRegistry,
 )
-from backend.vision.macos.runtime import MacOSPlatformError
 from backend.vision.ports import (
     ForbiddenClickError,
     OperationInterruptedError,
+    PlatformError,
     WindowGeometryInvalidError,
 )
 
@@ -43,16 +44,6 @@ logger = logging.getLogger(__name__)
 _COMPOSITE_DEFAULT_OVERVIEW_KINDS: dict[str, str] = {
     "联盟": "guild",
     "海兽": "pet",
-}
-
-_REAL_STATUS_LABELS: dict[str, str] = {
-    "running": "巡检运行中",
-    "cooling": "轮间冷却中",
-    "yielding": "人工退让中",
-    "paused": "手动暂停中",
-    "resting": "托管休息中",
-    "error": "安全熔断停机",
-    "stopped": "已停止托管",
 }
 
 _LATEST_STATUS_RANK: dict[str, int] = {
@@ -69,7 +60,7 @@ FATAL_PASSTHROUGH_EXCEPTIONS = (
     CircuitBreakerTrippedError,
     ForbiddenClickError,
     WindowGeometryInvalidError,
-    MacOSPlatformError,
+    PlatformError,
 )
 
 
@@ -557,7 +548,7 @@ class CardAssembler:
         """构建实机可观测 role_card；未实现域严格固定为 '--' / 0 / '仅同步已实现模块'。"""
         now_ms = ctx.now_ms()
         server_name = str((account_row or {}).get("serverName", "") or "") or "S1"
-        status_label = _REAL_STATUS_LABELS.get(ctx.run_status, ctx.run_status)
+        status_label = REAL_STATUS_LABELS.get(ctx.run_status, ctx.run_status)
         tb = None
         if ctx.fact_store is not None and hasattr(ctx.fact_store, "get_value"):
             tb = ctx.fact_store.get_value(FACT_HUD_TOP_BAR)

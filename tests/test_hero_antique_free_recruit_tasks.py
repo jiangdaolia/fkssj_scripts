@@ -21,7 +21,8 @@ from backend.engine.core.contracts import (
     TaskOutcomeStatus,
 )
 from backend.schema.assets import load_static_asset_bundle
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.modules.antique.free_recruit import (
     ANTIQUE_FREE_RECRUIT_MODULE_ID,
     ANTIQUE_FREE_RECRUIT_TASK_ID,

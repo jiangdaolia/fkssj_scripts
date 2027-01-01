@@ -16,7 +16,8 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.fact_store import FactStore
 from backend.engine.core.ledger import SharedResourceLedger
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.scheduler import TaskScheduler
 from backend.engine.shared.stage_afk import (
     HANGUP_CLOSE_X_PT,

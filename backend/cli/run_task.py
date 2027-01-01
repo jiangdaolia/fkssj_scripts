@@ -249,13 +249,15 @@ def run_task_command(
     registry: Any | None = None,
     store: Any | None = None,
 ) -> int:
-    from backend.engine.assembly import build_default_fact_store
+    from backend.engine.assembly import (
+        build_default_fact_store,
+        build_default_module_registry,
+    )
     from backend.engine.core.context import TaskExecutionContext
     from backend.engine.core.demand_table import ModuleDemandTable
     from backend.engine.core.ledger import SharedResourceLedger
-    from backend.engine.core.registry import build_default_module_registry
     from backend.engine.core.runner import StandaloneTaskRunner
-    from backend.engine.core.window_mutex import (
+    from backend.engine.runtime.window_mutex import (
         FileWindowLockProbe,
         WindowOccupancyConflictError,
         default_window_lock_path,

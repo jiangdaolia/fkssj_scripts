@@ -51,6 +51,7 @@ import {
   shouldShowPreserveSleepHint,
 } from '../../engine/schedulerOverviewDomain'
 import type { RoleProfile } from '../../types/console'
+import { formatLocalDateTime } from '../../utils/shared'
 import type {
   CardPreferences,
   EventStreamState,
@@ -333,10 +334,7 @@ const eventsByModule = computed<Record<string, EvtHistoryItem[]>>(() => {
   return grouped
 })
 
-function formatTs(ts?: number | null): string {
-  if (!ts || !Number.isFinite(ts) || ts <= 0) return '--'
-  return new Date(ts).toLocaleString('zh-CN', { hour12: false })
-}
+const formatTs = formatLocalDateTime
 
 function resolveHistoryModuleParam(): string | null {
   return selectedCategory.value === '全部' ? null : selectedCategory.value

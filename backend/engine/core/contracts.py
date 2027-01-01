@@ -31,6 +31,17 @@ if TYPE_CHECKING:
 
 DemandSwitchResolver = Callable[[Mapping[str, Any]], bool]
 
+# 真实执行引擎运行子状态权威中文文案映射（ADR-0040 单一真值源）
+REAL_STATUS_LABELS: dict[str, str] = {
+    "running": "巡检运行中",
+    "cooling": "轮间冷却中",
+    "yielding": "人工退让中",
+    "paused": "手动暂停中",
+    "resting": "托管休息中",
+    "error": "安全熔断停机",
+    "stopped": "已停止托管",
+}
+
 
 class FactScope(str, Enum):
     """前置事实（Fact）失效作用域（ADR-0014）。"""
@@ -2140,6 +2151,7 @@ __all__ = [
     "GameplayModule",
     "ModuleDescriptor",
     "PriorityTier",
+    "REAL_STATUS_LABELS",
     "StageTiming",
     "SuspendedReason",
     "TaskDescriptor",

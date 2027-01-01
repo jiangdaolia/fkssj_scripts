@@ -183,7 +183,7 @@ def test_floater_patrol_overlay_handler_resolves_choice_event_and_congrats() -> 
 
 def test_choice_event_preferences_and_module_capability_wiring() -> None:
     """偏好规则命中左侧按钮时优先选「建造居民房 / 让他离开」，其余事件安全二选一，且 island.choiceEvent 能力已点亮。"""
-    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
     from backend.engine.modules.island.choice_event import (
         ISLAND_CHOICE_EVENT_MODULE_ID,
         is_choice_event_enabled,

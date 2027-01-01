@@ -1,4 +1,5 @@
 import type { CatalogPayload } from '../../types/desiredConfig'
+import { deepClone } from '../../utils/shared'
 import { getDerivedValue } from '../schemaEngine'
 
 export const SUPPLY_THRESHOLD_MIN = 0
@@ -20,10 +21,6 @@ export interface SupplyRetainedState {
   retainedItems: SupplyAttributeDef[]
   isExpandAllWarning: boolean
   warningMessage: string
-}
-
-function cloneJson<T>(val: T): T {
-  return JSON.parse(JSON.stringify(val)) as T
 }
 
 export function resolveSupplyAttributeDefs(catalog: CatalogPayload): SupplyAttributeDef[] {
@@ -63,7 +60,7 @@ export function moveSupplyHeroOrder(
   fromIdx: number,
   delta: -1 | 1
 ): HeroSupplyPuzzleItem[] {
-  const next = cloneJson(heroes)
+  const next = deepClone(heroes)
   const targetIdx = fromIdx + delta
   if (fromIdx < 0 || fromIdx >= next.length || targetIdx < 0 || targetIdx >= next.length) {
     return next
@@ -78,7 +75,7 @@ export function moveHeroAttributeOrder(
   fromIdx: number,
   delta: -1 | 1
 ): HeroSupplyPuzzleItem {
-  const next = cloneJson(hero)
+  const next = deepClone(hero)
   const attrs = Array.isArray(next.attributes) ? next.attributes : []
   const targetIdx = fromIdx + delta
   if (fromIdx < 0 || fromIdx >= attrs.length || targetIdx < 0 || targetIdx >= attrs.length) {
@@ -94,7 +91,7 @@ export function toggleHeroSupplyAttr(
   hero: HeroSupplyPuzzleItem,
   attrId: number
 ): HeroSupplyPuzzleItem {
-  const next = cloneJson(hero)
+  const next = deepClone(hero)
   next.attributes = Array.isArray(next.attributes) ? next.attributes : []
   next.thresholds =
     next.thresholds && typeof next.thresholds === 'object' ? next.thresholds : {}
@@ -115,7 +112,7 @@ export function setHeroSupplyThreshold(
   attrId: number,
   rawValue: number | null | undefined
 ): HeroSupplyPuzzleItem {
-  const next = cloneJson(hero)
+  const next = deepClone(hero)
   next.attributes = Array.isArray(next.attributes) ? next.attributes : []
   next.thresholds =
     next.thresholds && typeof next.thresholds === 'object' ? next.thresholds : {}
@@ -151,7 +148,7 @@ export function loadSupplyHeroesIncremental(
   addedCount: number
   source: 'snapshot' | 'catalog'
 } {
-  const next = cloneJson(currentHeroes || [])
+  const next = deepClone(currentHeroes || [])
   const existingIds = new Set<string>(next.map((h) => String(h.heroId).trim()))
 
   // 建立词典 value <-> id 别名等价集，避免同一名英雄因旧别名与主值不同被重复追加

@@ -1,3 +1,4 @@
+import { DEMAND_SOURCE_LABELS } from './capabilities'
 import {
   DEFAULT_SEED_CATALOG,
   SCHEMA_DEFAULTS,
@@ -180,16 +181,17 @@ const SUB_CATALOG_LABELS: Record<string, string> = {
 
 export function formatDemandSourceLabel(
   sourceKey: string | undefined,
-  catalog: CatalogPayload = DEFAULT_SEED_CATALOG
+  catalog?: CatalogPayload
 ): string {
-  if (!sourceKey) return ''
+  const clean = typeof sourceKey === 'string' ? sourceKey.trim() : ''
+  if (!clean) return ''
   const customList = catalog?.options?.demandSources || []
-  const hitCustom = customList.find((item) => String(item.value) === sourceKey)
+  const hitCustom = customList.find((item) => String(item.value) === clean)
   if (hitCustom?.label) return hitCustom.label
 
-  const seedList = DEFAULT_SEED_CATALOG.options?.demandSources || []
-  const hitSeed = seedList.find((item) => String(item.value) === sourceKey)
-  if (hitSeed?.label) return hitSeed.label
+  if (DEMAND_SOURCE_LABELS[clean]) {
+    return DEMAND_SOURCE_LABELS[clean]
+  }
 
   return '其他需求来源'
 }

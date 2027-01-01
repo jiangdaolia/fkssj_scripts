@@ -21,14 +21,15 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Literal, Mapping
 
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.capabilities import CapabilityStatus
 from backend.engine.core import (
     CardAssembler,
     CycleContext,
-    FileWindowLockProbe,
     GameplayModule,
     ModuleDemandTable,
     ModuleRegistry,
+    REAL_STATUS_LABELS,
     TaskControlConflictError,
     TaskDescriptor,
     TaskScheduler,
@@ -36,14 +37,13 @@ from backend.engine.core import (
     WindowLockHandle,
     WindowLockProbe,
     apply_paused_target_mutation,
-    build_default_module_registry,
-    default_window_lock_path,
     detect_changed_task_targets,
     resolve_clear_degradation_target,
     resolve_effective_task_registry,
     resolve_trigger_task_target,
 )
 from backend.engine.core.contracts import WakeupCandidate, WakeupQueryView
+from backend.engine.core.time_window import is_within_hosting_window
 from backend.engine.display_sleep_guard import DisplaySleepGuard
 from backend.engine.factory_progress_bridge import (
     build_factory_progress_consumer,
@@ -51,8 +51,6 @@ from backend.engine.factory_progress_bridge import (
     invalidate_factory_progress_on_restart,
 )
 from backend.engine.factory_progress_ledger import FactoryProgressStore
-from backend.engine.mock_engine import is_within_hosting_window
-from backend.engine.modules.island.basic import REAL_STATUS_LABELS
 from backend.engine.modules.island.farm import invalidate_farm_progress_on_human_yield
 from backend.engine.protocol import EngineSink
 from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
@@ -61,11 +59,13 @@ from backend.engine.runtime import (
     DEFAULT_RESUME_DELAY_S,
     DEFAULT_STARTUP_DELAY_S,
     DutyCycleDriver,
+    FileWindowLockProbe,
     PlatformOverlayBridge,
     RealAccountSession,
     RealSchedulerConfig,
     SnapshotWaveStreamer,
     default_platform_ports_factory,
+    default_window_lock_path,
     drive_duty_loop,
     extract_hosting_time,
     set_session_startup_buffer,

@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     CycleContext,
     FactStore,
-    build_default_module_registry,
 )
 from backend.engine.core.contracts import (
     CycleLoopPolicy,

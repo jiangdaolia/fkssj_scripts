@@ -6,7 +6,7 @@ import json
 import sqlite3
 from typing import Any, Mapping
 
-from backend.engine.card_prefs import sanitize_card_preferences
+from backend.schema.card_prefs import sanitize_card_preferences
 from backend.store.redeem_codes import sync_eligible_redeem_ledgers_in_tx
 from backend.store.session import (
     _CONFLICT_STATUS_LABELS,

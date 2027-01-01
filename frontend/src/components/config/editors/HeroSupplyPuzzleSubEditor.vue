@@ -19,6 +19,7 @@ import {
 } from '../../../engine/subEditors/heroSupplyPuzzleDomain'
 import { desiredConfigStore } from '../../../stores/desiredConfigStore'
 import type { CatalogPayload, SchemaField, UnknownCatalogRef } from '../../../types/desiredConfig'
+import { deepClone } from '../../../utils/shared'
 import UnknownCatalogRefPills from '../UnknownCatalogRefPills.vue'
 
 const props = defineProps<{
@@ -82,11 +83,7 @@ const fieldUnknownRefs = computed(() =>
 )
 
 function writeHeroes(nextHeroes: HeroSupplyPuzzleItem[]) {
-  setByPath(
-    props.config,
-    'hero.supply.puzzle.heroes',
-    JSON.parse(JSON.stringify(nextHeroes))
-  )
+  setByPath(props.config, 'hero.supply.puzzle.heroes', deepClone(nextHeroes))
   emit('change')
 }
 
@@ -134,25 +131,25 @@ function handleMoveHero(idx: number, delta: -1 | 1) {
 }
 
 function handleRemoveHero(idx: number) {
-  const next = JSON.parse(JSON.stringify(heroesList.value)) as HeroSupplyPuzzleItem[]
+  const next = deepClone(heroesList.value)
   next.splice(idx, 1)
   writeHeroes(next)
 }
 
 function handleToggleAttr(heroIdx: number, attrId: number) {
-  const next = JSON.parse(JSON.stringify(heroesList.value)) as HeroSupplyPuzzleItem[]
+  const next = deepClone(heroesList.value)
   next[heroIdx] = toggleHeroSupplyAttr(next[heroIdx], attrId)
   writeHeroes(next)
 }
 
 function handleMoveAttr(heroIdx: number, attrIdx: number, delta: -1 | 1) {
-  const next = JSON.parse(JSON.stringify(heroesList.value)) as HeroSupplyPuzzleItem[]
+  const next = deepClone(heroesList.value)
   next[heroIdx] = moveHeroAttributeOrder(next[heroIdx], attrIdx, delta)
   writeHeroes(next)
 }
 
 function handleThresholdChange(heroIdx: number, attrId: number, val: number | null) {
-  const next = JSON.parse(JSON.stringify(heroesList.value)) as HeroSupplyPuzzleItem[]
+  const next = deepClone(heroesList.value)
   next[heroIdx] = setHeroSupplyThreshold(next[heroIdx], attrId, val)
   writeHeroes(next)
 }

@@ -27,6 +27,8 @@ from tests.helpers.ast_architecture import (
 )
 
 VISION_ROOT = REPO_ROOT / "backend" / "vision"
+STORE_ROOT = REPO_ROOT / "backend" / "store"
+SCHEMA_ROOT = REPO_ROOT / "backend" / "schema"
 ENGINE_ROOT = REPO_ROOT / "backend" / "engine"
 RUNTIME_ROOT = ENGINE_ROOT / "runtime"
 CORE_ROOT = ENGINE_ROOT / "core"
@@ -43,11 +45,15 @@ VISION_FORBIDDEN_PREFIXES: tuple[str, ...] = (
 )
 
 CORE_FORBIDDEN_MODULE_PREFIX = "backend.engine.modules"
-CORE_MODULES_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("backend/engine/core/registry.py", "build_default_module_registry"),
-    }
+CORE_FORBIDDEN_PREFIXES: tuple[str, ...] = (
+    "backend.engine.modules",
+    "backend.engine.assembly",
+    "backend.engine.mock_engine",
+    "backend.store",
+    "backend.vision.macos",
 )
+# ADR-0040：彻底撤销 core -> modules 导入白名单
+CORE_MODULES_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
 SHARED_FORBIDDEN_PREFIXES: tuple[str, ...] = (
     "backend.engine.modules",
@@ -384,10 +390,12 @@ def test_layered_ast_guards_catch_synthetic_violations_across_all_rules() -> Non
         == 4
     )
 
-    # Rule 2: core -> modules (with class method spoof rejection and exact allowlist pass)
+    # Rule 2: core -> modules (zero allowlist under ADR-0040)
     core_bad = "\n".join(
         [
             "from ..modules.island import basic",
+            "def build_default_module_registry():",
+            "    from backend.engine.modules.island.basic import IslandBasicModule",
             "class Spoof:",
             "    def build_default_module_registry(self):",
             "        from backend.engine.modules.island.basic import IslandBasicModule",
@@ -403,7 +411,7 @@ def test_layered_ast_guards_catch_synthetic_violations_across_all_rules() -> Non
                 allowlist=CORE_MODULES_IMPORT_ALLOWLIST,
             )
         )
-        == 2
+        == 3
     )
 
     # Rule 3a: shared -> upper/modules layers
@@ -568,7 +576,7 @@ def test_rule1_vision_layer_zero_reverse_imports() -> None:
 
 
 def test_rule2_core_layer_zero_reverse_imports_of_modules() -> None:
-    """规则 2：`backend/engine/core/` 零反向导入 `backend/engine/modules/`（仅豁免默认注册表装配函数）。"""
+    """规则 2：`backend/engine/core/` 严格零反向导入 modules / assembly / store / mock_engine / vision.macos（零白名单）。"""
     assert CORE_ROOT.is_dir()
     py_files = sorted(CORE_ROOT.rglob("*.py"))
     assert len(py_files) >= 10
@@ -579,13 +587,137 @@ def test_rule2_core_layer_zero_reverse_imports_of_modules() -> None:
             find_prefix_import_violations(
                 py_path.read_text(encoding="utf-8"),
                 module_name=_module_name_for_path(py_path),
-                forbidden_prefixes=(CORE_FORBIDDEN_MODULE_PREFIX,),
+                forbidden_prefixes=CORE_FORBIDDEN_PREFIXES,
                 is_package_init=(py_path.name == "__init__.py"),
                 filename=py_path.relative_to(REPO_ROOT).as_posix(),
                 allowlist=CORE_MODULES_IMPORT_ALLOWLIST,
             )
         )
-    assert violations == [], "调度内核反向导入业务模块违例：\n" + "\n".join(violations)
+    assert violations == [], "调度内核越层导入违例：\n" + "\n".join(violations)
+
+
+def test_rule6_store_and_schema_layers_zero_reverse_imports_of_engine() -> None:
+    """规则 6：`backend/store/` 与 `backend/schema/` 严禁反向导入 `backend.engine.*`（ADR-0040 / #357）。"""
+    violations: list[str] = []
+    for root_dir in (STORE_ROOT, SCHEMA_ROOT):
+        assert root_dir.is_dir()
+        for py_path in sorted(root_dir.rglob("*.py")):
+            violations.extend(
+                find_prefix_import_violations(
+                    py_path.read_text(encoding="utf-8"),
+                    module_name=_module_name_for_path(py_path),
+                    forbidden_prefixes=("backend.engine",),
+                    is_package_init=(py_path.name == "__init__.py"),
+                    filename=py_path.relative_to(REPO_ROOT).as_posix(),
+                )
+            )
+    assert violations == [], "存储层/配置契约层反向导入执行引擎违例：\n" + "\n".join(violations)
+
+
+def test_rule7_production_code_zero_mock_engine_imports_and_duty_driver_no_basic_import() -> None:
+    """规则 7：除顶层应用入口 `backend/app.py` 与 `mock_engine.py` 自身外，全后端生产代码零导入 `mock_engine`；值守驱动不再直接导入 `island.basic` 获取时间窗。"""
+    violations: list[str] = []
+    allowed_mock_importers = {
+        "backend/app.py",
+        "backend/engine/mock_engine.py",
+    }
+    for py_path in sorted((REPO_ROOT / "backend").rglob("*.py")):
+        rel = py_path.relative_to(REPO_ROOT).as_posix()
+        if rel in allowed_mock_importers:
+            continue
+        violations.extend(
+            find_prefix_import_violations(
+                py_path.read_text(encoding="utf-8"),
+                module_name=_module_name_for_path(py_path),
+                forbidden_prefixes=("backend.engine.mock_engine",),
+                is_package_init=(py_path.name == "__init__.py"),
+                filename=rel,
+            )
+        )
+    assert violations == [], "生产代码反向导入模拟引擎违例：\n" + "\n".join(violations)
+
+    duty_driver_path = RUNTIME_ROOT / "duty_cycle_driver.py"
+    duty_basic_violations = find_prefix_import_violations(
+        duty_driver_path.read_text(encoding="utf-8"),
+        module_name=_module_name_for_path(duty_driver_path),
+        forbidden_prefixes=("backend.engine.modules.island.basic",),
+        is_package_init=False,
+        filename=duty_driver_path.relative_to(REPO_ROOT).as_posix(),
+    )
+    assert duty_basic_violations == [], (
+        "运行时值守驱动禁止直接导入 island.basic 获取托管时间窗：\n"
+        + "\n".join(duty_basic_violations)
+    )
+
+
+def test_ticket_357_single_source_seams_and_layer_relocations() -> None:
+    """#357 验收契约：公共时间窗、Schema 归位、Runtime 互斥探针、Assembly 装配、PlatformError 与状态文案单一定义。"""
+    from datetime import datetime
+
+    from backend.engine import assembly
+    from backend.engine.core import card_assembler, contracts, registry, time_window
+    from backend.engine.core import window_mutex as core_window_mutex
+    from backend.engine import mock_engine
+    from backend.engine.modules.island import basic as island_basic
+    from backend.engine.runtime import window_mutex as runtime_window_mutex
+    from backend.schema import card_prefs as schema_card_prefs
+    from backend.schema import recipes as schema_recipes
+    from backend.engine import recipe_dag
+    from backend.vision.macos.runtime import (
+        MacOSPermissionError,
+        MacOSPlatformError,
+        MissingMacOSDependencyError,
+    )
+    from backend.vision.ports import PlatformError
+
+    # 1. 公共时间窗口工具单一来源与核心行为校验
+    assert mock_engine.SHANGHAI_TZ is time_window.SHANGHAI_TZ
+    assert mock_engine.format_shanghai_day is time_window.format_shanghai_day
+    assert mock_engine.format_shanghai_datetime is time_window.format_shanghai_datetime
+    assert mock_engine.is_within_hosting_window is time_window.is_within_hosting_window
+    assert island_basic.next_hosting_window_open_ms is time_window.next_hosting_window_open_ms
+
+    t_in = int(datetime(2026, 12, 13, 23, 30, 0, tzinfo=time_window.SHANGHAI_TZ).timestamp() * 1000)
+    t_out = int(datetime(2026, 12, 13, 12, 30, 0, tzinfo=time_window.SHANGHAI_TZ).timestamp() * 1000)
+    t_next = int(datetime(2026, 12, 13, 14, 0, 0, tzinfo=time_window.SHANGHAI_TZ).timestamp() * 1000)
+    assert time_window.format_shanghai_datetime(t_in) == "2026/12/13 23:30:00"
+    assert time_window.is_within_hosting_window("22:00-02:00", t_in) is True
+    assert time_window.is_within_hosting_window("08:00-12:00,14:00-22:00", t_out) is False
+    assert time_window.next_hosting_window_open_ms("08:00-12:00,14:00-22:00", t_out) == t_next
+
+    # 2. Schema 归位：卡片偏好清洗与配方静态校验
+    cleaned_prefs = schema_card_prefs.sanitize_card_preferences({"order": ["工厂"], "hidden": ["工厂"]})
+    assert cleaned_prefs["order"][0] == "工厂"
+    assert len(cleaned_prefs["order"]) == len(schema_card_prefs.DEFAULT_25_CARD_MODULES)
+    assert recipe_dag.load_and_validate_recipe_catalog is schema_recipes.load_and_validate_recipe_catalog
+    assert recipe_dag.RecipeNode is schema_recipes.RecipeNode
+
+    # 3. 窗口互斥探针归位 runtime，core 仅保留纯协议
+    assert runtime_window_mutex.WindowLockProbe is core_window_mutex.WindowLockProbe
+    assert runtime_window_mutex.WindowLockHandle is core_window_mutex.WindowLockHandle
+    assert runtime_window_mutex.WindowOccupancyStatus is core_window_mutex.WindowOccupancyStatus
+    assert hasattr(runtime_window_mutex, "FileWindowLockProbe")
+    assert hasattr(runtime_window_mutex, "FakeWindowLockProbe")
+    assert hasattr(runtime_window_mutex, "probe_sqlite_active_vision_session")
+    assert not hasattr(core_window_mutex, "FileWindowLockProbe")
+    assert not hasattr(core_window_mutex, "probe_sqlite_active_vision_session")
+
+    # 4. 默认玩法装配归位 assembly，core.registry 不再暴露默认装配
+    assert not hasattr(registry, "build_default_module_registry")
+    assert hasattr(assembly, "build_default_module_registry")
+    default_reg = assembly.build_default_module_registry()
+    assert len(default_reg.modules) >= 20
+
+    # 5. PlatformError 端口基类与 REAL_STATUS_LABELS 单一定义
+    assert issubclass(MacOSPlatformError, PlatformError)
+    assert issubclass(MacOSPermissionError, PlatformError)
+    assert issubclass(MissingMacOSDependencyError, PlatformError)
+    assert PlatformError in card_assembler.FATAL_PASSTHROUGH_EXCEPTIONS
+    assert MacOSPlatformError not in card_assembler.FATAL_PASSTHROUGH_EXCEPTIONS
+    assert island_basic.REAL_STATUS_LABELS is contracts.REAL_STATUS_LABELS
+    assert not hasattr(card_assembler, "_REAL_STATUS_LABELS")
+    assert contracts.REAL_STATUS_LABELS["running"] == "巡检运行中"
+    assert contracts.REAL_STATUS_LABELS["resting"] == "托管休息中"
 
 
 def test_rule3_shared_layer_zero_reverse_imports_and_acyclic_dag() -> None:

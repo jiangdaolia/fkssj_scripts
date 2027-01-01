@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 import re
 from typing import Any
 
@@ -28,6 +27,7 @@ from backend.engine.core.contracts import (
     FactScope,
     FinishScope,
     ModuleDescriptor,
+    REAL_STATUS_LABELS,
     TaskDescriptor,
     TaskEligibility,
     TaskEventContribution,
@@ -36,12 +36,9 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.core.fact_store import FACT_HUD_TOP_BAR
+from backend.engine.core.time_window import next_hosting_window_open_ms
 from backend.engine.shared.time_utils import (
-    SHANGHAI_TZ,
     format_shanghai_day,
-    parse_hhmm_to_minutes as _parse_hhmm_to_minutes,
-)
-from backend.engine.shared.time_utils import (
     format_shanghai_hhmmss,
     live_now_ms,
     parse_duration_seconds,
@@ -80,16 +77,6 @@ COMMAND_CENTER_APPOINT_TAB_PT: tuple[float, float] = (320.0, 1480.0)
 COLLECTION_BOTTOM_TAB_PT: tuple[float, float] = (355.0, 1635.0)
 COLLECTION_INFO_BTN_PT: tuple[float, float] = (78.0, 255.0)
 
-REAL_STATUS_LABELS: dict[str, str] = {
-    "running": "巡检运行中",
-    "cooling": "轮间冷却中",
-    "yielding": "人工退让中",
-    "paused": "手动暂停中",
-    "resting": "托管休息中",
-    "error": "安全熔断停机",
-    "stopped": "已停止托管",
-}
-
 COOLDOWN_TIER_LABELS: dict[str, str] = {
     "quiescent": "队列静止休眠 (5~10分钟)",
     "regular": "常规轮间冷却 (5~10分钟)",
@@ -126,45 +113,6 @@ def parse_reduction_bonus_lines(lines: list[OcrLine]) -> tuple[int, float]:
             if pct_m:
                 speed_bonus_pct += float(pct_m.group(1)) / 100.0
     return fixed_secs, round(speed_bonus_pct, 4)
-
-
-def next_hosting_window_open_ms(hosting_time: str, now_ms: int) -> int | None:
-    """按 Asia/Shanghai 计算 `basic.hostingTime` 下一次窗口开启时刻（毫秒时间戳）。"""
-    cleaned = (hosting_time or "").strip()
-    if not cleaned:
-        return None
-
-    valid_segments: list[tuple[int, int]] = []
-    for raw_seg in cleaned.split(","):
-        seg = raw_seg.strip()
-        if not seg or "-" not in seg:
-            continue
-        left, right = seg.split("-", 1)
-        start_min = _parse_hhmm_to_minutes(left, allow_24=False)
-        end_min = _parse_hhmm_to_minutes(right, allow_24=True)
-        if start_min is None or end_min is None:
-            continue
-        if start_min == end_min:
-            return None
-        valid_segments.append((start_min, end_min))
-
-    if not valid_segments:
-        return None
-
-    dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
-    day_start = dt.replace(hour=0, minute=0, second=0, microsecond=0)
-    candidates: list[int] = []
-    for day_offset in (0, 1):
-        base = day_start + timedelta(days=day_offset)
-        for start_min, _end_min in valid_segments:
-            cand_dt = base + timedelta(minutes=start_min)
-            cand_ms = int(cand_dt.timestamp() * 1000)
-            if cand_ms > now_ms:
-                candidates.append(cand_ms)
-
-    if not candidates:
-        return None
-    return min(candidates)
 
 
 def _status_chip_color(run_status: str) -> str:

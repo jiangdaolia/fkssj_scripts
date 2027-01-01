@@ -7,17 +7,13 @@ import copy
 import time
 from typing import Any, Callable, Mapping
 
-from backend.engine.mock_engine import (
+from backend.engine.core.time_window import (
     SHANGHAI_TZ,
-    MockEngine,
     format_shanghai_datetime,
     is_within_hosting_window,
 )
 from backend.engine.protocol import EngineSink, ExecutionEngine
 from backend.store.database import StateStore
-
-# 保持对 #22 既有导入名的向后兼容别名
-LocalMockEngine = MockEngine
 
 
 def _default_clock_ms() -> int:
@@ -271,8 +267,6 @@ async def recover_accounts_on_startup(
 __all__ = [
     "AccountLifecycleScheduler",
     "SHANGHAI_TZ",
-    "LocalMockEngine",
-    "MockEngine",
     "format_shanghai_datetime",
     "is_within_hosting_window",
     "notify_account_config_updated_if_started",

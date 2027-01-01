@@ -24,7 +24,8 @@ from backend.engine.core.demand_table import (
     ModuleDemandTable,
 )
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FactStore
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.modules.island.factory import IslandFactoryModule
 from backend.engine.modules.island.farm import (
     FACT_FARM_PLOTS,

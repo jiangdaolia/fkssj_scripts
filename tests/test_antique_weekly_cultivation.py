@@ -861,7 +861,7 @@ async def test_wednesday_downgrade_from_24000_to_16000_stops_at_16000_and_unlimi
 def test_capability_matrix_exposes_weekly_antique_and_excludes_suit_and_hidden_weekly() -> None:
     """ADR-0029：透出 activity.weekly.antique.*、antique.upgrade、antique.activate；绝不启用 antique.suit 与隐藏 .weekly。"""
     from backend.engine.core.contracts import WakeupQueryView, select_earliest_wakeup
-    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
     from backend.engine.modules.antique.cultivation import AntiqueCoreModule
 
     reg = build_default_module_registry()

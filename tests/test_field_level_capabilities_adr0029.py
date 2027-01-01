@@ -19,9 +19,9 @@ from backend.engine.core.contracts import (
     TaskDescriptor,
     TaskRole,
 )
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core.registry import (
     ModuleRegistry,
-    build_default_module_registry,
 )
 from backend.engine.modules.battle.trial import BattleTrialModule
 from backend.engine.modules.island.building import IslandBuildingModule

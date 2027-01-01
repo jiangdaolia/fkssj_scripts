@@ -121,6 +121,7 @@ export interface SectionCapabilityProgress {
 }
 
 export interface AccountCapabilitiesPayload {
+  accountId?: number
   engineType: EngineType
   modules: Record<string, CapabilityStatus>
   fields?: Record<string, CapabilityStatus>

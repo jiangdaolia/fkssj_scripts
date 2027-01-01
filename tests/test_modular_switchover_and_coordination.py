@@ -27,13 +27,13 @@ from backend.engine.capabilities import (
     ALL_CAPABILITY_MODULE_IDS,
     resolve_account_capabilities,
 )
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     CardAssembler,
     CycleContext,
     ModuleRegistry,
     SharedResourceLedger,
     TaskScheduler,
-    build_default_module_registry,
 )
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.protocol import EngineSink

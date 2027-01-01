@@ -22,7 +22,8 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.assembly import build_default_fact_store
 from backend.engine.core.ledger import SharedResourceLedger
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.scheduler import TaskScheduler
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,

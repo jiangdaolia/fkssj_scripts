@@ -10,6 +10,7 @@ import type {
   SchedulerTaskState,
   RuntimeProjectionState,
 } from '../types/logDrawer'
+import { DEMAND_SOURCE_LABELS, resolveTaskLogCard } from './capabilities'
 import { formatCountdownOrFrozen } from './logDrawerDomain'
 
 export interface NormalizedDemandTableItem {
@@ -103,22 +104,6 @@ function toCleanString(raw: unknown): string {
 function toCleanStringOrNull(raw: unknown): string | null {
   const s = toCleanString(raw)
   return s ? s : null
-}
-
-const DEMAND_SOURCE_LABELS: Record<string, string> = {
-  trade: '贸易订单',
-  guild: '联盟募兵',
-  resident: '居民订单',
-  farm: '农田补种',
-  factory: '生产建筑',
-  museum: '博物馆探宝',
-  guildShip: '联盟商船',
-  heroRaid: '红卡订单',
-  weekOrder: '不差钱商人',
-  building: '建筑建造/升级',
-  refugee: '救援难民',
-  petAdvance: '海兽进阶',
-  petFeed: '海兽喂养',
 }
 
 function toNonNegativeInt(raw: unknown, fallback: number): number {
@@ -624,25 +609,8 @@ export function resolveTaskTriggerControl(
   }
 }
 
-const TASK_PREFIX_TO_MODULE_CARD: ReadonlyArray<readonly [string, string]> = [
-  ['island.basic:', '登录与连接'],
-  ['island.building:', '建筑'],
-  ['island.farm:', '农田'],
-  ['island.factory:', '工厂'],
-  ['island.cargo:', '贸易港口'],
-  ['guild.order:', '联盟'],
-  ['island.resident:', '居民需求'],
-  ['battle.trial:', '试炼副本'],
-  ['welfare.daily:', '福利'],
-  ['island.floater:', '资源'],
-  ['island.gather.', '资源'],
-]
-
 export function mapTaskIdToModuleCard(taskId: string): string | null {
-  for (const [prefix, cardName] of TASK_PREFIX_TO_MODULE_CARD) {
-    if (taskId.startsWith(prefix)) return cardName
-  }
-  return null
+  return resolveTaskLogCard(taskId)
 }
 
 export interface DegradedCardTaskRef {
