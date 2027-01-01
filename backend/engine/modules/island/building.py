@@ -41,7 +41,11 @@ from backend.engine.shared.time_utils import (
     live_now_ms,
 )
 from backend.engine.shared.vision_io import (
+    RED_BACK_PT,
+    SAFE_MODAL_DISMISS_PT,
     capture_frame,
+    is_clean_hud_frame,
+    match_ui_anchor,
     ocr_roi,
     raise_if_interrupted,
     require_ports,
@@ -54,7 +58,8 @@ from backend.engine.modules.island.gather.materials import (
 )
 from backend.engine.pipeline_types import CollectorSnapshot, FacilityBubbleResult
 from backend.vision.calibration import check_forbidden_click, crop_ref
-from backend.vision.ports import CapturedFrame
+from backend.vision.pipeline import has_red_back_btn
+from backend.vision.ports import CapturedFrame, TemplateMatchResult
 
 # 基准 894×1674 坐标系 ROI 与安全点击点（零重叠 10 类付费硬黑名单）
 RESOURCE_COLLECTOR_PT: tuple[float, float] = (495.0, 905.0)
@@ -68,6 +73,7 @@ FIVE_HOUR_JITTER_RATIO = 0.20
 
 _BUBBLE_CHANGE_MAD_THRESHOLD = 3.0
 _MAX_FACILITY_BUBBLE_STEPS = 2
+_MAX_ACCIDENTAL_PANEL_DISMISS_STEPS = 3
 _COLLECTOR_OUTPUT_KEY = "island.building:collector"
 FACT_BUILDING_COLLECTOR = "island.building:collector"
 _FACILITY_BUBBLES_OUTPUT_KEY = "island.building.facility_bubbles"
@@ -133,46 +139,108 @@ def _click_with_tuning(
     )
 
 
-def _detect_collector_bubble(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
+def _has_calibrated_bubble_template(ports: Any, bubble_name: str = "building_bubble") -> bool:
+    """校验气泡模板是否已完成本机校准覆盖（屏蔽内置未校准种子屋顶误匹配）。"""
+    tpl_store = getattr(ports.vision, "template_store", None)
+    if tpl_store is None:
+        return True
+    get_bubble = getattr(tpl_store, "get_bubble_template", None)
+    if not callable(get_bubble):
+        return True
+    try:
+        tpl = get_bubble(bubble_name)
+    except KeyError:
+        return False
+    return str(getattr(tpl, "source", "")) == "override"
+
+
+def _match_calibrated_bubble(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    *,
+    roi: tuple[int, int, int, int],
+    bubble_name: str = "building_bubble",
+) -> TemplateMatchResult | None:
+    """仅当目标气泡模板已通过本机热覆盖校准时才执行模板匹配，避免未校准种子图误点周边建筑。"""
     ports = require_ports(ctx)
+    if not _has_calibrated_bubble_template(ports, bubble_name):
+        return None
+    try:
+        match = ports.vision.match_bubble(
+            frame.frame_bgr,
+            bubble_name,
+            roi=roi,
+        )
+    except KeyError:
+        return None
+    return match if match.matched else None
+
+
+def _dismiss_accidental_panel_to_clean_hud(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    *,
+    label_prefix: str,
+) -> tuple[bool, CapturedFrame]:
+    """点击气泡后若误入非干净 HUD（如装备厂/建筑弹窗），有界退场恢复干净主界面。
+
+    首帧已是干净 HUD 时零额外点击、零额外抓帧直接返回 `(True, frame)`；
+    否则在确认非干净 HUD 后优先命中 `red_back_btn` 点 `RED_BACK_PT`（严禁在干净 HUD
+    误触左下角「闯关」按钮），无红返回时点 `SAFE_MODAL_DISMISS_PT`。
+    """
+    if is_clean_hud_frame(ctx, frame):
+        return True, frame
+
+    cur_frame = frame
+    for _step in range(_MAX_ACCIDENTAL_PANEL_DISMISS_STEPS):
+        raise_if_interrupted(ctx)
+        if has_red_back_btn(cur_frame.frame_bgr) or match_ui_anchor(
+            ctx, cur_frame, "red_back_btn"
+        ):
+            _click_with_tuning(
+                ctx,
+                RED_BACK_PT[0],
+                RED_BACK_PT[1],
+                label=f"{label_prefix}:dismiss_red_back",
+                safe_radius_px=6.0,
+            )
+        else:
+            _click_with_tuning(
+                ctx,
+                SAFE_MODAL_DISMISS_PT[0],
+                SAFE_MODAL_DISMISS_PT[1],
+                label=f"{label_prefix}:dismiss_modal",
+                safe_radius_px=6.0,
+            )
+        cur_frame = capture_frame(ctx)
+        if is_clean_hud_frame(ctx, cur_frame):
+            return True, cur_frame
+    return False, cur_frame
+
+
+def _detect_collector_bubble(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
     bubble_lines = ocr_roi(
         ctx, frame, RESOURCE_COLLECTOR_ROI, roi_name="resource_collector_bubble"
     )
     bubble_text = "".join(line.text for line in bubble_lines)
     if ("可领取" in bubble_text) or ("领取" in bubble_text) or ("收取" in bubble_text):
         return True
-    try:
-        match = ports.vision.match_bubble(
-            frame.frame_bgr,
-            "building_bubble",
-            roi=RESOURCE_COLLECTOR_ROI,
-        )
-        return bool(match.matched)
-    except KeyError:
-        return False
+    match = _match_calibrated_bubble(ctx, frame, roi=RESOURCE_COLLECTOR_ROI)
+    return match is not None
 
 
 def _detect_facility_bubble(
     ctx: TaskExecutionContext, frame: CapturedFrame
 ) -> tuple[bool, tuple[float, float]]:
-    ports = require_ports(ctx)
     bubble_lines = ocr_roi(
         ctx, frame, FACILITY_BUBBLE_ROI, roi_name="training_smelter_bubble"
     )
     bubble_text = "".join(line.text for line in bubble_lines)
     if any(kw in bubble_text for kw in ("可领取", "领取", "经验", "强化石")):
         return True, FACILITY_BUBBLE_FALLBACK_PT
-    try:
-        match = ports.vision.match_bubble(
-            frame.frame_bgr, "building_bubble", roi=FACILITY_BUBBLE_ROI
-        )
-        if (
-            match.matched
-            and check_forbidden_click(match.center[0], match.center[1]) is None
-        ):
-            return True, (float(match.center[0]), float(match.center[1]))
-    except KeyError:
-        pass
+    match = _match_calibrated_bubble(ctx, frame, roi=FACILITY_BUBBLE_ROI)
+    if match is not None and check_forbidden_click(match.center[0], match.center[1]) is None:
+        return True, (float(match.center[0]), float(match.center[1]))
     return False, FACILITY_BUBBLE_FALLBACK_PT
 
 
@@ -285,8 +353,29 @@ class IslandBuildingCollectorTask(BaseAutonomousTask):
             safe_radius_px=6.0,
         )
 
-        # 点击后正交状态跃迁验真：气泡消失 / 基础原料库存净增 / 气泡区域画面显著变化
+        # 点击后先校验是否仍处干净 HUD：误入周边建筑面板绝不判已收取，立即有界退场
         after_frame = capture_frame(ctx)
+        if not is_clean_hud_frame(ctx, after_frame):
+            recovered, _ = _dismiss_accidental_panel_to_clean_hud(
+                ctx,
+                after_frame,
+                label_prefix="stage1:collector",
+            )
+            snap = CollectorSnapshot(attempted=True, claimed=False, degraded=False)
+            _record_collector_snapshot(ctx, snap)
+            if not recovered:
+                return TaskExecutionDraft.failed_recoverable(
+                    "点击海湾资源收集器后误入弹窗且未能退回干净主界面",
+                    claimed_made_progress=False,
+                )
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason="accidental_panel_dismissed",
+            )
+
+        # 点击后正交状态跃迁验真：气泡消失 / 基础原料库存净增 / 气泡区域画面显著变化
         bubble_after = _detect_collector_bubble(ctx, after_frame)
         after_owned = _sample_raw_owned_map(ctx, after_frame)
         stock_deltas = {
@@ -440,6 +529,7 @@ class IslandBuildingFacilityBubblesTask(BaseAutonomousTask):
         claimed_count = 0
         no_change_attempts = 0
         preempted = False
+        accidental_panel_dismissed = False
 
         for step_idx in range(_MAX_FACILITY_BUBBLE_STEPS):
             raise_if_interrupted(ctx)
@@ -462,8 +552,30 @@ class IslandBuildingFacilityBubblesTask(BaseAutonomousTask):
                 safe_radius_px=6.0,
             )
 
-            # 点击后正交状态跃迁验真：气泡消失或区域画面显著变化
+            # 点击后先校验是否仍处干净 HUD：误入周边建筑面板（如装备厂）绝不记已收取或锁冷却，先安全退场
             after_frame = capture_frame(ctx)
+            if not is_clean_hud_frame(ctx, after_frame):
+                recovered, _ = _dismiss_accidental_panel_to_clean_hud(
+                    ctx,
+                    after_frame,
+                    label_prefix="stage6:facility_bubbles",
+                )
+                if not recovered:
+                    res = FacilityBubbleResult(
+                        enabled=True,
+                        claimed=claimed_count > 0,
+                        skipped_reason="accidental_panel_unrecovered",
+                    )
+                    _record_facility_result(ctx, res)
+                    return TaskExecutionDraft.failed_recoverable(
+                        "点击训练营/冶炼厂气泡后误入弹窗且未能退回干净主界面",
+                        claimed_made_progress=claimed_count > 0,
+                        action_evidences=evidences,
+                    )
+                accidental_panel_dismissed = True
+                break
+
+            # 点击后正交状态跃迁验真：气泡消失或区域画面显著变化（仅在干净 HUD 下有效）
             bubble_after, _ = _detect_facility_bubble(ctx, after_frame)
             roi_mad = _compute_roi_mad(
                 before_frame.frame_bgr, after_frame.frame_bgr, FACILITY_BUBBLE_ROI
@@ -504,6 +616,19 @@ class IslandBuildingFacilityBubblesTask(BaseAutonomousTask):
             )
 
         if claimed_count == 0:
+            if accidental_panel_dismissed:
+                res = FacilityBubbleResult(
+                    enabled=True,
+                    claimed=False,
+                    skipped_reason="accidental_panel_dismissed",
+                )
+                _record_facility_result(ctx, res)
+                return TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.CYCLE,
+                    claimed_made_progress=False,
+                    verified_noop=True,
+                    verified_noop_reason="accidental_panel_dismissed",
+                )
             if no_change_attempts > 0:
                 res = FacilityBubbleResult(
                     enabled=True,

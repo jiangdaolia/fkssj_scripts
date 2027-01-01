@@ -103,6 +103,14 @@ class ActivityEntryContextMixin:
             roi_name: str,
         ) -> list[Any]: ...
 
+        def _verify_main_bottom_nav(
+            self,
+            frame_ref: np.ndarray,
+            *,
+            frame_id: str,
+            roi_name: str,
+        ) -> bool: ...
+
         def _exempted_zones_for_target(
             self,
             x: float,
@@ -144,17 +152,15 @@ class ActivityEntryContextMixin:
             if shortage:
                 diag["reason"] = "shortage_modal"
                 return None
-            bottom_lines = self._ocr_abs_lines(
+            bottom_ok = self._verify_main_bottom_nav(
                 frame_ref,
-                (580, 1590, 890, 1674),
                 frame_id=fid,
                 roi_name="week_order_entry_bottom_nav",
             )
         except RuntimeError:
             diag["reason"] = "ocr_unavailable"
             return None
-        bottom_text = " ".join(ln.text for ln in bottom_lines)
-        if not any(tok in bottom_text for tok in ("世界", "基地", "联盟")):
+        if not bottom_ok:
             diag["reason"] = "bottom_nav_missing"
             return None
 

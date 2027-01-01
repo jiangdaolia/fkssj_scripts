@@ -991,3 +991,136 @@ async def test_startup_not_foreground_with_recent_input_yields_immediately_witho
     assert grace_transitions == []
     assert bundle.window.raise_count == 0
     assert runtime.startup_grace_waiting is False
+
+
+@pytest.mark.asyncio
+async def test_foreground_auto_wake_ignores_stale_cooling_human_input_after_idle_threshold() -> None:
+    """轮间冷却期间动过键鼠但定时唤醒时已在前台静默满 foreground_idle_resume_s：应直接短路接管，不误触发人工退让。"""
+    from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean), ("c2", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    bundle.activity_monitor.set_foreground_active(True)
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=4401,
+        epoch="ep-fg-wake-stale-input",
+        account_name="前台陈旧输入不误退号",
+        config=SafetyRuntimeConfig(foreground_idle_resume_s=15.0),
+    )
+
+    # 首轮正常完成，推进 _acknowledged_event_ts 基线
+    first = await runtime.run_guarded_cycle(lambda _idx: "wave1")
+    assert first.status == "completed"
+    assert first.yield_count == 0
+
+    # 模拟轮间冷却早期发生过键鼠活动，但到点唤醒时已静默满 15s
+    bundle.clock.advance(5.0)
+    bundle.activity_monitor.trigger_human_input("stale_cooling_mouse_move")
+    bundle.clock.advance(15.0)
+
+    second = await runtime.run_guarded_cycle(lambda _idx: "wave2")
+
+    assert second.status == "completed"
+    assert second.result == "wave2"
+    assert second.yield_count == 0
+    assert bundle.window.raise_count == 0
+    assert runtime.last_window_raised is True
+    assert bundle.activity_monitor.poll_interrupt() is None
+
+
+@pytest.mark.asyncio
+async def test_foreground_auto_wake_still_yields_when_human_input_is_recent() -> None:
+    """定时唤醒时游戏已在前台但近 foreground_idle_resume_s 内仍有未确认键鼠活动：必须触发 human_input 人工退让并在静默后恢复。"""
+    from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean), ("c2", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    bundle.activity_monitor.set_foreground_active(True)
+
+    yield_sources: list[str] = []
+    runtime: SafetyRuntime
+
+    async def _on_substate(status: str) -> None:
+        if status == "yielding":
+            yield_sources.append(str(runtime.yield_metadata.get("yieldSource")))
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=4402,
+        epoch="ep-fg-wake-recent-input",
+        account_name="前台近期活跃退让号",
+        config=SafetyRuntimeConfig(foreground_idle_resume_s=15.0),
+        on_substate_change=_on_substate,
+    )
+
+    first = await runtime.run_guarded_cycle(lambda _idx: "wave1")
+    assert first.status == "completed"
+
+    # 模拟冷却末期刚动过鼠标（仅静默 5s < 15s）
+    bundle.clock.advance(5.0)
+    bundle.activity_monitor.trigger_human_input("recent_cooling_mouse_move")
+    bundle.clock.advance(5.0)
+    t_wake = bundle.clock.monotonic()
+
+    second = await runtime.run_guarded_cycle(lambda _idx: "wave2")
+
+    assert second.status == "completed"
+    assert second.result == "wave2"
+    assert second.yield_count == 1
+    assert yield_sources == ["human_input"]
+    assert bundle.window.raise_count == 0
+    assert bundle.clock.monotonic() - t_wake >= 15.0
+
+
+@pytest.mark.asyncio
+async def test_foreground_auto_wake_does_not_retrigger_on_already_acknowledged_startup_click() -> None:
+    """首轮经启动缓冲已确认的键鼠事件，即使在 15s 内再次定时唤醒且期间无新人类活动，也绝不误触发人工退让。"""
+    from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean), ("c2", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    bundle.activity_monitor.set_foreground_active(True)
+    bundle.activity_monitor.trigger_human_input("start_click")
+    bundle.clock.advance(3.5)
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=4403,
+        epoch="ep-fg-wake-acked-start",
+        account_name="已确认启动事件不误退号",
+        config=SafetyRuntimeConfig(
+            startup_hands_off_idle_s=3.0,
+            foreground_idle_resume_s=15.0,
+        ),
+    )
+    runtime.request_user_takeover()
+
+    first = await runtime.run_guarded_cycle(lambda _idx: "wave1")
+    assert first.status == "completed"
+    assert first.yield_count == 0
+
+    # 距离 start_click 仅过去 8.5s (< 15s)，但期间没有任何新键鼠输入
+    bundle.clock.advance(5.0)
+    second = await runtime.run_guarded_cycle(lambda _idx: "wave2")
+
+    assert second.status == "completed"
+    assert second.result == "wave2"
+    assert second.yield_count == 0
+    assert bundle.window.raise_count == 0
