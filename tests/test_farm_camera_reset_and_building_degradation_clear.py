@@ -11,17 +11,17 @@ from backend.engine.core import (
     TaskScheduler,
     build_default_module_registry,
 )
-from backend.engine.modules.island._farm_vision import (
+from backend.engine.modules.island.farm.vision import (
     FARM_CAMERA_PAN_START_PT,
     FARM_PLOT_PROBE_PTS,
     FARM_PLOT1_ANCHOR_PT,
 )
 from backend.engine.modules.island._supply_helpers import (
     EQUIP_SHORTCUT_PT,
-    RED_BACK_PT,
     _FARM_CAMERA_PAN_DONE_KEY,
     _STAGE1_CAMERA_RESET_KEY,
 )
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.modules.island.farm import (
     FarmHarvestTask,
     _reset_and_enter_column_head,
@@ -84,7 +84,7 @@ async def test_reset_and_enter_column_head_failure_invalidates_camera_before_fal
     )
     # 启用实机晶格路径分支以命中 _reset_and_enter_column_head -> fallback _enter_farm_panel_common
     monkeypatch.setattr(
-        "backend.engine.modules.island.farm.is_live_lattice_walk_supported",
+        "backend.engine.modules.island.farm.grid.is_live_lattice_walk_supported",
         lambda _ctx: True,
     )
 

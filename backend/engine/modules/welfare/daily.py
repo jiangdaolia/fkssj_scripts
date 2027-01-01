@@ -8,7 +8,7 @@
      验真弹窗打开与领奖前后变化，使用领奖后实时帧签发 `hangup_close_x` 关窗，未验真绝不写 5h 冷却）；
   3. `welfare.daily:redeem_codes`（`P3` / `cycle` / `preemptible=True` 逐码检查点，无待核销码合法静默完结，
      仅存在真实成功核销证据时方置 `made_progress=True`）；
-- 所有点击经 `_vision_helpers.safe_click` / `click_verified_modal_control` 走 10 类付费硬黑名单护栏；
+- 所有点击经 `shared.vision_io.safe_click` / `shared.modals.click_verified_modal_control` 走 10 类付费硬黑名单护栏；
 - 自包含「福利」卡片 `CardContribution`（含 `todayTotals` 与核销回执表）。
 """
 
@@ -39,10 +39,20 @@ from backend.engine.core.contracts import (
     TaskExecutionDraft,
     TaskOutcomeStatus,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
-from backend.engine.mock_engine import SHANGHAI_TZ, format_shanghai_day
-from backend.engine.modules.battle._stage_afk_common import (
+from backend.engine.pipeline_types import (
+    EveningTasksResult,
+    FacilityBubbleResult,
+    IdleChestResult,
+    RedeemCodeAttempt,
+    RedeemCodesResult,
+)
+from backend.engine.shared.stage_afk import (
+    FIVE_HOUR_BASE_MS,
+    FIVE_HOUR_JITTER_RATIO,
     HANGUP_CLOSE_X_PT,
     HANGUP_CONGRATS_DISMISS_PT as CONGRATS_DISMISS_PT,
     HANGUP_CONGRATS_KEYWORDS as _STAGE_AFK_CONGRATS_KEYWORDS,
@@ -55,11 +65,17 @@ from backend.engine.modules.battle._stage_afk_common import (
     STAGE_HANGUP_TV_PT as IDLE_CHEST_TV_PT,
     is_hangup_title_verified as _is_hangup_title_verified,
     parse_hangup_timer_seconds as _parse_hangup_timer_seconds,
+    sample_5h_cooldown_ms as _sample_5h_cooldown_ms,
     strip_hangup_timer_text as _strip_hangup_timer_text,
     wait_for_hangup_modal as _wait_for_hangup_modal,
     withdraw_from_stage_hangup_modal as _withdraw_from_stage_hangup_modal,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.time_utils import (
+    SHANGHAI_TZ,
+    format_shanghai_day,
+    format_shanghai_hhmmss as _format_shanghai_hhmmss,
+)
+from backend.engine.shared.vision_io import (
     capture_frame,
     frame_mad as _frame_mad,
     is_clean_hud_frame as _is_clean_hud,
@@ -72,21 +88,12 @@ from backend.engine.modules.island._vision_helpers import (
     sleep_interruptible,
     sync_daily_ledger_to_ctx as _sync_daily_ledger,
 )
-from backend.engine.pipeline_types import (
-    EveningTasksResult,
-    FacilityBubbleResult,
-    IdleChestResult,
-    RedeemCodeAttempt,
-    RedeemCodesResult,
-)
 from backend.vision.ports import CapturedFrame
 
 # ---------------------------------------------------------------------------
 # 每日福利专属冷却常量与安全交互坐标（894×1674 基准，直接点击点零命中付费黑名单）
 # ---------------------------------------------------------------------------
 
-FIVE_HOUR_BASE_MS = 5 * 3600 * 1000
-FIVE_HOUR_JITTER_RATIO = 0.20
 EVENING_TASKS_HOUR_SHANGHAI = 21
 
 BASE_BOTTOM_TAB_PT: tuple[float, float] = (220.0, 1610.0)
@@ -150,13 +157,6 @@ _CONGRATS_KEYWORDS: tuple[str, ...] = (
 )
 
 
-def _format_shanghai_hhmmss(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
-
-
 def classify_redeem_feedback(
     text: str,
 ) -> tuple[Literal["redeemed", "skipped_claimed", "skipped_expired", "failed"], bool]:
@@ -202,11 +202,6 @@ def _redeem_codes_enabled(cfg_source: Any) -> bool:
     if not isinstance(welfare_cfg, Mapping):
         return False
     return bool(welfare_cfg.get("redeemCode", True))
-
-
-def _sample_5h_cooldown_ms(ctx: TaskExecutionContext | CycleContext) -> int:
-    factor = ctx.rng.uniform(1.0 - FIVE_HOUR_JITTER_RATIO, 1.0 + FIVE_HOUR_JITTER_RATIO)
-    return int(round(FIVE_HOUR_BASE_MS * factor))
 
 
 def _sync_runtime_state(ctx: TaskExecutionContext | CycleContext, updated: Mapping[str, Any]) -> None:
@@ -820,6 +815,45 @@ class WelfareIdleChestTask(BaseAutonomousTask):
                 persistent=True,
             )
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报主线闯关挂机宝箱下次最早唤醒时刻（合并模块输出与 `idleChestNextDueAt`）。"""
+        if not _idle_chest_enabled(view):
+            return None
+
+        candidates: list[int] = []
+        raw_out = view.get_module_output(self._module_id)
+        idle_out = getattr(raw_out, "idle_chest", None)
+        raw_due_out = getattr(idle_out, "next_due_at_ms", None)
+        if raw_due_out is not None and not isinstance(raw_due_out, bool):
+            try:
+                due_out = int(raw_due_out)
+            except (TypeError, ValueError):
+                due_out = 0
+            if due_out > 0:
+                candidates.append(due_out)
+
+        raw_rt_due = view.runtime_state.get("idleChestNextDueAt")
+        if raw_rt_due is not None and not isinstance(raw_rt_due, bool):
+            try:
+                rt_due = int(raw_rt_due)
+            except (TypeError, ValueError):
+                rt_due = 0
+            if rt_due > 0:
+                candidates.append(rt_due)
+
+        future = [ts for ts in candidates if ts > view.now_ms]
+        if not future:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=min(future),
+            source="idle_chest_due",
+            reason="主线闯关挂机宝箱冷却到期",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+            # 与旧分支行为等价：5h 挂机宝箱仅参与单模块独立循环与最短生产唤醒，不覆盖无策略默认 5~10m 轮间冷却
+            participates_in_default_quiescent=False,
+        )
 
     def _inspect_idle_modal(
         self, ctx: TaskExecutionContext, frame: CapturedFrame

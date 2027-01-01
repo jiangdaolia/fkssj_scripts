@@ -59,7 +59,7 @@ from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import load_static_asset_bundle
 from backend.store.database import StateStore
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
-from backend.vision.cli import main as cli_main
+from backend.cli import main as cli_main
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
@@ -449,6 +449,8 @@ def test_ast_guard_zero_hardcoded_gameplay_tables_and_retired_symbols_in_kernel(
     """AST 防回退守护：调度内核零玩法模块/任务名硬编码表、零旧桥接/反射符号、零真实引擎旧旁路。"""
     kernel_files = [
         REPO_ROOT / "backend/engine/core/scheduler.py",
+        REPO_ROOT / "backend/engine/core/scheduler_policy.py",
+        REPO_ROOT / "backend/engine/core/scheduler_coordination.py",
         REPO_ROOT / "backend/engine/core/task_control.py",
         REPO_ROOT / "backend/engine/core/executor.py",
         REPO_ROOT / "backend/engine/core/ledger.py",

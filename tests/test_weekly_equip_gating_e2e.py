@@ -18,7 +18,7 @@ from backend.engine.core.contracts import (
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.scheduler import TaskScheduler, detect_changed_task_targets
 from backend.engine.mock_engine import SHANGHAI_TZ, format_shanghai_day
-from backend.engine.modules.activity.weekly_policy import WEEKLY_LEDGER_MODULE_ID
+from backend.engine.shared.weekly_policy import WEEKLY_LEDGER_MODULE_ID
 from backend.engine.modules.island._equip_card import (
     EQUIP_RUNTIME_SNAPSHOT_KEY,
     build_equip_card,
@@ -37,9 +37,10 @@ from backend.engine.modules.island.equip import (
     IslandEquipModule,
 )
 from backend.engine.protocol import EngineSink
-from backend.engine.three_module_loop import (
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_equip_due_ms,
+from backend.engine.core.contracts import (
+    WakeupCandidate,
+    WakeupQueryView,
+    select_earliest_wakeup,
 )
 from backend.store.database import StateStore
 from backend.vision.ports import CapturedFrame, OcrLine
@@ -222,8 +223,8 @@ def test_equip_disabled_master_switch_is_never_overridden_by_weekly_event() -> N
     )
     assert elig.status is TaskEligibilityStatus.DISABLED
     assert (
-        resolve_earliest_equip_due_ms(
-            None, runtime_state={}, desired_config=cfg, now_ms=fri_ms
+        IslandEquipModule().resolve_next_wakeup(
+            WakeupQueryView(now_ms=fri_ms, runtime_state={}, desired_config=cfg)
         )
         is None
     )
@@ -317,15 +318,14 @@ def test_non_friday_and_after_window_zero_click_suppression_and_persistent_align
     )
     assert elig_after.status is TaskEligibilityStatus.WAITING_SCHEDULE
     assert elig_after.wake_at_ms == expected_next_fri
-    assert (
-        resolve_earliest_equip_due_ms(
-            None,
+    cand_after = mod.resolve_next_wakeup(
+        WakeupQueryView(
+            now_ms=fri_after_ms,
             runtime_state=store.get_real_engine_runtime_state(acc_id),
             desired_config=cfg,
-            now_ms=fri_after_ms,
         )
-        == expected_next_fri
     )
+    assert cand_after is not None and cand_after.wake_at_ms == expected_next_fri
 
 
 def test_friday_window_desc_forging_score_ledger_cutoff_restart_and_card_projection(
@@ -732,25 +732,28 @@ def test_equip_wake_resolver_aligns_weekly_window_and_preserves_multi_source_min
         time_range={"start": "08:30", "end": "22:00"},
     )
 
+    equip_mod = IslandEquipModule()
     # 1. 非周五即使残留较早的周中冷却，仍对齐次日周五 08:30
     stale_rt = {
         "cooldowns": {
             f"{EQUIP_MODULE_ID}:{EQUIP_COOLDOWN_KEY}": thu_ms + 300_000,
         }
     }
-    due_thu = resolve_earliest_equip_due_ms(
-        None, runtime_state=stale_rt, desired_config=cfg, now_ms=thu_ms
+    cand_thu = equip_mod.resolve_next_wakeup(
+        WakeupQueryView(now_ms=thu_ms, runtime_state=stale_rt, desired_config=cfg)
     )
-    assert due_thu == fri_start_ms
+    assert cand_thu is not None and cand_thu.wake_at_ms == fri_start_ms
 
     # 2. 多等待源取 min(...)：工厂 10 分钟后到期不会被次日周五的装备厂唤醒覆盖
     earlier_factory_ms = thu_ms + 600_000
-    wake_ms, source = compute_shortest_production_wake_at_ms(
-        now_ms=thu_ms,
-        earliest_production_ms=earlier_factory_ms,
-        earliest_equip_ms=due_thu,
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=earlier_factory_ms, source="factory_shortest"),
+            cand_thu,
+        ]
     )
-    assert (wake_ms, source) == (earlier_factory_ms, "factory_shortest")
+    assert winner is not None
+    assert (winner.wake_at_ms, winner.source) == (earlier_factory_ms, "factory_shortest")
 
     # 3. 周五窗内锻造预计 02:00（越过 22:00 终点）完工 -> 直接对齐下周五 08:30
     fri_late_ms = _shanghai_ms(2026, 12, 25, 20, 0)
@@ -759,10 +762,10 @@ def test_equip_wake_resolver_aligns_weekly_window_and_preserves_multi_source_min
             f"{EQUIP_MODULE_ID}:{EQUIP_COOLDOWN_KEY}": _shanghai_ms(2026, 12, 26, 2, 0),
         }
     }
-    due_overrun = resolve_earliest_equip_due_ms(
-        None, runtime_state=overrun_rt, desired_config=cfg, now_ms=fri_late_ms
+    cand_overrun = equip_mod.resolve_next_wakeup(
+        WakeupQueryView(now_ms=fri_late_ms, runtime_state=overrun_rt, desired_config=cfg)
     )
-    assert due_overrun == next_fri_start_ms
+    assert cand_overrun is not None and cand_overrun.wake_at_ms == next_fri_start_ms
 
     # 4. 关闭周活动后，此前周活动写入的对齐冷却不再阻塞平日唤醒
     cfg_off = _make_cfg(
@@ -775,8 +778,8 @@ def test_equip_wake_resolver_aligns_weekly_window_and_preserves_multi_source_min
         }
     }
     assert (
-        resolve_earliest_equip_due_ms(
-            None, runtime_state=aligned_rt, desired_config=cfg_off, now_ms=thu_ms
+        equip_mod.resolve_next_wakeup(
+            WakeupQueryView(now_ms=thu_ms, runtime_state=aligned_rt, desired_config=cfg_off)
         )
         is None
     )

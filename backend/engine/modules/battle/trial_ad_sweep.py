@@ -38,16 +38,6 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.modules._rewarded_ad_common import (
-    align_to_second_half_hour_ms,
-    build_guarded_rewarded_ad_card,
-    build_second_half_hour_wait_draft,
-    compute_ad_recheck_due_at_ms,
-    evaluate_rewarded_ad_eligibility,
-    persist_ad_recheck_due_at_ms,
-    read_rewarded_ad_module_daily_state,
-    resolve_ad_player_outcome,
-)
 from backend.engine.modules.battle._trial_layout import (
     TRIAL_AD_PURPLE_BUBBLE_PT,
     TRIAL_AD_PURPLE_BUBBLE_SAFE_RADIUS_PX,
@@ -61,7 +51,24 @@ from backend.engine.modules.battle._trial_layout import (
     select_trial_tab,
     withdraw_from_trial_panel,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.rewarded_ad_ledger import (
+    AD_UNAVAILABLE_TASK_COOLDOWN_MS,
+    REWARDED_AD_DEFAULT_DAILY_LIMITS,
+    WAVE_AD_BUDGET_EXHAUSTED_REASON,
+    RewardedAdSessionLedger,
+    extract_rewarded_ad_config,
+)
+from backend.engine.shared.rewarded_ad import (
+    align_to_second_half_hour_ms,
+    build_guarded_rewarded_ad_card,
+    build_second_half_hour_wait_draft,
+    compute_ad_recheck_due_at_ms,
+    evaluate_rewarded_ad_eligibility,
+    persist_ad_recheck_due_at_ms,
+    read_rewarded_ad_module_daily_state,
+    resolve_ad_player_outcome,
+)
+from backend.engine.shared.vision_io import (
     capture_frame,
     is_clean_hud_frame,
     ocr_roi,
@@ -69,13 +76,6 @@ from backend.engine.modules.island._vision_helpers import (
     raise_if_interrupted,
     require_ports,
     safe_click,
-)
-from backend.engine.rewarded_ad_ledger import (
-    AD_UNAVAILABLE_TASK_COOLDOWN_MS,
-    REWARDED_AD_DEFAULT_DAILY_LIMITS,
-    WAVE_AD_BUDGET_EXHAUSTED_REASON,
-    RewardedAdSessionLedger,
-    extract_rewarded_ad_config,
 )
 from backend.vision.ports import CapturedFrame
 from backend.vision.rewarded_ad import (

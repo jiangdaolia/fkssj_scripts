@@ -21,11 +21,20 @@ from typing import Any
 from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
-from backend.engine.modules.world import _io
+from backend.engine.shared.vision_io import (
+    WORLD_POST_CLICK_SETTLE_SCALE,
+    capture_frame,
+    ocr_lines_abs,
+    post_click_settle_s,
+    raise_if_interrupted,
+    safe_click_pt,
+    sleep_interruptible,
+    sync_runtime_state_to_ctx,
+)
 from backend.engine.modules.world.fleet_service import CheckboxState, WorldFleetService
 from backend.engine.modules.world.fleet_solver import FleetState
 from backend.engine.modules.world.fleet_state import FleetSelectSnapshot
-from backend.engine.modules.world.treasure_loot_vision import (
+from backend.engine.modules.world.layout import (
     FLEET_MAX_DURABILITY_MAX,
     FLEET_MAX_DURABILITY_MIN,
 )
@@ -79,8 +88,8 @@ def _read_fleet_detail_state(
     label_prefix: str,
     tag: str,
 ) -> tuple[list[str], bool, int | None]:
-    detail_frame = _io.capture(ctx)
-    lines = _io.ocr_lines(
+    detail_frame = capture_frame(ctx)
+    lines = ocr_lines_abs(
         ctx,
         detail_frame,
         FLEET_DETAIL_OCR_ROI,
@@ -129,7 +138,7 @@ def repair_world_fleets_on_map(
     current_detail_idx: int | None = None
 
     for idx in ordered_targets:
-        _io.raise_if_interrupted(ctx)
+        raise_if_interrupted(ctx)
         if ctx.should_preempt():
             return WorldFleetRepairBatchResult(
                 repaired_fleets=tuple(sorted(repaired_fleets)),
@@ -144,7 +153,7 @@ def repair_world_fleets_on_map(
         observed_idx: int | None = None
 
         # 1. 若已在更大编号舰队详情内，优先点左侧零黑名单 `<` 箭头连续左切至目标舰队（有界最多步数 = 差值）
-        base_settle = _io.settle_s(ctx)
+        base_settle = post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE)
         pan_settle = (
             max(FLEET_PORTRAIT_PAN_SETTLE_S, base_settle) if base_settle > 0.0 else 0.0
         )
@@ -158,12 +167,12 @@ def repair_world_fleets_on_map(
         ):
             max_steps = current_detail_idx - idx
             for step in range(max_steps):
-                _io.raise_if_interrupted(ctx)
-                _io.click(
+                raise_if_interrupted(ctx)
+                safe_click_pt(
                     ctx,
                     FLEET_DETAIL_PREV_FLEET_PT,
                     label=f"{label_prefix}:prev_fleet_{step + 1}_to_{idx + 1}",
-                    settle=arrow_settle,
+                    settle_s=arrow_settle,
                 )
                 texts, has_detail, observed_idx = _read_fleet_detail_state(
                     ctx,
@@ -184,24 +193,25 @@ def repair_world_fleets_on_map(
         # 2. 若未借箭头精准切到目标舰队，则先关旧弹窗（如有）再通过大地图肖像 +「查看」兜底打开
         if not (has_detail and observed_idx == idx):
             if detail_open:
-                _io.click(
+                safe_click_pt(
                     ctx,
                     FLEET_DETAIL_SAFE_DISMISS_PT,
                     label=f"{label_prefix}:close_fleet_before_{idx + 1}",
+                    settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
                 )
                 detail_open = False
                 current_detail_idx = None
-            _io.click(
+            safe_click_pt(
                 ctx,
                 WORLD_FLEET_PORTRAIT_PTS[idx],
                 label=f"{label_prefix}:select_fleet_{idx + 1}",
-                settle=pan_settle,
+                settle_s=pan_settle,
             )
-            _io.click(
+            safe_click_pt(
                 ctx,
                 WORLD_FLEET_VIEW_BTN_PT,
                 label=f"{label_prefix}:view_fleet_{idx + 1}",
-                settle=arrow_settle,
+                settle_s=arrow_settle,
             )
             texts, has_detail, observed_idx = _read_fleet_detail_state(
                 ctx,
@@ -210,12 +220,12 @@ def repair_world_fleets_on_map(
             )
             if not has_detail and base_settle > 0.0:
                 # 首次大地图镜头长距离平移偏慢时，多等 0.4s 补点一次「查看」圆钮
-                _io.sleep_hard_interruptible(ctx, 0.4)
-                _io.click(
+                sleep_interruptible(ctx, 0.4)
+                safe_click_pt(
                     ctx,
                     WORLD_FLEET_VIEW_BTN_PT,
                     label=f"{label_prefix}:view_fleet_{idx + 1}_retry",
-                    settle=arrow_settle,
+                    settle_s=arrow_settle,
                 )
                 texts, has_detail, observed_idx = _read_fleet_detail_state(
                     ctx,
@@ -240,21 +250,21 @@ def repair_world_fleets_on_map(
         already_repairing = any("正在维修" in t or "加速" in t for t in texts)
 
         if has_detail and has_repair_btn and not already_repairing:
-            base_settle = _io.settle_s(ctx)
+            base_settle = post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE)
             repair_settle = (
                 max(FLEET_DETAIL_REPAIR_POST_SETTLE_S, base_settle)
                 if base_settle > 0.0
                 else 0.0
             )
-            _io.click(
+            safe_click_pt(
                 ctx,
                 FLEET_DETAIL_REPAIR_SAFE_PT,
                 label=f"{label_prefix}:repair_fleet_{idx + 1}",
                 safe_radius_px=FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX,
-                settle=repair_settle,
+                settle_s=repair_settle,
             )
-            after_frame = _io.capture(ctx)
-            after_lines = _io.ocr_lines(
+            after_frame = capture_frame(ctx)
+            after_lines = ocr_lines_abs(
                 ctx,
                 after_frame,
                 FLEET_DETAIL_AFTER_OCR_ROI,
@@ -281,10 +291,11 @@ def repair_world_fleets_on_map(
             full_fleets.append(idx + 1)
 
     if detail_open:
-        _io.click(
+        safe_click_pt(
             ctx,
             FLEET_DETAIL_SAFE_DISMISS_PT,
             label=f"{label_prefix}:close_fleet_detail",
+            settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
         )
 
     return WorldFleetRepairBatchResult(
@@ -386,7 +397,7 @@ def repair_fleets_in_select_modal(
     )
 
     for pos, idx in enumerate(ordered_targets):
-        _io.raise_if_interrupted(ctx)
+        raise_if_interrupted(ctx)
         if cur_snapshot is None or not cur_snapshot.rows:
             failed_indices.extend(ordered_targets[pos:])
             break
@@ -410,9 +421,9 @@ def repair_fleets_in_select_modal(
 
         clicker(proof, label=f"{label_prefix}:inline_repair_fleet_{idx + 1}")
         if repair_settle > 0.0:
-            _io.sleep_hard_interruptible(ctx, repair_settle)
+            sleep_interruptible(ctx, repair_settle)
 
-        cur_frame = _io.capture(ctx)
+        cur_frame = capture_frame(ctx)
         _republish_fleet_select_layer_a_hazards(ctx, cur_frame)
         next_snapshot = fleet_service.read_fleet_select(ctx, cur_frame)
         if next_snapshot is None or not next_snapshot.rows:
@@ -515,14 +526,7 @@ async def persist_world_module_cooldowns(
     if runtime_extras:
         for ek, ev in runtime_extras.items():
             updated_rt[str(ek)] = ev
-    ctx.runtime_state = updated_rt
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
+    sync_runtime_state_to_ctx(ctx, updated_rt)
 
 
 def close_world_fleet_detail_if_open(
@@ -532,10 +536,10 @@ def close_world_fleet_detail_if_open(
     roi_name: str,
 ) -> None:
     """撤退辅助：若大世界舰队详情弹窗仍开启，点击左侧安全空白区关闭。"""
-    cur: CapturedFrame = _io.capture(ctx)
-    lines = _io.ocr_lines(ctx, cur, FLEET_DETAIL_OCR_ROI, roi_name=roi_name)
+    cur: CapturedFrame = capture_frame(ctx)
+    lines = ocr_lines_abs(ctx, cur, FLEET_DETAIL_OCR_ROI, roi_name=roi_name)
     if any("耐久度" in ln.compact for ln in lines):
-        _io.click(ctx, FLEET_DETAIL_SAFE_DISMISS_PT, label=label)
+        safe_click_pt(ctx, FLEET_DETAIL_SAFE_DISMISS_PT, label=label, settle_scale=WORLD_POST_CLICK_SETTLE_SCALE)
 
 
 __all__ = [

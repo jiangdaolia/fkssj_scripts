@@ -46,7 +46,7 @@ from backend.engine.factory_progress_ledger import (
     should_skip_factory_visit,
 )
 from backend.engine.modules.guild.order import GuildOrderModule
-from backend.engine.modules.island._fulfillment_helpers import (
+from backend.engine.shared.fulfillment import (
     compute_consumer_forbidden_items,
 )
 from backend.engine.modules.island.cargo import (
@@ -55,7 +55,7 @@ from backend.engine.modules.island.cargo import (
     IslandCargoModule,
 )
 from backend.engine.modules.island.factory import build_seed_factory_three_tier_plan
-from backend.engine.modules.island.factory_unified.skip_gate import (
+from backend.engine.modules.island.factory.skip_gate import (
     evaluate_produce_skip_decision,
     extract_farm_seed_demands,
     resolve_active_demand_rows as skip_gate_resolve_active_demand_rows,

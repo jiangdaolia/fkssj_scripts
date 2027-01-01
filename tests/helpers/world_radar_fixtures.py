@@ -85,7 +85,7 @@ requires_world_radar_fixtures = pytest.mark.skipif(
 @lru_cache(maxsize=1)
 def load_world_radar_frames() -> dict[str, np.ndarray]:
     """加载 41 帧（frame_id -> 894×1674 BGR），frame_id 在两套夹具间全局唯一。"""
-    from backend.vision.cli import load_captured_fixture
+    from backend.cli import load_captured_fixture
 
     root = resolve_world_radar_fixture_root()
     if root is None:

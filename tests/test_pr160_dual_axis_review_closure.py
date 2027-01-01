@@ -31,7 +31,7 @@ from backend.engine.factory_progress_ledger import (
     should_skip_factory_visit,
 )
 from backend.engine.modules.island import factory as factory_mod
-from backend.engine.modules.island._factory_unified_produce import (
+from backend.engine.modules.island.factory.skip_gate import (
     evaluate_produce_skip_decision,
 )
 from backend.engine.modules.island.factory import (
@@ -494,7 +494,7 @@ def test_spec5_collect_pingpong_removed_and_produce_writes_wakeup_cooldown() -> 
 
 def test_standards1_special_building_sync_never_inflates_unrelated_raw_inventory() -> None:
     """Standards #1（规范 #2）：无关物品 raw=3 < reserved=10 经过选种厂/兵工厂服务后，raw_inventory 严禁被虚增回 10。"""
-    from backend.engine.modules.island.factory_unified.special_buildings import (
+    from backend.engine.modules.island.factory.ledger_sync import (
         sync_free_stock_delta_to_raw,
     )
 
@@ -520,16 +520,28 @@ def test_standards1_special_building_sync_never_inflates_unrelated_raw_inventory
 
 def test_standards2_subpackage_structure_single_source_constant_and_immutable_planner() -> None:
     """Standards #2（规范 #3）：子包拆解达标、常量单源导入、移除死参数、frozen dataclass 映射真正不可变。"""
-    pkg_dir = Path("backend/engine/modules/island/factory_unified")
+    pkg_dir = Path("backend/engine/modules/island/factory")
     expected_files = (
         "__init__.py",
-        "skip_gate.py",
-        "click_ops.py",
-        "special_buildings.py",
+        "layout.py",
+        "vision.py",
+        "ledger_sync.py",
+        "navigation.py",
+        "stock_scan.py",
+        "collect_ops.py",
+        "produce_ops.py",
         "runtime.py",
+        "click_ops.py",
+        "seed_factory.py",
+        "special_buildings.py",
+        "skip_gate.py",
         "instant_ops.py",
+        "wave1.py",
+        "wave2.py",
         "finalize.py",
         "loop.py",
+        "card.py",
+        "task.py",
     )
     for fname in expected_files:
         fpath = pkg_dir / fname
@@ -584,7 +596,7 @@ def test_standards3_reserved_yield_never_calls_report_shortage_modal() -> None:
     # 验证按表礼让返回独立状态 priority_yield，且 ctx 不再暴露旧 report_shortage_modal
     assert not hasattr(harness.ctx, "report_shortage_modal")
 
-    from backend.engine.modules.island.factory_unified.click_ops import (
+    from backend.engine.modules.island.factory.click_ops import (
         _click_queue_single_no_probe,
     )
 
@@ -613,7 +625,7 @@ def test_standards3_refill_stalled_buildings_distinguishes_transient_vs_unrecove
     """Standards #3（规范 #1）：refill_stalled_buildings 仅记录缺不可产基础原料/农作物的建筑；
     因暂缺上游次级制作材料或已达上限而 crafted_cnt==0 时仅当步跳过，后续恢复后仍可正常回补。
     """
-    from backend.engine.modules.island.factory_unified.loop import (
+    from backend.engine.modules.island.factory.loop import (
         _has_unrecoverable_base_shortage,
     )
 

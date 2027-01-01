@@ -69,11 +69,14 @@ from backend.engine.modules.battle.league_challenge import (
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
+from backend.engine.core.contracts import (
+    WakeupCandidate,
+    WakeupQueryView,
+    select_earliest_wakeup,
+)
+from backend.engine.core.loop_policy import (
     LEAGUE_ALLOWED_MODULE_IDS,
     build_single_module_loop_policy,
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_league_challenge_due_ms,
 )
 from backend.store.database import StateStore
 from backend.vision.calibration import DEFAULT_CALIBRATION, DEFAULT_FORBIDDEN_CLICK_ZONES
@@ -893,14 +896,6 @@ async def test_league_challenge_withdraw_dismisses_lineup_modal_before_red_back(
 def test_league_challenge_wakeup_candidate_integrated_with_min_and_isolated() -> None:
     now_ms = _shanghai_ms(2026, 12, 20, 16, 0, 0)
     league_chal_due = _shanghai_ms(2026, 12, 20, 22, 45, 0)
-    wake_ms, source = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=now_ms + 8 * 3600 * 1000,
-        earliest_league_challenge_ms=league_chal_due,
-    )
-    assert wake_ms == league_chal_due
-    assert source == "league_challenge_due"
-
     rt = {
         "cooldowns": {
             f"{LEAGUE_MODULE_ID}:{LEAGUE_CHALLENGE_COOLDOWN_KEY}": _shanghai_ms(
@@ -908,33 +903,45 @@ def test_league_challenge_wakeup_candidate_integrated_with_min_and_isolated() ->
             )
         }
     }
+    mod = BattleLeagueModule()
     assert (
-        resolve_earliest_league_challenge_due_ms(
-            None,
-            runtime_state=rt,
-            desired_config=_build_league_config(enabled=False, challenge=True),
-            now_ms=now_ms,
+        mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                runtime_state=rt,
+                desired_config=_build_league_config(enabled=False, challenge=True),
+            )
         )
         is None
     )
     assert (
-        resolve_earliest_league_challenge_due_ms(
-            None,
-            runtime_state=rt,
-            desired_config=_build_league_config(enabled=True, challenge=False),
-            now_ms=now_ms,
+        mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                runtime_state=rt,
+                desired_config=_build_league_config(enabled=True, challenge=False),
+            )
         )
         is None
     )
-    assert (
-        resolve_earliest_league_challenge_due_ms(
-            None,
+    cand = mod.resolve_next_wakeup(
+        WakeupQueryView(
+            now_ms=now_ms,
             runtime_state=rt,
             desired_config=_build_league_config(enabled=True, challenge=True),
-            now_ms=now_ms,
         )
-        == league_chal_due
     )
+    assert cand is not None and cand.wake_at_ms == league_chal_due
+
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=now_ms + 8 * 3600 * 1000, source="factory_shortest"),
+            cand,
+        ]
+    )
+    assert winner is not None
+    assert winner.wake_at_ms == league_chal_due
+    assert winner.source == "league_challenge_due"
 
 
 def test_real_engine_league_challenge_wakeup_respects_policy_pause_and_degraded(
@@ -997,34 +1004,21 @@ def test_real_engine_league_challenge_wakeup_respects_policy_pause_and_degraded(
             self.desired_config = ctx.desired_config
             self.safety = _FakeSafety(degraded)
 
-    assert (
-        eng_allowed._resolve_league_challenge_earliest_due_ms(
-            _FakeSession(ctx_on),  # type: ignore[arg-type]
-            now_ms=now_ms,
-        )
-        == expected_pre23
-    )
-    assert (
-        eng_allowed._resolve_league_challenge_earliest_due_ms(
-            _FakeSession(ctx_paused),  # type: ignore[arg-type]
-            now_ms=now_ms,
-        )
-        is None
-    )
-    assert (
-        eng_allowed._resolve_league_challenge_earliest_due_ms(
-            _FakeSession(ctx_on, degraded=True),  # type: ignore[arg-type]
-            now_ms=now_ms,
-        )
-        is None
-    )
-    assert (
-        eng_pure._resolve_league_challenge_earliest_due_ms(
-            _FakeSession(ctx_on),  # type: ignore[arg-type]
-            now_ms=now_ms,
-        )
-        is None
-    )
+    def _collect_challenge_wake(eng: RealExecutionEngine, sess: Any) -> int | None:
+        cands = [
+            c
+            for c in eng._collect_registered_module_wakeups(
+                sess, now_ms=now_ms, independent_module_loops=True
+            )
+            if c.task_id == LEAGUE_CHALLENGE_TASK_ID
+        ]
+        winner = select_earliest_wakeup(cands)
+        return winner.wake_at_ms if winner is not None else None
+
+    assert _collect_challenge_wake(eng_allowed, _FakeSession(ctx_on)) == expected_pre23
+    assert _collect_challenge_wake(eng_allowed, _FakeSession(ctx_paused)) is None
+    assert _collect_challenge_wake(eng_allowed, _FakeSession(ctx_on, degraded=True)) is None
+    assert _collect_challenge_wake(eng_pure, _FakeSession(ctx_on)) is None
 
 
 # ---------------------------------------------------------------------------

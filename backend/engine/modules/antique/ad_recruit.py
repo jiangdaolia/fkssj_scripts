@@ -1,7 +1,7 @@
 """藏品 · 视频搜集自治任务模块（`antique.adRecruit` → `antique.adRecruit:claim`，ADR-0023 / Issue #176）。
 
-复用 `backend.engine.modules.hero.ad_recruit` 的共享只读招募导航/视觉判定与流程基类（遵循 `CODING_STANDARDS.md`
-第 3 条去重），但保持为独立一等模块且不声明跨模块 `panel_group`，原生投影至「福利」卡片且零污染「藏品」卡片。
+承接 `backend.engine.shared.recruit.BaseAdRecruitClaimTask` 显式公开基类与共享招募视觉导航原语，
+保持独立一等模块且不声明跨模块 `panel_group`，原生投影至「福利」卡片且零污染「藏品」卡片。
 """
 
 from __future__ import annotations
@@ -19,16 +19,16 @@ from backend.engine.core.contracts import (
     TaskDescriptor,
     TaskRole,
 )
-from backend.engine.modules._rewarded_ad_common import build_guarded_rewarded_ad_card
-from backend.engine.modules.hero.ad_recruit import (
+from backend.engine.shared.recruit import (
     ANTIQUE_TAB_SAFE_PT,
     AdPlayerFactory,
+    BaseAdRecruitClaimTask,
     RecruitTarget,
-    _BaseAdRecruitClaimTask,
 )
+from backend.engine.shared.rewarded_ad import build_guarded_rewarded_ad_card
 
 
-class AntiqueAdRecruitClaimTask(_BaseAdRecruitClaimTask):
+class AntiqueAdRecruitClaimTask(BaseAdRecruitClaimTask):
     """藏品 · 视频搜集自治任务单元（`antique.adRecruit:claim`，3 次/日）。"""
 
     recruit_target: RecruitTarget = "antique"

@@ -4,7 +4,7 @@
 - 为 `HeroStarUpTask`（`hero.growth:star_up`）与 `HeroBatchRecruitTask`（`hero.recruit:paid`）提供单一共享的
   周日英雄培育窗口编排序列（日台账已结案判停 → `run_sunday_hero_cultivation` → 双写冷却与快照 → 产出 `TaskExecutionDraft`），
   彻底消除两处 150 行重复流程序列漂移；
-- 承接从 `three_module_loop.py` 下沉的 `resolve_hero_growth_due_ms(...)` 英雄成长最短唤醒计算。
+- 承接下沉后的 `resolve_hero_growth_due_ms(...)` 英雄成长最短唤醒计算。
 """
 
 from __future__ import annotations
@@ -19,20 +19,20 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
 )
-from backend.engine.modules.activity.weekly_policy import (
-    WeeklyGatingDecision,
-    align_due_with_weekly_window,
-    evaluate_weekly_gating,
-)
-from backend.engine.modules.hero._batch_recruit_card import (
-    BATCH_RECRUIT_RECHECK_COOLDOWN_S,
-    HERO_BATCH_RECRUIT_MODULE_ID,
-    persist_batch_recruit_cooldown,
-)
 from backend.engine.modules.hero.sunday_cultivation import (
     SundayHeroCultivationResult,
     read_sunday_hero_daily_state,
     run_sunday_hero_cultivation,
+)
+from backend.engine.shared.recruit import (
+    BATCH_RECRUIT_RECHECK_COOLDOWN_S,
+    HERO_BATCH_RECRUIT_MODULE_ID,
+    persist_batch_recruit_cooldown,
+)
+from backend.engine.shared.weekly_policy import (
+    WeeklyGatingDecision,
+    align_due_with_weekly_window,
+    evaluate_weekly_gating,
 )
 from backend.vision.ports import CapturedFrame
 
@@ -200,6 +200,8 @@ def resolve_hero_growth_due_ms(
     *,
     runtime_state: Mapping[str, Any] | None = None,
     desired_config: Mapping[str, Any] | None = None,
+    daily_ledger: Mapping[str, Any] | None = None,
+    view: Any = None,
     now_ms: int | None = None,
 ) -> int | None:
     """读取英雄自动升星（`hero.growth:star_up`）下一次计划唤醒时间戳；感知周活动日门控、降档止损与冷却并取 min(...)。"""
@@ -227,6 +229,8 @@ def resolve_hero_growth_due_ms(
             "hero",
             now_ms=int(now_ms),
             desired_config=cfg,
+            daily_ledger=daily_ledger,
+            view=view,
             ctx=ctx,
         )
         if decision.gating_active and decision.suppressed:
@@ -237,6 +241,8 @@ def resolve_hero_growth_due_ms(
             sunday_state = read_sunday_hero_daily_state(
                 day_key=decision.day_key,
                 desired_config=cfg,
+                daily_ledger=daily_ledger,
+                view=view,
                 ctx=ctx,
             )
             if sunday_state is not None and (

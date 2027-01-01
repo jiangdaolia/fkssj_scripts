@@ -51,23 +51,30 @@ from backend.engine.modules.island.museum import (
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
+from backend.engine.core.contracts import (
+    WakeupCandidate,
+    WakeupQueryView,
+    select_earliest_wakeup,
+)
+from backend.engine.core.loop_policy import (
+    ANTIQUE_CORE_ALLOWED_MODULE_IDS,
     ARENA_ALLOWED_MODULE_IDS,
     CITY_WAR_ALLOWED_MODULE_IDS,
+    CORE_ECONOMY_ALLOWED_MODULE_IDS,
     EQUIP_ALLOWED_MODULE_IDS,
-    PET_BREED_ALLOWED_MODULE_IDS,
-    TREASURE_LOOT_ALLOWED_MODULE_IDS,
     FLOATER_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
     HERO_GROWTH_ALLOWED_MODULE_IDS,
     HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
+    ORDER_MODULES_ALLOWED_MODULE_IDS,
+    PET_BREED_ALLOWED_MODULE_IDS,
     RADAR_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
-    THREE_MODULE_ALLOWED_MODULE_IDS,
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_museum_due_ms,
+    TREASURE_LOOT_ALLOWED_MODULE_IDS,
+    TRIAL_ALLOWED_MODULE_IDS,
+    build_single_module_loop_policy,
 )
 from backend.store.database import StateStore
 from backend.vision.ports import CapturedFrame, OcrLine
@@ -719,40 +726,47 @@ async def test_museum_explore_shortage_never_clicks_paid_and_exits_cleanly(
     assert "5 分钟" in card.latest["title"]
 
     # 验证主循环在工厂 30 分钟 / 农田 20 分钟才到期时，优先按博物馆 5 分钟重试时刻唤醒
-    resolved_due = resolve_earliest_museum_due_ms(
-        snap_ctx,
-        runtime_state=store.get_real_engine_runtime_state(account_id),
-        desired_config=cfg,
-        now_ms=harness.bundle.clock.now_ms(),
+    museum_mod = IslandMuseumModule()
+    now_snap = harness.bundle.clock.now_ms()
+    museum_cand = museum_mod.resolve_next_wakeup(
+        WakeupQueryView.from_context(
+            snap_ctx,
+            now_ms=now_snap,
+            runtime_state=store.get_real_engine_runtime_state(account_id),
+            desired_config=cfg,
+        )
     )
-    assert resolved_due == due_ms
-    wake_at, source = compute_shortest_production_wake_at_ms(
-        now_ms=harness.bundle.clock.now_ms(),
-        earliest_production_ms=harness.bundle.clock.now_ms() + 30 * 60_000,
-        earliest_farm_ms=harness.bundle.clock.now_ms() + 20 * 60_000,
-        earliest_museum_ms=resolved_due,
+    assert museum_cand is not None and museum_cand.wake_at_ms == due_ms
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=now_snap + 30 * 60_000, source="factory_shortest"),
+            WakeupCandidate(wake_at_ms=now_snap + 20 * 60_000, source="farm_shortest"),
+            museum_cand,
+        ]
     )
-    assert wake_at == due_ms
-    assert source == "museum_due"
+    assert winner is not None
+    assert winner.wake_at_ms == due_ms
+    assert winner.source == "museum_due"
 
     # 开关关闭时不参与主循环唤醒
     cfg_off = {"island": {"museum": {"enabled": False}}}
     assert (
-        resolve_earliest_museum_due_ms(
-            None,
-            runtime_state=store.get_real_engine_runtime_state(account_id),
-            desired_config=cfg_off,
-            now_ms=harness.bundle.clock.now_ms(),
+        museum_mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_snap,
+                runtime_state=store.get_real_engine_runtime_state(account_id),
+                desired_config=cfg_off,
+            )
         )
         is None
     )
 
 
 @pytest.mark.asyncio
-async def test_museum_explore_runs_after_three_module_loop_and_respects_cooldown(
+async def test_museum_explore_runs_after_single_module_loop_and_respects_cooldown(
     tmp_path: Path,
 ) -> None:
-    """控制台默认策略允许 `island.museum` 在三模块之后执行，并在 4h 冷却期内零点击跳过。"""
+    """控制台默认策略允许 `island.museum` 在基础经济之后执行，并在 4h 冷却期内零点击跳过。"""
     app = create_app(
         db_path=tmp_path / "app_museum.db", enable_mock_background_loop=False
     )
@@ -760,14 +774,9 @@ async def test_museum_explore_runs_after_three_module_loop_and_respects_cooldown
     assert isinstance(real_eng, RealExecutionEngine)
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
-    from backend.engine.three_module_loop import (
-        ANTIQUE_CORE_ALLOWED_MODULE_IDS,
-        ORDER_MODULES_ALLOWED_MODULE_IDS,
-        TRIAL_ALLOWED_MODULE_IDS,
-    )
 
     assert policy.allowed_module_ids == (
-        *THREE_MODULE_ALLOWED_MODULE_IDS,
+        *CORE_ECONOMY_ALLOWED_MODULE_IDS,
         *REWARDED_AD_ALLOWED_MODULE_IDS,
         *MUSEUM_ALLOWED_MODULE_IDS,
         *EQUIP_ALLOWED_MODULE_IDS,
@@ -792,11 +801,11 @@ async def test_museum_explore_runs_after_three_module_loop_and_respects_cooldown
     caps = real_eng.get_capabilities()
     assert caps[MUSEUM_MODULE_ID] == "partial"
 
-    # 独立策略测试：未显式传入 include_museum 时严格维持纯净三模块白名单
-    pure_cfg = RealSchedulerConfig.for_three_module_loop()
+    # 独立策略测试：未显式传入 include_museum 时严格维持纯净基础经济白名单
+    pure_cfg = RealSchedulerConfig.for_single_module_loop()
     assert pure_cfg.cycle_loop_policy is not None
     assert (
-        pure_cfg.cycle_loop_policy.allowed_module_ids == THREE_MODULE_ALLOWED_MODULE_IDS
+        pure_cfg.cycle_loop_policy.allowed_module_ids == CORE_ECONOMY_ALLOWED_MODULE_IDS
     )
 
 
@@ -1023,11 +1032,6 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
         TaskRole,
     )
     from backend.engine.core.scheduler import TaskScheduler
-    from backend.engine.three_module_loop import (
-        MUSEUM_ALLOWED_MODULE_IDS,
-        REWARDED_AD_ALLOWED_MODULE_IDS,
-        build_three_module_loop_policy,
-    )
 
     log: list[str] = []
 
@@ -1147,7 +1151,7 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
             _StubMod("welfare.adShop", (ad_shop,)),
         )
     )
-    policy = build_three_module_loop_policy(
+    policy = build_single_module_loop_policy(
         extra_allowed_module_ids=(
             *REWARDED_AD_ALLOWED_MODULE_IDS,
             *MUSEUM_ALLOWED_MODULE_IDS,
@@ -1737,13 +1741,13 @@ async def test_museum_failed_claim_does_not_misclassify_as_slots_unrecognized() 
 
 def test_reset_cargo_camera_for_museum_zero_drag_and_invalidates_stage1_cache() -> None:
     """博物馆经贸易港口快捷入口复位后直点左上角进馆：全程零拖拽，且正常/异常均清零阶段 1 镜头缓存。"""
-    from backend.engine.modules.island._cargo_vision import TRADE_PORT_SHORTCUT_PT
+    from backend.engine.modules.island.cargo.vision import TRADE_PORT_SHORTCUT_PT
     from backend.engine.modules.island._museum_vision import (
         MUSEUM_FROM_CARGO_DEFAULT_PT,
         MUSEUM_FROM_CARGO_FALLBACK_PTS,
         reset_cargo_camera_for_museum,
     )
-    from backend.engine.modules.island._resident_vision import RESIDENT_SHORTCUT_PT
+    from backend.engine.modules.island.resident.vision import RESIDENT_SHORTCUT_PT
     from backend.vision.templates import VisionTemplateStore
 
     zones = VisionTemplateStore().calibration.forbidden_zones
@@ -1874,7 +1878,7 @@ def test_museum_building_anchor_uses_open_sign_offset_and_avoids_forbidden_zones
 
 def test_museum_and_homeland_use_strictly_separate_entry_shortcuts() -> None:
     """守卫契约：博物馆探宝与家园工坊必须使用各自独立的左侧快捷入口，绝不共用同一入口坐标。"""
-    from backend.engine.modules.island._homeland_nav import (
+    from backend.engine.modules.island.homeland.nav import (
         PAN_TO_COMMAND_CENTER_END,
         PAN_TO_COMMAND_CENTER_START,
     )
@@ -1882,7 +1886,7 @@ def test_museum_and_homeland_use_strictly_separate_entry_shortcuts() -> None:
         MUSEUM_PAN_END_PT,
         MUSEUM_PAN_START_PT,
     )
-    from backend.engine.modules.island._resident_vision import RESIDENT_SHORTCUT_PT
+    from backend.engine.modules.island.resident.vision import RESIDENT_SHORTCUT_PT
     from backend.engine.modules.island._supply_helpers import EQUIP_SHORTCUT_PT
 
     # 博物馆走装备厂复位 (65, 895)，家园工坊走居民需求复位 (65, 1125)，两入口纵向间距 > 200px

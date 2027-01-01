@@ -1472,14 +1472,14 @@ async def test_run_guarded_cycle_raises_background_window_before_hud_gate_captur
 
 
 # ---------------------------------------------------------------------------
-# Item 8: 工厂卡片与农田卡片原生 tables 投影（净需求缺口表、当日实测秒产清单表、播种地块台账表）
+# Item 8: 工厂卡片与农田卡片原生 tables 投影（模块需求表、当日实测秒产清单表、播种地块台账表）
 # ---------------------------------------------------------------------------
 
 
 def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_schema(
     tmp_path: Path,
 ) -> None:
-    """工厂卡片必须包含「净需求缺口表」与「当日实测秒产清单表」，农田卡片必须包含「播种地块台账表」。"""
+    """工厂卡片必须包含「模块需求表」与「当日实测秒产清单表」，农田卡片必须包含「播种地块台账表」。"""
     from backend.engine.pipeline_types import (
         CollectorSnapshot,
         FactoryBuildingSnapshot,
@@ -1653,16 +1653,16 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
 
     cards = assembler.assemble_cards(ctx)
 
-    # 1. 工厂卡片原生 tables：净需求缺口表 + 当日实测秒产清单表
+    # 1. 工厂卡片原生 tables：模块需求表 + 当日实测秒产清单表
     fac_card = cards["工厂"]
     fac_tables = fac_card["layout"].get("tables")
     assert isinstance(fac_tables, list) and len(fac_tables) >= 2
     by_label = {t["label"]: t for t in fac_tables}
-    assert "净需求缺口表" in by_label
+    assert "模块需求表" in by_label
     assert "当日实测秒产清单表" in by_label
 
-    gap_tbl = by_label["净需求缺口表"]
-    assert gap_tbl["title"] == "净需求缺口表"
+    gap_tbl = by_label["模块需求表"]
+    assert gap_tbl["title"] == "模块需求表"
     assert len(gap_tbl["columns"]) >= 3
     gap_items = {r["item"]: r for r in gap_tbl["rows"]}
     assert "布匹" in gap_items and "粗铁" in gap_items

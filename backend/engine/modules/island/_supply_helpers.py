@@ -1,38 +1,25 @@
 """基地上游产供与校准模块（Ticket #50）领域专属解析与黑板库存同步辅助。
 
-共享视觉捕获、安全点击与模态关闭原语统一收敛于 `_vision_helpers.py`，本模块仅保留基地上游
-专属辅助并原样重导出共享符号以保持调用方 100% 向后兼容。
+本模块仅收敛基地专属逻辑（左侧装备厂快捷栏镜头复位、工作库存回写、生产建筑标题 OCR 解析）；
+通用视觉 I/O、弹窗处理与时间解析已统一收口至 `backend.engine.shared.*`。
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
 import re
 from typing import Mapping
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
-from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.recipe_dag import (
     FACTORY_OFFICIAL_TO_SHORT,
     normalize_factory_to_official,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
-    SAFE_MODAL_DISMISS_PT,
-    SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
-    click_verified_modal_control,
-    dismiss_shortage_modal_if_present,
-    ocr_roi,
-    raise_if_interrupted,
-    require_ports,
     safe_click,
-    safe_drag,
-    sleep_interruptible,
-    sleep_preemptible,
 )
-from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.ports import OcrLine
 
 # 基地左侧快捷栏装备厂坐标（用于阶段 1 单次视口复位，零重叠 9 类付费硬黑名单）
@@ -43,29 +30,6 @@ FARM_WAVE_STATE_KEY = "island.farm:_wave_state"
 _STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
 _FARM_CAMERA_PAN_DONE_KEY = "_island_farm_camera_pan_done"
 _EQUIP_REWARD_SAFE_DISMISS_PT: tuple[float, float] = (447.0, 320.0)
-
-
-def live_now_ms(ctx: CycleContext) -> int:
-    """读取实时推进的平台时钟毫秒时间戳（避免被中间快照检查点的 `now_ms_override` 冻结）。"""
-    if ctx.ports is not None:
-        return int(ctx.ports.clock.now_ms())
-    return ctx.now_ms()
-
-
-def format_shanghai_hhmmss(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
-
-
-def pause_instant_craft(ctx: CycleContext) -> None:
-    ports = require_ports(ctx)
-    driver = ports.input_driver
-    if isinstance(driver, HumanizedInputDriver):
-        driver.pause_instant_craft()
-    else:
-        raise_if_interrupted(ctx)
 
 
 def reset_stage1_equip_camera(
@@ -177,78 +141,6 @@ def sync_working_stock_to_context(
     for key, qty in free_stock.items():
         merged_stock[str(key)] = max(0, int(qty))
     ledger.set_inventory_snapshot(stock=merged_stock)
-
-
-def parse_duration_seconds_optional(text: str) -> int | None:
-    """解析中文或冒号格式时长文本为秒数；未命中任何合法时长片段时返回 None（区分 `00:00` -> `0` 与不可读 -> `None`）。"""
-    cleaned = str(text or "").strip()
-    if not cleaned:
-        return None
-
-    # 优先匹配 HH:MM:SS（兼容全角冒号与实机 OCR 任一冒号丢为空格，如 `00:10 24` / `02 28:20`）
-    hms_match = re.search(
-        r"(?<!\d)(\d{1,2})(?:\s*[:：]\s*(\d{2})\s*[:：.\s]\s*|\s+(\d{2})\s*[:：]\s*)(\d{2})(?!\d)",
-        cleaned,
-    )
-    if hms_match:
-        g1 = int(hms_match.group(1))
-        g2 = int(hms_match.group(2) if hms_match.group(2) is not None else hms_match.group(3))
-        g3 = int(hms_match.group(4))
-        if g2 < 60 and g3 < 60:
-            return g1 * 3600 + g2 * 60 + g3
-
-    mmss_match = re.search(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)", cleaned)
-    if mmss_match:
-        g1 = int(mmss_match.group(1))
-        g2 = int(mmss_match.group(2))
-        if g2 < 60:
-            return g1 * 60 + g2
-
-    total = 0
-    matched_any = False
-    for hr_m in re.finditer(r"(\d+)\s*(?:小时|时|h)", cleaned, flags=re.IGNORECASE):
-        total += int(hr_m.group(1)) * 3600
-        matched_any = True
-    for min_m in re.finditer(r"(\d+)\s*(?:分钟|分|m(?!s))", cleaned, flags=re.IGNORECASE):
-        total += int(min_m.group(1)) * 60
-        matched_any = True
-    for sec_m in re.finditer(r"(\d+)\s*(?:秒钟|秒|s)", cleaned, flags=re.IGNORECASE):
-        total += int(sec_m.group(1))
-        matched_any = True
-    return total if matched_any else None
-
-
-def parse_duration_seconds(text: str) -> int:
-    """解析中文或冒号格式时长文本为秒数（如 `12分钟` -> 720, `1小时30分` -> 5400, `00:00:04` -> 4）。"""
-    parsed = parse_duration_seconds_optional(text)
-    return parsed if parsed is not None else 0
-
-
-def parse_named_counts(lines: list[OcrLine]) -> dict[str, int]:
-    """从 `物品名: 数量`、`物品名 x3` 或 `物品名 14/50` 风格 OCR 行中解析物品数量映射。"""
-    result: dict[str, int] = {}
-    for line in lines:
-        txt = line.text.strip()
-        if not txt:
-            continue
-        mul_m = re.match(r"^([\u4e00-\u9fffA-Za-z0-9]+)\s*[xX×]\s*(\d+)$", txt)
-        if mul_m:
-            name = mul_m.group(1).strip()
-            result[name] = result.get(name, 0) + int(mul_m.group(2))
-            continue
-        kv_m = re.match(r"^([\u4e00-\u9fffA-Za-z0-9]+)\s*[:：]\s*(\d+)(?:\s*/\s*\d+)?$", txt)
-        if kv_m:
-            name = kv_m.group(1).strip()
-            if name not in ("库存", "空地", "成熟", "需要"):
-                result[name] = int(kv_m.group(2))
-                continue
-        sp_m = re.match(r"^([\u4e00-\u9fffA-Za-z0-9]+)\s+(\d+)\s*/\s*\d+$", txt)
-        if sp_m:
-            name = sp_m.group(1).strip()
-            if name not in ("库存", "需要"):
-                result[name] = int(sp_m.group(2))
-                continue
-    return result
 
 
 def _edit_distance_le_one(a: str, b: str) -> bool:
@@ -432,28 +324,9 @@ __all__ = [
     "EQUIP_SHORTCUT_PT",
     "FACTORY_TITLE_ROI",
     "FARM_WAVE_STATE_KEY",
-    "RED_BACK_PT",
-    "SAFE_MODAL_DISMISS_PT",
-    "SHORTAGE_MODAL_CLOSE_X_PT",
-    "capture_frame",
-    "click_verified_modal_control",
-    "dismiss_shortage_modal_if_present",
     "ensure_stage1_camera_reset",
     "invalidate_stage1_camera_reset",
-    "format_shanghai_hhmmss",
-    "invalidate_stage1_camera_reset",
-    "live_now_ms",
-    "ocr_roi",
-    "parse_duration_seconds",
-    "parse_duration_seconds_optional",
     "parse_factory_title",
-    "parse_named_counts",
-    "pause_instant_craft",
-    "raise_if_interrupted",
-    "require_ports",
-    "safe_click",
-    "safe_drag",
-    "sleep_interruptible",
-    "sleep_preemptible",
+    "reset_stage1_equip_camera",
     "sync_working_stock_to_context",
 ]

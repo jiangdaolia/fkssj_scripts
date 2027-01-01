@@ -358,13 +358,13 @@ def _build_homeland_nav_simulator(
 ) -> tuple[Any, dict[str, Any]]:
     """构造多阶段家园工坊导航离线状态机仿真器（居民复位 -> 拖移 -> 指挥中心 -> 庇护所 -> 工坊）。"""
     from backend.engine.core.registry import ModuleRegistry
-    from backend.engine.modules.island._homeland_nav import (
+    from backend.engine.modules.island.homeland.nav import (
         HOMELAND_MODAL_OUTSIDE_SAFE_PT,
         HOMELAND_SHELTER_EXIT_PT,
         HOMELAND_WORKSHOP_EXIT_SAFE_PT,
         SHELTER_ENTER_WORKSHOP_PT,
     )
-    from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+    from backend.engine.shared.vision_io import RED_BACK_PT
     from backend.engine.modules.island.resident import RESIDENT_SHORTCUT_PT
     from tests.helpers.task_contract_matrix import (
         build_contract_offline_context,
@@ -411,7 +411,7 @@ def _build_homeland_nav_simulator(
         if scr == "cmd_bubble" and roi_name == "homeland_command_center":
             return [OcrLine(text="指挥中心", confidence=0.98, bbox=(80, 180, 240, 235))]
         if scr == "cmd_bubble" and roi_name == "homeland_command_bubble":
-            from backend.engine.modules.island._homeland_nav import COMMAND_CENTER_BUBBLE_ROI
+            from backend.engine.modules.island.homeland.nav import COMMAND_CENTER_BUBBLE_ROI
 
             bx1, by1, _, _ = COMMAND_CENTER_BUBBLE_ROI
             if fail_stage == "bubble_missing_shelter":
@@ -549,7 +549,7 @@ def _build_homeland_nav_simulator(
 
 def test_homeland_deterministic_entry_and_idempotent_withdrawal() -> None:
     """验证确定性五级进场链、工坊双锚点验真、规范撤退回干净 HUD 以及在干净 HUD 上撤退零点击。"""
-    from backend.engine.modules.island._homeland_nav import (
+    from backend.engine.modules.island.homeland.nav import (
         enter_homeland_workshop,
         withdraw_from_homeland_workshop,
     )
@@ -597,7 +597,7 @@ def test_homeland_entry_fails_safely_at_any_stage_and_withdraws_cleanly(
     fail_stage: str,
 ) -> None:
     """任意一级跃迁未通过正交验真时必须返回失败并能幂等撤退回干净主界面且零黑名单命中。"""
-    from backend.engine.modules.island._homeland_nav import (
+    from backend.engine.modules.island.homeland.nav import (
         enter_homeland_workshop,
         withdraw_from_homeland_workshop,
     )
@@ -616,7 +616,7 @@ def test_homeland_entry_fails_safely_at_any_stage_and_withdraws_cleanly(
 
 def test_homeland_withdraw_closes_modal_then_returns_clean_hud() -> None:
     """工坊内若存在模态遮挡，规范撤退先关模态再退庇护所并回干净主界面。"""
-    from backend.engine.modules.island._homeland_nav import withdraw_from_homeland_workshop
+    from backend.engine.modules.island.homeland.nav import withdraw_from_homeland_workshop
 
     (harness, ctx), state = _build_homeland_nav_simulator(initial_screen="workshop_modal")
     withdraw_from_homeland_workshop(ctx)
@@ -632,7 +632,7 @@ def test_homeland_withdraw_closes_modal_then_returns_clean_hud() -> None:
 def test_homeland_nav_real_semantics_pan_sw_no_preclick_label_traditional_shelter() -> None:
     """实机语义回归：右上→左下拖移、拖移后无「指挥中心」字样先点主体 (430,1020)、繁体「家裝图鉴」与零黑名单。"""
     from backend.engine.core.registry import ModuleRegistry
-    from backend.engine.modules.island._homeland_nav import (
+    from backend.engine.modules.island.homeland.nav import (
         BASE_SAFE_DISMISS_PT,
         COMMAND_CENTER_BUBBLE_ROI,
         COMMAND_CENTER_DEFAULT_PT,
@@ -644,7 +644,7 @@ def test_homeland_nav_real_semantics_pan_sw_no_preclick_label_traditional_shelte
         enter_homeland_workshop,
         withdraw_from_homeland_workshop,
     )
-    from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+    from backend.engine.shared.vision_io import RED_BACK_PT
     from backend.engine.modules.island.resident import RESIDENT_SHORTCUT_PT
     from backend.vision.calibration import VisionCalibration
     from tests.helpers.homeland_fixtures import (
@@ -837,13 +837,13 @@ def test_homeland_nav_real_semantics_pan_sw_no_preclick_label_traditional_shelte
 def test_homeland_nav_fallback_candidate_recovers_from_misclick_other_building() -> None:
     """首个指挥中心候选点误触其他建筑面板/气泡时，安全退回干净基地后再点备选点 (350,1040) 成功进场。"""
     from backend.engine.core.registry import ModuleRegistry
-    from backend.engine.modules.island._homeland_nav import (
+    from backend.engine.modules.island.homeland.nav import (
         BASE_SAFE_DISMISS_PT,
         COMMAND_CENTER_BUBBLE_ROI,
         SHELTER_ENTER_WORKSHOP_PT,
         enter_homeland_workshop,
     )
-    from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+    from backend.engine.shared.vision_io import RED_BACK_PT
     from backend.engine.modules.island.resident import RESIDENT_SHORTCUT_PT
     from tests.helpers.task_contract_matrix import (
         build_contract_offline_context,
@@ -1238,13 +1238,15 @@ def test_homeland_registry_capability_projection_app_whitelist_and_wakeup_min(
     """验证默认注册表显式注册、island.homeland 自动投影 partial、app 默认白名单与唤醒 min(...) 汇聚。"""
     from backend.app import create_app
     from backend.engine.capabilities import resolve_account_capabilities
-    from backend.engine.core.registry import build_default_module_registry
-    from backend.engine.real_engine import RealSchedulerConfig
-    from backend.engine.three_module_loop import (
-        HOMELAND_ALLOWED_MODULE_IDS,
-        compute_shortest_production_wake_at_ms,
-        resolve_earliest_homeland_workshop_due_ms,
+    from backend.engine.core.contracts import (
+        WakeupCandidate,
+        WakeupQueryView,
+        select_earliest_wakeup,
     )
+    from backend.engine.core.loop_policy import HOMELAND_ALLOWED_MODULE_IDS
+    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.modules.island.homeland import IslandHomelandModule
+    from backend.engine.real_engine import RealSchedulerConfig
     from backend.schema.assets import load_static_asset_bundle
 
     reg = build_default_module_registry()
@@ -1277,27 +1279,28 @@ def test_homeland_registry_capability_projection_app_whitelist_and_wakeup_min(
     cfg_on = _make_homeland_desired_config(enabled=True, workshop_enabled=True)
     cfg_off = _make_homeland_desired_config(enabled=True, workshop_enabled=False)
 
-    assert (
-        resolve_earliest_homeland_workshop_due_ms(
-            None, runtime_state=rt_state, desired_config=cfg_on, now_ms=now_ms
-        )
-        == homeland_due
+    homeland_mod = IslandHomelandModule()
+    cand_on = homeland_mod.resolve_next_wakeup(
+        WakeupQueryView(now_ms=now_ms, desired_config=cfg_on, runtime_state=rt_state)
     )
+    assert cand_on is not None and cand_on.wake_at_ms == homeland_due
     assert (
-        resolve_earliest_homeland_workshop_due_ms(
-            None, runtime_state=rt_state, desired_config=cfg_off, now_ms=now_ms
+        homeland_mod.resolve_next_wakeup(
+            WakeupQueryView(now_ms=now_ms, desired_config=cfg_off, runtime_state=rt_state)
         )
         is None
     )
 
-    wake_ms, source = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=now_ms + 1_200_000,
-        earliest_museum_ms=now_ms + 2_400_000,
-        earliest_homeland_workshop_ms=homeland_due,
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=now_ms + 1_200_000, source="factory_shortest"),
+            WakeupCandidate(wake_at_ms=now_ms + 2_400_000, source="museum_due"),
+            cand_on,
+        ]
     )
-    assert wake_ms == homeland_due
-    assert source == "homeland_workshop_due"
+    assert winner is not None
+    assert winner.wake_at_ms == homeland_due
+    assert winner.source == "homeland_workshop_due"
 
 
 # ---------------------------------------------------------------------------
@@ -1312,7 +1315,7 @@ def _build_homeland_contract_harness(
     """按契约模式构造 `island.homeland:workshop` 离线回放夹具（零 skip / 零真机）。"""
     from backend.engine.core.contracts import ActionEvidence
     from backend.engine.core.registry import ModuleRegistry
-    from backend.engine.modules.island._homeland_safety import (
+    from backend.engine.modules.island.homeland.safety import (
         homeland_context_click,
         homeland_context_drag,
     )
@@ -1529,7 +1532,7 @@ def test_homeland_workshop_recoverable_anomaly_degrades_locally_without_advancin
 
 def test_resolve_shelter_bubble_click_pt_avoids_shortage_diamond_across_heights() -> None:
     """实机标定回归：高/中/低三种庇护所气泡落位均命中黄色按钮内域且严格避开 shortage_modal_buy_diamond。"""
-    from backend.engine.modules.island._homeland_nav import _resolve_shelter_bubble_click_pt
+    from backend.engine.modules.island.homeland.nav import _resolve_shelter_bubble_click_pt
     from backend.vision.calibration import DEFAULT_FORBIDDEN_CLICK_ZONES
 
     cases = [
@@ -1548,7 +1551,7 @@ def test_resolve_shelter_bubble_click_pt_avoids_shortage_diamond_across_heights(
 
 def test_homeland_nav_reads_shelter_bubble_even_when_clean_hud_anchor_dips_without_red_back() -> None:
     """回归：点指挥中心弹出气泡且无红返回时，即使单锚点微降致 is_clean_hud=False 也先验真「庇护所」气泡而不误消。"""
-    from backend.engine.modules.island._homeland_nav import enter_homeland_workshop
+    from backend.engine.modules.island.homeland.nav import enter_homeland_workshop
 
     (harness, ctx), state = _build_homeland_nav_simulator()
     orig_check_hud = harness.bundle.vision.check_clean_hud
@@ -1666,7 +1669,7 @@ def test_homeland_same_frame_cache_deduplicates_burst_ocr_and_never_reuses_acros
 
 def test_detect_ready_order_button_short_circuits_ocr_when_no_green_pixels() -> None:
     """性能回归：顶部订单栏无绿色按钮像素时直接短路跳过 OCR，存在绿按钮时正常识别。"""
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.vision import (
         WORKSHOP_READY_ORDER_ROI,
         detect_ready_order_button,
     )
@@ -1719,7 +1722,7 @@ def test_compute_homeland_workshop_next_due_ms_targets_150_stamina(
 
 def test_detect_order_bonus_reward_is_item_agnostic_and_zero_false_positive() -> None:
     """物品无关多报酬胶囊检测：暖金棕胶囊零 OCR 命中、异色胶囊 OCR 兜底命中、单报酬零误报。"""
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.vision import (
         ORDER_TRAY_SPECS,
         detect_order_bonus_reward,
     )
@@ -1763,7 +1766,7 @@ def test_detect_order_bonus_reward_is_item_agnostic_and_zero_false_positive() ->
 
 def test_resolve_visible_order_tray_specs_tracks_scrolled_phase_and_falls_back_on_blank() -> None:
     """订单栏自由滑动后基于 287.5px 蓝币周期动态对齐托盘坐标，纯色合成帧安全回退默认表。"""
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.vision import (
         ORDER_BASE_COIN_X,
         ORDER_TRAY_PITCH,
         ORDER_TRAY_SPECS,
@@ -1793,7 +1796,7 @@ def test_resolve_visible_order_tray_specs_tracks_scrolled_phase_and_falls_back_o
 
 def test_solver_prioritizes_multi_reward_orders_above_cheaper_coin_only_orders() -> None:
     """求解器优先级：多种报酬订单严格优先于低成本普通单报酬订单，冷却时顺延不卡死，就绪时优先交多报酬单。"""
-    from backend.engine.modules.island._homeland_solver import (
+    from backend.engine.modules.island.homeland.solver import (
         BoardCell,
         OrderItem,
         WorkshopBoardState,
@@ -1862,14 +1865,16 @@ def test_solver_prioritizes_multi_reward_orders_above_cheaper_coin_only_orders()
 def test_order_bar_scroll_discovers_hidden_bonus_order_and_stays_on_scrolled_view() -> None:
     """订单栏右滑探测：左侧 3 单均为单报酬时安全沿 y=345 左拖发现右侧多报酬订单并留在右侧处理；无则滑回左侧。"""
     from backend.engine.core.registry import ModuleRegistry
-    from backend.engine.modules.island._homeland_batch import (
-        HomelandBatchTimings,
-        _BatchRunState,
-        _scan_right_orders_for_priority_if_needed,
+    from backend.engine.modules.island.homeland.batch_learning import (
+        scan_right_orders_for_priority_if_needed as _scan_right_orders_for_priority_if_needed,
     )
-    from backend.engine.modules.island._homeland_solver import WorkshopSolverConfig
-    from backend.engine.modules.island._homeland_templates import HomelandIconStore
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.batch_state import (
+        BatchRunState as _BatchRunState,
+        HomelandBatchTimings,
+    )
+    from backend.engine.modules.island.homeland.solver import WorkshopSolverConfig
+    from backend.engine.modules.island.homeland.templates import HomelandIconStore
+    from backend.engine.modules.island.homeland.vision import (
         ORDER_BAR_SCROLL_Y,
         ORDER_TRAY_SPECS,
         WorkshopFrameSnapshot,

@@ -38,15 +38,9 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
-)
-from backend.engine.modules.activity.weekly_policy import (
-    align_due_with_weekly_window,
-    evaluate_weekly_gating,
-    get_antique_starup_score,
-    record_weekly_estimated_score,
-    weekly_implemented_config_paths,
-    weekly_watched_config_paths,
 )
 from backend.engine.modules.antique._cultivation_card import (
     ANTIQUE_CARD_NAME,
@@ -66,6 +60,7 @@ from backend.engine.modules.antique._cultivation_policy import (
     read_antique_cultivation_next_due_ms,
     read_antique_cultivation_weekly_aligned_due_ms,
     read_antique_weekly_daily_state,
+    resolve_antique_cultivation_due_ms,
 )
 from backend.engine.modules.antique._cultivation_vision import (
     ANTIQUE_DETAIL_ACTION_BTN_SAFE_PT,
@@ -76,17 +71,16 @@ from backend.engine.modules.antique._cultivation_vision import (
     probe_detail_next_page_arrow,
     scan_antique_list_ready_cards,
 )
-from backend.engine.modules.hero._batch_recruit_vision import probe_ticket_balance
-from backend.engine.modules.hero.ad_recruit import (
+from backend.engine.shared.navigation import COLLECTION_BOTTOM_TAB_PT
+from backend.engine.shared.recruit import (
     ANTIQUE_TAB_SAFE_PT,
     enter_recruit_panel,
+    is_antique_paid_recruit_enabled,
+    probe_ticket_balance,
+    run_shared_batch_recruit,
     withdraw_recruit_panel,
 )
-from backend.engine.modules.hero.batch_recruit import (
-    is_antique_paid_recruit_enabled,
-    run_shared_batch_recruit,
-)
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     capture_frame,
     is_clean_hud_frame as _is_clean_hud,
@@ -95,7 +89,14 @@ from backend.engine.modules.island._vision_helpers import (
     require_ports,
     safe_click,
 )
-from backend.engine.modules.island.basic import COLLECTION_BOTTOM_TAB_PT
+from backend.engine.shared.weekly_policy import (
+    align_due_with_weekly_window,
+    evaluate_weekly_gating,
+    get_antique_starup_score,
+    record_weekly_estimated_score,
+    weekly_implemented_config_paths,
+    weekly_watched_config_paths,
+)
 from backend.vision.ports import CapturedFrame
 from backend.vision.rewarded_ad import CONGRATS_SAFE_BLANK_PT, probe_ad_frame
 
@@ -569,6 +570,26 @@ class AntiqueCultivationTask(BaseAutonomousTask):
             )
 
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报藏品培养下次最早唤醒时刻（含周三活动日门控、16,000 止损结案与常规冷却）。"""
+        due_ms = resolve_antique_cultivation_due_ms(
+            view.ctx,
+            runtime_state=view.runtime_state,
+            desired_config=view.desired_config,
+            daily_ledger=view.daily_ledger,
+            view=view,
+            now_ms=view.now_ms,
+        )
+        if due_ms is None or due_ms <= view.now_ms:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=due_ms,
+            source="antique_cultivation_due",
+            reason="藏品培养冷却/周活动唤醒",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     async def enter(
         self,

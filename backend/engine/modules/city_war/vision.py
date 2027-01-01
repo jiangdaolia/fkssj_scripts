@@ -20,7 +20,7 @@ from backend.engine.modules.city_war.layout import (
     CITY_WAR_FIRST_SHORTCUT_PT,
     CITY_WAR_SHORTCUT_ICON_DY,
 )
-from backend.engine.modules.world import _io
+from backend.engine.shared.vision_io import WorldOcrLine
 from backend.engine.modules.world.layout import (
     FLEET_SELECT_MAX_ROWS,
     FLEET_SELECT_ROW_HEIGHT,
@@ -197,7 +197,7 @@ def _select_slot0_x(centers_x: Sequence[float], *, max_fleets: int) -> float:
 
 
 def parse_city_war_fleet_bar(
-    lines: Sequence[_io.WorldOcrLine],
+    lines: Sequence[WorldOcrLine],
     *,
     max_fleets: int = 3,
 ) -> tuple[CityWarFleetSlot, ...] | None:
@@ -237,7 +237,7 @@ def parse_city_war_fleet_bar(
 # ---------------------------------------------------------------------------
 
 
-def parse_city_war_status_active(lines: Sequence[_io.WorldOcrLine]) -> bool:
+def parse_city_war_status_active(lines: Sequence[WorldOcrLine]) -> bool:
     """检测左上小地图下方是否显示「城战进行中」。"""
     joined = "".join(ln.compact for ln in lines)
     return "城战进行" in joined or "城战进" in joined
@@ -274,7 +274,7 @@ def _detect_first_shortcut_icon_action(
 
 
 def find_first_city_war_shortcut(
-    lines: Sequence[_io.WorldOcrLine],
+    lines: Sequence[WorldOcrLine],
     *,
     frame_bgr: np.ndarray | None = None,
 ) -> CityWarShortcut | None:
@@ -341,8 +341,8 @@ def find_first_city_war_shortcut(
 
 
 def find_city_popup_action(
-    title_lines: Sequence[_io.WorldOcrLine],
-    ring_lines: Sequence[_io.WorldOcrLine],
+    title_lines: Sequence[WorldOcrLine],
+    ring_lines: Sequence[WorldOcrLine],
     *,
     preferred_action: Literal["attack", "defend"] | None = None,
 ) -> CityPopupAction | None:
@@ -414,7 +414,7 @@ def find_city_popup_action(
 
 
 def inspect_fleet_select_durability(
-    lines: Sequence[_io.WorldOcrLine],
+    lines: Sequence[WorldOcrLine],
     *,
     max_rows: int = FLEET_SELECT_MAX_ROWS,
 ) -> dict[int, FleetDurabilityRow]:
@@ -566,10 +566,10 @@ def _classify_chest_circle(
 
 def parse_city_war_chest_modal(
     frame_bgr: np.ndarray,
-    title_lines: Sequence[_io.WorldOcrLine],
-    status_lines: Sequence[_io.WorldOcrLine],
-    header_lines: Sequence[_io.WorldOcrLine],
-    track_lines: Sequence[_io.WorldOcrLine],
+    title_lines: Sequence[WorldOcrLine],
+    status_lines: Sequence[WorldOcrLine],
+    header_lines: Sequence[WorldOcrLine],
+    track_lines: Sequence[WorldOcrLine],
 ) -> ChestModalScan:
     """解析 `城市争夺战` 弹窗：识别在线奖励宝箱、倒计时与右侧 `>` 箭头，严格排除第 7 个宝箱。"""
     title_hit = any(

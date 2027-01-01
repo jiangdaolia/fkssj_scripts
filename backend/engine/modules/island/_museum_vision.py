@@ -14,12 +14,12 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.island._cargo_vision import (
+from backend.engine.modules.island.cargo.vision import (
     TRADE_CLOSE_X_PT,
     TRADE_PORT_SHORTCUT_PT,
 )
 from backend.engine.modules.island._supply_helpers import invalidate_stage1_camera_reset
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     capture_frame,
     click_verified_modal_control,

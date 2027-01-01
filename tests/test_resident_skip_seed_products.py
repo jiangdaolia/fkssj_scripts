@@ -224,8 +224,8 @@ def test_resident_dual_switch_independence_instant_override_and_unidentified_gua
         FactoryPermanentCalibration,
         FactoryProgressStore,
     )
-    from backend.engine.modules.island._resident_loop import FREE_REFRESHABLE_REASONS
-    from backend.engine.modules.island._resident_vision import ResidentOrderSnapshot
+    from backend.engine.modules.island.resident.loop import FREE_REFRESHABLE_REASONS
+    from backend.engine.modules.island.resident.vision import ResidentOrderSnapshot
     from backend.engine.modules.island.resident import (
         IslandResidentDeliverTask,
         _evaluate_order_snapshot,
@@ -416,7 +416,7 @@ async def test_resident_slot_loop_free_refreshes_instant_seed_product_while_subm
         FactoryPermanentCalibration,
         FactoryProgressStore,
     )
-    from backend.engine.modules.island._resident_loop import (
+    from backend.engine.modules.island.resident.loop import (
         ResidentVisitSession,
         run_resident_slot_loop,
     )

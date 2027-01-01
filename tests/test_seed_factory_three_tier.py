@@ -25,7 +25,7 @@ from backend.engine.modules.island.factory import (
     FACT_FACTORY_SNAPSHOT,
     IslandFactoryModule,
 )
-from backend.engine.modules.island.factory_unified.skip_gate import (
+from backend.engine.modules.island.factory.skip_gate import (
     evaluate_produce_skip_decision,
 )
 from backend.engine.modules.island.farm import IslandFarmModule
@@ -640,8 +640,7 @@ def test_farm_seed_factory_flag_requires_factory_enabled_and_never_deadlocks_wai
 
 def test_real_engine_earliest_claim_includes_seed_factory_when_borrowed_despite_disabled_list() -> None:
     """种子厂位于 disabledFactories 但开启按需借用/逐种补种时，其 next_claim_at_ms 正常参与最短唤醒计算。"""
-    from types import SimpleNamespace
-    from backend.engine.real_engine import RealExecutionEngine
+    from backend.engine.core.contracts import WakeupQueryView
 
     cfg = _enable_factory(_cfg())
     cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "材料厂"]
@@ -679,15 +678,11 @@ def test_real_engine_earliest_claim_includes_seed_factory_when_borrowed_despite_
         level=5,
         next_claim_at_ms=now_ms + 300_000,
     )
-    session = SimpleNamespace(
-        modular_ctx=harness.ctx,
-        desired_config=cfg,
-        scheduler=None,
-    )
-    engine = RealExecutionEngine.__new__(RealExecutionEngine)
     # 材料厂真禁用被过滤，选种厂因 seedRestock=True 实际可排产，应返回选种厂到期时间
-    earliest = engine._resolve_factory_earliest_claim_ms(session, now_ms=now_ms)
-    assert earliest == now_ms + 1_200_000
+    cand = IslandFactoryModule().resolve_next_wakeup(
+        WakeupQueryView.from_context(harness.ctx, now_ms=now_ms, desired_config=cfg)
+    )
+    assert cand is not None and cand.wake_at_ms == now_ms + 1_200_000
 
 
 # ===========================================================================
@@ -1452,7 +1447,7 @@ def test_191_skip_gate_treats_seed_factory_under_5s_as_empty_for_instant_work() 
     """第 0 步跳过门禁与 Wave 1 `< 5s` 判空对齐：选种厂剩余 `< 5s` 且仅缺已知秒产时放行进厂。"""
     from backend.engine.factory_progress_bridge import resolve_factory_progress_state
     from backend.engine.factory_progress_ledger import BuildingQueueState
-    from backend.engine.modules.island.factory_unified.skip_gate import (
+    from backend.engine.modules.island.factory.skip_gate import (
         _has_special_building_pending_work,
     )
 

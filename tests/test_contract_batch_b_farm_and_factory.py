@@ -1152,16 +1152,23 @@ def test_factory_produce_unit_contract_metadata_readonly_eligibility_and_zero_sc
     )
     assert unit.evaluate_eligibility(view_on).status is TaskEligibilityStatus.RUNNABLE
 
-    # AST 静态审计：farm.py 与 factory.py 彻底清零对 _scheduler 私有属性与私下级联唤醒的引用
+    # AST 静态审计：farm/ 与 factory.py 彻底清零对 _scheduler 私有属性与私下级联唤醒的引用
     for mod_py in (farm_mod_py, factory_mod_py):
-        src = Path(mod_py.__file__).read_text(encoding="utf-8")
-        assert "_scheduler" not in src, f"{mod_py.__name__} 禁止访问私有属性 _scheduler"
-        assert "reactivate_cycle_task" not in src, f"{mod_py.__name__} 禁止私下调用 reactivate_cycle_task"
-        tree = ast.parse(src)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute):
-                assert node.attr != "_scheduler"
-                assert node.attr != "reactivate_cycle_task"
+        mod_file = Path(mod_py.__file__)
+        py_targets = (
+            sorted(mod_file.parent.rglob("*.py"))
+            if mod_file.name == "__init__.py"
+            else [mod_file]
+        )
+        for py_target in py_targets:
+            src = py_target.read_text(encoding="utf-8")
+            assert "_scheduler" not in src, f"{py_target.name} 禁止访问私有属性 _scheduler"
+            assert "reactivate_cycle_task" not in src, f"{py_target.name} 禁止私下调用 reactivate_cycle_task"
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute):
+                    assert node.attr != "_scheduler"
+                    assert node.attr != "reactivate_cycle_task"
 
 
 def _build_factory_produce_scenario() -> TaskContractScenario:
@@ -1541,7 +1548,7 @@ async def test_farm_seed_shortage_writes_farm_row_and_completes_on_next_independ
         TaskState,
     )
     from backend.engine.core.demand_table import FARM_DEMAND_SOURCE, ModuleDemandTable
-    from backend.engine.core.fact_store import FactStore
+    from backend.engine.assembly import build_default_fact_store
     from backend.engine.core.ledger import SharedResourceLedger
     from backend.engine.core.scheduler import TaskScheduler
     from backend.engine.modules.island.factory import IslandFactoryModule
@@ -1691,7 +1698,7 @@ async def test_farm_seed_shortage_writes_farm_row_and_completes_on_next_independ
 
     reg = ModuleRegistry([IslandFarmModule(), IslandFactoryModule(), _StubCornConsumer()])
     proj = project_scheduling_config(cfg, module_registry=reg)
-    fact_store = FactStore.with_builtin_providers(clock_fn=bundle.clock.now_ms)
+    fact_store = build_default_fact_store(clock_fn=bundle.clock.now_ms)
     demand_table = ModuleDemandTable(registry=reg, epoch="ep-bidir-seed")
     ledger = SharedResourceLedger()
 

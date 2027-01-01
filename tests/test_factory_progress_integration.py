@@ -25,7 +25,7 @@ from backend.engine.factory_progress_ledger import (
     FactoryProgressStore,
 )
 from backend.engine.modules.island import factory as factory_mod
-from backend.engine.modules.island._factory_unified_produce import (
+from backend.engine.modules.island.factory.ledger_sync import (
     resolve_regular_targets_from_projection,
 )
 from backend.engine.protocol import EngineSink

@@ -24,10 +24,11 @@ import numpy as np
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import FactScope
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FACT_HUD_TOP_BAR
-from backend.engine.modules.island._supply_helpers import (
+from backend.engine.shared.vision_io import (
     capture_frame,
     click_verified_modal_control,
     ocr_roi,
+    post_click_settle_s,
     raise_if_interrupted,
     safe_click,
 )
@@ -461,22 +462,6 @@ def parse_basic_material_bar(
     return ordered_out
 
 
-def _legacy_cycle_ctx(ctx: TaskExecutionContext | CycleContext) -> CycleContext | None:
-    if isinstance(ctx, CycleContext):
-        return ctx
-    as_legacy = getattr(ctx, "as_legacy_cycle_context", None)
-    if callable(as_legacy):
-        return as_legacy()
-    return None
-
-
-def _post_click_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
-    tuning = getattr(ctx, "tuning", None)
-    if tuning is not None:
-        return max(0.0, float(tuning.post_click_settle_s))
-    return max(0.0, float(getattr(ctx, "post_click_settle_s", 0.0)))
-
-
 def get_basic_material_statuses(
     ctx: TaskExecutionContext | CycleContext,
 ) -> dict[str, BasicMaterialStatus]:
@@ -651,7 +636,7 @@ def probe_session_material_caps_if_needed(
         return cached_caps
 
     cache.mark_probed(epoch=ctx.epoch)
-    settle_s = _post_click_settle_s(ctx)
+    settle_s = post_click_settle_s(ctx)
     safe_click(
         ctx,  # type: ignore[arg-type]
         RESOURCE_STORAGE_OPEN_PT[0],

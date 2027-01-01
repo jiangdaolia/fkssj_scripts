@@ -20,7 +20,7 @@ from backend.engine.core.contracts import (
     TaskExecutionDraft,
     TaskRole,
 )
-from backend.engine.core.fact_store import FactStore
+from backend.engine.assembly import build_default_fact_store
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.core.scheduler import TaskScheduler
@@ -151,7 +151,7 @@ def _build_scheduler_for_priority_tests(
     desired_cfg: dict[str, Any] = {"basic": {"hostingTime": "00:00-24:00"}}
     proj = project_scheduling_config(desired_cfg, module_registry=reg)
     ledger = SharedResourceLedger()
-    fact_store = FactStore.with_builtin_providers(clock_fn=lambda: now_ms)
+    fact_store = build_default_fact_store(clock_fn=lambda: now_ms)
     sched = TaskScheduler(
         registry=reg,
         ledger=ledger,
@@ -442,7 +442,13 @@ async def test_quiescent_cooldown_takes_min_of_enabled_factories_ignoring_disabl
         },
     )
     session.scheduler._slots["island.factory:produce"].wake_at_ms = sched_wake
-    assert engine._resolve_factory_earliest_claim_ms(session, now_ms=now_ms) is None
+    assert [
+        c
+        for c in engine._collect_registered_module_wakeups(
+            session, now_ms=now_ms, independent_module_loops=False
+        )
+        if c.module_id == "island.factory"
+    ] == []
     _, wake_min2, wake_max2, t_reg2, next_wake2, wake_kind2 = (
         engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
     )
@@ -681,7 +687,13 @@ async def test_quiescent_cooldown_falls_back_to_default_window_when_factory_inel
             now_ms=now_ms,
         )
 
-    assert engine._resolve_factory_earliest_claim_ms(session, now_ms=now_ms) is None
+    assert [
+        c
+        for c in engine._collect_registered_module_wakeups(
+            session, now_ms=now_ms, independent_module_loops=False
+        )
+        if c.module_id == "island.factory"
+    ] == []
     _, wake_min, wake_max, t_reg, next_wake, wake_kind = (
         engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
     )
@@ -871,7 +883,14 @@ async def test_quiescent_cooldown_excludes_degraded_building_and_unfiltered_prod
         },
     )
 
-    assert engine._resolve_factory_earliest_claim_ms(session, now_ms=now_ms) == healthy_earliest
+    fac_cands = [
+        c
+        for c in engine._collect_registered_module_wakeups(
+            session, now_ms=now_ms, independent_module_loops=False
+        )
+        if c.module_id == "island.factory"
+    ]
+    assert len(fac_cands) == 1 and fac_cands[0].wake_at_ms == healthy_earliest
     _, wake_min, wake_max, t_reg, next_wake, wake_kind = (
         engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
     )

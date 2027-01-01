@@ -47,9 +47,13 @@ from backend.engine.pipeline_types import BasicMaterialStatus
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
-    build_single_module_loop_policy,
+from backend.engine.core.loop_policy import build_single_module_loop_policy
+from backend.engine.modules.island.factory import (
+    IslandFactoryModule,
     compute_factory_independent_wake_at_ms,
+)
+from backend.engine.modules.island.farm import (
+    IslandFarmModule,
     compute_farm_independent_wake_at_ms,
 )
 from backend.schema.assets import load_static_asset_bundle
@@ -194,13 +198,26 @@ class _StubUnit(BaseAutonomousTask):
 
 
 class _StubMod(BaseGameplayModule):
-    def __init__(self, module_id: str, units: tuple[_StubUnit, ...], card: str = "工厂") -> None:
+    def __init__(
+        self,
+        module_id: str,
+        units: tuple[_StubUnit, ...],
+        card: str = "工厂",
+        *,
+        wakeup_delegate: Any = None,
+    ) -> None:
         self.descriptor = ModuleDescriptor(
             module_id=module_id,
             target_card=card,
             domain="island",
         )
         self.units = units
+        self._wakeup_delegate = wakeup_delegate
+
+    def resolve_next_wakeup(self, view: Any) -> Any:
+        if self._wakeup_delegate is not None:
+            return self._wakeup_delegate.resolve_next_wakeup(view)
+        return super().resolve_next_wakeup(view)
 
 
 def _build_single_loop_stub_registry(
@@ -272,8 +289,8 @@ def _build_single_loop_stub_registry(
     )
     return ModuleRegistry(
         (
-            _StubMod("island.farm", (farm_replant,), card="农作物"),
-            _StubMod("island.factory", (factory_produce,), card="工厂"),
+            _StubMod("island.farm", (farm_replant,), card="农作物", wakeup_delegate=IslandFarmModule()),
+            _StubMod("island.factory", (factory_produce,), card="工厂", wakeup_delegate=IslandFactoryModule()),
             _StubMod("island.gather.salvage", (salvage,), card="资源"),
             _StubMod("island.gather.fishing", (fishing,), card="资源"),
             _StubMod("island.gather.diving", (diving,), card="资源"),
@@ -842,7 +859,7 @@ async def test_post_factory_gather_refreshes_hud_and_only_enters_subscenes_below
 
     reg = ModuleRegistry(
         (
-            _StubMod("island.factory", (factory_produce,), card="工厂"),
+            _StubMod("island.factory", (factory_produce,), card="工厂", wakeup_delegate=IslandFactoryModule()),
             salvage_mod,
             fishing_mod,
             diving_mod,

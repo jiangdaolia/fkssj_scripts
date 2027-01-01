@@ -1294,7 +1294,7 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
     assert pass2_bldgs["选种厂"].long_idle_queued == {"小麦种子": 1}
     assert set(pass2_bldgs["兵工厂"].long_idle_queued.keys()) <= {"耐火砖"}
 
-    # 5) 「工厂」卡片投影：严禁伪造 endsAt，包含净需求缺口表与当日实测秒产清单表
+    # 5) 「工厂」卡片投影：严禁伪造 endsAt，包含模块需求表与当日实测秒产清单表
     cards = assembler.assemble_cards(ctx)
     fac_card = cards["工厂"]
     assert "metrics" not in fac_card["layout"]
@@ -1854,9 +1854,7 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     import ast
 
     from backend.engine.modules.island import (
-        _fulfillment_helpers,
         _supply_helpers,
-        _vision_helpers,
         basic,
         building,
         factory,
@@ -1879,24 +1877,25 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
         salvage as gather_salvage,
         subscene as gather_subscene,
     )
+    from backend.engine.shared import fulfillment as shared_fulfillment
+    from backend.engine.shared import modals as shared_modals
+    from backend.engine.shared import vision_io as shared_vision_io
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
     from backend.vision.calibration import check_forbidden_click
 
     # --- 1. 架构隔离与静态付费硬黑名单全量坐标审计 ---
-    assert _supply_helpers.safe_click is _vision_helpers.safe_click
-    assert _supply_helpers.click_verified_modal_control is _vision_helpers.click_verified_modal_control
-    assert _supply_helpers.dismiss_shortage_modal_if_present is _vision_helpers.dismiss_shortage_modal_if_present
-    assert _fulfillment_helpers.click_point is _vision_helpers.safe_click
-    assert _fulfillment_helpers.click_verified_modal_control is _vision_helpers.click_verified_modal_control
-    assert _fulfillment_helpers.dismiss_shortage_modal_if_present is _vision_helpers.dismiss_shortage_modal_if_present
+    assert shared_modals.safe_click is shared_vision_io.safe_click
+    assert shared_modals.click_verified_modal_control is shared_vision_io.click_verified_modal_control
+    assert shared_modals.SHORTAGE_MODAL_CLOSE_X_PT == shared_vision_io.SHORTAGE_MODAL_CLOSE_X_PT
     module_files = [
-        Path(_vision_helpers.__file__),
+        Path(shared_vision_io.__file__),
+        Path(shared_modals.__file__),
+        Path(shared_fulfillment.__file__),
         Path(_supply_helpers.__file__),
-        Path(_fulfillment_helpers.__file__),
         Path(basic.__file__),
         Path(building.__file__),
-        Path(farm.__file__),
-        Path(factory.__file__),
+        *sorted(Path(farm.__file__).parent.glob("*.py")),
+        *sorted(Path(factory.__file__).parent.glob("*.py")),
         Path(gather.__file__),
         Path(gather_materials.__file__),
         Path(gather_subscene.__file__),
@@ -1919,8 +1918,8 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     for py_path in module_files:
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
         own_mod = (
-            "backend.engine.modules.island.gather"
-            if py_path.parent.name == "gather"
+            f"backend.engine.modules.island.{py_path.parent.name}"
+            if py_path.parent.name in {"gather", "farm", "factory"}
             else f"backend.engine.modules.island.{py_path.stem}"
         )
         for node in ast.walk(tree):
@@ -1934,8 +1933,8 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
 
     # 全部直接点击/拖拽静态坐标必须 100% 零命中 10 类付费硬黑名单
     direct_points: list[tuple[str, tuple[float, float]]] = [
-        ("RED_BACK_PT", _supply_helpers.RED_BACK_PT),
-        ("SAFE_MODAL_DISMISS_PT", _supply_helpers.SAFE_MODAL_DISMISS_PT),
+        ("RED_BACK_PT", shared_vision_io.RED_BACK_PT),
+        ("SAFE_MODAL_DISMISS_PT", shared_vision_io.SAFE_MODAL_DISMISS_PT),
         ("EQUIP_SHORTCUT_PT", _supply_helpers.EQUIP_SHORTCUT_PT),
         ("COMMAND_CENTER_ENTRY_PT", basic.COMMAND_CENTER_ENTRY_PT),
         ("COMMAND_CENTER_APPOINT_TAB_PT", basic.COMMAND_CENTER_APPOINT_TAB_PT),

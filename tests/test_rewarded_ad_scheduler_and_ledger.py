@@ -910,7 +910,7 @@ def test_cli_run_task_max_ads_parsing_exemption_and_external_jump_exit_code(
     import json
 
     from backend.engine.core.window_mutex import FileWindowLockProbe
-    from backend.vision.cli import main as cli_main
+    from backend.cli import main as cli_main
     from backend.vision.templates import VisionTemplateStore
     from backend.vision.testing import build_offline_platform_ports
     from tests.helpers.task_contract_matrix import synthesize_clean_hud_frame

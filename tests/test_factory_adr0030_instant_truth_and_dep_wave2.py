@@ -11,13 +11,16 @@ from backend.engine.core.contracts import TaskOutcomeStatus
 from backend.engine.core.demand_table import OrderedDemandRow
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FactStore
 from backend.engine.factory_production_planner import (
-    Wave2BuildingSnapshot,
     list_unfulfilled_building_instant_items,
-    plan_wave2_buildings,
     select_next_item_for_empty_building,
 )
 from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+from backend.engine.factory_wave2_planner import (
+    Wave2BuildingSnapshot,
+    plan_wave2_buildings,
+)
 from backend.engine.modules.island import factory as fac
+from backend.engine.modules.island.factory import instant_ops as fac_instant_ops
 from backend.engine.modules.island.gather import (
     LIVE_BASIC_MATERIAL_ORDER,
     parse_basic_material_bar,
@@ -446,7 +449,7 @@ def test_adr0030_verify_bound_logs_warning_and_proceeds_to_non_instant_without_d
 
     # 模拟连点返回 0 增长且 OCR 仍读为 48（复核熔断）
     monkeypatch.setattr(
-        fac,
+        fac_instant_ops,
         "_batch_instant_craft_in_place_fac",
         lambda *args, **kwargs: (0, "ok", None, False),
     )

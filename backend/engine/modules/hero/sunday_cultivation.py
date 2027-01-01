@@ -23,20 +23,6 @@ from typing import Any, Literal
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
-from backend.engine.mock_engine import format_shanghai_day
-from backend.engine.modules.activity.weekly_policy import (
-    HERO_RECRUIT_CARD_WEEKLY_SCORE,
-    WEEKLY_DEFAULT_STOP_LOSS_FLOOR,
-    WEEKLY_DEFAULT_TIER_LADDER,
-    WeeklyGatingDecision,
-    get_hero_starup_score,
-    persist_module_daily_state,
-    plan_weekly_tiered_target,
-    read_module_daily_state,
-    read_weekly_score_record,
-    record_weekly_estimated_score,
-)
-from backend.engine.modules.hero._batch_recruit_vision import probe_ticket_balance
 from backend.engine.modules.hero._star_up_vision import (
     HERO_DETAIL_NEXT_ARROW_SAFE_PT,
     HERO_LIST_FIRST_CARD_SAFE_PT,
@@ -47,17 +33,17 @@ from backend.engine.modules.hero._star_up_vision import (
     is_hero_in_whitelist,
     probe_hero_starup_detail,
 )
-from backend.engine.modules.hero.ad_recruit import (
+from backend.engine.shared.recruit import (
     HERO_MAIN_RECRUIT_BTN_ROI,
     HERO_RECRUIT_ENTER_SAFE_PT,
     HERO_TAB_SAFE_PT,
+    claim_recruit_task_chest_if_ready,
+    probe_ticket_balance,
+    run_shared_batch_recruit,
     verify_recruit_panel_context,
 )
-from backend.engine.modules.hero._batch_recruit_runner import (
-    claim_recruit_task_chest_if_ready,
-    run_shared_batch_recruit,
-)
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.time_utils import format_shanghai_day
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     capture_frame,
     is_clean_hud_frame as _is_clean_hud,
@@ -66,6 +52,18 @@ from backend.engine.modules.island._vision_helpers import (
     raise_if_interrupted,
     require_ports,
     safe_click,
+)
+from backend.engine.shared.weekly_policy import (
+    HERO_RECRUIT_CARD_WEEKLY_SCORE,
+    WEEKLY_DEFAULT_STOP_LOSS_FLOOR,
+    WEEKLY_DEFAULT_TIER_LADDER,
+    WeeklyGatingDecision,
+    get_hero_starup_score,
+    persist_module_daily_state,
+    plan_weekly_tiered_target,
+    read_module_daily_state,
+    read_weekly_score_record,
+    record_weekly_estimated_score,
 )
 from backend.vision.ports import CapturedFrame
 from backend.vision.rewarded_ad import CONGRATS_SAFE_BLANK_PT, probe_ad_frame

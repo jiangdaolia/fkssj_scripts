@@ -9,10 +9,10 @@ import cv2
 import numpy as np
 import pytest
 
+from backend.engine.assembly import build_default_fact_store
 from backend.engine.core import (
     CycleContext,
     FactScope,
-    FactStore,
     ModuleRegistry,
     SharedResourceLedger,
     TaskPipelineExecutor,
@@ -280,7 +280,7 @@ async def _run_modular_stage2(
         demand_table=demand_table,
     )
     ctx.ledger = ledger
-    fact_store = FactStore.with_builtin_providers(
+    fact_store = build_default_fact_store(
         day_key=ctx.day_key,
         epoch=safety.epoch,
         clock_fn=bundle.clock.now_ms,

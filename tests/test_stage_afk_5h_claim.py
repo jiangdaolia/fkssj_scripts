@@ -18,15 +18,15 @@ from backend.engine.core.fact_store import FactStore
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.core.scheduler import TaskScheduler
-from backend.engine.modules.battle._stage_afk_common import (
+from backend.engine.shared.stage_afk import (
     HANGUP_CLOSE_X_PT,
     HANGUP_CONGRATS_DISMISS_PT,
     HANGUP_FREE_CLAIM_BTN_PT,
     HANGUP_MODAL_FULL_ROI,
-    RED_BACK_PT,
     STAGE_BOTTOM_TAB_PT,
     STAGE_HANGUP_TV_PT,
 )
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.modules.welfare.daily import (
     FIVE_HOUR_BASE_MS,
     FIVE_HOUR_JITTER_RATIO,
@@ -40,25 +40,33 @@ from backend.engine.modules.welfare.daily import (
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
+from backend.engine.core.contracts import (
+    WakeupCandidate,
+    WakeupQueryView,
+    select_earliest_wakeup,
+)
+from backend.engine.core.loop_policy import (
+    ANTIQUE_CORE_ALLOWED_MODULE_IDS,
     ARENA_ALLOWED_MODULE_IDS,
+    BUILDING_BUBBLES_ALLOWED_TASK_IDS,
     CITY_WAR_ALLOWED_MODULE_IDS,
+    CORE_ECONOMY_ALLOWED_MODULE_IDS,
+    DAILY_TASKS_ALLOWED_TASK_IDS,
+    EQUIP_ALLOWED_MODULE_IDS,
     FLOATER_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
     HERO_GROWTH_ALLOWED_MODULE_IDS,
     HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
-    EQUIP_ALLOWED_MODULE_IDS,
-    PET_BREED_ALLOWED_MODULE_IDS,
-    TREASURE_LOOT_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
+    ORDER_MODULES_ALLOWED_MODULE_IDS,
+    PET_BREED_ALLOWED_MODULE_IDS,
     RADAR_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
     STAGE_AFK_ALLOWED_TASK_IDS,
-    THREE_MODULE_ALLOWED_MODULE_IDS,
+    TREASURE_LOOT_ALLOWED_MODULE_IDS,
+    TRIAL_ALLOWED_MODULE_IDS,
     build_single_module_loop_policy,
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_idle_chest_due_ms,
 )
 from backend.store.database import StateStore
 from backend.vision.calibration import DEFAULT_CALIBRATION
@@ -113,16 +121,8 @@ def test_app_default_single_module_policy_allows_only_idle_chest_task_from_welfa
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
 
-    from backend.engine.three_module_loop import (
-        ANTIQUE_CORE_ALLOWED_MODULE_IDS,
-        BUILDING_BUBBLES_ALLOWED_TASK_IDS,
-        DAILY_TASKS_ALLOWED_TASK_IDS,
-        ORDER_MODULES_ALLOWED_MODULE_IDS,
-        TRIAL_ALLOWED_MODULE_IDS,
-    )
-
     assert policy.allowed_module_ids == (
-        *THREE_MODULE_ALLOWED_MODULE_IDS,
+        *CORE_ECONOMY_ALLOWED_MODULE_IDS,
         *REWARDED_AD_ALLOWED_MODULE_IDS,
         *MUSEUM_ALLOWED_MODULE_IDS,
         *EQUIP_ALLOWED_MODULE_IDS,
@@ -153,10 +153,10 @@ def test_app_default_single_module_policy_allows_only_idle_chest_task_from_welfa
     assert policy.is_task_allowed("island.building", "island.building:facility_bubbles") is True
     assert policy.is_task_allowed("island.building", "island.building:collector") is False
 
-    # 未显式传入 include_stage_afk 时严格保持纯净三模块白名单
+    # 未显式传入 include_stage_afk 时严格保持纯净基础经济白名单
     pure_cfg = RealSchedulerConfig.for_single_module_loop()
     assert pure_cfg.cycle_loop_policy is not None
-    assert pure_cfg.cycle_loop_policy.allowed_module_ids == THREE_MODULE_ALLOWED_MODULE_IDS
+    assert pure_cfg.cycle_loop_policy.allowed_module_ids == CORE_ECONOMY_ALLOWED_MODULE_IDS
     assert pure_cfg.cycle_loop_policy.allowed_task_ids == ()
 
 
@@ -380,33 +380,36 @@ def test_idle_chest_due_resolution_and_quiescent_wakeup_min_and_pause_guard(
     cfg_on = {"battle": {"stage": {"afk": {"enabled": True}}}, "welfare": {"otherRewards": False}}
     cfg_off = {"battle": {"stage": {"afk": {"enabled": False}}}, "welfare": {"otherRewards": False}}
 
-    assert (
-        resolve_earliest_idle_chest_due_ms(
-            None,
+    daily_mod = WelfareDailyModule()
+    cand_on = daily_mod.resolve_next_wakeup(
+        WakeupQueryView(
+            now_ms=now_ms,
             runtime_state={"idleChestNextDueAt": due_30m},
             desired_config=cfg_on,
-            now_ms=now_ms,
         )
-        == due_30m
     )
+    assert cand_on is not None and cand_on.wake_at_ms == due_30m
     assert (
-        resolve_earliest_idle_chest_due_ms(
-            None,
-            runtime_state={"idleChestNextDueAt": due_30m},
-            desired_config=cfg_off,
-            now_ms=now_ms,
+        daily_mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                runtime_state={"idleChestNextDueAt": due_30m},
+                desired_config=cfg_off,
+            )
         )
         is None
     )
 
-    wake_ts, source = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=due_2h,
-        earliest_museum_ms=due_2h,
-        earliest_idle_chest_ms=due_30m,
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=due_2h, source="factory_shortest"),
+            WakeupCandidate(wake_at_ms=due_2h, source="museum_due"),
+            cand_on,
+        ]
     )
-    assert wake_ts == due_30m
-    assert source == "idle_chest_due"
+    assert winner is not None
+    assert winner.wake_at_ms == due_30m
+    assert winner.source == "idle_chest_due"
 
     # RealExecutionEngine 独立循环休眠窗口校验（含暂停与降级排除）
     store_db = StateStore(tmp_path / "wake_idle.db")
@@ -480,8 +483,8 @@ def test_idle_chest_due_resolution_and_quiescent_wakeup_min_and_pause_guard(
     assert t_reg_d == due_2h
     assert next_wake_d == due_2h
 
-    # CycleLoopPolicy 精确测试：未放行 idle_chest 时返回 None
-    policy_without = CycleLoopPolicy(allowed_module_ids=THREE_MODULE_ALLOWED_MODULE_IDS)
+    # CycleLoopPolicy 精确测试：未放行 idle_chest 时返回 False
+    policy_without = CycleLoopPolicy(allowed_module_ids=CORE_ECONOMY_ALLOWED_MODULE_IDS)
     assert policy_without.is_task_allowed("welfare.daily", "welfare.daily:idle_chest") is False
 
 

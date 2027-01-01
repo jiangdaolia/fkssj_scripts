@@ -70,27 +70,27 @@ from backend.engine.modules.activity._week_order_vision import (
     WeekOrderPanelSnapshot,
     observe_week_order_panel,
 )
-from backend.engine.modules.island._fulfillment_helpers import (
-    RED_BACK_PT,
+from backend.engine.shared.fulfillment import (
     build_demand_recheck_waiting_draft,
     build_modal_table_demands,
     clear_consumer_demands,
     find_higher_priority_active_demand_sources,
     set_consumer_demands,
 )
-from backend.engine.modules.island._shortage_modal import (
+from backend.engine.shared.modals import (
     SHORTAGE_LIST_ROI,
     close_shortage_modal_verified,
     dismiss_congrats_modal_if_present,
+    dismiss_shortage_modal_if_present,
     is_congrats_modal,
     is_shortage_modal_open,
     read_shortage_modal_deficits,
     save_unknown_item_crop_best_effort,
 )
-from backend.engine.modules.island._supply_helpers import live_now_ms
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.time_utils import live_now_ms
+from backend.engine.shared.vision_io import (
+    RED_BACK_PT,
     capture_frame,
-    dismiss_shortage_modal_if_present,
     is_clean_hud_frame as _is_clean_hud,
     post_click_settle_s as _settle_s,
     raise_if_interrupted,

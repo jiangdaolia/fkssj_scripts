@@ -1,0 +1,121 @@
+"""基地生产建筑常量、ROI 坐标与阈值布局（L0 叶模块，零同包依赖）。"""
+
+from __future__ import annotations
+
+from backend.engine.modules.island._supply_helpers import FACTORY_TITLE_ROI
+from backend.engine.modules.island._wakeup_helpers import (
+    DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S,
+)
+
+FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
+FACT_BASIC_FIXED_REDUCTION: str = "island.basic:fixed_reduction"
+_STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
+START_FACTORY_PT: tuple[float, float] = (680.0, 1220.0)
+FALLBACK_START_FACTORY_PT: tuple[float, float] = (495.0, 1362.0)
+FACTORY_PREV_ARROW_PT: tuple[float, float] = (42.0, 395.0)
+FACTORY_NEXT_ARROW_PT: tuple[float, float] = (852.0, 395.0)
+FACTORY_CLAIMABLE_PT: tuple[float, float] = (720.0, 580.0)
+FACTORY_CLAIMABLE_ROI: tuple[int, int, int, int] = (620, 560, 840, 690)
+FACTORY_DETAIL_ROI: tuple[int, int, int, int] = (220, 1260, 500, 1440)
+FACTORY_INGREDIENTS_ROI: tuple[int, int, int, int] = (460, 1260, 860, 1445)
+FACTORY_QUEUE_ROI: tuple[int, int, int, int] = (110, 795, 845, 920)
+FACTORY_SLOT1_COUNTDOWN_ROI: tuple[int, int, int, int] = (40, 895, 160, 945)
+FACTORY_RECIPE_COL_X1S: tuple[int, ...] = (82, 234, 386, 538, 690)
+FACTORY_RECIPE_COL_X2S: tuple[int, ...] = (205, 355, 506, 657, 808)
+FACTORY_RECIPE_ROW_Y1S: tuple[int, ...] = (956, 1104)
+FACTORY_RECIPE_ROW_Y2S: tuple[int, ...] = (1086, 1234)
+FACTORY_RECIPE_SLOT_XS: tuple[float, ...] = (143.0, 294.0, 446.0, 597.0, 725.0)
+FACTORY_RECIPE_SLOT_YS: tuple[float, ...] = (1030.0, 1155.0)
+FACTORY_RECIPE_SCROLL_FROM_PT: tuple[float, float] = (447.0, 1180.0)
+FACTORY_RECIPE_SCROLL_TO_PT: tuple[float, float] = (447.0, 980.0)
+FACTORY_QUEUE_SLOT_XS: tuple[int, ...] = (46, 184, 322, 460, 598, 736)
+FACTORY_QUEUE_SLOT_Y1 = 798
+FACTORY_QUEUE_SLOT_Y2 = 902
+FACTORY_QUEUE_SLOT_W = 108
+FACTORY_PRODUCE_DURATION_ROI: tuple[int, int, int, int] = (560, 1455, 860, 1530)
+DEFAULT_FACTORY_POST_CLICK_SETTLE_S: float = 0.10
+DEFAULT_FACTORY_CLAIM_BUBBLE_SETTLE_S: float = 0.18
+DEFAULT_INSTANT_STAY_INTERVAL_S = 10.0
+DEFAULT_INSTANT_ANIMATION_PROBE_S: float = 3.0
+DEFAULT_INSTANT_PACED_INTERVAL_S: tuple[float, float] = (0.22, 0.36)
+DEFAULT_INSTANT_PACED_CHECK_EVERY: int = 6
+DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS: int = 5
+DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S: float = 5.0
+DEFAULT_INSTANT_VERIFY_MAX_ROUNDS: int = 3
+FACTORY_PRODUCE_BTN_PT: tuple[float, float] = (670.0, 1568.0)
+FACTORY_TOAST_ROI: tuple[int, int, int, int] = (200, 600, 700, 700)
+MAX_FACTORY_LOOP_STEPS = 24
+DEFAULT_FACTORY_QUEUE_CAPACITY = 6
+MAX_IDLE_INSTANT_PER_BUILDING = 10
+MAX_PROBE_ITEM_NO_CHANGE_RETRIES = 2
+MAX_RING_NAV_FAIL_RETRIES = 2
+_HUMAN_YIELD_SIGNALS: frozenset[str] = frozenset(
+    {
+        "human_input",
+        "human_yield",
+        "user_input",
+        "human_takeover",
+        "manual_pause",
+        "window_closed",
+        "screen_locked",
+        "emergency_stop",
+        "takeover_pending",
+        "foreground_lost",
+        "startup_human_active",
+        "wake_background_not_idle",
+    }
+)
+FACTORY_TITLE_RECAPTURE_DELAY_S: float = 0.5
+FACTORY_TITLE_RECAPTURE_MAX_ATTEMPTS: int = 5
+_DIRECT_ENTRY_MISSED_KEYS: set[tuple[int, str, tuple[float, float]]] = set()
+
+__all__ = [
+    "DEFAULT_FACTORY_CLAIM_BUBBLE_SETTLE_S",
+    "DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S",
+    "DEFAULT_FACTORY_POST_CLICK_SETTLE_S",
+    "DEFAULT_FACTORY_QUEUE_CAPACITY",
+    "DEFAULT_INSTANT_ANIMATION_PROBE_S",
+    "DEFAULT_INSTANT_PACED_CHECK_EVERY",
+    "DEFAULT_INSTANT_PACED_INTERVAL_S",
+    "DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S",
+    "DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS",
+    "DEFAULT_INSTANT_STAY_INTERVAL_S",
+    "DEFAULT_INSTANT_VERIFY_MAX_ROUNDS",
+    "FACTORY_CLAIMABLE_PT",
+    "FACTORY_CLAIMABLE_ROI",
+    "FACTORY_DETAIL_ROI",
+    "FACTORY_INGREDIENTS_ROI",
+    "FACTORY_NEXT_ARROW_PT",
+    "FACTORY_PREV_ARROW_PT",
+    "FACTORY_PRODUCE_BTN_PT",
+    "FACTORY_PRODUCE_DURATION_ROI",
+    "FACTORY_QUEUE_ROI",
+    "FACTORY_QUEUE_SLOT_W",
+    "FACTORY_QUEUE_SLOT_XS",
+    "FACTORY_QUEUE_SLOT_Y1",
+    "FACTORY_QUEUE_SLOT_Y2",
+    "FACTORY_RECIPE_COL_X1S",
+    "FACTORY_RECIPE_COL_X2S",
+    "FACTORY_RECIPE_ROW_Y1S",
+    "FACTORY_RECIPE_ROW_Y2S",
+    "FACTORY_RECIPE_SCROLL_FROM_PT",
+    "FACTORY_RECIPE_SCROLL_TO_PT",
+    "FACTORY_RECIPE_SLOT_XS",
+    "FACTORY_RECIPE_SLOT_YS",
+    "FACTORY_SLOT1_COUNTDOWN_ROI",
+    "FACTORY_TITLE_RECAPTURE_DELAY_S",
+    "FACTORY_TITLE_RECAPTURE_MAX_ATTEMPTS",
+    "FACTORY_TITLE_ROI",
+    "FACTORY_TOAST_ROI",
+    "FACT_BASIC_FIXED_REDUCTION",
+    "FACT_FACTORY_SNAPSHOT",
+    "FALLBACK_START_FACTORY_PT",
+    "MAX_FACTORY_LOOP_STEPS",
+    "MAX_IDLE_INSTANT_PER_BUILDING",
+    "MAX_PROBE_ITEM_NO_CHANGE_RETRIES",
+    "MAX_RING_NAV_FAIL_RETRIES",
+    "START_FACTORY_PT",
+    "_DIRECT_ENTRY_MISSED_KEYS",
+    "_HUMAN_YIELD_SIGNALS",
+    "_STAGE1_CAMERA_RESET_KEY",
+]

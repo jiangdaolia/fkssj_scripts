@@ -25,7 +25,7 @@ from backend.engine.core.contracts import (
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.runner import StandaloneTaskRunner
 from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.island._vision_helpers import RED_BACK_PT, SAFE_MODAL_DISMISS_PT
+from backend.engine.shared.vision_io import RED_BACK_PT, SAFE_MODAL_DISMISS_PT
 from backend.engine.modules.island.building import (
     FACILITY_BUBBLE_ROI,
     RESOURCE_COLLECTOR_ROI,

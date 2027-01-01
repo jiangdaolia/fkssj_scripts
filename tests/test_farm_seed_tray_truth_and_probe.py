@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.modules.island._farm_grid import PreopenedEmptyPlot
-from backend.engine.modules.island._farm_vision import (
+from backend.engine.modules.island.farm.grid import PreopenedEmptyPlot
+from backend.engine.modules.island.farm.vision import (
     FARM_HEADER_ROI,
     FARM_NEIGHBOR_NW_PT,
     FARM_NEIGHBOR_SW_PT,

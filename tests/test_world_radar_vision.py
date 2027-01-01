@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 import pytest
 
-from backend.engine.modules.world.radar_vision import (
+from backend.engine.modules.world.radar.vision import (
     ICON_BITMAPS,
     LevelProgress,
     RadarEventType,
@@ -230,7 +230,7 @@ def test_detect_radar_pins_recognizes_siren_dolphin_rescue_as_other_event() -> N
 
 def test_detect_radar_pins_recognizes_horned_louis_pin_without_selected_false_positive() -> None:
     """实机 8 级回归：双角路易斯图钉宽 109×高 92 不得被误判为 `selected`（正圆 118×118），且直认 FIXED/路易斯的行踪。"""
-    from backend.engine.modules.world.radar_vision import _LOUIS_SKULL_BITMAP
+    from backend.engine.modules.world.radar.vision import _LOUIS_SKULL_BITMAP
 
     frame = make_radar_map_frame(STORE)
     cx, cy = 671, 1073
@@ -425,9 +425,9 @@ def test_41_fixture_frames_refugee_green_digit_whitelist_passes(frame_id: str) -
     frames = load_world_radar_frames()
     rig = build_world_rig(frames=frames, start=frame_id, register_fixture_ocr=True)
     frame = rig.bundle.window.capture_frame()
-    from backend.engine.modules.world import _io
+    from backend.engine.shared.vision_io import ocr_lines_abs
 
-    lines = _io.ocr_lines(rig.ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
+    lines = ocr_lines_abs(rig.ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
     assessment = assess_refugee_popup_sufficiency(frame.frame_bgr, lines)
     assert assessment.sufficient is True
     assert assessment.slot_count == 2

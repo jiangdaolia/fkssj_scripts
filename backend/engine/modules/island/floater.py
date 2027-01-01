@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
@@ -35,18 +34,22 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
 )
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.core.time_window import (
     SECOND_HALF_HOUR_WINDOW_REASON,
     align_to_second_half_hour_ms,
 )
-from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.shared.time_utils import format_shanghai_hhmmss
 from backend.engine.modules.island._floater_patrol import run_sea_patrol_salvage
-from backend.engine.modules.island._supply_helpers import (
+from backend.engine.modules.island._wakeup_helpers import extract_positive_int
+from backend.engine.shared.vision_io import (
     ocr_roi,
     raise_if_interrupted,
     require_ports,
+    sync_runtime_state_to_ctx,
 )
 from backend.engine.modules.island.gather.materials import (
     RAW_MATERIAL_BAR_ROI,
@@ -54,6 +57,7 @@ from backend.engine.modules.island.gather.materials import (
     build_resource_card_base_header_stats,
     parse_basic_material_bar,
 )
+from backend.engine.modules.island.hud_facts import HudBaselineFactProvider
 from backend.engine.pipeline_types import BasicMaterialStatus, FloaterScanResult
 from backend.vision.ports import CapturedFrame
 
@@ -67,13 +71,6 @@ FLOATER_STREAM_TIMEOUT_S = 0.5
 FLOATER_CLICK_SETTLE_S = 0.05
 FLOATER_SEA_ANCHOR = "full_sea"
 BASIC_RAW_MATERIAL_COUNT = 7
-
-
-def _format_shanghai_hhmmss(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
 
 
 def _is_floater_enabled_from_config(desired_config: Mapping[str, Any] | None) -> bool:
@@ -202,6 +199,41 @@ class IslandFloaterScanTask(BaseAutonomousTask):
         # ADR-0033：每 3 小时无条件巡海打捞全量目标（含特殊漂浮物/浮标/激励广告浮物），不再因基础原料满仓跳过
         return TaskEligibility.runnable()
 
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        if not view.is_task_allowed("island.floater", self.descriptor.task_id):
+            return None
+        # 与引擎默认 5~10 分钟随机休眠分支（cycle_loop_policy=None）保持行为等价：
+        # 漂浮物作为 P3 背景巡海任务，仅在单模块独立循环或最短生产唤醒策略下参与休眠唤醒汇聚。
+        policy = view.cycle_loop_policy
+        if not view.independent_module_loops and not (
+            policy is not None and policy.use_shortest_production_wakeup
+        ):
+            return None
+        if not _is_floater_enabled_from_config(view.desired_config):
+            return None
+        candidates: list[int] = []
+        raw_out = view.get_module_output("island.floater:scan")
+        if raw_out is None:
+            raw_out = view.get_module_output("island.floater")
+        due_out = extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
+        if due_out is not None:
+            candidates.append(due_out)
+
+        rt_due = _resolve_next_due_from_runtime(view.runtime_state)
+        if rt_due is not None:
+            candidates.append(rt_due)
+
+        future = [ts for ts in candidates if ts > int(view.now_ms)]
+        if not future:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=min(future),
+            source="floater_due",
+            reason="外海漂浮物冷却到期唤醒",
+            module_id="island.floater",
+            task_id=self.descriptor.task_id,
+        )
+
     @staticmethod
     def _record_result(ctx: TaskExecutionContext, result: FloaterScanResult) -> None:
         ctx.set_output("island.floater", result)
@@ -245,7 +277,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             return TaskExecutionDraft.waiting_schedule(
                 next_due,
                 persistent=True,
-                wait_summary=f"下次 {_format_shanghai_hhmmss(next_due)}",
+                wait_summary=f"下次 {format_shanghai_hhmmss(next_due)}",
                 claimed_made_progress=False,
             )
 
@@ -263,7 +295,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             return TaskExecutionDraft.waiting_schedule(
                 window_start,
                 persistent=True,
-                wait_summary=f"避开前半小时抢船，下次 {_format_shanghai_hhmmss(window_start)}",
+                wait_summary=f"避开前半小时抢船，下次 {format_shanghai_hhmmss(window_start)}",
                 claimed_made_progress=False,
             )
 
@@ -360,9 +392,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             rt_copy["floaterLastScannedAt"] = scanned_at
             rt_copy["floaterNextDueAt"] = new_next_due
             ctx.runtime_state = rt_copy
-        legacy = ctx.as_legacy_cycle_context()
-        if legacy is not None:
-            legacy.runtime_state = dict(ctx.runtime_state)
+        sync_runtime_state_to_ctx(ctx, ctx.runtime_state)
 
         res = FloaterScanResult(
             enabled=True,
@@ -379,7 +409,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             return TaskExecutionDraft.waiting_schedule(
                 new_next_due,
                 persistent=True,
-                wait_summary=f"外海巡扫无漂浮物，下次 {_format_shanghai_hhmmss(new_next_due)}",
+                wait_summary=f"外海巡扫无漂浮物，下次 {format_shanghai_hhmmss(new_next_due)}",
                 claimed_made_progress=False,
                 verified_noop=True,
                 verified_noop_reason="no_floater_detected",
@@ -398,7 +428,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
         return TaskExecutionDraft.waiting_schedule(
             int(new_next_due),
             persistent=True,
-            wait_summary=f"下次 {_format_shanghai_hhmmss(new_next_due)}",
+            wait_summary=f"下次 {format_shanghai_hhmmss(new_next_due)}",
             claimed_made_progress=True,
             action_evidences=patrol.evidences,
             event=TaskEventContribution(
@@ -442,6 +472,9 @@ class IslandFloaterModule(BaseGameplayModule):
     def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
         return self.tasks
 
+    def fact_providers(self) -> tuple[HudBaselineFactProvider, ...]:
+        return (HudBaselineFactProvider(),)
+
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()
         raw_out = ctx.get_module_output("island.floater:scan")
@@ -473,13 +506,13 @@ class IslandFloaterModule(BaseGameplayModule):
                 )
                 latest_desc = (
                     f"处理 {res.frames_processed} 帧 · 检出 {res.floaters_detected} 个 · "
-                    f"下次巡海 {_format_shanghai_hhmmss(next_due)}"
+                    f"下次巡海 {format_shanghai_hhmmss(next_due)}"
                 )
             elif res.skipped_reason:
                 floater_label = f"已跳过({res.skipped_reason})"
                 latest_title = f"外海漂浮物本轮已跳过（{res.skipped_reason}）"
                 latest_desc = (
-                    f"下次巡海 {_format_shanghai_hhmmss(next_due)}"
+                    f"下次巡海 {format_shanghai_hhmmss(next_due)}"
                     if next_due
                     else f"外海漂浮物：{floater_label}"
                 )
@@ -503,10 +536,10 @@ class IslandFloaterModule(BaseGameplayModule):
                 {
                     "label": "外海漂浮物冷却",
                     "value": (
-                        f"上次 {_format_shanghai_hhmmss(last_scanned)} · 下次巡海 {_format_shanghai_hhmmss(next_due)}"
+                        f"上次 {format_shanghai_hhmmss(last_scanned)} · 下次巡海 {format_shanghai_hhmmss(next_due)}"
                         if (last_scanned and next_due)
                         else (
-                            f"下次巡海 {_format_shanghai_hhmmss(next_due)}"
+                            f"下次巡海 {format_shanghai_hhmmss(next_due)}"
                             if next_due
                             else floater_label
                         )

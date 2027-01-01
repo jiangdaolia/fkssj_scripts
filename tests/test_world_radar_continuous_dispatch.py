@@ -10,8 +10,8 @@ import pytest
 from backend.engine.core.contracts import TaskOutcomeStatus
 from backend.engine.modules.world.fleet_state import FleetSlot, FleetState, WorldFleetStatus
 from backend.engine.modules.world.radar import WORLD_RADAR_TASK_ID
-from backend.engine.modules.world.radar_vision import RadarPinState, RadarQuality
-from backend.engine.modules.world.radar_wait import (
+from backend.engine.modules.world.radar.vision import RadarPinState, RadarQuality
+from backend.engine.modules.world.radar.wait import (
     IN_MAP_MAX_SINGLE_WAIT_S,
     MARCH_WAKE_BUFFER_S,
     POPUP_COUNTDOWN_BUFFER_S,
@@ -752,7 +752,10 @@ def test_world_io_settle_scales_half_and_preserves_zero(tmp_path: Path) -> None:
     from dataclasses import replace
 
     from backend.engine.core.context import ExecutionTuningConfig
-    from backend.engine.modules.world import _io
+    from backend.engine.shared.vision_io import (
+        WORLD_POST_CLICK_SETTLE_SCALE,
+        post_click_settle_s,
+    )
 
     sim = _RealtimeMarchSim(
         pins=[],
@@ -761,7 +764,9 @@ def test_world_io_settle_scales_half_and_preserves_zero(tmp_path: Path) -> None:
         refresh_text="下次刷新时间 02:00:00",
     )
     _, _, ctx_default, _, _ = _mount_sim(tmp_path / "default", sim)
-    assert _io.settle_s(ctx_default) == pytest.approx(0.10)
+    assert post_click_settle_s(
+        ctx_default, scale=WORLD_POST_CLICK_SETTLE_SCALE
+    ) == pytest.approx(0.10)
 
     ctx_zero = replace(ctx_default, tuning=ExecutionTuningConfig(post_click_settle_s=0.0))
-    assert _io.settle_s(ctx_zero) == 0.0
+    assert post_click_settle_s(ctx_zero, scale=WORLD_POST_CLICK_SETTLE_SCALE) == 0.0

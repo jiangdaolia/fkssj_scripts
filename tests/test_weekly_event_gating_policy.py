@@ -10,7 +10,7 @@ from typing import Any
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import EligibilityView
 from backend.engine.mock_engine import SHANGHAI_TZ, format_shanghai_day
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.weekly_policy import (
     ANTIQUE_STARUP_WEEKLY_SCORES,
     EQUIP_WEEKLY_SCORES,
     HERO_RECRUIT_CARD_WEEKLY_SCORE,
@@ -386,7 +386,7 @@ def test_weekly_custom_score_zero_suppresses_immediately() -> None:
 
 def test_shared_plan_weekly_tiered_target_unifies_custom_unlimited_time_and_downgrade() -> None:
     """Standards Smell 1：共享阶梯降档纯函数对 time/unlimited/custom/24000->20000->16000/16000 止损行为一致。"""
-    from backend.engine.modules.activity.weekly_policy import plan_weekly_tiered_target
+    from backend.engine.shared.weekly_policy import plan_weekly_tiered_target
 
     # 1. time 与 unlimited 均豁免 16,000 底线
     p_time = plan_weekly_tiered_target(

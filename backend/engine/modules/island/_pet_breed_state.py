@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime, timedelta
 from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.time_utils import (
+    format_shanghai_hhmmss as format_op_time,
+    next_shanghai_midnight_ms as _shared_next_shanghai_midnight_ms,
+    today_shanghai_str,
+)
+from backend.engine.shared.vision_io import sync_runtime_state_to_ctx
+from backend.engine.shared.weekly_policy import (
     WeeklyGatingDecision,
     read_module_cooldown_ms,
 )
@@ -26,18 +30,8 @@ from backend.engine.modules.island._pet_breed_vision import (
 PET_BREED_RUNTIME_SNAPSHOT_KEY = "petBreedSnapshot"
 
 
-def today_shanghai_str(now_ms: int) -> str:
-    return datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%Y-%m-%d")
-
-
 def next_shanghai_midnight_ms(now_ms: int) -> int:
-    dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
-    next_day = (dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return int(next_day.timestamp() * 1000) + 5_000
-
-
-def format_op_time(now_ms: int) -> str:
-    return datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%H:%M:%S")
+    return _shared_next_shanghai_midnight_ms(now_ms, buffer_ms=5_000)
 
 
 def read_stored_next_due_ms(
@@ -402,14 +396,7 @@ async def persist_pet_breed_state(
     updated_rt["cooldowns"] = merged_cooldowns
     updated_rt["daily_state"] = daily_state_all
     updated_rt[PET_BREED_RUNTIME_SNAPSHOT_KEY] = snap_dict
-    ctx.runtime_state = updated_rt
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
+    sync_runtime_state_to_ctx(ctx, updated_rt)
 
 
 def update_gene_slots_from_obs(

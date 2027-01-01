@@ -14,7 +14,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from backend.engine.core.contracts import EligibilityView
 from backend.engine.core.demand_table import ModuleDemandTable
-from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.core.time_window import format_shanghai_day
 from backend.engine.protocol import EngineSink
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG, RecipeNode
 from backend.engine.safety_runtime import (

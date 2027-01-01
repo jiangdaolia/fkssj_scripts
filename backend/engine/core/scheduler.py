@@ -14,10 +14,6 @@ from backend.engine.core.context import (
     SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY,
     CycleContext,
 )
-from backend.engine.modules.city_war.loop_logic import (
-    current_city_war_window_end_ms,
-    is_city_war_exclusive_active,
-)
 from backend.engine.core.contracts import (
     AutonomousTaskUnit,
     CycleLoopPolicy,
@@ -36,20 +32,22 @@ from backend.engine.core.contracts import (
     TaskPipelineReport,
     TaskRole,
     TaskState,
-    WaitingReason,
 )
 from backend.engine.core.demand_table import (
     SCHEDULER_PAUSED_TASK_IDS_OUTPUT_KEY,
     ModuleDemandTable,
 )
 from backend.engine.core.executor import TaskPipelineConfig, TaskPipelineExecutor
-from backend.engine.core.fact_store import (
-    FACT_HUD_BASIC_MATERIALS,
-    FACT_HUD_TOP_BAR,
-    FactStore,
-)
+from backend.engine.core.fact_store import FactStore
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.core.scheduler_coordination import FactWakeupCoordinator
+from backend.engine.core.scheduler_policy import (
+    ConfiguredTaskPriority,
+    PriorityPreemptionPolicy,
+    TaskSlot,
+    resolve_configured_task_priorities,
+)
+from backend.engine.core.time_window import format_shanghai_day
 from backend.engine.rewarded_ad_ledger import extract_external_jump_fault
 from backend.engine.safety_runtime import (
     CircuitBreakerReport,
@@ -61,8 +59,6 @@ from backend.vision.ports import OperationInterruptedError
 logger = logging.getLogger(__name__)
 
 PREEMPT_WITHDRAWAL_TIMEOUT_MS = 15_000
-
-_TIER_KEYS: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 
 _MISSING = object()
 
@@ -101,102 +97,6 @@ def detect_changed_task_targets(
                 changed.add(tdesc.task_id)
                 break
     return changed
-
-
-@dataclass(frozen=True)
-class ConfiguredTaskPriority:
-    """单个可排档任务在当前期望配置下的基础优先档位与档内比较键。"""
-
-    configured_tier: PriorityTier
-    intra_tier_order: tuple[int, int, int]
-    removed_from_demand_priority: bool = False
-
-
-def resolve_configured_task_priorities(
-    registry: ModuleRegistry,
-    desired_config: Mapping[str, Any] | None,
-    projection: SchedulingProjection | None = None,
-) -> dict[str, ConfiguredTaskPriority]:
-    """按 `basic.taskPriorities`（稀疏默认 `{}`）+ `demandPriority` 解算各常态任务基础档位与档内顺位。"""
-    cfg = desired_config if isinstance(desired_config, Mapping) else {}
-    basic = cfg.get("basic")
-    raw_tp = basic.get("taskPriorities") if isinstance(basic, Mapping) else None
-    tp_map: Mapping[str, Any] = raw_tp if isinstance(raw_tp, Mapping) else {}
-
-    explicit_slots: dict[str, tuple[PriorityTier, int]] = {}
-    for tier_name in _TIER_KEYS:
-        entries = tp_map.get(tier_name)
-        if not isinstance(entries, (list, tuple)):
-            continue
-        tier_enum = PriorityTier(tier_name)
-        for idx, raw_entry in enumerate(entries):
-            key = str(raw_entry or "").strip()
-            if key and key not in explicit_slots:
-                explicit_slots[key] = (tier_enum, idx)
-
-    island = cfg.get("island")
-    factory_cfg = island.get("factory") if isinstance(island, Mapping) else None
-    raw_dp = factory_cfg.get("demandPriority") if isinstance(factory_cfg, Mapping) else None
-    has_explicit_dp = isinstance(raw_dp, (list, tuple))
-    explicit_dp_list: list[str] = (
-        [str(x).strip() for x in raw_dp if str(x).strip()] if has_explicit_dp else []
-    )
-    active_dp: tuple[str, ...] = (
-        projection.factory.active_demand_priority
-        if projection is not None
-        else tuple(explicit_dp_list)
-    )
-
-    resolved: dict[str, ConfiguredTaskPriority] = {}
-    for tdesc in registry.schedulable_tasks():
-        assert tdesc.default_tier is not None
-        slot = explicit_slots.get(tdesc.priority_group) or explicit_slots.get(tdesc.task_id)
-        if slot is not None:
-            tier_val, slot_idx = slot
-            resolved[tdesc.task_id] = ConfiguredTaskPriority(
-                configured_tier=tier_val,
-                intra_tier_order=(0, slot_idx, tdesc.default_order),
-            )
-            continue
-
-        if tdesc.role is TaskRole.CONSUMER and tdesc.demand_source:
-            ds = tdesc.demand_source
-            if has_explicit_dp and ds not in explicit_dp_list:
-                resolved[tdesc.task_id] = ConfiguredTaskPriority(
-                    configured_tier=PriorityTier.P2,
-                    intra_tier_order=(2, 10_000 + tdesc.default_order, 0),
-                    removed_from_demand_priority=True,
-                )
-                continue
-            if ds in active_dp:
-                dp_idx = active_dp.index(ds)
-                resolved[tdesc.task_id] = ConfiguredTaskPriority(
-                    configured_tier=tdesc.default_tier,
-                    intra_tier_order=(1, dp_idx, tdesc.default_order),
-                )
-                continue
-            if has_explicit_dp and ds in explicit_dp_list:
-                dp_idx = explicit_dp_list.index(ds)
-                resolved[tdesc.task_id] = ConfiguredTaskPriority(
-                    configured_tier=tdesc.default_tier,
-                    intra_tier_order=(1, dp_idx, tdesc.default_order),
-                )
-                continue
-
-        bucket = (
-            2
-            if (
-                tdesc.idle_fill_before_quiescence
-                or tdesc.role is TaskRole.GATHERER
-                or tdesc.tail_in_tier
-            )
-            else 1
-        )
-        resolved[tdesc.task_id] = ConfiguredTaskPriority(
-            configured_tier=tdesc.default_tier,
-            intra_tier_order=(bucket, tdesc.default_order, 0),
-        )
-    return resolved
 
 
 @dataclass(frozen=True)
@@ -272,33 +172,7 @@ class TaskStepRecord:
     duration_ms: int = 0
 
 
-@dataclass
-class _TaskSlot:
-    descriptor: TaskDescriptor
-    reg_order: int
-    manual_paused: bool = False
-    degraded: bool = False
-    degraded_reason: str = ""
-    degraded_day_key: str = ""
-    finish_scope: FinishScope | None = None
-    finished_day_key: str = ""
-    wake_at_ms: int | None = None
-    persistent_schedule: bool = True
-    wait_summary: str = ""
-    waiting_fact_blocked: bool = False
-    fact_wait_summary: str = ""
-    fact_block_reasons: dict[str, str] = field(default_factory=dict)
-    preempted: bool = False
-    resume_context: dict[str, Any] = field(default_factory=dict)
-    ready_since_ms: int = 0
-    ready_seq: int = 0
-    is_running: bool = False
-    running_started_at_ms: int | None = None
-    dwell_started_at_ms: int | None = None
-    preempt_requested_at_ms: int | None = None
-    force_exit_running: bool = False
-    remove_after_running: bool = False
-    manual_trigger_pending: bool = False
+_TaskSlot = TaskSlot
 
 
 class TaskScheduler:
@@ -323,11 +197,13 @@ class TaskScheduler:
         self._ledger: Any = None
         self._demand_table: ModuleDemandTable | None = demand_table
         self._rewarded_ad_ledger: Any = rewarded_ad_ledger
-        self._group_wakeup_resolver = group_wakeup_resolver
         self._fact_store: FactStore = (
             fact_store
             if fact_store is not None
-            else FactStore.with_builtin_providers(clock_fn=clock_fn)
+            else FactStore(
+                clock_fn=clock_fn,
+                providers=registry.fact_providers(),
+            )
         )
         self._executor: TaskPipelineExecutor = (
             executor
@@ -338,23 +214,30 @@ class TaskScheduler:
         )
         self._clock_fn = clock_fn
         self._preempt_timeout_ms = max(1, int(preempt_timeout_ms))
-        self._observe_hud_on_ledger_fresh = bool(observe_hud_on_ledger_fresh)
         self._cycle_loop_policy = cycle_loop_policy
 
-        self._slots: dict[str, _TaskSlot] = {}
+        self._policy = PriorityPreemptionPolicy(
+            registry=registry,
+            cycle_loop_policy=cycle_loop_policy,
+            rewarded_ad_ledger=rewarded_ad_ledger,
+        )
+        self._coordinator = FactWakeupCoordinator(
+            registry=registry,
+            fact_store=self._fact_store,
+            policy=self._policy,
+            cycle_loop_policy=cycle_loop_policy,
+            observe_hud_on_ledger_fresh=observe_hud_on_ledger_fresh,
+            group_wakeup_resolver=group_wakeup_resolver,
+        )
+
+        self._slots: dict[str, TaskSlot] = {}
         self._paused_targets: set[str] = set()
-        self._configured_priorities: dict[str, ConfiguredTaskPriority] = {}
         self._last_desired_config: Mapping[str, Any] | None = None
         self._last_projection: SchedulingProjection | None = None
         self._last_degradation: Any = None
         self._ready_counter: int = 0
         self._current_day_key: str = ""
-        self._baseline_observed: bool = False
         self._preemption_timeouts: list[dict[str, Any]] = []
-        self._armed_post_triggers: set[str] = set()
-        self._completed_groups_this_wave: set[str] = set()
-        self._group_had_completed_this_wave: set[str] = set()
-        self._group_had_degraded_this_wave: set[str] = set()
         self._manual_trigger_queue: list[str] = []
         if ledger is not None:
             self.bind_ledger(ledger)
@@ -414,43 +297,39 @@ class TaskScheduler:
         return self._cycle_loop_policy
 
     @property
+    def policy(self) -> PriorityPreemptionPolicy:
+        return self._policy
+
+    @property
+    def coordinator(self) -> FactWakeupCoordinator:
+        return self._coordinator
+
+    @property
     def rewarded_ad_ledger(self) -> Any:
         return self._rewarded_ad_ledger
 
     def bind_rewarded_ad_ledger(self, rewarded_ad_ledger: Any) -> None:
         self._rewarded_ad_ledger = rewarded_ad_ledger
+        self._policy.bind_rewarded_ad_ledger(rewarded_ad_ledger)
 
     def bind_group_wakeup_resolver(
         self,
         resolver: Callable[[str, CycleContext, int], tuple[int, str] | None] | None,
     ) -> None:
-        self._group_wakeup_resolver = resolver
+        self._coordinator.bind_group_wakeup_resolver(resolver)
 
     def begin_wave(self) -> None:
         """新波次排空开始前重置本波次独立循环组完成记录。"""
-        self._completed_groups_this_wave.clear()
-        self._group_had_completed_this_wave.clear()
-        self._group_had_degraded_this_wave.clear()
+        self._coordinator.begin_wave()
 
     def _is_independent_loop_mode(self) -> bool:
-        return bool(
-            self._cycle_loop_policy is not None
-            and self._cycle_loop_policy.independent_module_loops
-        )
+        return self._coordinator.is_independent_loop_mode()
 
     def _is_unarmed_post_trigger(self, task_id: str) -> bool:
-        return bool(
-            self._cycle_loop_policy is not None
-            and self._cycle_loop_policy.is_post_triggered_task(task_id)
-            and task_id not in self._armed_post_triggers
-        )
+        return self._coordinator.is_unarmed_post_trigger(task_id)
 
     def _is_group_completed_this_wave(self, task_id: str) -> bool:
-        if not self._is_independent_loop_mode() or not self._completed_groups_this_wave:
-            return False
-        assert self._cycle_loop_policy is not None
-        gid = self._cycle_loop_policy.group_for_task(task_id)
-        return gid is not None and gid in self._completed_groups_this_wave
+        return self._coordinator.is_group_completed_this_wave(task_id)
 
     def _sync_policy_to_context(self, ctx: CycleContext) -> None:
         policy = self._cycle_loop_policy
@@ -459,6 +338,7 @@ class TaskScheduler:
 
     def bind_fact_store(self, fact_store: FactStore) -> None:
         self._fact_store = fact_store
+        self._coordinator.bind_fact_store(fact_store)
 
     def bind_ledger(self, ledger: Any) -> None:
         self._ledger = ledger
@@ -479,24 +359,7 @@ class TaskScheduler:
         return self._ready_counter
 
     def _derive_slot_state(self, slot: _TaskSlot, now_ms: int) -> tuple[TaskState, str]:
-        if slot.is_running:
-            return TaskState.RUNNING, ""
-        if slot.manual_paused:
-            return TaskState.SUSPENDED, SuspendedReason.MANUAL_PAUSED.value
-        if slot.degraded:
-            return TaskState.SUSPENDED, SuspendedReason.DEGRADED.value
-        if slot.finish_scope is FinishScope.DAILY:
-            return TaskState.FINISHED, FinishScope.DAILY.value
-        if slot.wake_at_ms is not None and (
-            slot.wake_at_ms > now_ms
-            or self._is_group_completed_this_wave(slot.descriptor.task_id)
-        ):
-            return TaskState.WAITING, WaitingReason.WAITING_SCHEDULE.value
-        if slot.waiting_fact_blocked:
-            return TaskState.WAITING, WaitingReason.WAITING_FACT.value
-        if slot.finish_scope is FinishScope.CYCLE:
-            return TaskState.FINISHED, FinishScope.CYCLE.value
-        return TaskState.READY, ("preempted" if slot.preempted else "")
+        return self._coordinator.derive_slot_state(slot, now_ms)
 
     def _activate_due_schedules(self, now_ms: int) -> None:
         for slot in self._slots.values():
@@ -525,289 +388,21 @@ class TaskScheduler:
         )
 
     def _configured_tier_for_slot(self, slot: _TaskSlot) -> PriorityTier | None:
-        """返回槽位的静态配置优先档位（废除跨模块动态优先级继承，ADR-0027）。"""
-        tdesc = slot.descriptor
-        if tdesc.role is TaskRole.BOOTSTRAP:
-            return None
-        cfg_prio = self._configured_priorities.get(tdesc.task_id)
-        if cfg_prio is not None:
-            return cfg_prio.configured_tier
-        return tdesc.default_tier or PriorityTier.P3
+        return self._policy.configured_tier_for_slot(slot)
 
     def get_configured_tier(self, task_id: str) -> PriorityTier:
         """返回任意已注册任务在当前期望配置下的基础优先档位。"""
-        slot = self._slots.get(task_id)
-        if slot is None or slot.manual_paused or slot.degraded:
-            return PriorityTier.P3
-        cfg_prio = self._configured_priorities.get(task_id)
-        if cfg_prio is not None:
-            return cfg_prio.configured_tier
-        return slot.descriptor.default_tier or PriorityTier.P3
-
-    def _has_custom_task_priorities(self) -> bool:
-        """判定 `basic.taskPriorities` 是否存在用户显式配置的非空档位列表。"""
-        cfg = self._last_desired_config
-        if not isinstance(cfg, Mapping):
-            return False
-        basic = cfg.get("basic")
-        raw_tp = basic.get("taskPriorities") if isinstance(basic, Mapping) else None
-        if not isinstance(raw_tp, Mapping):
-            return False
-        for tier_name in _TIER_KEYS:
-            entries = raw_tp.get(tier_name)
-            if isinstance(entries, (list, tuple)) and any(str(x or "").strip() for x in entries):
-                return True
-        return False
-
-    def _should_use_stage_order(self) -> bool:
-        """仅当策略声明了阶段顺序且用户未定制 `basic.taskPriorities` 时沿用默认阶段序；定制后撞车严格按优先级插队。"""
-        policy = self._cycle_loop_policy
-        return (
-            policy is not None
-            and policy.has_stage_order()
-            and not self._has_custom_task_priorities()
-        )
-
-    def _module_highest_priority_rank(self, module_id: str) -> int | None:
-        """返回指定模块下所有非 BOOTSTRAP 活跃任务的最高静态配置优先级 rank（数值越小优先级越高）。"""
-        best_rank: int | None = None
-        for slot in self._slots.values():
-            tdesc = slot.descriptor
-            if tdesc.role is TaskRole.BOOTSTRAP:
-                continue
-            mod = self._registry.module_for_task(tdesc.task_id)
-            if mod is None or mod.descriptor.module_id != module_id:
-                continue
-            cfg_tier = self._configured_tier_for_slot(slot)
-            if cfg_tier is None:
-                continue
-            if best_rank is None or cfg_tier.rank < best_rank:
-                best_rank = cfg_tier.rank
-        return best_rank
+        return self._policy.get_configured_tier(task_id, self._slots)
 
     def _dispatch_sort_key(self, slot: _TaskSlot) -> tuple[Any, ...]:
-        tdesc = slot.descriptor
-        preempt_flag = 0 if slot.preempted else 1
-        cfg_prio = self._configured_priorities.get(tdesc.task_id)
-        intra_cfg = (
-            cfg_prio.intra_tier_order
-            if cfg_prio is not None
-            else (1, tdesc.default_order, 0)
-        )
-        cfg_tier = self._configured_tier_for_slot(slot)
-        assert cfg_tier is not None
-
-        if self._should_use_stage_order():
-            policy = self._cycle_loop_policy
-            assert policy is not None
-            pos = policy.task_stage_position(tdesc.task_id)
-            if pos is not None:
-                stage_idx, intra_idx = pos
-                return (
-                    1,
-                    stage_idx,
-                    (0, intra_idx, 0),
-                    preempt_flag,
-                    slot.ready_since_ms,
-                    tdesc.task_id,
-                )
-
-            # 非三模块默认阶段任务：若配置优先级为 P0/P1 则直接插队至三模块前；否则在阶段后按优先级（含激励广告波次轮转）排序
-            if cfg_tier.rank <= PriorityTier.P1.rank:
-                return (
-                    0,
-                    cfg_tier.rank,
-                    intra_cfg,
-                    preempt_flag,
-                    slot.ready_since_ms,
-                    tdesc.task_id,
-                )
-
-            stage_idx = len(policy.ordered_task_stages)
-            ad_ledger = self._rewarded_ad_ledger
-            if (
-                ad_ledger is not None
-                and hasattr(ad_ledger, "task_order")
-                and tdesc.task_id in ad_ledger.task_order
-                and (
-                    getattr(ad_ledger, "rotation_offset", 0) > 0
-                    or getattr(ad_ledger, "has_rotation_yield", False)
-                )
-                and (
-                    not hasattr(ad_ledger, "effective_max_per_wake")
-                    or ad_ledger.effective_max_per_wake(self._last_desired_config) > 0
-                )
-            ):
-                stage_tie: tuple[Any, ...] = (
-                    cfg_tier.rank,
-                    intra_cfg[0],
-                    int(ad_ledger.rotation_rank(tdesc.task_id)),
-                    slot.reg_order,
-                )
-            else:
-                stage_tie = (
-                    cfg_tier.rank,
-                    intra_cfg[0],
-                    intra_cfg[1],
-                    intra_cfg[2],
-                    slot.reg_order,
-                )
-            return (
-                1,
-                stage_idx,
-                stage_tie,
-                preempt_flag,
-                slot.ready_since_ms,
-                tdesc.task_id,
-            )
-
-        ad_ledger = self._rewarded_ad_ledger
-        if (
-            ad_ledger is not None
-            and hasattr(ad_ledger, "task_order")
-            and tdesc.task_id in ad_ledger.task_order
-            and (
-                getattr(ad_ledger, "rotation_offset", 0) > 0
-                or getattr(ad_ledger, "has_rotation_yield", False)
-            )
-            and (
-                not hasattr(ad_ledger, "effective_max_per_wake")
-                or ad_ledger.effective_max_per_wake(self._last_desired_config) > 0
-            )
-        ):
-            # 同档内跨波次公平轮转（兼容稀疏与非稀疏 basic.taskPriorities，绝不破坏用户跨档调优）
-            same_tier_peers: list[tuple[str, tuple[int, int, int]]] = []
-            for peer_slot in self._slots.values():
-                peer_tid = peer_slot.descriptor.task_id
-                if peer_tid not in ad_ledger.task_order:
-                    continue
-                peer_prio = self._configured_priorities.get(peer_tid)
-                peer_tier = (
-                    peer_prio.configured_tier
-                    if peer_prio is not None
-                    else (peer_slot.descriptor.default_tier or PriorityTier.P3)
-                )
-                if peer_tier is not cfg_tier:
-                    continue
-                peer_intra = (
-                    peer_prio.intra_tier_order
-                    if peer_prio is not None
-                    else (1, peer_slot.descriptor.default_order, 0)
-                )
-                same_tier_peers.append((peer_tid, peer_intra))
-            if len(same_tier_peers) > 1:
-                ordered_slot_keys = sorted(p_intra for _, p_intra in same_tier_peers)
-                rotated_ids = sorted(
-                    (p_tid for p_tid, _ in same_tier_peers),
-                    key=lambda tid: int(ad_ledger.rotation_rank(tid)),
-                )
-                intra_cfg = ordered_slot_keys[rotated_ids.index(tdesc.task_id)]
-
-        return (
-            cfg_tier.rank,
-            0,
-            preempt_flag,
-            intra_cfg,
-            slot.ready_since_ms,
-            tdesc.task_id,
-        )
-
-    def _task_providers_for_fact(self, fact_key: str) -> list[TaskDescriptor]:
-        clean_key = str(fact_key or "").strip()
-        providers = [
-            t
-            for t in self._registry.all_tasks()
-            if any(p.fact_key == clean_key for p in t.provides_facts)
-        ]
-        providers.sort(
-            key=lambda t: (
-                0 if t.role is TaskRole.BOOTSTRAP else 1,
-                t.default_order,
-                t.task_id,
-            )
-        )
-        return providers
-
-    def _task_provider_status_for_fact(
-        self,
-        fact_key: str,
-        now_ms: int,
-    ) -> tuple[bool, str]:
-        providers = self._task_providers_for_fact(fact_key)
-        if not providers:
-            return False, "fact_provider_unavailable"
-        last_reason = "fact_provider_disabled"
-        for p_desc in providers:
-            p_slot = self._slots.get(p_desc.task_id)
-            if p_slot is None:
-                last_reason = "fact_provider_disabled"
-                continue
-            if p_slot.degraded:
-                last_reason = "fact_provider_degraded"
-                continue
-            if p_slot.manual_paused:
-                last_reason = "fact_provider_paused"
-                continue
-            st, _rsn = self._derive_slot_state(p_slot, now_ms)
-            if st is TaskState.READY or p_slot.is_running:
-                return True, ""
-            if st is TaskState.FINISHED:
-                last_reason = "fact_not_produced"
-            elif st is TaskState.WAITING:
-                last_reason = "fact_provider_waiting"
-        return False, last_reason
+        return self._policy.dispatch_sort_key(slot, self._slots)
 
     def _sync_fact_dependencies(self, now_ms: int) -> None:
-        """同步各任务对声明式前置事实硬依赖的阻塞/解锁状态（软依赖绝不阻塞）。"""
-        day_key = format_shanghai_day(now_ms)
-        reason_labels = {
-            "fact_provider_disabled": "提供者未开启",
-            "fact_provider_degraded": "提供者已降级",
-            "fact_provider_paused": "提供者已暂停",
-            "fact_provider_waiting": "提供者等待中",
-            "fact_not_produced": "提供者未产出该事实",
-            "fact_provider_unavailable": "无可用提供者",
-            "fact_dependency_cycle": "前置事实循环依赖",
-        }
-        for slot in self._slots.values():
-            tdesc = slot.descriptor
-            if not tdesc.requires_facts:
-                if slot.waiting_fact_blocked:
-                    slot.waiting_fact_blocked = False
-                    slot.fact_block_reasons.clear()
-                    slot.fact_wait_summary = ""
-                continue
-            if slot.manual_paused or slot.degraded or slot.is_running:
-                continue
-            if slot.finish_scope is not None:
-                slot.waiting_fact_blocked = False
-                slot.fact_block_reasons.clear()
-                slot.fact_wait_summary = ""
-                continue
-            check = self._fact_store.check_requirements(
-                tdesc.requires_facts,
-                now_ms=now_ms,
-                day_key=day_key,
-                task_provider_status_fn=lambda fk: self._task_provider_status_for_fact(fk, now_ms),
-            )
-            if check.is_hard_blocked:
-                slot.waiting_fact_blocked = True
-                slot.fact_block_reasons = dict(check.missing_hard_blocked)
-                parts = [
-                    f"{fk}（{reason_labels.get(rc, rc)}）"
-                    for fk, rc in check.missing_hard_blocked.items()
-                ]
-                slot.fact_wait_summary = "等待前置事实：" + "、".join(parts)
-            else:
-                was_blocked = slot.waiting_fact_blocked
-                slot.waiting_fact_blocked = False
-                slot.fact_block_reasons.clear()
-                slot.fact_wait_summary = ""
-                if was_blocked:
-                    st, _ = self._derive_slot_state(slot, now_ms)
-                    if st is TaskState.READY:
-                        slot.ready_since_ms = now_ms
-                        slot.ready_seq = self._next_ready_seq()
+        self._coordinator.sync_fact_dependencies(
+            self._slots,
+            now_ms,
+            next_ready_seq_fn=self._next_ready_seq,
+        )
 
     def _resolve_fact_prerequisite_slot(
         self,
@@ -815,65 +410,12 @@ class TaskScheduler:
         now_ms: int,
         visited: set[str] | None = None,
     ) -> _TaskSlot | None:
-        """若任务存在缺失的前置事实且由当前 READY 任务提供，按拓扑闭包返回最先需执行的前置提供者槽位。"""
-        tdesc = slot.descriptor
-        if not tdesc.requires_facts:
-            return None
-        day_key = format_shanghai_day(now_ms)
-        seen = set(visited or ())
-        seen.add(tdesc.task_id)
-
-        for req in tdesc.requires_facts:
-            if self._fact_store.is_fresh(req.fact_key, now_ms=now_ms, day_key=day_key):
-                continue
-            # 若存在可用的内置 FactProvider，优先由内置零点击提供者直接补齐，无需调度独立任务
-            provs = self._fact_store.providers_for_fact(req.fact_key)
-            if any(not self._fact_store.is_provider_unavailable(p.provider_id) for p in provs):
-                continue
-            for p_desc in self._task_providers_for_fact(req.fact_key):
-                # 软依赖仅在提供者是 READY 的 bootstrap 任务时顺带前置执行；否则直接放行下游按默认继续
-                if not req.hard and p_desc.role is not TaskRole.BOOTSTRAP:
-                    continue
-                if (
-                    not req.hard
-                    and self._cycle_loop_policy is not None
-                    and self._cycle_loop_policy.has_stage_order()
-                    and self._cycle_loop_policy.strict_stage_soft_facts
-                ):
-                    slot_pos = self._cycle_loop_policy.task_stage_position(tdesc.task_id)
-                    prov_pos = self._cycle_loop_policy.task_stage_position(p_desc.task_id)
-                    if slot_pos is not None and prov_pos is not None:
-                        if self._should_use_stage_order():
-                            if prov_pos[0] > slot_pos[0]:
-                                continue
-                        else:
-                            slot_mod = self._registry.module_for_task(tdesc.task_id)
-                            prov_mod = self._registry.module_for_task(p_desc.task_id)
-                            if (
-                                slot_mod is not None
-                                and prov_mod is not None
-                                and slot_mod.descriptor.module_id != prov_mod.descriptor.module_id
-                            ):
-                                slot_tier = self._configured_tier_for_slot(slot)
-                                prov_rank = self._module_highest_priority_rank(
-                                    prov_mod.descriptor.module_id
-                                )
-                                if (
-                                    slot_tier is not None
-                                    and prov_rank is not None
-                                    and prov_rank > slot_tier.rank
-                                ):
-                                    continue
-                if p_desc.task_id in seen:
-                    continue
-                p_slot = self._slots.get(p_desc.task_id)
-                if p_slot is None or p_slot.manual_paused or p_slot.degraded or p_slot.is_running:
-                    continue
-                st, _ = self._derive_slot_state(p_slot, now_ms)
-                if st is TaskState.READY:
-                    deeper = self._resolve_fact_prerequisite_slot(p_slot, now_ms, seen)
-                    return deeper if deeper is not None else p_slot
-        return None
+        return self._coordinator.resolve_fact_prerequisite_slot(
+            slot,
+            self._slots,
+            now_ms,
+            visited,
+        )
 
     async def _evaluate_eligibility(
         self,
@@ -911,22 +453,18 @@ class TaskScheduler:
         if ctx.fact_store is None:
             ctx.fact_store = self._fact_store
         elif self._fact_store is not ctx.fact_store and isinstance(ctx.fact_store, FactStore):
-            self._fact_store = ctx.fact_store
+            self.bind_fact_store(ctx.fact_store)
         if self._rewarded_ad_ledger is not None:
             ctx.rewarded_ad_ledger = self._rewarded_ad_ledger
         elif ctx.rewarded_ad_ledger is not None:
-            self._rewarded_ad_ledger = ctx.rewarded_ad_ledger
+            self.bind_rewarded_ad_ledger(ctx.rewarded_ad_ledger)
         self._sync_demand_table_to_context(ctx)
 
         self._last_desired_config = ctx.desired_config
         self._last_projection = ctx.projection
         self._last_degradation = ctx.degradation
         self._sync_policy_to_context(ctx)
-        self._configured_priorities = resolve_configured_task_priorities(
-            self._registry,
-            ctx.desired_config,
-            ctx.projection,
-        )
+        self._policy.refresh_priorities(ctx.desired_config, ctx.projection)
         self._slots.clear()
         self._manual_trigger_queue.clear()
         await self.refresh_eligibility(ctx)
@@ -948,11 +486,7 @@ class TaskScheduler:
         self._last_projection = ctx.projection
         self._last_degradation = ctx.degradation
         self._sync_policy_to_context(ctx)
-        self._configured_priorities = resolve_configured_task_priorities(
-            self._registry,
-            ctx.desired_config,
-            ctx.projection,
-        )
+        self._policy.refresh_priorities(ctx.desired_config, ctx.projection)
 
         reactivate_set = {str(x).strip() for x in reactivate_cycle_ids if str(x).strip()}
         demand_table = self._resolve_demand_table(ctx)
@@ -1165,10 +699,10 @@ class TaskScheduler:
             self._apply_cross_day_reset(day_key, now_ms=ts, ctx=ctx)
         self._current_day_key = day_key
         self.begin_wave()
-        self._armed_post_triggers.clear()
+        self._coordinator.clear_armed_post_triggers()
 
         if is_regular_wake:
-            self._baseline_observed = False
+            self._coordinator.reset_baseline_observed()
             self._fact_store.invalidate_scope(FactScope.WAVE)
             ad_ledger = self._rewarded_ad_ledger or (
                 ctx.rewarded_ad_ledger if ctx is not None else None
@@ -1221,7 +755,7 @@ class TaskScheduler:
         self._current_day_key = day_key
 
         excluded = {str(tid).strip() for tid in executed_task_ids if str(tid).strip()}
-        self._baseline_observed = False
+        self._coordinator.reset_baseline_observed()
         self._fact_store.invalidate_scope(FactScope.WAVE)
         ad_ledger = self._rewarded_ad_ledger or (
             ctx.rewarded_ad_ledger if ctx is not None else None
@@ -1235,7 +769,7 @@ class TaskScheduler:
             if independent and self._cycle_loop_policy is not None:
                 if (
                     self._cycle_loop_policy.is_post_triggered_task(task_id)
-                    and task_id not in self._armed_post_triggers
+                    and not self._coordinator.is_post_trigger_armed(task_id)
                 ):
                     if slot.finish_scope is not FinishScope.DAILY:
                         slot.finish_scope = FinishScope.CYCLE
@@ -1279,9 +813,9 @@ class TaskScheduler:
             self._apply_cross_day_reset(day_key, now_ms=ts, ctx=ctx)
         self._current_day_key = day_key
         self.begin_wave()
-        self._armed_post_triggers.clear()
+        self._coordinator.clear_armed_post_triggers()
 
-        self._baseline_observed = False
+        self._coordinator.reset_baseline_observed()
         if clear_ephemeral_schedules:
             demand_table = self._resolve_demand_table(ctx)
             if demand_table is not None:
@@ -1632,15 +1166,8 @@ class TaskScheduler:
         slot.fact_block_reasons.clear()
         slot.preempted = False
         slot.resume_context.clear()
-        if (
-            self._cycle_loop_policy is not None
-            and self._cycle_loop_policy.is_post_triggered_task(tdesc.task_id)
-        ):
-            self._armed_post_triggers.add(tdesc.task_id)
-        if self._is_independent_loop_mode() and self._cycle_loop_policy is not None:
-            gid = self._cycle_loop_policy.group_for_task(tdesc.task_id)
-            if gid:
-                self._completed_groups_this_wave.discard(gid)
+        self._coordinator.arm_post_trigger_task(tdesc.task_id)
+        self._coordinator.discard_completed_group_for_task(tdesc.task_id)
 
         slot.manual_trigger_pending = True
         if tdesc.task_id not in self._manual_trigger_queue:
@@ -1674,7 +1201,7 @@ class TaskScheduler:
             self._discard_manual_trigger(clean_id)
             return False
 
-        self._baseline_observed = False
+        self._coordinator.reset_baseline_observed()
         self._fact_store.invalidate_scope(FactScope.WAVE)
         ad_ledger = self._rewarded_ad_ledger or (
             ctx.rewarded_ad_ledger if ctx is not None else None
@@ -1711,11 +1238,7 @@ class TaskScheduler:
         slot.waiting_fact_blocked = False
         slot.fact_wait_summary = ""
         slot.fact_block_reasons.clear()
-        if (
-            self._cycle_loop_policy is not None
-            and self._cycle_loop_policy.is_post_triggered_task(clean_id)
-        ):
-            self._armed_post_triggers.add(clean_id)
+        self._coordinator.arm_post_trigger_task(clean_id)
         slot.ready_since_ms = ts
         slot.ready_seq = self._next_ready_seq()
         self._sync_fact_dependencies(ts)
@@ -1728,42 +1251,23 @@ class TaskScheduler:
         return None
 
     def _is_suppressed_by_city_war(self, task_id: str, now_ms: int) -> bool:
-        """城战独占时间窗（19:58–21:05）且已开启城战时，暂停所有非城战任务。"""
-        if str(task_id or "").startswith("cityWar."):
-            return False
-        return is_city_war_exclusive_active(self._last_desired_config, now_ms)
+        return self._policy.is_suppressed_by_city_war(task_id, now_ms)
 
     def _ready_schedulable_slots(self, now_ms: int) -> list[_TaskSlot]:
         self._activate_due_schedules(now_ms)
         self._sync_fact_dependencies(now_ms)
-        ready = [
-            slot
-            for slot in self._slots.values()
-            if slot.descriptor.role is not TaskRole.BOOTSTRAP
-            and not self._is_suppressed_by_city_war(slot.descriptor.task_id, now_ms)
-            and self._derive_slot_state(slot, now_ms)[0] is TaskState.READY
-        ]
-        ready.sort(key=self._dispatch_sort_key)
-        return ready
+        return self._policy.select_ready_schedulable_slots(
+            self._slots,
+            now_ms,
+            derive_state_fn=self._derive_slot_state,
+        )
 
     def _ready_bootstrap_slots(self, now_ms: int) -> list[_TaskSlot]:
-        if is_city_war_exclusive_active(self._last_desired_config, now_ms):
-            return []
-        self._activate_due_schedules(now_ms)
-        ready = [
-            slot
-            for slot in self._slots.values()
-            if slot.descriptor.role is TaskRole.BOOTSTRAP
-            and self._derive_slot_state(slot, now_ms)[0] is TaskState.READY
-        ]
-        ready.sort(
-            key=lambda s: (
-                s.descriptor.default_order,
-                s.reg_order,
-                s.descriptor.task_id,
-            )
+        return self._coordinator.ready_bootstrap_slots(
+            self._slots,
+            now_ms,
+            activate_due_fn=self._activate_due_schedules,
         )
-        return ready
 
     @property
     def is_quiescent(self) -> bool:
@@ -1785,35 +1289,12 @@ class TaskScheduler:
         clear_ephemeral_schedules: bool = False,
     ) -> bool:
         """纯内存只读预测：若在此刻执行护栏恢复清场，是否会产生至少 1 个 ready 常态任务。"""
-        ts = int(now_ms)
-        day_key = format_shanghai_day(ts)
-        cross_day = bool(self._current_day_key and day_key != self._current_day_key)
-        independent = self._is_independent_loop_mode()
-        for slot in self._slots.values():
-            if slot.descriptor.role is TaskRole.BOOTSTRAP:
-                continue
-            if (
-                independent
-                and self._cycle_loop_policy is not None
-                and self._cycle_loop_policy.is_post_triggered_task(slot.descriptor.task_id)
-            ):
-                continue
-            if slot.manual_paused:
-                continue
-            if slot.degraded and not (cross_day and slot.degraded_day_key != day_key):
-                continue
-            if slot.finish_scope is FinishScope.DAILY and not (
-                cross_day and slot.finished_day_key != day_key
-            ):
-                continue
-            if (
-                slot.wake_at_ms is not None
-                and slot.wake_at_ms > ts
-                and not ((clear_ephemeral_schedules or independent) and not slot.persistent_schedule)
-            ):
-                continue
-            return True
-        return False
+        return self._coordinator.would_have_ready_after_guard_recovery(
+            self._slots,
+            now_ms=now_ms,
+            current_day_key=self._current_day_key,
+            clear_ephemeral_schedules=clear_ephemeral_schedules,
+        )
 
     def has_due_or_ready_p0(
         self,
@@ -1823,27 +1304,11 @@ class TaskScheduler:
     ) -> bool:
         """纯内存判定在 now_ms 时刻（含跨日检查）是否已存在到期或就绪的 P0 任务（供托管窗首抖动豁免使用）。"""
         ts = self._now_ms(ctx) if now_ms is None else int(now_ms)
-        day_key = format_shanghai_day(ts)
-        cross_day = bool(self._current_day_key and day_key != self._current_day_key)
-        for slot in self._slots.values():
-            if slot.descriptor.role is TaskRole.BOOTSTRAP:
-                continue
-            if self._is_unarmed_post_trigger(slot.descriptor.task_id):
-                continue
-            if slot.manual_paused:
-                continue
-            if slot.degraded and not (cross_day and slot.degraded_day_key != day_key):
-                continue
-            if slot.finish_scope is FinishScope.DAILY and not (
-                cross_day and slot.finished_day_key != day_key
-            ):
-                continue
-            if slot.wake_at_ms is not None and slot.wake_at_ms > ts:
-                continue
-            cfg_tier = self._configured_tier_for_slot(slot)
-            if cfg_tier is PriorityTier.P0:
-                return True
-        return False
+        return self._coordinator.has_due_or_ready_p0(
+            self._slots,
+            now_ms=ts,
+            current_day_key=self._current_day_key,
+        )
 
     async def recheck_idle_fill_before_quiescence(
         self,
@@ -1854,54 +1319,14 @@ class TaskScheduler:
     ) -> list[str]:
         """临近队列静止前的主动补采空闲补满兜底复检：
         若仍有未满仓基础原料且本波未因耗氧 / 300s 驻留上限 / no_progress / stock_cap 完结，重激活至多一轮兜底补满。"""
-        if (
-            self._cycle_loop_policy is not None
-            and not self._cycle_loop_policy.allow_idle_fill_recheck
-        ):
-            return []
         ts = self._now_ms(ctx) if now_ms is None else int(now_ms)
-        candidates: list[_TaskSlot] = []
-        for slot in self._slots.values():
-            tdesc = slot.descriptor
-            if not tdesc.idle_fill_before_quiescence:
-                continue
-            if slot.manual_paused or slot.degraded or slot.is_running:
-                continue
-            if tdesc.task_id in rechecked_task_ids:
-                continue
-            st, rsn = self._derive_slot_state(slot, ts)
-            if st is TaskState.FINISHED and rsn == FinishScope.CYCLE.value:
-                candidates.append(slot)
-
-        if not candidates:
-            return []
-
-        candidates.sort(key=self._dispatch_sort_key)
-        if ctx.fact_store is None:
-            ctx.fact_store = self._fact_store
-
-        if not self._fact_store.is_fresh(FACT_HUD_BASIC_MATERIALS, now_ms=ts, day_key=ctx.day_key):
-            needs_hud_materials = self._observe_hud_on_ledger_fresh or any(
-                any(r.fact_key == FACT_HUD_BASIC_MATERIALS for r in s.descriptor.requires_facts)
-                for s in candidates
-            )
-            if needs_hud_materials and ctx.ports is not None:
-                await self._fact_store.ensure_fact(FACT_HUD_BASIC_MATERIALS, ctx)
-
-        reactivated: list[str] = []
-        for slot in candidates:
-            tdesc = slot.descriptor
-            unit = self._registry.get_task_unit(tdesc.task_id)
-            if unit is None:
-                continue
-            task_ctx = ctx.to_task_context(module_id=tdesc.task_id.split(":", 1)[0])
-            if not bool(unit.has_idle_work(task_ctx)):
-                continue
-            if self.reactivate_cycle_task(tdesc.task_id, now_ms=ts):
-                rechecked_task_ids.add(tdesc.task_id)
-                reactivated.append(tdesc.task_id)
-
-        return reactivated
+        return await self._coordinator.recheck_idle_fill_before_quiescence(
+            self._slots,
+            ctx,
+            rechecked_task_ids=rechecked_task_ids,
+            now_ms=ts,
+            reactivate_cycle_fn=lambda tid, t: self.reactivate_cycle_task(tid, now_ms=t),
+        )
 
     def wake_scheduled_tasks_from_clean_hud(
         self,
@@ -1911,102 +1336,27 @@ class TaskScheduler:
         now_ms: int | None = None,
     ) -> list[str]:
         """活跃波次持有干净主界面帧时，通用调用 `should_wake_from_clean_hud` 提前唤醒等待定时任务（零模块硬编码）。"""
-        if hud_frame is None:
-            return []
         ts = self._now_ms(ctx) if now_ms is None else int(now_ms)
-        woken: list[str] = []
-        for slot in self._slots.values():
-            if slot.manual_paused or slot.degraded or slot.is_running:
-                continue
-            st, reason = self._derive_slot_state(slot, ts)
-            if st is not TaskState.WAITING or reason != WaitingReason.WAITING_SCHEDULE.value:
-                continue
-            tdesc = slot.descriptor
-            unit = self._registry.get_task_unit(tdesc.task_id)
-            if unit is None:
-                continue
-            probe = getattr(unit, "should_wake_from_clean_hud", None)
-            if not callable(probe):
-                continue
-            task_ctx = ctx.to_task_context(module_id=tdesc.task_id.split(":", 1)[0])
-            if not bool(probe(task_ctx, hud_frame)):
-                continue
-            slot.wake_at_ms = None
-            slot.persistent_schedule = True
-            slot.wait_summary = ""
-            slot.ready_since_ms = ts
-            slot.ready_seq = self._next_ready_seq()
-            woken.append(tdesc.task_id)
-        return woken
+        return self._coordinator.wake_scheduled_tasks_from_clean_hud(
+            self._slots,
+            ctx,
+            hud_frame,
+            now_ms=ts,
+            next_ready_seq_fn=self._next_ready_seq,
+        )
 
     def _probe_clean_hud_wakeups_if_needed(self, ctx: CycleContext, now_ms: int) -> list[str]:
-        """仅当存在覆写了 `should_wake_from_clean_hud` 的 `WAITING_SCHEDULE` 槽位时探测干净主界面帧。"""
-        from backend.engine.core.contracts import BaseAutonomousTask
-
-        has_probe_waiter = False
-        for slot in self._slots.values():
-            if slot.manual_paused or slot.degraded or slot.is_running:
-                continue
-            st, reason = self._derive_slot_state(slot, now_ms)
-            if st is not TaskState.WAITING or reason != WaitingReason.WAITING_SCHEDULE.value:
-                continue
-            unit = self._registry.get_task_unit(slot.descriptor.task_id)
-            if unit is None:
-                continue
-            if (
-                getattr(type(unit), "should_wake_from_clean_hud", BaseAutonomousTask.should_wake_from_clean_hud)
-                is not BaseAutonomousTask.should_wake_from_clean_hud
-            ):
-                has_probe_waiter = True
-                break
-        if not has_probe_waiter:
-            return []
-        hud_frame = getattr(ctx.safety, "last_clean_hud_frame", None) if ctx.safety is not None else None
-        if hud_frame is None and ctx.ports is not None:
-            try:
-                captured = ctx.ports.window.capture_frame()
-                if ctx.ports.vision.check_clean_hud(captured.frame_bgr).is_clean_hud:
-                    hud_frame = captured
-            except RuntimeError:
-                hud_frame = None
-        if hud_frame is None:
-            return []
-        return self.wake_scheduled_tasks_from_clean_hud(ctx, hud_frame, now_ms=now_ms)
-
-    def _earliest_matching_schedule_wake_ms(
-        self,
-        predicate: Callable[[_TaskSlot, PriorityTier], bool],
-        *,
-        now_ms: int | None = None,
-    ) -> int | None:
-        """遍历活跃非 BOOTSTRAP `waiting_schedule` 槽位，返回满足谓词的严格未来最早唤醒时间戳。"""
-        ts = self._now_ms() if now_ms is None else int(now_ms)
-        cw_exclusive = is_city_war_exclusive_active(self._last_desired_config, ts)
-        earliest: int | None = None
-        for slot in self._slots.values():
-            if slot.descriptor.role is TaskRole.BOOTSTRAP:
-                continue
-            if cw_exclusive and not slot.descriptor.task_id.startswith("cityWar."):
-                continue
-            st, reason = self._derive_slot_state(slot, ts)
-            if st is not TaskState.WAITING or reason != WaitingReason.WAITING_SCHEDULE.value:
-                continue
-            if slot.wake_at_ms is None or slot.wake_at_ms <= ts:
-                continue
-            cfg_tier = self._configured_tier_for_slot(slot)
-            if cfg_tier is None:
-                continue
-            if predicate(slot, cfg_tier):
-                if earliest is None or slot.wake_at_ms < earliest:
-                    earliest = slot.wake_at_ms
-        return earliest
+        return self._coordinator.probe_clean_hud_wakeups_if_needed(
+            self._slots,
+            ctx,
+            now_ms,
+            next_ready_seq_fn=self._next_ready_seq,
+        )
 
     def earliest_p0_schedule_wake_ms(self, *, now_ms: int | None = None) -> int | None:
         """返回仅 P0 档活跃 waiting_schedule 任务的最早唤醒时间戳（P1~P3 定时等待不截断休眠）。"""
-        return self._earliest_matching_schedule_wake_ms(
-            lambda _slot, eff_tier: eff_tier is PriorityTier.P0,
-            now_ms=now_ms,
-        )
+        ts = self._now_ms() if now_ms is None else int(now_ms)
+        return self._coordinator.earliest_p0_schedule_wake_ms(self._slots, now_ms=ts)
 
     def earliest_any_schedule_wake_ms(
         self,
@@ -2016,29 +1366,11 @@ class TaskScheduler:
     ) -> int | None:
         """返回全部活跃非 BOOTSTRAP `waiting_schedule` 槽位（含单模块独立循环与定时冷却）的最早唤醒时刻。"""
         ts = self._now_ms() if now_ms is None else int(now_ms)
-        cw_exclusive = is_city_war_exclusive_active(self._last_desired_config, ts)
-        earliest: int | None = None
-        for slot in self._slots.values():
-            if slot.descriptor.role is TaskRole.BOOTSTRAP:
-                continue
-            if cw_exclusive and not slot.descriptor.task_id.startswith("cityWar."):
-                continue
-            if slot.manual_paused or slot.degraded or slot.is_running:
-                continue
-            if slot.finish_scope is FinishScope.DAILY:
-                continue
-            if slot.wake_at_ms is None:
-                continue
-            if not include_due and slot.wake_at_ms <= ts:
-                continue
-            cand = max(ts, int(slot.wake_at_ms)) if include_due else int(slot.wake_at_ms)
-            if earliest is None or cand < earliest:
-                earliest = cand
-        if cw_exclusive:
-            end_ms = current_city_war_window_end_ms(ts)
-            if earliest is None or end_ms < earliest:
-                earliest = end_ms
-        return earliest
+        return self._coordinator.earliest_any_schedule_wake_ms(
+            self._slots,
+            now_ms=ts,
+            include_due=include_due,
+        )
 
     def schedule_independent_loop_group(
         self,
@@ -2050,27 +1382,12 @@ class TaskScheduler:
     ) -> tuple[str, ...]:
         """将指定单模块独立循环组内活跃槽位统一挂起至独立下次唤醒时刻（非持久化，护栏恢复可重建账）。"""
         _ = now_ms
-        policy = self._cycle_loop_policy
-        if policy is None:
-            return ()
-        members = policy.group_task_ids(group_id)
-        if not members:
-            return ()
-        scheduled: list[str] = []
-        target_wake = int(wake_at_ms)
-        for tid in members:
-            slot = self._slots.get(tid)
-            if slot is None or slot.manual_paused or slot.degraded or slot.is_running:
-                continue
-            if slot.finish_scope is FinishScope.DAILY:
-                continue
-            slot.wake_at_ms = target_wake
-            slot.persistent_schedule = False
-            slot.finish_scope = None
-            slot.waiting_fact_blocked = False
-            slot.wait_summary = wait_summary
-            scheduled.append(tid)
-        return tuple(scheduled)
+        return self._coordinator.schedule_independent_loop_group(
+            self._slots,
+            group_id,
+            wake_at_ms=wake_at_ms,
+            wait_summary=wait_summary,
+        )
 
     def arm_post_completion_triggers(
         self,
@@ -2080,33 +1397,13 @@ class TaskScheduler:
         now_ms: int | None = None,
     ) -> tuple[str, ...]:
         """在触发源循环组正常收尾后，失效声明前置事实并武装对应的后置条件任务。"""
-        policy = self._cycle_loop_policy
-        if policy is None:
-            return ()
-        targets = policy.post_triggers_for_group(group_id)
-        if not targets:
-            return ()
         ts = self._now_ms(ctx) if now_ms is None else int(now_ms)
-        for fact_key in policy.post_completion_invalidate_facts:
-            self._fact_store.invalidate_fact(fact_key)
-
-        armed: list[str] = []
-        for tid in targets:
-            slot = self._slots.get(tid)
-            if slot is None or slot.manual_paused or slot.degraded or slot.is_running:
-                continue
-            if slot.finish_scope is FinishScope.DAILY:
-                continue
-            self._armed_post_triggers.add(tid)
-            slot.finish_scope = None
-            slot.wake_at_ms = None
-            slot.waiting_fact_blocked = False
-            slot.wait_summary = ""
-            slot.ready_since_ms = ts
-            slot.ready_seq = self._next_ready_seq()
-            armed.append(tid)
-        self._sync_fact_dependencies(ts)
-        return tuple(armed)
+        return self._coordinator.arm_post_completion_triggers(
+            self._slots,
+            group_id,
+            now_ms=ts,
+            next_ready_seq_fn=self._next_ready_seq,
+        )
 
     def _finalize_independent_group_if_complete(
         self,
@@ -2116,68 +1413,14 @@ class TaskScheduler:
         ctx: CycleContext,
         now_ms: int,
     ) -> None:
-        """单模块独立循环组内所有活跃常态任务执行完毕后，写入独立唤醒时刻并按条件武装后置任务。"""
-        if not self._is_independent_loop_mode() or self._cycle_loop_policy is None:
-            return
-        policy = self._cycle_loop_policy
-        group_id = policy.group_for_task(task_id)
-        if not group_id:
-            return
-        if outcome.status is TaskOutcomeStatus.COMPLETED:
-            self._group_had_completed_this_wave.add(group_id)
-        elif outcome.status is TaskOutcomeStatus.DEGRADED:
-            self._group_had_degraded_this_wave.add(group_id)
-
-        if group_id in self._completed_groups_this_wave:
-            return
-
-        members = policy.group_task_ids(group_id)
-        has_pending_member = False
-        has_any_degraded_or_paused = group_id in self._group_had_degraded_this_wave
-        for mid in members:
-            mslot = self._slots.get(mid)
-            if mslot is None:
-                continue
-            if mslot.degraded or mslot.manual_paused:
-                has_any_degraded_or_paused = True
-                continue
-            if mslot.is_running or mslot.preempted:
-                has_pending_member = True
-                break
-            st, _ = self._derive_slot_state(mslot, now_ms)
-            if st is TaskState.READY:
-                has_pending_member = True
-                break
-        if has_pending_member:
-            return
-
-        self._completed_groups_this_wave.add(group_id)
-
-        wake_at_ms: int | None = None
-        wait_summary = ""
-        if self._group_wakeup_resolver is not None:
-            resolved = self._group_wakeup_resolver(group_id, ctx, now_ms)
-            if resolved is not None:
-                wake_at_ms, wait_summary = int(resolved[0]), str(resolved[1] or "")
-        if wake_at_ms is None:
-            wake_at_ms = int(now_ms) + int(
-                round(max(1.0, float(policy.fallback_cooldown_s)) * 1000.0)
-            )
-            wait_summary = "fallback_5m"
-
-        self.schedule_independent_loop_group(
-            group_id,
-            wake_at_ms=wake_at_ms,
-            wait_summary=wait_summary,
+        self._coordinator.finalize_independent_group_if_complete(
+            self._slots,
+            task_id,
+            outcome,
+            ctx=ctx,
             now_ms=now_ms,
+            next_ready_seq_fn=self._next_ready_seq,
         )
-
-        if (
-            policy.post_triggers_for_group(group_id)
-            and group_id in self._group_had_completed_this_wave
-            and not has_any_degraded_or_paused
-        ):
-            self.arm_post_completion_triggers(group_id, ctx=ctx, now_ms=now_ms)
 
     def _finalize_manual_triggered_slot(
         self,
@@ -2187,35 +1430,12 @@ class TaskScheduler:
         ctx: CycleContext,
         now_ms: int,
     ) -> None:
-        """单任务一键直接启动执行完毕后的独立倒计时重算（仅作用于本次目标槽位，绝不覆写同组其他任务或唤醒下游）。"""
-        if not self._is_independent_loop_mode() or self._cycle_loop_policy is None:
-            return
-        if outcome.status is not TaskOutcomeStatus.COMPLETED:
-            return
-        if slot.finish_scope is not FinishScope.CYCLE:
-            return
-        if slot.manual_paused or slot.degraded or slot.is_running:
-            return
-        policy = self._cycle_loop_policy
-        group_id = policy.group_for_task(slot.descriptor.task_id)
-        if not group_id:
-            return
-        wake_at_ms: int | None = None
-        wait_summary = ""
-        if self._group_wakeup_resolver is not None:
-            resolved = self._group_wakeup_resolver(group_id, ctx, now_ms)
-            if resolved is not None:
-                wake_at_ms, wait_summary = int(resolved[0]), str(resolved[1] or "")
-        if wake_at_ms is None:
-            wake_at_ms = int(now_ms) + int(
-                round(max(1.0, float(policy.fallback_cooldown_s)) * 1000.0)
-            )
-            wait_summary = "fallback_5m"
-        slot.wake_at_ms = int(wake_at_ms)
-        slot.persistent_schedule = False
-        slot.finish_scope = None
-        slot.waiting_fact_blocked = False
-        slot.wait_summary = wait_summary
+        self._coordinator.finalize_manual_triggered_slot(
+            slot,
+            outcome,
+            ctx=ctx,
+            now_ms=now_ms,
+        )
 
     def earliest_higher_priority_schedule_wake_ms(
         self,
@@ -2226,19 +1446,14 @@ class TaskScheduler:
         fallback_tier: PriorityTier | None = None,
     ) -> int | None:
         """返回严格高于参考任务基础配置大档（`configured_tier`，槽位缺失时回退 `fallback_tier`）的活跃 `waiting_schedule` 最早未来唤醒时刻。"""
-        ref_id = str(reference_task_id or "").strip()
-        ref_slot = self._slots.get(ref_id)
-        if ref_slot is not None:
-            ref_tier = self._configured_tier_for_slot(ref_slot)
-        else:
-            ref_tier = fallback_tier
-        if ref_tier is None:
-            return None
-
-        return self._earliest_matching_schedule_wake_ms(
-            lambda _slot, eff_tier: (include_p0 or eff_tier is not PriorityTier.P0)
-            and eff_tier.rank < ref_tier.rank,
-            now_ms=now_ms,
+        ts = self._now_ms() if now_ms is None else int(now_ms)
+        return self._policy.earliest_higher_priority_schedule_wake_ms(
+            self._slots,
+            reference_task_id=reference_task_id,
+            now_ms=ts,
+            include_p0=include_p0,
+            fallback_tier=fallback_tier,
+            derive_state_fn=self._derive_slot_state,
         )
 
     def should_preempt_running(self, *, now_ms: int | None = None) -> bool:
@@ -2247,125 +1462,18 @@ class TaskScheduler:
         if running is None:
             return False
         ts = self._now_ms() if now_ms is None else int(now_ms)
-        if running.force_exit_running or running.manual_paused or running.degraded:
-            if running.preempt_requested_at_ms is None:
-                running.preempt_requested_at_ms = ts
-            return True
-
-        tdesc = running.descriptor
-        if not tdesc.preemptible:
-            return False
-
-        # 城战独占期（19:58–21:00）开启瞬间强制让权：即使当前正在运行同为 P0 的非城战任务（如货轮抢船）也须立即退出
-        if self._is_suppressed_by_city_war(tdesc.task_id, ts):
-            if running.preempt_requested_at_ms is None:
-                running.preempt_requested_at_ms = ts
-            return True
-
-        candidates = self._ready_schedulable_slots(ts)
-        if not candidates:
-            return False
-
-        day_key = format_shanghai_day(ts)
-        provided_unfresh_facts: set[str] = set()
-        for prov in tdesc.provides_facts:
-            if not self._fact_store.is_fresh(prov.fact_key, now_ms=ts, day_key=day_key):
-                provided_unfresh_facts.add(prov.fact_key)
-
-        def _needs_running_unfresh_hard_fact(slot: _TaskSlot) -> bool:
-            if not provided_unfresh_facts or not slot.descriptor.requires_facts:
-                return False
-            for req in slot.descriptor.requires_facts:
-                if req.hard and req.fact_key in provided_unfresh_facts:
-                    provs = self._fact_store.providers_for_fact(req.fact_key)
-                    if any(
-                        not self._fact_store.is_provider_unavailable(p.provider_id)
-                        for p in provs
-                    ):
-                        continue
-                    return True
-            return False
-
-        # 若当前运行任务正在产出某就绪任务硬依赖的前置事实，该依赖方绝不可反过来抢占提供者；
-        # 同时提供者在产出该前置事实期间继承依赖方最高优先级档位，防止同档兄弟任务中途打断建账。
-        effective_running_rank_override: int | None = None
-        eligible_candidates: list[_TaskSlot] = []
-        for cand in candidates:
-            if cand.descriptor.task_id == tdesc.task_id:
-                continue
-            if _needs_running_unfresh_hard_fact(cand):
-                dep_tier = self._configured_tier_for_slot(cand)
-                if dep_tier is not None and (
-                    effective_running_rank_override is None
-                    or dep_tier.rank < effective_running_rank_override
-                ):
-                    effective_running_rank_override = dep_tier.rank
-                continue
-            eligible_candidates.append(cand)
-
-        if not eligible_candidates:
-            return False
-        best = eligible_candidates[0]
-
-        if self._should_use_stage_order():
-            policy = self._cycle_loop_policy
-            assert policy is not None
-            run_pos = policy.task_stage_position(tdesc.task_id)
-            best_pos = policy.task_stage_position(best.descriptor.task_id)
-            run_stage = run_pos[0] if run_pos is not None else len(policy.ordered_task_stages)
-            best_stage = best_pos[0] if best_pos is not None else len(policy.ordered_task_stages)
-            if best_stage >= run_stage:
-                return False
-            if running.preempt_requested_at_ms is None:
-                running.preempt_requested_at_ms = ts
-            return True
-
-        best_tier = self._configured_tier_for_slot(best)
-        assert best_tier is not None
-
-        if tdesc.role is TaskRole.BOOTSTRAP:
-            if best_tier is PriorityTier.P0 and self._resolve_fact_prerequisite_slot(best, ts) is None:
-                if running.preempt_requested_at_ms is None:
-                    running.preempt_requested_at_ms = ts
-                return True
-            return False
-
-        running_tier = self._configured_tier_for_slot(running)
-        assert running_tier is not None
-        running_eff_rank = (
-            min(running_tier.rank, effective_running_rank_override)
-            if effective_running_rank_override is not None
-            else running_tier.rank
+        decision = self._policy.should_preempt_running(
+            running,
+            self._ready_schedulable_slots,
+            now_ms=ts,
+            fact_store=self._fact_store,
+            has_fact_prerequisite_fn=lambda slot, t: (
+                self._resolve_fact_prerequisite_slot(slot, t) is not None
+            ),
         )
-
-        # 手动优先直启放行软抢占（豁免最小驻留防抖窗）：可打断所有非 P0 任务，仅防打断正在运行的 P0 强时效任务
-        if best.manual_trigger_pending:
-            if (
-                running_eff_rank > PriorityTier.P0.rank
-                or best_tier.rank <= running_eff_rank
-            ):
-                if running.preempt_requested_at_ms is None:
-                    running.preempt_requested_at_ms = ts
-                return True
-            return False
-
-        # 同大档位绝不互相抢占，仅严格跨大档位触发
-        if best_tier.rank >= running_eff_rank:
-            return False
-
-        # 最小驻留防抖窗（如主动补采 15s）：仅屏蔽非 P0 抢占，P0 强时效事件永远豁免
-        if tdesc.min_dwell_s > 0.0 and best_tier is not PriorityTier.P0:
-            anchor_ms = (
-                running.dwell_started_at_ms
-                if running.dwell_started_at_ms is not None
-                else (running.running_started_at_ms if running.running_started_at_ms is not None else ts)
-            )
-            if (ts - anchor_ms) < int(tdesc.min_dwell_s * 1000):
-                return False
-
-        if running.preempt_requested_at_ms is None:
+        if decision and running.preempt_requested_at_ms is None:
             running.preempt_requested_at_ms = ts
-        return True
+        return decision
 
     def get_task_view(self, task_id: str, *, now_ms: int | None = None) -> TaskRuntimeView:
         clean_id = str(task_id or "").strip()
@@ -2649,49 +1757,27 @@ class TaskScheduler:
         return normalized
 
     async def _finalize_bootstrap_if_ready(self, ctx: CycleContext, now_ms: int) -> bool:
-        if self._baseline_observed:
-            return False
-        if self._ready_bootstrap_slots(now_ms):
-            return False
-        if self._observe_hud_on_ledger_fresh:
-            await self._fact_store.ensure_facts(
-                (FACT_HUD_TOP_BAR, FACT_HUD_BASIC_MATERIALS),
-                ctx,
-            )
-        self._baseline_observed = True
-        return True
+        return await self._coordinator.finalize_bootstrap_if_ready(
+            self._slots,
+            ctx,
+            now_ms,
+            activate_due_fn=self._activate_due_schedules,
+        )
 
     def _collect_ready_panel_group_peers(
         self,
         primary_slot: _TaskSlot,
         now_ms: int,
     ) -> tuple[AutonomousTaskUnit, ...]:
-        pg = primary_slot.descriptor.panel_group
-        if not pg:
-            return ()
-        peer_slots: list[_TaskSlot] = []
-        for slot in self._slots.values():
-            td = slot.descriptor
-            if td.task_id == primary_slot.descriptor.task_id or td.panel_group != pg:
-                continue
-            if slot.manual_paused or slot.degraded or slot.is_running:
-                continue
-            st, _ = self._derive_slot_state(slot, now_ms)
-            if st is not TaskState.READY:
-                continue
-            if td.requires_facts and self._resolve_fact_prerequisite_slot(slot, now_ms) is not None:
-                continue
-            unit = self._registry.get_task_unit(td.task_id)
-            if unit is None:
-                continue
-            peer_slots.append(slot)
-        peer_slots.sort(key=self._dispatch_sort_key)
-        resolved: list[AutonomousTaskUnit] = []
-        for s in peer_slots:
-            u = self._registry.get_task_unit(s.descriptor.task_id)
-            if u is not None:
-                resolved.append(u)
-        return tuple(resolved)
+        return self._policy.collect_ready_panel_group_peers(
+            primary_slot,
+            self._slots,
+            now_ms,
+            derive_state_fn=self._derive_slot_state,
+            has_fact_prerequisite_fn=lambda slot, ts: (
+                self._resolve_fact_prerequisite_slot(slot, ts) is not None
+            ),
+        )
 
     async def step_once(
         self,
@@ -2758,7 +1844,7 @@ class TaskScheduler:
         else:
             if (
                 top_sched.descriptor.requires_facts
-                and not self._baseline_observed
+                and not self._coordinator.baseline_observed
                 and not self._ready_bootstrap_slots(now_ms)
             ):
                 baseline_observed = await self._finalize_bootstrap_if_ready(ctx, now_ms)
@@ -2781,14 +1867,7 @@ class TaskScheduler:
         if unit is None:
             return None
 
-        # 无视觉端口时对声明了内置前置事实的任务提前通过 FactStore 内置提供者补齐
-        if tdesc.requires_facts and ctx.ports is None:
-            for req in tdesc.requires_facts:
-                if (
-                    not self._fact_store.is_fresh(req.fact_key, now_ms=now_ms, day_key=ctx.day_key)
-                    and self._fact_store.get_provider_for_fact(req.fact_key) is not None
-                ):
-                    await self._fact_store.ensure_fact(req.fact_key, ctx)
+        await self._coordinator.ensure_builtin_facts_for_offline_task(tdesc, ctx, now_ms)
 
         peer_units: tuple[AutonomousTaskUnit, ...] = (
             ()
@@ -3006,7 +2085,7 @@ class TaskScheduler:
             and self._cycle_loop_policy.is_post_triggered_task(tdesc.task_id)
             and outcome.status is not TaskOutcomeStatus.PREEMPTED
         ):
-            self._armed_post_triggers.discard(tdesc.task_id)
+            self._coordinator.disarm_post_trigger_task(tdesc.task_id)
 
         if is_executing_manual_target:
             self._finalize_manual_triggered_slot(
@@ -3091,9 +2170,12 @@ class TaskScheduler:
 
 __all__ = [
     "ConfiguredTaskPriority",
+    "FactWakeupCoordinator",
     "PREEMPT_WITHDRAWAL_TIMEOUT_MS",
+    "PriorityPreemptionPolicy",
     "TaskRuntimeView",
     "TaskScheduler",
+    "TaskSlot",
     "TaskStepRecord",
     "detect_changed_task_targets",
     "resolve_configured_task_priorities",

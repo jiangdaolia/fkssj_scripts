@@ -36,22 +36,29 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.core.fact_store import FACT_HUD_TOP_BAR
-from backend.engine.mock_engine import (
+from backend.engine.shared.time_utils import (
     SHANGHAI_TZ,
-    _parse_hhmm_to_minutes,
     format_shanghai_day,
+    parse_hhmm_to_minutes as _parse_hhmm_to_minutes,
 )
-from backend.engine.modules.island._supply_helpers import (
+from backend.engine.shared.time_utils import (
+    format_shanghai_hhmmss,
+    live_now_ms,
+    parse_duration_seconds,
+)
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     SAFE_MODAL_DISMISS_PT,
     capture_frame,
-    format_shanghai_hhmmss,
-    live_now_ms,
     ocr_roi,
-    parse_duration_seconds,
     raise_if_interrupted,
     require_ports,
     safe_click,
+)
+from backend.engine.modules.island.hud_facts import (
+    HudBaselineFactProvider,
+    TOP_BAR_ROI,
+    parse_top_bar_lines,
 )
 from backend.engine.pipeline_types import (
     FixedReductionCalibration,
@@ -65,7 +72,6 @@ from backend.vision.ports import OcrLine
 FACT_BASIC_FIXED_REDUCTION: str = "island.basic:fixed_reduction"
 
 # 基准 894×1674 坐标系 ROI 与安全点击点（零触碰 top_diamond_bar 等 9 类付费硬黑名单）
-TOP_BAR_ROI: tuple[int, int, int, int] = (0, 88, 894, 235)
 COMMAND_CENTER_APPOINT_ROI: tuple[int, int, int, int] = (80, 360, 815, 1380)
 COLLECTION_BONUS_INFO_ROI: tuple[int, int, int, int] = (80, 320, 815, 1380)
 
@@ -120,80 +126,6 @@ def parse_reduction_bonus_lines(lines: list[OcrLine]) -> tuple[int, float]:
             if pct_m:
                 speed_bonus_pct += float(pct_m.group(1)) / 100.0
     return fixed_secs, round(speed_bonus_pct, 4)
-
-
-def parse_top_bar_lines(lines: list[OcrLine]) -> TopBarObservation:
-    """从顶栏 OCR 文本行提取可观测等级、战力、钻石、金币与居民（兼容关键词文本与实机无汉字坐标分区）。"""
-    level: int | None = None
-    power_text = ""
-    diamond_text = ""
-    gold_text = ""
-    residents_text = ""
-    non_empty_lines = [line for line in lines if line.text.strip()]
-    raw_texts = tuple(line.text.strip() for line in non_empty_lines)
-
-    # 1. 优先保持对中文关键词 / LV 前缀格式的 100% 兼容
-    for line in non_empty_lines:
-        txt = line.text.strip()
-        if level is None:
-            lv_m = re.search(r"(?:LV\.?\s*(\d+)|(\d+)\s*级)", txt, flags=re.IGNORECASE)
-            if lv_m:
-                level = int(lv_m.group(1) or lv_m.group(2))
-        if not residents_text and "居民" in txt:
-            res_m = re.search(r"(\d+)\s*/\s*(\d+)", txt)
-            if res_m:
-                residents_text = f"{int(res_m.group(1))}/{int(res_m.group(2))}"
-        if not power_text and "战力" in txt:
-            val_m = re.search(r"战力\s*[:：]?\s*([0-9.,]+[万亿kKmMbB]?)", txt)
-            if val_m:
-                power_text = val_m.group(1)
-        if not diamond_text and "钻石" in txt:
-            val_m = re.search(r"钻石\s*[:：]?\s*([0-9.,]+[万亿kKmMbB]?)", txt)
-            if val_m:
-                diamond_text = val_m.group(1)
-        if not gold_text and "金币" in txt:
-            val_m = re.search(r"金币\s*[:：]?\s*([0-9.,]+[万亿kKmMbB]?)", txt)
-            if val_m:
-                gold_text = val_m.group(1)
-
-    # 2. 实机无汉字顶栏按相对 TOP_BAR_ROI=(0,88,894,235) 的局部 bbox 分区识别
-    for line in non_empty_lines:
-        if line.bbox == (0, 0, 0, 0):
-            continue
-        txt = line.text.strip()
-        if any(kw in txt for kw in ("战力", "钻石", "金币", "居民", "级")) or re.search(
-            r"LV\.?", txt, flags=re.IGNORECASE
-        ):
-            continue
-        bx1, by1, bx2, _by2 = line.bbox
-        cx = (bx1 + bx2) / 2.0 if bx2 > bx1 else float(bx1)
-        if by1 < 70:
-            if not residents_text:
-                frac_m = re.match(r"^(\d+)\s*/\s*(\d+)$", txt)
-                if frac_m:
-                    residents_text = f"{int(frac_m.group(1))}/{int(frac_m.group(2))}"
-                    continue
-            if level is None and bx1 < 240 and re.match(r"^\d{1,3}$", txt):
-                level = int(txt)
-                continue
-        else:
-            num_m = re.match(r"^([0-9.,]+\s*[万亿kKmMbB]?)$", txt)
-            if not num_m:
-                continue
-            cleaned_val = num_m.group(1).replace(" ", "")
-            if not diamond_text and bx1 >= 310 and cx >= 310 and re.match(r"^[0-9.,]+$", cleaned_val):
-                diamond_text = cleaned_val
-            elif not gold_text and bx1 < 320:
-                gold_text = cleaned_val
-
-    return TopBarObservation(
-        level=level,
-        power_text=power_text,
-        diamond_text=diamond_text,
-        gold_text=gold_text,
-        raw_lines=raw_texts,
-        residents_text=residents_text,
-    )
 
 
 def next_hosting_window_open_ms(hosting_time: str, now_ms: int) -> int | None:
@@ -794,6 +726,9 @@ class IslandBasicModule(BaseGameplayModule):
     def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
         return (self._calibration_unit.descriptor,)
 
+    def fact_providers(self) -> tuple[HudBaselineFactProvider, ...]:
+        return (HudBaselineFactProvider(),)
+
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()
         run_status = ctx.run_status
@@ -970,6 +905,7 @@ __all__ = [
     "COMMAND_CENTER_ENTRY_PT",
     "COOLDOWN_TIER_LABELS",
     "FACT_BASIC_FIXED_REDUCTION",
+    "HudBaselineFactProvider",
     "IslandBasicCalibrationTask",
     "IslandBasicModule",
     "REAL_STATUS_LABELS",

@@ -20,7 +20,7 @@ from backend.engine.modules.island.factory import (
     FACTORY_RECIPE_ROW_Y2S,
     ordered_recipes_for_building,
 )
-from backend.engine.modules.island.factory_unified.click_ops import (
+from backend.engine.modules.island.factory.click_ops import (
     _observe_building_panel_queue,
 )
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG

@@ -122,7 +122,8 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
     building_ring: list[str],
 ) -> None:
     """阶段 1 经装备厂复位视口，完成农田收割建账、按起点建筑名动态闭合 13/15 座工厂遍历并收取成品与资源收集器。"""
-    from backend.engine.core import CycleContext, FactStore, ModuleRegistry, SharedResourceLedger
+    from backend.engine.assembly import build_default_fact_store
+    from backend.engine.core import CycleContext, ModuleRegistry, SharedResourceLedger
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island.building import IslandBuildingModule
     from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT, IslandFactoryModule
@@ -264,7 +265,7 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
-    ctx.fact_store = FactStore.with_builtin_providers(
+    ctx.fact_store = build_default_fact_store(
         day_key=ctx.day_key,
         epoch=safety.epoch,
         clock_fn=bundle.clock.now_ms,
@@ -331,7 +332,8 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
     tmp_path: Path,
 ) -> None:
     """阶段 1 遇单建筑位移或标题识别失败时，仅当前 epoch 局部降级跳过并落盘脱敏截图，不中断其余工厂与资源收集器。"""
-    from backend.engine.core import CycleContext, FactStore, ModuleRegistry, SharedResourceLedger
+    from backend.engine.assembly import build_default_fact_store
+    from backend.engine.core import CycleContext, ModuleRegistry, SharedResourceLedger
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island.building import IslandBuildingModule
     from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT, IslandFactoryModule
@@ -397,7 +399,7 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
-    ctx.fact_store = FactStore.with_builtin_providers(
+    ctx.fact_store = build_default_fact_store(
         day_key=ctx.day_key,
         epoch=safety.epoch,
         clock_fn=bundle.clock.now_ms,

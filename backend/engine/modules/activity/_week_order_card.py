@@ -16,7 +16,8 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
-from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.time_utils import SHANGHAI_TZ, format_shanghai_hhmmss
 
 ACTIVITY_CARD_NAME: str = "活动"
 WEEK_ORDER_MODULE_ID: str = "activity.weekOrder"
@@ -149,7 +150,7 @@ def _format_wake_time(ts_ms: int | None, *, now_ms: int) -> str:
     dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
     now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
     if dt.date() == now_dt.date():
-        return dt.strftime("%H:%M:%S")
+        return format_shanghai_hhmmss(ts_ms)
     return dt.strftime("%m-%d %H:%M")
 
 
@@ -221,23 +222,12 @@ def build_week_order_card(
 
     if not enabled:
         desc = "可在「活动 › 不差钱商人」开启自动完成订单（严守零钻石红线）"
-        return CardContribution(
-            card_name=ACTIVITY_CARD_NAME,
-            module_id=module_id,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": "waiting",
-                "title": "不差钱商人未开启",
-                "desc": desc,
-            },
-            header_stats=[
-                {"label": "不差钱商人", "value": "已关闭", "color": "gray"},
-            ],
-            kv_list=[
-                {"label": "不差钱商人", "value": "已关闭"},
-            ],
-            sections=[
+        return (
+            CardBuilder(ACTIVITY_CARD_NAME, module_id=module_id, updated_at=now_ms)
+            .latest("waiting", "不差钱商人未开启", desc)
+            .add_header_stat("不差钱商人", "已关闭", color="gray")
+            .add_kv("不差钱商人", "已关闭")
+            .add_section(
                 {
                     "id": "activity_week_order",
                     "title": "不差钱商人",
@@ -247,10 +237,9 @@ def build_week_order_card(
                         {"label": "开关状态", "value": "已关闭"},
                     ],
                 }
-            ],
-            meta={
-                "weekOrderEnabled": False,
-            },
+            )
+            .set_meta("weekOrderEnabled", False)
+            .build()
         )
 
     next_due_ms = (
@@ -466,27 +455,21 @@ def build_week_order_card(
         else ("amber" if status == "warning" else "blue")
     )
 
-    return CardContribution(
-        card_name=ACTIVITY_CARD_NAME,
-        module_id=module_id,
-        updated_at=now_ms,
-        latest={
-            "ts": now_ms,
-            "status": status,
-            "title": title,
-            "desc": desc,
-        },
-        header_stats=[
-            {"label": "不差钱商人", "value": progress_label, "color": progress_color},
-            {
-                "label": "中心大奖",
-                "value": grand_prize_label,
-                "color": "green" if grand_claimed else "gray",
-            },
-            {"label": "活动剩余", "value": remaining_label},
-        ],
-        kv_list=kv_list,
-        sections=[
+    builder = (
+        CardBuilder(ACTIVITY_CARD_NAME, module_id=module_id, updated_at=now_ms)
+        .latest(status, title, desc)
+        .add_header_stat("不差钱商人", progress_label, color=progress_color)
+        .add_header_stat(
+            "中心大奖",
+            grand_prize_label,
+            color="green" if grand_claimed else "gray",
+        )
+        .add_header_stat("活动剩余", remaining_label)
+    )
+    for kv in kv_list:
+        builder.add_kv(kv["label"], kv["value"])
+    return (
+        builder.add_section(
             {
                 "id": "activity_week_order",
                 "title": "不差钱商人",
@@ -503,25 +486,28 @@ def build_week_order_card(
                 "yieldedToHigherPriority": bool(yielded),
                 "items": section_items,
             }
-        ],
-        meta={
-            "weekOrderEnabled": True,
-            "weekOrderEventOpen": bool(event_open),
-            "weekOrderNextDueAtMs": next_due_ms,
-            "weekOrderCooldownKind": (
-                result.cooldown_kind
-                if (result is not None and result.cooldown_kind)
-                else (
-                    "inactive"
-                    if stored_kind_code == WEEK_ORDER_COOLDOWN_KIND_INACTIVE
+        )
+        .update_meta(
+            {
+                "weekOrderEnabled": True,
+                "weekOrderEventOpen": bool(event_open),
+                "weekOrderNextDueAtMs": next_due_ms,
+                "weekOrderCooldownKind": (
+                    result.cooldown_kind
+                    if (result is not None and result.cooldown_kind)
                     else (
-                        "completed"
-                        if stored_kind_code == WEEK_ORDER_COOLDOWN_KIND_COMPLETED
-                        else ""
+                        "inactive"
+                        if stored_kind_code == WEEK_ORDER_COOLDOWN_KIND_INACTIVE
+                        else (
+                            "completed"
+                            if stored_kind_code == WEEK_ORDER_COOLDOWN_KIND_COMPLETED
+                            else ""
+                        )
                     )
-                )
-            ),
-        },
+                ),
+            }
+        )
+        .build()
     )
 
 

@@ -26,21 +26,21 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.runner import StandaloneTaskRunner
-from backend.engine.modules.island._homeland_chains import get_default_homeland_chains
-from backend.engine.modules.island._homeland_daily_free import (
+from backend.engine.modules.island.homeland.chains import get_default_homeland_chains
+from backend.engine.modules.island.homeland.daily_free import (
     WORKSHOP_REWARD_ZONE_PT,
     WORKSHOP_SHOP_ENTRY_PT,
     WORKSHOP_STAMINA_BAR_PT,
 )
-from backend.engine.modules.island._homeland_nav import (
+from backend.engine.modules.island.homeland.nav import (
     COMMAND_CENTER_DEFAULT_PT,
     HOMELAND_MODAL_OUTSIDE_SAFE_PT,
     HOMELAND_SHELTER_EXIT_PT,
     HOMELAND_WORKSHOP_EXIT_SAFE_PT,
     SHELTER_ENTER_WORKSHOP_PT,
 )
-from backend.engine.modules.island._homeland_templates import HomelandIconStore
-from backend.engine.modules.island._homeland_vision import (
+from backend.engine.modules.island.homeland.templates import HomelandIconStore
+from backend.engine.modules.island.homeland.vision import (
     BOARD_X0,
     BOARD_Y0,
     CELL_H,
@@ -53,8 +53,8 @@ from backend.engine.modules.island._homeland_vision import (
     STAMINA_FREE_BTN_PT,
     STAMINA_MODAL_CLOSE_X_PT,
 )
-from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
-from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+from backend.engine.modules.island.homeland.web_cache import HomelandCobwebCache
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.modules.island.homeland import (
     HOMELAND_MODULE_ID,
     HOMELAND_OUTPUT_KEY,
@@ -489,7 +489,7 @@ class HomelandE2ESimulator:
             if scr == "hud_panned" and roi_name == "homeland_command_center":
                 return []
             if scr == "cmd_bubble" and roi_name == "homeland_command_bubble":
-                from backend.engine.modules.island._homeland_nav import COMMAND_CENTER_BUBBLE_ROI
+                from backend.engine.modules.island.homeland.nav import COMMAND_CENTER_BUBBLE_ROI
 
                 bx1, by1, _, _ = COMMAND_CENTER_BUBBLE_ROI
                 return [
@@ -1597,9 +1597,12 @@ def test_homeland_e2e_live_fixture_or_synthetic_vision_to_solver_to_safety_pipel
     tmp_path: Path,
 ) -> None:
     """实机脱敏夹具（本地 0 skipped）与合成帧（CI 0 skipped）全链路验证：视觉快照 → 求解器决策 → 强上下文安全门禁。"""
-    from backend.engine.modules.island._homeland_batch import _BatchRunState, _build_solver_state
-    from backend.engine.modules.island._homeland_solver import WorkshopSolverConfig, plan_next_action
-    from backend.engine.modules.island._homeland_vision import inspect_workshop_frame
+    from backend.engine.modules.island.homeland.batch_state import (
+        BatchRunState as _BatchRunState,
+        build_solver_state as _build_solver_state,
+    )
+    from backend.engine.modules.island.homeland.solver import WorkshopSolverConfig, plan_next_action
+    from backend.engine.modules.island.homeland.vision import inspect_workshop_frame
     from tests.helpers.homeland_fixtures import LIVE_PROBE_INITIAL_COBWEBS, make_transcript_ocr_fn
 
     icon_store = HomelandIconStore(override_dir=tmp_path / "fixture_overrides")
@@ -1711,7 +1714,7 @@ def test_verify_homeland_workshop_on_all_live_fixtures_or_synthetic_parity(
     - 商店/购买体力/仓库/合成树模态帧必须准确识别对应模态类型、发布专属 Layer A 禁区，
       并在允许对应模态且单底栏锚点在场时放行强上下文点击证明（含 order_tree 关窗）。
     """
-    from backend.engine.modules.island._homeland_nav import HOMELAND_MODAL_OUTSIDE_SAFE_PT
+    from backend.engine.modules.island.homeland.nav import HOMELAND_MODAL_OUTSIDE_SAFE_PT
     from backend.vision.templates import VisionTemplateStore
     from backend.vision.testing import build_offline_platform_ports
     from tests.helpers.homeland_fixtures import (
@@ -1897,13 +1900,13 @@ def test_homeland_diamond_bubble_live_layer_a_hazard_premarks_and_blocks_clicks_
     tmp_path: Path,
 ) -> None:
     """注入真实 LiveLayerAHazard(kind='homeland_diamond_bubble', ...) 必须预标记为泡泡且整轮零点击、零拖拽。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
-        _BatchRunState,
-        _mark_diamond_bubble_cells,
+        BatchRunState as _BatchRunState,
+        mark_diamond_bubble_cells as _mark_diamond_bubble_cells,
         run_homeland_workshop_batch_phase,
     )
-    from backend.engine.modules.island._homeland_vision import cell_center
+    from backend.engine.modules.island.homeland.vision import cell_center
     from backend.engine.modules.island.homeland import HomelandWorkshopSettings
     from backend.vision.calibration import LiveLayerAHazard
 
@@ -2006,22 +2009,26 @@ def test_homeland_batch_transient_skip_vs_permanent_pruning_and_invalidation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """CODING_STANDARDS §1：当帧验真失败/防双击仅当圈跳过，绝不永久标泡泡或永久拉黑，且盘面变动自动失效黑名单。"""
-    from backend.engine.modules.island._homeland_batch import (
-        HomelandBatchTimings,
-        _BatchRunState,
-        _execute_merge_wave,
-        _learn_single_unknown_cell,
-        _learn_unknown_cells_if_needed,
+    from backend.engine.modules.island.homeland.batch_actions import (
+        execute_merge_wave as _execute_merge_wave,
     )
-    from backend.engine.modules.island._homeland_solver import MergeStep, MergeWaveAction
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.batch_learning import (
+        learn_single_unknown_cell as _learn_single_unknown_cell,
+        learn_unknown_cells_if_needed as _learn_unknown_cells_if_needed,
+    )
+    from backend.engine.modules.island.homeland.batch_state import (
+        BatchRunState as _BatchRunState,
+        HomelandBatchTimings,
+    )
+    from backend.engine.modules.island.homeland.solver import MergeStep, MergeWaveAction
+    from backend.engine.modules.island.homeland.vision import (
         BoardCell as VisionBoardCell,
         BoardRecognitionResult,
         BoardScanStats,
         WorkshopFrameSnapshot,
         WorkshopModalState,
     )
-    from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
+    from backend.engine.modules.island.homeland.web_cache import HomelandCobwebCache
     from backend.vision.ports import ForbiddenClickError
 
     icon_store = HomelandIconStore(override_dir=tmp_path / "pruning_overrides")
@@ -2062,7 +2069,7 @@ def test_homeland_batch_transient_skip_vs_permanent_pruning_and_invalidation(
         (0, 0): VisionBoardCell(row=0, col=0, kind="EMPTY"),
     }
     monkeypatch.setattr(
-        "backend.engine.modules.island._homeland_batch.homeland_context_click",
+        "backend.engine.modules.island.homeland.batch_learning.homeland_context_click",
         lambda *_a, **_kw: False,
     )
     _learn_single_unknown_cell(
@@ -2124,7 +2131,7 @@ def test_homeland_batch_transient_skip_vs_permanent_pruning_and_invalidation(
         )
 
     monkeypatch.setattr(
-        "backend.engine.modules.island._homeland_batch.homeland_context_click",
+        "backend.engine.modules.island.homeland.batch_learning.homeland_context_click",
         _raise_forbidden,
     )
     state.last_selected = None
@@ -2142,7 +2149,7 @@ def test_homeland_batch_transient_skip_vs_permanent_pruning_and_invalidation(
 
     # 4. _execute_merge_wave：dragged=False（当帧未验真）绝不写入跨圈 failed_merges
     monkeypatch.setattr(
-        "backend.engine.modules.island._homeland_batch.homeland_context_drag",
+        "backend.engine.modules.island.homeland.batch_actions.homeland_context_drag",
         lambda *_a, **_kw: False,
     )
     step = MergeStep(
@@ -2184,13 +2191,13 @@ def test_homeland_batch_switch_isolation_for_unknown_learning_and_order_learning
     tmp_path: Path,
 ) -> None:
     """关 autoCompose 且关消耗品时绝不擅自点棋盘未知格；关 submitOrders 且有就绪单时不跳过其余订单槽学习。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
-        _BatchRunState,
-        _learn_unmatched_orders_if_needed,
+        BatchRunState as _BatchRunState,
+        learn_unmatched_orders_if_needed as _learn_unmatched_orders_if_needed,
         run_homeland_workshop_batch_phase,
     )
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.vision import (
         UnmatchedOrderSlot,
         WorkshopFrameSnapshot,
         WorkshopModalState,
@@ -2302,7 +2309,7 @@ def test_homeland_batch_max_iterations_cap_returns_incomplete_and_does_not_advan
     tmp_path: Path,
 ) -> None:
     """跑满 max_iterations 上限且仍有剩余可消耗工坊体力/未完结工作时，必须返回 completed_cleanly=False 且绝不提前写入 10h 冷却。"""
-    from backend.engine.modules.island._homeland_batch import HomelandBatchTimings
+    from backend.engine.modules.island.homeland.batch import HomelandBatchTimings
     from backend.engine.modules.island.homeland import read_homeland_workshop_next_due_ms
 
     icon_store = HomelandIconStore(override_dir=tmp_path / "max_iter_overrides")
@@ -2373,8 +2380,8 @@ def test_homeland_batch_max_iterations_cap_returns_incomplete_and_does_not_advan
     assert sim.stamina > 0
 
     # 校验三处阶段结果类型已统一为单一共享 HomelandPhaseOutcome
-    from backend.engine.modules.island._homeland_batch import HomelandBatchResult
-    from backend.engine.modules.island._homeland_daily_free import DailyFreePhaseResult
+    from backend.engine.modules.island.homeland.batch import HomelandBatchResult
+    from backend.engine.modules.island.homeland.daily_free import DailyFreePhaseResult
     from backend.engine.modules.island.homeland import HomelandPhaseOutcome
 
     assert DailyFreePhaseResult is HomelandPhaseOutcome
@@ -2385,8 +2392,8 @@ def test_homeland_batch_static_blue_board_flying_coins_false_positive_does_not_s
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """回归：静态蓝棋子/家园币触发 flying_coins_active 假阳性时，经帧间静止校验与有界上限立即放行，绝不空转 80 轮零操作。"""
-    from backend.engine.modules.island import _homeland_vision
-    from backend.engine.modules.island._homeland_batch import HomelandBatchTimings
+    from backend.engine.modules.island.homeland import vision as _homeland_vision
+    from backend.engine.modules.island.homeland.batch import HomelandBatchTimings
 
     monkeypatch.setattr(_homeland_vision, "detect_flying_coins_animation", lambda _img: True)
     icon_store = HomelandIconStore()
@@ -2450,7 +2457,7 @@ def test_homeland_batch_learns_one_unknown_icon_and_rematches_all_identical_cell
     tmp_path: Path,
 ) -> None:
     """回归：盘面同时出现多个相同库外新图标时，仅单点学习 1 次即重匹配全部同款格并直接合并交单，零重复学习与零误连点生成器。"""
-    from backend.engine.modules.island._homeland_batch import HomelandBatchTimings
+    from backend.engine.modules.island.homeland.batch import HomelandBatchTimings
 
     override_dir = tmp_path / "rematch_overrides" / "homeland_items"
     icon_store = HomelandIconStore(override_dir=override_dir)
@@ -2520,7 +2527,7 @@ def test_homeland_batch_prioritizes_unknown_normal_cells_over_unknown_cobwebs(
     tmp_path: Path,
 ) -> None:
     """回归：盘面同时存在 >8 个未知网状格（排在前排）与未知普通棋子（排在后排）时，优先学完未知普通棋子。"""
-    from backend.engine.modules.island._homeland_batch import HomelandBatchTimings
+    from backend.engine.modules.island.homeland.batch import HomelandBatchTimings
 
     override_dir = tmp_path / "prio_overrides" / "homeland_items"
     icon_store = HomelandIconStore(override_dir=override_dir)
@@ -2590,13 +2597,13 @@ def test_homeland_execute_burst_tap_short_circuits_on_zero_empty_cells_and_clamp
     tmp_path: Path,
 ) -> None:
     """回归：0 空位时 `_execute_burst_tap` 零点击短路；空位不足请求连点数时严格钳制为实测空位数。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
-        _BatchRunState,
-        _execute_burst_tap,
+        BatchRunState as _BatchRunState,
+        execute_burst_tap as _execute_burst_tap,
     )
-    from backend.engine.modules.island._homeland_solver import BurstTapAction
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.solver import BurstTapAction
+    from backend.engine.modules.island.homeland.vision import (
         WorkshopFrameSnapshot,
         WorkshopModalState,
     )
@@ -2733,7 +2740,7 @@ def test_homeland_task_default_icon_store_binds_to_vision_template_store_overrid
     tmp_path: Path,
 ) -> None:
     """回归：默认 `HomelandIconStore` 优先绑定 `ctx.ports.vision.template_store.override_dir / 'homeland_items'`，同时保留显式注入最高优先级。"""
-    from backend.engine.modules.island._homeland_batch import HomelandBatchTimings
+    from backend.engine.modules.island.homeland.batch import HomelandBatchTimings
 
     custom_override_root = tmp_path / "isolated_vision_overrides"
     tpl_store = VisionTemplateStore(override_dir=custom_override_root)
@@ -2816,7 +2823,7 @@ def test_homeland_batch_refreshes_board_and_empty_count_after_learning_before_pl
     tmp_path: Path,
 ) -> None:
     """回归：学习阶段点击更新实时帧后若最后 1 个空位被填满，进入求解器前必须用最新帧重扫并同步 0 空位，绝不拿学习前陈旧快照继续连点生成器。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
         run_homeland_workshop_batch_phase,
     )
@@ -2893,7 +2900,7 @@ def test_homeland_batch_retries_stamina_ocr_on_transient_none_and_completes_orde
     tmp_path: Path,
 ) -> None:
     """场景 A：干净在场态下首帧体力 OCR 瞬时漏读返回 None，重试截帧 OCR 命中 70 后继续连点、合并与交单，绝不提前退出。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
         run_homeland_workshop_batch_phase,
     )
@@ -2992,13 +2999,13 @@ def test_homeland_batch_falls_back_to_latest_stamina_when_retry_also_returns_non
     tmp_path: Path,
 ) -> None:
     """场景 B：前序帧已读出 stamina=70，随后某轮首次与重试 OCR 均返回 None 时回退使用 latest_stamina=70 不提前退出；从未读出过则保持 None。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
-        _BatchRunState,
-        _build_solver_state,
+        BatchRunState as _BatchRunState,
+        build_solver_state as _build_solver_state,
         run_homeland_workshop_batch_phase,
     )
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.vision import (
         WorkshopFrameSnapshot,
         WorkshopModalState,
     )
@@ -3110,13 +3117,13 @@ def test_homeland_execute_burst_tap_retries_stamina_ocr_after_settle_and_updates
     tmp_path: Path,
 ) -> None:
     """场景 C：_execute_burst_tap 落位后首次 read_stamina 返回 None，重试截帧 OCR 命中扣减后体力并同步更新 latest_stamina 与 cur_frame。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
-        _BatchRunState,
-        _execute_burst_tap,
+        BatchRunState as _BatchRunState,
+        execute_burst_tap as _execute_burst_tap,
     )
-    from backend.engine.modules.island._homeland_solver import BurstTapAction
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.solver import BurstTapAction
+    from backend.engine.modules.island.homeland.vision import (
         WorkshopFrameSnapshot,
         WorkshopModalState,
     )
@@ -3214,13 +3221,13 @@ def test_homeland_execute_burst_tap_retries_once_when_unselected_single_tap_only
     tmp_path: Path,
 ) -> None:
     """回归 #255：未选中生成器规划 taps=1 时，首击仅选中不产出，须自动补点 1 下并成功产出。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
-        _BatchRunState,
-        _execute_burst_tap,
+        BatchRunState as _BatchRunState,
+        execute_burst_tap as _execute_burst_tap,
     )
-    from backend.engine.modules.island._homeland_solver import BurstTapAction
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.solver import BurstTapAction
+    from backend.engine.modules.island.homeland.vision import (
         WorkshopFrameSnapshot,
         WorkshopModalState,
     )
@@ -3311,11 +3318,11 @@ def test_homeland_learned_cells_fallback_prevents_repeated_relearning_of_sparkli
     tmp_path: Path,
 ) -> None:
     """回归 #255：本轮已学出身份的带闪光/绿框生成器在下帧未匹配时复用已学身份，且盘面变动后失效。"""
-    from backend.engine.modules.island._homeland_batch import (
-        _apply_learned_cells_fallback,
-        _BatchRunState,
+    from backend.engine.modules.island.homeland.batch import (
+        apply_learned_cells_fallback as _apply_learned_cells_fallback,
+        BatchRunState as _BatchRunState,
     )
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.vision import (
         BoardCell as VisionBoardCell,
         BoardRecognitionResult,
         BoardScanStats,
@@ -3370,12 +3377,12 @@ def test_homeland_batch_no_progress_cap_marks_completed_cleanly_false_without_10
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """回归 #255：触发 no_progress_cap 属于异常中止而非自然收敛，须返回 completed_cleanly=False 并不写 10h 冷却。"""
-    import backend.engine.modules.island._homeland_batch as batch_mod
-    from backend.engine.modules.island._homeland_batch import (
+    import backend.engine.modules.island.homeland.batch as batch_mod
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
         run_homeland_workshop_batch_phase,
     )
-    from backend.engine.modules.island._homeland_solver import BurstTapAction, WorkshopPlan
+    from backend.engine.modules.island.homeland.solver import BurstTapAction, WorkshopPlan
     from backend.engine.modules.island.homeland import HomelandWorkshopSettings
 
     icon_store = HomelandIconStore(override_dir=tmp_path / "no_progress_overrides")
@@ -3413,7 +3420,7 @@ def test_homeland_batch_no_progress_cap_marks_completed_cleanly_false_without_10
             ),
         ),
     )
-    monkeypatch.setattr(batch_mod, "_dispatch_plan", lambda *_args, **_kwargs: (False, False))
+    monkeypatch.setattr(batch_mod, "dispatch_plan", lambda *_args, **_kwargs: (False, False))
 
     start_frame = harness.bundle.ports.window.capture_frame()
     outcome = asyncio.run(
@@ -3440,7 +3447,7 @@ def test_homeland_learn_order_slot_rejects_world_announcement_marquee_noise(
     tmp_path: Path,
 ) -> None:
     """回归 #255：订单合成树弹窗标题 OCR 遇世界公告跑马灯噪声时严禁落盘，多行时优先取合法物品名。"""
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.vision import (
         UnmatchedOrderSlot,
         is_plausible_homeland_item_name,
         learn_order_slot_once,
@@ -3504,11 +3511,11 @@ def test_homeland_burst_tap_buy_stamina_modal_marks_exhausted_and_exits_cleanly(
     tmp_path: Path,
 ) -> None:
     """回归 #257：体力归 0 且顶部体力 OCR 漏读回退旧值时，点生成器弹出购买体力弹窗须立即标记耗尽并干净收尾，绝不死循环。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
         run_homeland_workshop_batch_phase,
     )
-    from backend.engine.modules.island._homeland_vision import read_stamina
+    from backend.engine.modules.island.homeland.vision import read_stamina
     from backend.engine.modules.island.homeland import HomelandWorkshopSettings
     from backend.vision.ports import OcrLine
 
@@ -3576,7 +3583,7 @@ def test_homeland_burst_tap_buy_stamina_modal_marks_exhausted_and_exits_cleanly(
     def _popup_buy_stamina_when_zero(x: float, y: float, *args: Any, **kwargs: Any) -> None:
         nonlocal buy_stamina_popups
         if sim.screen == "workshop" and not sim.active_modal and sim.stamina <= 0:
-            from backend.engine.modules.island._homeland_vision import cell_center
+            from backend.engine.modules.island.homeland.vision import cell_center
 
             px, py = cell_center(6, 3)
             if abs(x - px) < 40 and abs(y - py) < 40:
@@ -3617,13 +3624,13 @@ def test_homeland_learn_unmatched_order_caches_learned_slot_and_stops_repeated_t
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """回归 #257：本轮已点击学出的订单槽位须缓存在 learned_order_slots 中，后续帧即使图形仍未命中也不得重复点击；交单后清空。"""
-    import backend.engine.modules.island._homeland_batch as batch_mod
-    from backend.engine.modules.island._homeland_batch import (
+    import backend.engine.modules.island.homeland.batch_learning as batch_learning_mod
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
-        _BatchRunState,
-        _learn_unmatched_orders_if_needed,
+        BatchRunState as _BatchRunState,
+        learn_unmatched_orders_if_needed as _learn_unmatched_orders_if_needed,
     )
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.vision import (
         UnmatchedOrderSlot,
         WorkshopFrameSnapshot,
         WorkshopModalState,
@@ -3673,7 +3680,7 @@ def test_homeland_learn_unmatched_order_caches_learned_slot_and_stops_repeated_t
             True,
         )
 
-    monkeypatch.setattr(batch_mod, "_learn_single_order_slot", _fake_learn_single)
+    monkeypatch.setattr(batch_learning_mod, "learn_single_order_slot", _fake_learn_single)
     timings = HomelandBatchTimings(learn_tap_settle_s=0.0)
 
     orders_1, preempted_1 = _learn_unmatched_orders_if_needed(
@@ -3701,13 +3708,13 @@ def test_homeland_execute_burst_tap_recaptures_live_frame_before_tapping_and_res
     tmp_path: Path,
 ) -> None:
     """回归：每批点击生成器前强制实时截帧核查棋盘空位，旧帧空位偏大时按实时帧空位扣除预留后钳制或零点击短路。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
-        _BatchRunState,
-        _execute_burst_tap,
+        BatchRunState as _BatchRunState,
+        execute_burst_tap as _execute_burst_tap,
     )
-    from backend.engine.modules.island._homeland_solver import BurstTapAction
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.solver import BurstTapAction
+    from backend.engine.modules.island.homeland.vision import (
         BoardCell as VisionBoardCell,
         WorkshopFrameSnapshot,
         WorkshopModalState,
@@ -3816,7 +3823,7 @@ def test_homeland_batch_maintains_empty_reserve_through_merge_and_cleanly_stops_
     tmp_path: Path,
 ) -> None:
     """全闭环回归：4 空位起手时每批保留至少 2 个安全空位并交替合并完成交单；2 空位无可合对时零点击安全收尾。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
         run_homeland_workshop_batch_phase,
     )
@@ -3955,13 +3962,13 @@ def test_homeland_execute_burst_tap_select_retry_skips_when_empty_cells_drop_to_
     tmp_path: Path,
 ) -> None:
     """回归：未选中生成器首击仅选中后，若落位实时帧空位已跌至安全预留线（<= 2），绝不补点第 2 下。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
-        _BatchRunState,
-        _execute_burst_tap,
+        BatchRunState as _BatchRunState,
+        execute_burst_tap as _execute_burst_tap,
     )
-    from backend.engine.modules.island._homeland_solver import BurstTapAction
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.solver import BurstTapAction
+    from backend.engine.modules.island.homeland.vision import (
         WorkshopFrameSnapshot,
         WorkshopModalState,
     )
@@ -4113,14 +4120,14 @@ def test_homeland_stamina_ocr_drop_and_reserve_exit_recheck_prevents_false_early
     3. 非纯色真实像素 ROI 上 1x 漏位读成 4、2x 放大补读出 44 -> 同帧自动采信 44；
     4. 玩家真实低体力（连续独立截帧稳定读出 4）-> 正常以 stamina_reserved 干净收尾，绝不死循环。
     """
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
-        _BatchRunState,
-        _execute_burst_tap,
+        BatchRunState as _BatchRunState,
+        execute_burst_tap as _execute_burst_tap,
         run_homeland_workshop_batch_phase,
     )
-    from backend.engine.modules.island._homeland_solver import BurstTapAction
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.solver import BurstTapAction
+    from backend.engine.modules.island.homeland.vision import (
         WORKSHOP_STAMINA_ROI,
         WorkshopFrameSnapshot,
         WorkshopModalState,
@@ -4403,7 +4410,7 @@ def test_homeland_stamina_reserve_not_breached_when_post_burst_ocr_misses(
     tmp_path: Path,
 ) -> None:
     """回归：连点消耗至 staminaReserve 后若顶部体力 OCR 连续漏读，不得沿用过期 latest_stamina 击穿保留线。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
         run_homeland_workshop_batch_phase,
     )
@@ -4476,7 +4483,7 @@ def test_homeland_three_unmergeable_cells_triangle_does_not_abort_with_no_progre
     tmp_path: Path,
 ) -> None:
     """实机回归：盘面 3 格被识别为同级可合棋子但实际无法两两合并时，不得在 3 次三角拖拽后触发 no_progress_cap 锁死整盘体力。"""
-    from backend.engine.modules.island._homeland_batch import (
+    from backend.engine.modules.island.homeland.batch import (
         HomelandBatchTimings,
         run_homeland_workshop_batch_phase,
     )
@@ -4514,7 +4521,7 @@ def test_homeland_three_unmergeable_cells_triangle_does_not_abort_with_no_progre
     def _reject_triangle_merge(
         x1: float, y1: float, x2: float, y2: float, *args: Any, **kwargs: Any
     ) -> None:
-        from backend.engine.modules.island._homeland_vision import cell_center
+        from backend.engine.modules.island.homeland.vision import cell_center
 
         def _hit(x: float, y: float) -> tuple[int, int] | None:
             for rc in blocked_coords:

@@ -31,6 +31,8 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.modules.battle._league_common import (
@@ -80,7 +82,7 @@ from backend.engine.modules.battle.league_challenge import (
     is_league_challenge_enabled,
     read_league_challenge_next_due_ms,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     capture_frame,
     frame_mad as _frame_mad,
     ocr_roi,
@@ -202,6 +204,37 @@ class BattleLeagueHangupRewardTask(BaseAutonomousTask):
                 persistent=True,
             )
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报跨服积分赛挂机奖励下次最早唤醒时刻（合并内存输出与双源持久化冷却）。"""
+        if not _is_league_hangup_enabled(view):
+            return None
+
+        candidates: list[int] = []
+        raw_out = view.get_module_output(self._module_id)
+        raw_due_out = getattr(raw_out, "next_due_at_ms", None)
+        if raw_due_out is not None and not isinstance(raw_due_out, bool):
+            try:
+                due_out = int(raw_due_out)
+            except (TypeError, ValueError):
+                due_out = 0
+            if due_out > 0:
+                candidates.append(due_out)
+
+        rt_due = read_league_hangup_next_due_ms(view.runtime_state, module_id=self._module_id)
+        if rt_due is not None:
+            candidates.append(rt_due)
+
+        future = [ts for ts in candidates if ts > view.now_ms]
+        if not future:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=min(future),
+            source="league_hangup_due",
+            reason="跨服积分赛挂机奖励冷却到期",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     async def enter(
         self,

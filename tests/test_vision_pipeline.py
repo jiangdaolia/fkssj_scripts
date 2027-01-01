@@ -348,10 +348,8 @@ def test_fast_badge_masked_ccoeff_matches_opencv_reference_and_uniform_roi(tmp_p
 def test_detect_shortage_modal_reuses_same_frame_ocr_cache_and_skips_when_resolver_present() -> None:
     """同帧重复 detect_shortage_modal 仅调 1 次底层 OCR；跨帧或 _resolver 存在时正常重算。"""
     from backend.engine.core.context import CycleContext
-    from backend.engine.modules.island._vision_helpers import (
-        dismiss_shortage_modal_if_present,
-        ocr_roi,
-    )
+    from backend.engine.shared.modals import dismiss_shortage_modal_if_present
+    from backend.engine.shared.vision_io import ocr_roi
     from backend.engine.modules.island.factory import _dismiss_shortage_modal_fac
     from backend.vision.pipeline import SHORTAGE_MODAL_TITLE_ROI, OpenCVVisionPipeline
     from backend.vision.ports import CapturedFrame, OcrLine

@@ -906,10 +906,14 @@ async def test_full_scheduler_downstream_hard_consumers_pull_single_atomic_produ
         TaskRole,
         TaskScheduler,
     )
-    from backend.engine.three_module_loop import (
+    from backend.engine.core.contracts import select_earliest_wakeup
+    from backend.engine.core.loop_policy import CORE_ECONOMY_ORDERED_STAGES
+    from backend.engine.modules.island.factory import (
+        compute_factory_independent_wake_at_ms,
+    )
+    from backend.engine.modules.island.farm import (
         DEFAULT_FARM_WAKEUP_DELAY_S,
-        THREE_MODULE_ORDERED_STAGES,
-        compute_shortest_production_wake_at_ms,
+        compute_farm_wakeup_at_ms,
     )
 
     observed_by_consumers: dict[str, dict[str, Any]] = {}
@@ -1061,22 +1065,32 @@ async def test_full_scheduler_downstream_hard_consumers_pull_single_atomic_produ
     assert card.latest is not None and "工厂排产完成" in card.latest["title"]
 
     # 4. 工厂阶段收口为单一任务（农田已脱离旧阶段序成为独立持久化循环模块），工厂 5m 底线与农田独立 +2m 唤醒完全正确
-    assert THREE_MODULE_ORDERED_STAGES[0] == ("island.factory:produce",)
+    assert CORE_ECONOMY_ORDERED_STAGES[0] == ("island.factory:produce",)
     base_ms = 1_766_000_000_000
-    wake_fac, src_fac = compute_shortest_production_wake_at_ms(
+    wake_fac, src_fac = compute_factory_independent_wake_at_ms(
         now_ms=base_ms,
         earliest_production_ms=base_ms + 120_000,
         factory_min_next_visit_at_ms=base_ms + 300_000,
     )
     assert (wake_fac, src_fac) == (base_ms + 300_000, "factory_shortest")
-    wake_farm, src_farm = compute_shortest_production_wake_at_ms(
-        now_ms=base_ms,
-        earliest_production_ms=base_ms + 600_000,
-        factory_min_next_visit_at_ms=base_ms + 300_000,
-        earliest_farm_ms=base_ms + 60_000,
+    from backend.engine.core.contracts import WakeupCandidate
+
+    fac_cand = WakeupCandidate(
+        wake_at_ms=base_ms + 600_000,
+        source="factory_shortest",
+        module_id="island.factory",
     )
+    farm_wake_ms = compute_farm_wakeup_at_ms(base_ms + 60_000)
+    assert farm_wake_ms is not None
+    farm_cand = WakeupCandidate(
+        wake_at_ms=farm_wake_ms,
+        source="farm_shortest",
+        module_id="island.farm",
+    )
+    winner = select_earliest_wakeup([fac_cand, farm_cand])
     assert DEFAULT_FARM_WAKEUP_DELAY_S == 120.0
-    assert (wake_farm, src_farm) == (base_ms + 180_000, "farm_shortest")
+    assert winner is not None
+    assert (winner.wake_at_ms, winner.source) == (base_ms + 180_000, "farm_shortest")
 
 
 def test_empty_title_never_reports_degraded_while_non_empty_unrecognized_title_still_reports() -> (
@@ -1193,7 +1207,7 @@ def test_empty_title_never_reports_degraded_while_non_empty_unrecognized_title_s
     from backend.engine.factory_progress_ledger import (
         sanitize_factory_countdown_seconds,
     )
-    from backend.engine.three_module_loop import (
+    from backend.engine.modules.island.factory import (
         DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S,
         compute_factory_independent_wake_at_ms,
     )
@@ -1422,8 +1436,8 @@ def test_observe_building_panel_queue_parses_zero_countdown_as_zero_not_none_and
     None
 ):
     """PR #184 Spec #10 & Standards #4: 00:00 倒计时必须解析为 0.0 而非 None；死函数 fill_non_empty_building_instant_slots 已移除。"""
-    from backend.engine.modules.island.factory_unified import instant_ops
-    from backend.engine.modules.island.factory_unified.click_ops import (
+    from backend.engine.modules.island.factory import instant_ops
+    from backend.engine.modules.island.factory.click_ops import (
         _observe_building_panel_queue,
     )
 

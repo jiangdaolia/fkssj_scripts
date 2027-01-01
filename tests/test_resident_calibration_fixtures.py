@@ -1,7 +1,7 @@
 """居民订单实机视觉标定基线、安全边界与跨 worktree 脱敏夹具完整性回归测试（ADR-0038 / #325）。
 
 测试接缝：
-1. `backend.engine.modules.island._resident_vision` 公开标定坐标常量与纯视觉判类原语
+1. `backend.engine.modules.island.resident.vision` 公开标定坐标常量与纯视觉判类原语
    （免费可刷态按钮、冷却期橙黄「立即完成」加速禁区、物品详情浮层标题区/购买禁区/安全关闭点/零黑名单点查带）。
 2. `tests.helpers.resident_fixtures` 跨 worktree 只读夹具定位器、脱敏打码完整性校验、
    离线入库 OCR 转录回放与合成帧等价校验（本地与 CI 均 0 skipped）。
@@ -14,7 +14,7 @@ import platform
 
 import numpy as np
 
-from backend.engine.modules.island._resident_vision import (
+from backend.engine.modules.island.resident.vision import (
     RESIDENT_COOLDOWN_HINT_ROI,
     RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI,
     RESIDENT_COOLDOWN_TIMER_ROI,
@@ -41,7 +41,7 @@ from backend.engine.modules.island._resident_vision import (
     orange_pixel_ratio,
     white_pixel_ratio,
 )
-from backend.engine.modules.island._supply_helpers import parse_duration_seconds_optional
+from backend.engine.shared.time_utils import parse_duration_seconds_optional
 from backend.vision.calibration import (
     DEFAULT_FORBIDDEN_CLICK_ZONES,
     LAYER_C_LOCAL_PAID_ZONES,
@@ -378,7 +378,7 @@ def test_redaction_verifier_rejects_unredacted_privacy_pixels_and_ci_fallback_ru
 def test_resident_progress_fraction_parsing_and_snapshot_replay_zero_skipped() -> None:
     """#327：多阶段进度 X/M 解析（含脱敏实机 OCR 转录、全角斜杠、噪点拒识与快照填充，本地与 CI 均 0 skipped）。"""
     from backend.engine.core.context import CycleContext
-    from backend.engine.modules.island._resident_vision import (
+    from backend.engine.modules.island.resident.vision import (
         RESIDENT_PROGRESS_TITLE_ROI,
         parse_resident_progress_from_lines,
         read_resident_order_snapshot,

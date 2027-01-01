@@ -61,13 +61,13 @@ from backend.engine.modules.activity.week_order import (
     ActivityWeekOrderModule,
     is_week_order_enabled,
 )
-from backend.engine.modules.island._shortage_modal import (
+from backend.engine.shared.modals import (
     CONGRATS_DISMISS_PT,
     CONGRATS_HINT_ROI,
     CONGRATS_TITLE_ROI,
     SHORTAGE_TEXT_ROI,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     SHORTAGE_MODAL_CLOSE_X_PT,
 )
@@ -1381,7 +1381,7 @@ async def test_shortage_modal_parse_failure_and_no_change_retry_degrade(
         lambda _bgr, _roi, *, tag: saved_tags.append(tag),
     )
     monkeypatch.setattr(
-        "backend.engine.modules.island._shortage_modal.save_unknown_item_crop_best_effort",
+        "backend.engine.shared.modals.save_unknown_item_crop_best_effort",
         lambda _bgr, _roi, *, tag: saved_tags.append(tag),
     )
 

@@ -30,8 +30,8 @@ from backend.engine.modules.world.radar import (
     WorldRadarOutput,
     WorldRadarTask,
 )
-from backend.engine.modules.world.radar_vision import RadarPinState, RadarQuality
-from backend.engine.modules.world.radar_wait import (
+from backend.engine.modules.world.radar.vision import RadarPinState, RadarQuality
+from backend.engine.modules.world.radar.wait import (
     RADAR_NEXT_REFRESH_CFG_SIG_KEY,
     RADAR_NEXT_REFRESH_COOLDOWN_KEY,
     RADAR_REFRESH_JITTER_MAX_MS,
@@ -44,24 +44,32 @@ from backend.engine.modules.world.radar_wait import (
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
+from backend.engine.core.contracts import (
+    WakeupCandidate,
+    WakeupQueryView,
+    select_earliest_wakeup,
+)
+from backend.engine.core.loop_policy import (
+    ANTIQUE_CORE_ALLOWED_MODULE_IDS,
     ARENA_ALLOWED_MODULE_IDS,
+    BUILDING_BUBBLES_ALLOWED_TASK_IDS,
     CITY_WAR_ALLOWED_MODULE_IDS,
+    CORE_ECONOMY_ALLOWED_MODULE_IDS,
+    DAILY_TASKS_ALLOWED_TASK_IDS,
+    EQUIP_ALLOWED_MODULE_IDS,
     FLOATER_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
     HERO_GROWTH_ALLOWED_MODULE_IDS,
     HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
-    EQUIP_ALLOWED_MODULE_IDS,
-    PET_BREED_ALLOWED_MODULE_IDS,
-    TREASURE_LOOT_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
+    ORDER_MODULES_ALLOWED_MODULE_IDS,
+    PET_BREED_ALLOWED_MODULE_IDS,
     RADAR_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
     STAGE_AFK_ALLOWED_TASK_IDS,
-    THREE_MODULE_ALLOWED_MODULE_IDS,
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_radar_due_ms,
+    TREASURE_LOOT_ALLOWED_MODULE_IDS,
+    TRIAL_ALLOWED_MODULE_IDS,
 )
 from backend.schema.assets import load_static_asset_bundle
 from backend.store.database import StateStore
@@ -145,16 +153,8 @@ def test_app_default_single_module_policy_includes_world_radar(tmp_path: Path) -
     assert isinstance(real_eng, RealExecutionEngine)
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
-    from backend.engine.three_module_loop import (
-        ANTIQUE_CORE_ALLOWED_MODULE_IDS,
-        BUILDING_BUBBLES_ALLOWED_TASK_IDS,
-        DAILY_TASKS_ALLOWED_TASK_IDS,
-        ORDER_MODULES_ALLOWED_MODULE_IDS,
-        TRIAL_ALLOWED_MODULE_IDS,
-    )
-
     assert policy.allowed_module_ids == (
-        *THREE_MODULE_ALLOWED_MODULE_IDS,
+        *CORE_ECONOMY_ALLOWED_MODULE_IDS,
         *REWARDED_AD_ALLOWED_MODULE_IDS,
         *MUSEUM_ALLOWED_MODULE_IDS,
         *EQUIP_ALLOWED_MODULE_IDS,
@@ -184,7 +184,7 @@ def test_app_default_single_module_policy_includes_world_radar(tmp_path: Path) -
 
     pure_cfg = RealSchedulerConfig.for_single_module_loop()
     assert pure_cfg.cycle_loop_policy is not None
-    assert pure_cfg.cycle_loop_policy.allowed_module_ids == THREE_MODULE_ALLOWED_MODULE_IDS
+    assert pure_cfg.cycle_loop_policy.allowed_module_ids == CORE_ECONOMY_ALLOWED_MODULE_IDS
     assert WORLD_RADAR_MODULE_ID not in pure_cfg.cycle_loop_policy.allowed_module_ids
 
 
@@ -193,14 +193,7 @@ def test_radar_wakeup_candidate_integrated_with_min_and_config_sig() -> None:
     now_ms = 1_781_600_000_000
     radar_due = now_ms + 90_000
     factory_due = now_ms + 600_000
-
-    wake_ms, source = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=factory_due,
-        earliest_radar_ms=radar_due,
-    )
-    assert wake_ms == radar_due
-    assert source == "radar_due"
+    radar_mod = WorldRadarModule()
 
     cfg_on = _build_radar_config(enabled=True, refugee=False, power_margin_pct=100)
     sig_on = compute_radar_config_sig(cfg_on)
@@ -210,31 +203,41 @@ def test_radar_wakeup_candidate_integrated_with_min_and_config_sig() -> None:
             f"{WORLD_RADAR_MODULE_ID}:{RADAR_NEXT_REFRESH_CFG_SIG_KEY}": sig_on,
         }
     }
-    assert (
-        resolve_earliest_radar_due_ms(
-            None,
-            runtime_state=rt_state,
-            desired_config=cfg_on,
-            now_ms=now_ms,
-        )
-        == radar_due
+    cand_on = radar_mod.resolve_next_wakeup(
+        WakeupQueryView(now_ms=now_ms, runtime_state=rt_state, desired_config=cfg_on)
     )
+    assert cand_on is not None and cand_on.wake_at_ms == radar_due
+
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=factory_due, source="factory_shortest"),
+            cand_on,
+        ]
+    )
+    assert winner is not None
+    assert winner.wake_at_ms == radar_due
+    assert winner.source == "radar_due"
+
     assert (
-        resolve_earliest_radar_due_ms(
-            None,
-            runtime_state=rt_state,
-            desired_config=_build_radar_config(enabled=False),
-            now_ms=now_ms,
+        radar_mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                runtime_state=rt_state,
+                desired_config=_build_radar_config(enabled=False),
+            )
         )
         is None
     )
     # 配置变更（开启难民或改战力倍率）立即穿透旧刷新冷却
     assert (
-        resolve_earliest_radar_due_ms(
-            None,
-            runtime_state=rt_state,
-            desired_config=_build_radar_config(enabled=True, refugee=True, power_margin_pct=100),
-            now_ms=now_ms,
+        radar_mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                runtime_state=rt_state,
+                desired_config=_build_radar_config(
+                    enabled=True, refugee=True, power_margin_pct=100
+                ),
+            )
         )
         is None
     )
@@ -253,11 +256,14 @@ def test_radar_wakeup_candidate_integrated_with_min_and_config_sig() -> None:
         fact_store=FactStore(),
     )
     cyc.set_output(WORLD_RADAR_MODULE_ID, WorldRadarOutput(observed_at_ms=now_ms, next_due_at_ms=short_wake))
-    assert resolve_earliest_radar_due_ms(cyc, now_ms=now_ms) == short_wake
+    cand_short = radar_mod.resolve_next_wakeup(
+        WakeupQueryView.from_context(cyc, now_ms=now_ms)
+    )
+    assert cand_short is not None and cand_short.wake_at_ms == short_wake
 
 
 def test_real_engine_radar_wakeup_respects_policy_paused_and_degraded(tmp_path: Path) -> None:
-    """`RealExecutionEngine._resolve_radar_earliest_due_ms` 与静止窗口遵循白名单、暂停与降级门禁。"""
+    """`RealExecutionEngine` 统一唤醒汇聚与静止窗口遵循白名单、暂停与降级门禁。"""
     cfg_on = _build_radar_config(enabled=True)
     store_db = StateStore(db_path=tmp_path / "radar_wake.db")
     account_id = _create_test_account(store_db, "联盟情报唤醒号", cfg_on)
@@ -312,11 +318,22 @@ def test_real_engine_radar_wakeup_respects_policy_paused_and_degraded(tmp_path: 
             paused_targets={WORLD_RADAR_TASK_ID} if paused else set(),
         )
 
+    def _collect_radar_wake(eng: RealExecutionEngine, sess: Any) -> int | None:
+        cands = [
+            c
+            for c in eng._collect_registered_module_wakeups(
+                sess, now_ms=now_ms, independent_module_loops=True
+            )
+            if c.module_id == WORLD_RADAR_MODULE_ID
+        ]
+        winner = select_earliest_wakeup(cands)
+        return winner.wake_at_ms if winner is not None else None
+
     sess_ok = _make_session()
-    assert eng_allowed._resolve_radar_earliest_due_ms(sess_ok, now_ms=now_ms) == radar_due
-    assert eng_excluded._resolve_radar_earliest_due_ms(sess_ok, now_ms=now_ms) is None
-    assert eng_allowed._resolve_radar_earliest_due_ms(_make_session(paused=True), now_ms=now_ms) is None
-    assert eng_allowed._resolve_radar_earliest_due_ms(_make_session(degraded=True), now_ms=now_ms) is None
+    assert _collect_radar_wake(eng_allowed, sess_ok) == radar_due
+    assert _collect_radar_wake(eng_excluded, sess_ok) is None
+    assert _collect_radar_wake(eng_allowed, _make_session(paused=True)) is None
+    assert _collect_radar_wake(eng_allowed, _make_session(degraded=True)) is None
 
     # 单模块独立循环队列静止窗口应取到 radar_due
     _tier, t_reg, _wmin, _wmax, next_wake, wake_kind = eng_allowed._compute_quiescent_cooldown_window(
@@ -550,8 +567,17 @@ def test_resolve_earliest_radar_due_ms_invalidates_stale_non_persistent_output_o
             config_sig=compute_radar_config_sig(cfg_before),
         ),
     )
-    assert resolve_earliest_radar_due_ms(cyc, desired_config=cfg_after, now_ms=now_ms) is None
-    assert resolve_earliest_radar_due_ms(cyc, desired_config=cfg_before, now_ms=now_ms) == now_ms + 300_000
+    radar_mod = WorldRadarModule()
+    assert (
+        radar_mod.resolve_next_wakeup(
+            WakeupQueryView.from_context(cyc, now_ms=now_ms, desired_config=cfg_after)
+        )
+        is None
+    )
+    cand_before = radar_mod.resolve_next_wakeup(
+        WakeupQueryView.from_context(cyc, now_ms=now_ms, desired_config=cfg_before)
+    )
+    assert cand_before is not None and cand_before.wake_at_ms == now_ms + 300_000
 
 
 @pytest.mark.asyncio

@@ -9,22 +9,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
-from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.activity.weekly_policy import (
-    evaluate_weekly_gating,
-    format_weekly_score_display,
-)
 from backend.engine.modules.antique._cultivation_policy import (
     ANTIQUE_CORE_MODULE_ID,
     ANTIQUE_CULTIVATION_TASK_ID,
     is_antique_activate_enabled,
     is_antique_cultivation_enabled,
     is_antique_upgrade_enabled,
+)
+from backend.engine.shared.time_utils import format_shanghai_hhmm as _fmt_hhmm
+from backend.engine.shared.weekly_policy import (
+    evaluate_weekly_gating,
+    format_weekly_score_display,
 )
 
 ANTIQUE_CARD_NAME: str = "藏品"
@@ -45,13 +44,6 @@ class AntiqueCultivationOutcomeSnapshot:
     projected_total_score: int | None
     next_due_at_ms: int | None
     summary: str = ""
-
-
-def _fmt_hhmm(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M")
 
 
 def _weekly_score_kv_label(score_source: str) -> str:

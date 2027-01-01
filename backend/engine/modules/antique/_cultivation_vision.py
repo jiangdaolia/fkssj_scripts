@@ -21,7 +21,8 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.activity._star_up_vision_primitives import (
+from backend.engine.shared.recruit import detect_diamond_shortage_prompt
+from backend.engine.shared.star_up_vision import (
     StarUpBtnTextColor,
     crop_scaled_roi as _crop_scaled,
     measure_auto_exchange_checkbox_checked as _shared_measure_auto_exchange_checked,
@@ -29,12 +30,11 @@ from backend.engine.modules.activity._star_up_vision_primitives import (
     measure_starup_button_visual as _shared_measure_starup_button_visual,
     parse_shard_ratio as parse_antique_shard_ratio,
 )
-from backend.engine.modules.activity.weekly_policy import get_antique_starup_score
-from backend.engine.modules.hero._batch_recruit_vision import (
-    detect_diamond_shortage_prompt,
+from backend.engine.shared.vision_io import (
     is_point_clear_of_forbidden_zones,
+    ocr_roi,
 )
-from backend.engine.modules.island._vision_helpers import ocr_roi
+from backend.engine.shared.weekly_policy import get_antique_starup_score
 from backend.vision.ports import CapturedFrame
 
 AntiqueQualityCode = Literal["BLUE", "PURPLE", "ORANGE", "RED"]

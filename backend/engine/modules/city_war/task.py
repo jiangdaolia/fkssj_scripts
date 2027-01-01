@@ -81,7 +81,16 @@ from backend.engine.modules.city_war.vision import (
     parse_city_war_fleet_bar,
     parse_city_war_status_active,
 )
-from backend.engine.modules.world import _io
+from backend.engine.shared.vision_io import (
+    WORLD_POST_CLICK_SETTLE_SCALE,
+    capture_frame,
+    ocr_lines_abs,
+    post_click_settle_s,
+    raise_if_interrupted,
+    require_ports,
+    safe_click_pt,
+    sleep_interruptible,
+)
 from backend.engine.modules.world.fleet_service import WorldFleetService
 from backend.engine.modules.world.fleet_state import CheckboxState
 from backend.engine.modules.world.layout import (
@@ -90,7 +99,7 @@ from backend.engine.modules.world.layout import (
     fleet_select_checkbox_pt,
 )
 from backend.engine.modules.world.navigator import WorldNavigator
-from backend.engine.modules.world.radar_vision import is_reward_overlay
+from backend.engine.modules.world.radar.vision import is_reward_overlay
 from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
 from backend.vision.ports import CapturedFrame
 from backend.vision.world_safety import WORLD_POPUP_SCAN_ROI
@@ -211,7 +220,7 @@ class CityWarTask(BaseAutonomousTask):
         _ = (reason, session)
         # 先消解可能滞留的「恭喜获得」遮罩与「城市争夺战」在线奖励弹窗，再安全退回基地主界面
         for _ in range(2):
-            cur = _io.capture(ctx)
+            cur = capture_frame(ctx)
             cur = self._dismiss_reward_overlay(ctx, cur)
             scan = self._scan_chest_modal(ctx, cur)
             if scan.modal_open:
@@ -228,19 +237,19 @@ class CityWarTask(BaseAutonomousTask):
     def _scan_chest_modal(
         ctx: TaskExecutionContext, frame: CapturedFrame
     ) -> ChestModalScan:
-        title = _io.ocr_lines(
+        title = ocr_lines_abs(
             ctx, frame, CITY_WAR_MODAL_TITLE_ROI, roi_name="city_war_modal_title"
         )
-        status = _io.ocr_lines(
+        status = ocr_lines_abs(
             ctx, frame, CITY_WAR_MODAL_STATUS_ROI, roi_name="city_war_modal_status"
         )
-        header = _io.ocr_lines(
+        header = ocr_lines_abs(
             ctx,
             frame,
             CITY_WAR_MODAL_ONLINE_HEADER_ROI,
             roi_name="city_war_modal_header",
         )
-        track = _io.ocr_lines(
+        track = ocr_lines_abs(
             ctx, frame, CITY_WAR_CHEST_TRACK_ROI, roi_name="city_war_chest_track"
         )
         return parse_city_war_chest_modal(frame.frame_bgr, title, status, header, track)
@@ -253,10 +262,13 @@ class CityWarTask(BaseAutonomousTask):
         for _ in range(MAX_REWARD_DISMISS_CLICKS):
             if not is_reward_overlay(ctx, cur):
                 return cur
-            _io.click(
-                ctx, CONGRATS_SAFE_BLANK_PT, label="city_war:dismiss_chest_reward"
+            safe_click_pt(
+                ctx,
+                CONGRATS_SAFE_BLANK_PT,
+                label="city_war:dismiss_chest_reward",
+                settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
             )
-            cur = _io.capture(ctx)
+            cur = capture_frame(ctx)
         return cur
 
     def _run_chest_claim(
@@ -266,8 +278,13 @@ class CityWarTask(BaseAutonomousTask):
         evidences: list[ActionEvidence],
     ) -> tuple[int, int | None, bool]:
         """打开 `城战` 弹窗领取前 6 个可领宝箱，返回 `(本次领取数, 下次倒计时秒数, 今日前6个是否已全领)`。"""
-        _io.click(ctx, CITY_WAR_BUTTON_PT, label="city_war:open_chest_modal")
-        frame = _io.capture(ctx)
+        safe_click_pt(
+            ctx,
+            CITY_WAR_BUTTON_PT,
+            label="city_war:open_chest_modal",
+            settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
+        )
+        frame = capture_frame(ctx)
         scan = self._scan_chest_modal(ctx, frame)
         if not scan.modal_open:
             return 0, None, False
@@ -275,19 +292,20 @@ class CityWarTask(BaseAutonomousTask):
         claimed = 0
         swiped_left = False
         for _ in range(MAX_CHEST_CLAIMS_PER_OPEN):
-            _io.raise_if_interrupted(ctx)
+            raise_if_interrupted(ctx)
             targets = scan.claimable_non_last
             if targets:
                 slot = targets[0]
-                _io.click(
+                safe_click_pt(
                     ctx,
                     (float(slot.center_x), float(slot.center_y)),
                     label=f"city_war:claim_chest_{slot.center_x}",
+                    settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
                 )
                 claimed += 1
-                if _io.settle_s(ctx) > 0.0:
-                    _io.sleep_hard_interruptible(ctx, 0.4)
-                after = self._dismiss_reward_overlay(ctx, _io.capture(ctx))
+                if post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE) > 0.0:
+                    sleep_interruptible(ctx, 0.4)
+                after = self._dismiss_reward_overlay(ctx, capture_frame(ctx))
                 evidences.append(
                     ActionEvidence(
                         kind="city_war_chest_claim",
@@ -302,19 +320,20 @@ class CityWarTask(BaseAutonomousTask):
                 scan = self._scan_chest_modal(ctx, frame)
                 if not scan.modal_open:
                     # 宝箱领奖后可能因动画延迟导致恭喜获得遮罩稍晚渲染，补点底部安全空白一次再复扫
-                    _io.click(
+                    safe_click_pt(
                         ctx,
                         CONGRATS_SAFE_BLANK_PT,
                         label="city_war:dismiss_chest_reward_fallback",
+                        settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
                     )
-                    frame = _io.capture(ctx)
+                    frame = capture_frame(ctx)
                     scan = self._scan_chest_modal(ctx, frame)
                     if not scan.modal_open:
                         break
                 continue
             if scan.has_unverified_right_claimable and not swiped_left:
                 swiped_left = True
-                ports = _io.require_ports(ctx)
+                ports = require_ports(ctx)
                 drag_fn = getattr(ports.input_driver, "drag", None)
                 if callable(drag_fn):
                     drag_fn(
@@ -324,8 +343,11 @@ class CityWarTask(BaseAutonomousTask):
                         CITY_WAR_CHEST_SWIPE_LEFT_END[1],
                         label="city_war:swipe_chest_track_left",
                     )
-                    _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
-                    frame = _io.capture(ctx)
+                    sleep_interruptible(
+                        ctx,
+                        post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE),
+                    )
+                    frame = capture_frame(ctx)
                     scan = self._scan_chest_modal(ctx, frame)
                     if not scan.modal_open:
                         break
@@ -342,22 +364,23 @@ class CityWarTask(BaseAutonomousTask):
         )
         if scan.modal_open:
             self._close_chest_modal(ctx, frame)
-            after_close = _io.capture(ctx)
+            after_close = capture_frame(ctx)
             after_close = self._dismiss_reward_overlay(ctx, after_close)
             if self._scan_chest_modal(ctx, after_close).modal_open:
                 self._close_chest_modal(ctx, after_close)
         else:
             # 若因恭喜获得遮罩延迟渲染导致提前跳出，务必先清净遮罩再关掉底层的城市争夺战弹窗
             for _ in range(2):
-                cur = self._dismiss_reward_overlay(ctx, _io.capture(ctx))
+                cur = self._dismiss_reward_overlay(ctx, capture_frame(ctx))
                 if self._scan_chest_modal(ctx, cur).modal_open:
                     self._close_chest_modal(ctx, cur)
                     continue
                 if is_reward_overlay(ctx, cur):
-                    _io.click(
+                    safe_click_pt(
                         ctx,
                         CONGRATS_SAFE_BLANK_PT,
                         label="city_war:dismiss_chest_reward_tail",
+                        settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
                     )
                     continue
                 break
@@ -366,7 +389,7 @@ class CityWarTask(BaseAutonomousTask):
     @staticmethod
     def _close_chest_modal(ctx: TaskExecutionContext, frame: CapturedFrame) -> None:
         """通过 `modal_close_x` 强上下文证明点击右上角红 `X` 关闭 `城市争夺战` 弹窗。"""
-        ports = _io.require_ports(ctx)
+        ports = require_ports(ctx)
         issuer = getattr(ports.vision, "issue_modal_control_proof", None)
         driver = ports.input_driver
         click_verified = getattr(driver, "click_verified_anchor", None)
@@ -379,11 +402,18 @@ class CityWarTask(BaseAutonomousTask):
                 panel_verified=True,
             )
             if proof is not None:
-                _io.raise_if_interrupted(ctx)
+                raise_if_interrupted(ctx)
                 click_verified(proof, label="city_war:close_chest_modal")
-                _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+                sleep_interruptible(
+                    ctx, post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE)
+                )
                 return
-        _io.click(ctx, CITY_WAR_MODAL_CLOSE_X_PT, label="city_war:close_chest_modal")
+        safe_click_pt(
+            ctx,
+            CITY_WAR_MODAL_CLOSE_X_PT,
+            label="city_war:close_chest_modal",
+            settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
+        )
 
     # ------------------------------------------------------------------
     # 空闲舰队处理：首条攻防入口 -> 城市进攻/防守 -> 免费维修 / 勾选出征 -> 关窗
@@ -396,7 +426,7 @@ class CityWarTask(BaseAutonomousTask):
         row_index: int,
     ) -> bool:
         """通过视觉管线签发单帧单次 `world_fleet_free_repair` 强上下文证明点击免费 `维修` 按钮。"""
-        ports = _io.require_ports(ctx)
+        ports = require_ports(ctx)
         issuer = getattr(ports.vision, "issue_fleet_free_repair_proof", None)
         clicker = getattr(ports.input_driver, "click_with_context_proof", None)
         if not callable(issuer) or not callable(clicker):
@@ -404,17 +434,17 @@ class CityWarTask(BaseAutonomousTask):
         proof = issuer(frame.frame_bgr, frame_id=frame.frame_id, row_index=row_index)
         if proof is None:
             return False
-        _io.raise_if_interrupted(ctx)
+        raise_if_interrupted(ctx)
         clicker(proof, label=f"city_war:free_repair_fleet_{row_index + 1}")
-        _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+        sleep_interruptible(
+            ctx, post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE)
+        )
         return True
 
     def _republish_layer_a_hazards(
         self, ctx: TaskExecutionContext, frame: CapturedFrame
     ) -> None:
-        detector = getattr(
-            _io.require_ports(ctx).vision, "detect_layer_a_hazards", None
-        )
+        detector = getattr(require_ports(ctx).vision, "detect_layer_a_hazards", None)
         if callable(detector):
             try:
                 detector(frame.frame_bgr, frame_id=frame.frame_id)
@@ -424,7 +454,7 @@ class CityWarTask(BaseAutonomousTask):
     def _scan_first_shortcut(
         self, ctx: TaskExecutionContext, world_frame: CapturedFrame
     ) -> CityWarShortcut | None:
-        shortcut_lines = _io.ocr_lines(
+        shortcut_lines = ocr_lines_abs(
             ctx, world_frame, CITY_WAR_SHORTCUT_ROI, roi_name="city_war_shortcut"
         )
         return find_first_city_war_shortcut(
@@ -456,20 +486,21 @@ class CityWarTask(BaseAutonomousTask):
             shortcut.action,
             shortcut.click_pt,
         )
-        _io.click(
+        safe_click_pt(
             ctx,
             shortcut.click_pt,
             label=f"city_war:click_first_shortcut:{shortcut.action}",
+            settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
         )
         action = None
         title_lines = []
         ring_lines = []
         for attempt in range(5):
-            popup_frame = _io.capture(ctx)
-            title_lines = _io.ocr_lines(
+            popup_frame = capture_frame(ctx)
+            title_lines = ocr_lines_abs(
                 ctx, popup_frame, CITY_POPUP_TITLE_ROI, roi_name="city_popup_title"
             )
-            ring_lines = _io.ocr_lines(
+            ring_lines = ocr_lines_abs(
                 ctx, popup_frame, CITY_POPUP_ACTION_RING_ROI, roi_name="city_popup_ring"
             )
             action = find_city_popup_action(
@@ -477,8 +508,11 @@ class CityWarTask(BaseAutonomousTask):
             )
             if action is not None:
                 break
-            if attempt < 4 and _io.settle_s(ctx) > 0.0:
-                _io.sleep_hard_interruptible(ctx, 0.35)
+            if (
+                attempt < 4
+                and post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE) > 0.0
+            ):
+                sleep_interruptible(ctx, 0.35)
         if action is None:
             logger.warning(
                 "[cityWar] 点击快捷入口 %s 后未识别城市圆环动作: title=%s ring=%s",
@@ -498,8 +532,13 @@ class CityWarTask(BaseAutonomousTask):
             action.action_word,
             action.click_pt,
         )
-        _io.click(ctx, action.click_pt, label=f"city_war:click_city_{action.action}")
-        fs_frame = _io.capture(ctx)
+        safe_click_pt(
+            ctx,
+            action.click_pt,
+            label=f"city_war:click_city_{action.action}",
+            settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
+        )
+        fs_frame = capture_frame(ctx)
         snapshot = self._fleet_service.read_fleet_select(ctx, fs_frame)
         if snapshot is None:
             logger.warning(
@@ -516,7 +555,7 @@ class CityWarTask(BaseAutonomousTask):
         enabled_set = set(int(i) for i in enabled_fleets)
 
         # 1. 先检查所有启用且空闲的舰队：显示耐久不足 -> 点击免费维修（强上下文证明严格仅限空闲中）
-        popup_lines = _io.ocr_lines(
+        popup_lines = ocr_lines_abs(
             ctx, fs_frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan"
         )
         dur_map = inspect_fleet_select_durability(popup_lines)
@@ -528,7 +567,7 @@ class CityWarTask(BaseAutonomousTask):
                 continue
             if self._try_free_repair_row(ctx, fs_frame, idx):
                 repaired += 1
-                fs_frame = _io.capture(ctx)
+                fs_frame = capture_frame(ctx)
                 self._republish_layer_a_hazards(ctx, fs_frame)
                 evidences.append(
                     ActionEvidence(
@@ -548,7 +587,7 @@ class CityWarTask(BaseAutonomousTask):
                         had_shortcut=True,
                         shortcut=shortcut,
                     )
-                popup_lines = _io.ocr_lines(
+                popup_lines = ocr_lines_abs(
                     ctx, fs_frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan"
                 )
                 dur_map = inspect_fleet_select_durability(popup_lines)
@@ -572,13 +611,14 @@ class CityWarTask(BaseAutonomousTask):
                 if rows_by_idx[i].checkbox is CheckboxState.UNCHECKED
             ]
             for idx in toggles:
-                _io.click(
+                safe_click_pt(
                     ctx,
                     fleet_select_checkbox_pt(idx),
                     label=f"city_war:toggle_fleet_{idx + 1}",
+                    settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
                 )
             if toggles:
-                fs_frame = _io.capture(ctx)
+                fs_frame = capture_frame(ctx)
                 snapshot = self._fleet_service.read_fleet_select(ctx, fs_frame)
                 if snapshot is None:
                     return _DispatchAttemptResult(
@@ -604,8 +644,13 @@ class CityWarTask(BaseAutonomousTask):
                     snapshot.depart_pt,
                     [i + 1 for i in healthy_targets],
                 )
-                _io.click(ctx, snapshot.depart_pt, label="city_war:depart")
-                after = _io.capture(ctx)
+                safe_click_pt(
+                    ctx,
+                    snapshot.depart_pt,
+                    label="city_war:depart",
+                    settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
+                )
+                after = capture_frame(ctx)
                 still_open = (
                     self._fleet_service.read_fleet_select(
                         ctx, after, refresh_cache=False
@@ -642,7 +687,12 @@ class CityWarTask(BaseAutonomousTask):
                 )
 
         # 3. 仅维修、无可选舰队或因缺油/校验未过未能出征时安全关闭 `选择舰队` 弹窗，继续盯左下倒计时
-        _io.click(ctx, FLEET_SELECT_SAFE_CLOSE_PT, label="city_war:close_fleet_select")
+        safe_click_pt(
+            ctx,
+            FLEET_SELECT_SAFE_CLOSE_PT,
+            label="city_war:close_fleet_select",
+            settle_scale=WORLD_POST_CLICK_SETTLE_SCALE,
+        )
         return _DispatchAttemptResult(
             repaired=repaired,
             dispatched=dispatched,
@@ -711,7 +761,7 @@ class CityWarTask(BaseAutonomousTask):
         garrison_suppression: GarrisonDispatchSuppression | None = None
 
         for step in range(self._max_iterations):
-            _io.raise_if_interrupted(ctx)
+            raise_if_interrupted(ctx)
             now_ms = ctx.now_ms()
             if not is_within_city_war_window(now_ms):
                 break
@@ -756,15 +806,17 @@ class CityWarTask(BaseAutonomousTask):
             # 2. 舰队盯防与出征 / 免费维修
             fleet_wait_s: float | None = None
             if enabled_fleets:
-                frame = current_frame if current_frame is not None else _io.capture(ctx)
+                frame = (
+                    current_frame if current_frame is not None else capture_frame(ctx)
+                )
                 current_frame = None
-                status_lines = _io.ocr_lines(
+                status_lines = ocr_lines_abs(
                     ctx, frame, CITY_WAR_STATUS_ROI, roi_name="city_war_status"
                 )
                 war_active = parse_city_war_status_active(status_lines)
                 stats.war_active = war_active
 
-                bar_lines = _io.ocr_lines(
+                bar_lines = ocr_lines_abs(
                     ctx, frame, WORLD_FLEET_BAR_ROI, roi_name="world_fleet_bar"
                 )
                 slots = parse_city_war_fleet_bar(bar_lines) or ()
@@ -883,7 +935,7 @@ class CityWarTask(BaseAutonomousTask):
                 fallback_s=CITY_WAR_POLL_INTERVAL_S,
             )
             if wait_s > 0.0:
-                _io.sleep_hard_interruptible(ctx, wait_s)
+                sleep_interruptible(ctx, wait_s)
 
         end_ms = ctx.now_ms()
         stats.observed_at_ms = end_ms

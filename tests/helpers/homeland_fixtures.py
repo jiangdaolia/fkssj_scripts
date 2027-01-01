@@ -17,7 +17,7 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
-from backend.engine.modules.island._homeland_templates import HomelandIconStore
+from backend.engine.modules.island.homeland.templates import HomelandIconStore
 from backend.vision.artifacts import DEFAULT_REDACTION_COLOR_BGR
 from backend.vision.calibration import REF_TITLE_H, REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
@@ -65,7 +65,7 @@ def resolve_homeland_live_fixture_dir() -> Path | None:
 @lru_cache(maxsize=1)
 def load_homeland_live_fixtures() -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """加载全部实机脱敏帧与元数据。"""
-    from backend.vision.cli import load_captured_fixture
+    from backend.cli import load_captured_fixture
 
     fixture_dir = resolve_homeland_live_fixture_dir()
     if fixture_dir is None:
@@ -129,7 +129,7 @@ def build_synthetic_workshop_frame(
     cell_shift_px: dict[tuple[int, int], tuple[int, int]] | None = None,
 ) -> np.ndarray:
     """按真实 894×1674 基准几何生成合成工坊帧，严格对齐生产视觉特征。"""
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.vision import (
         BOARD_X0,
         BOARD_Y0,
         CELL_H,

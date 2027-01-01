@@ -41,9 +41,11 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.weekly_policy import (
     WeeklyGatingDecision,
     evaluate_weekly_gating,
     format_weekly_score_display,
@@ -70,8 +72,10 @@ from backend.engine.modules.island._pet_breed_state import (
     update_gene_slots_from_obs as _update_gene_slots_from_obs,
 )
 from backend.engine.modules.island._pet_breed_vision import (
+    PET_BREED_COOLDOWN_KEY,
     PET_BREED_DEFAULT_RETRY_COOLDOWN_S,
     PET_BREED_FINISH_BUFFER_MS,
+    PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY,
     PET_CLAIM_CARD_SAFE_PT,
     PET_CONGRATS_FOOTER_ROI,
     PET_CONGRATS_ROI,
@@ -98,14 +102,14 @@ from backend.engine.modules.island._pet_card import (
     PET_CARD_NAME,
     build_pet_breed_card,
 )
-from backend.engine.modules.island._supply_helpers import (
-    _STAGE1_CAMERA_RESET_KEY,
-    live_now_ms,
+from backend.engine.modules.island._supply_helpers import _STAGE1_CAMERA_RESET_KEY
+from backend.engine.modules.island._wakeup_helpers import (
+    resolve_module_cooldown_due_ms,
 )
-from backend.engine.modules.island._vision_helpers import (
-    RED_BACK_PT,
+from backend.engine.shared.navigation import dismiss_and_withdraw_to_clean_hud
+from backend.engine.shared.time_utils import live_now_ms
+from backend.engine.shared.vision_io import (
     capture_frame,
-    is_clean_hud_frame,
     ocr_roi,
     post_click_settle_s,
     raise_if_interrupted,
@@ -120,16 +124,6 @@ _ENTRY_OBS_KEY = "island.pet.breed:_entry_obs"
 _ENTRY_WEEKLY_SUPPRESSED_KEY = "island.pet.breed:_weekly_suppressed"
 _MAX_RECENT_OPS = 10
 _MAX_BREED_SLOTS_PER_RUN = 3
-
-
-def _has_red_back_button(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
-    ports = getattr(ctx, "ports", None)
-    if ports is None:
-        return False
-    try:
-        return bool(ports.vision.check_clean_hud(frame.frame_bgr).has_red_back_button)
-    except RuntimeError:
-        return False
 
 
 def _pet_cfg_slice(cfg_source: Any) -> Mapping[str, Any]:
@@ -216,6 +210,135 @@ class IslandPetBreedTask(BaseAutonomousTask):
 
     def __init__(self, *, module_id: str = PET_BREED_MODULE_ID) -> None:
         self._module_id = module_id
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        if not view.is_task_allowed(self._module_id, self.descriptor.task_id):
+            return None
+        if not is_pet_breed_enabled(view):
+            return None
+
+        cfg = _pet_cfg_slice(view)
+        daily_breed_enabled = bool(cfg.get("dailyBreed", False))
+        now_i = int(view.now_ms)
+
+        weekly_decision = evaluate_weekly_gating(
+            "pet",
+            now_ms=now_i,
+            desired_config=view.desired_config,
+            view=view,
+            ctx=view.ctx,
+            daily_ledger=view.daily_ledger,
+        )
+        daily_done = is_pet_daily_breed_done_today(
+            view.runtime_state,
+            self._module_id,
+            now_i,
+            daily_ledger=view.daily_ledger,
+            view=view,
+            ctx=view.ctx,
+        )
+
+        if weekly_decision.gating_active and weekly_decision.suppressed:
+            suppressed_wake = compute_pet_weekly_suppressed_wake_ms(
+                now_ms=now_i,
+                weekly_decision=weekly_decision,
+                daily_breed_enabled=daily_breed_enabled,
+            )
+            if (
+                not daily_breed_enabled
+                or daily_done
+                or weekly_decision.phase == "score_reached"
+            ):
+                if suppressed_wake > now_i:
+                    return WakeupCandidate(
+                        wake_at_ms=suppressed_wake,
+                        source="pet_breed_due",
+                        reason=weekly_decision.reason or "周活动海兽培育窗口唤醒",
+                        module_id=self._module_id,
+                        task_id=self.descriptor.task_id,
+                    )
+                return None
+
+            raw_sup_due = resolve_module_cooldown_due_ms(
+                view,
+                module_id=self._module_id,
+                output_key=_PET_BREED_OUTPUT_KEY,
+                cooldown_key=PET_BREED_COOLDOWN_KEY,
+                filter_future=True,
+            )
+            if raw_sup_due is None:
+                return None
+            aligned_due = resolve_module_cooldown_due_ms(
+                view,
+                module_id=self._module_id,
+                output_key="",
+                cooldown_key=PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY,
+                filter_future=False,
+            )
+            aligned_mode = str(
+                _read_snapshot_dict(view.runtime_state).get("weeklyAlignedMode") or ""
+            ).strip()
+            if (
+                aligned_due is not None
+                and raw_sup_due == aligned_due
+                and aligned_mode == "suppressed_idle"
+            ):
+                return None
+            wake_ms = min(raw_sup_due, suppressed_wake)
+            if wake_ms <= now_i:
+                return None
+            return WakeupCandidate(
+                wake_at_ms=wake_ms,
+                source="pet_breed_due",
+                reason="海兽培育室每日养一只冷却唤醒",
+                module_id=self._module_id,
+                task_id=self.descriptor.task_id,
+            )
+
+        raw_due = resolve_module_cooldown_due_ms(
+            view,
+            module_id=self._module_id,
+            output_key=_PET_BREED_OUTPUT_KEY,
+            cooldown_key=PET_BREED_COOLDOWN_KEY,
+            filter_future=True,
+        )
+        if raw_due is None:
+            return None
+
+        aligned_due = resolve_module_cooldown_due_ms(
+            view,
+            module_id=self._module_id,
+            output_key="",
+            cooldown_key=PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY,
+            filter_future=False,
+        )
+        if aligned_due is not None and raw_due == aligned_due:
+            return None
+
+        effective_due = raw_due
+        if (
+            weekly_decision.gating_active
+            and not (daily_breed_enabled and not daily_done)
+            and weekly_decision.window_end_ms is not None
+            and raw_due >= int(weekly_decision.window_end_ms)
+        ):
+            post_wake = compute_pet_post_window_wake_ms(
+                now_ms=now_i,
+                weekly_decision=weekly_decision,
+                daily_breed_enabled=daily_breed_enabled,
+            )
+            if post_wake is not None:
+                effective_due = post_wake
+
+        if effective_due <= now_i:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=effective_due,
+            source="pet_breed_due",
+            reason="海兽培育室最短倒计时唤醒",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         if not is_pet_breed_enabled(view):
@@ -1235,26 +1358,18 @@ class IslandPetBreedTask(BaseAutonomousTask):
         _ = (reason, session)
         wait_s = post_click_settle_s(ctx)
         settle = max(0.6, wait_s) if wait_s > 0.0 else wait_s
-        for step in range(4):
-            frame = capture_frame(ctx)
-            if is_clean_hud_frame(ctx, frame):
-                return
-            if _has_red_back_button(ctx, frame):
-                safe_click(
-                    ctx,
-                    RED_BACK_PT[0],
-                    RED_BACK_PT[1],
-                    label=f"pet_breed:withdraw_red_back_{step + 1}",
-                    settle_s=settle,
-                )
-            else:
-                safe_click(
-                    ctx,
-                    PET_REWARD_DISMISS_PT[0],
-                    PET_REWARD_DISMISS_PT[1],
-                    label=f"pet_breed:withdraw_dismiss_{step + 1}",
-                    settle_s=settle,
-                )
+        dismiss_and_withdraw_to_clean_hud(
+            ctx,
+            label_prefix="pet_breed:withdraw",
+            dismiss_pt=PET_REWARD_DISMISS_PT,
+            max_steps=4,
+            safe_radius_px=None,
+            settle_s=settle,
+            back_label_suffix="red_back",
+            dismiss_label_suffix="dismiss",
+            step_index_base=1,
+            verify_final_frame=False,
+        )
 
     def build_event(
         self,

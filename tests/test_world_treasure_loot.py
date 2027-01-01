@@ -16,7 +16,7 @@ from backend.engine.core.contracts import (
     TaskOutcomeStatus,
 )
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.modules.world._treasure_loot_card import (
+from backend.engine.modules.world.treasure_loot.card import (
     WORLD_CARD_NAME,
     build_treasure_loot_card,
 )
@@ -37,7 +37,7 @@ from backend.engine.modules.world.treasure_loot import (
     _persist_treasure_loot_state,
     is_treasure_loot_enabled,
 )
-from backend.engine.modules.world.treasure_loot_vision import (
+from backend.engine.modules.world.treasure_loot.vision import (
     LOOT_COOLDOWN_KEY,
     LOOT_REFRESH_BUFFER_MS,
 )
@@ -556,7 +556,7 @@ def test_treasure_loot_row2_nudge_does_not_permanently_prune_target() -> None:
 def test_treasure_loot_withdraw_clicks_overview_red_x_and_list_dismiss() -> None:
     """实机回归：总览弹窗不支持点空白关闭，withdraw 须点右上角红 X (778, 196)；列表页先退总览再关红 X。"""
     from backend.engine.core.contracts import WithdrawReason
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_MODAL_SAFE_DISMISS_PT,
         LOOT_OVERVIEW_CLOSE_PT,
     )
@@ -667,7 +667,7 @@ def test_treasure_loot_withdraw_dismisses_target_popup_before_returning_to_base(
     """实机回归：世界大地图上叠加货轮详情弹窗时，withdraw 须自内向外先关详情再点回基地。"""
     from backend.engine.core.contracts import WithdrawReason
     from backend.engine.modules.world.layout import WORLD_RETURN_TO_BASE_PT
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_MODAL_SAFE_DISMISS_PT,
     )
 
@@ -833,7 +833,7 @@ def test_farm_growing_plot_info_clamps_absurd_ocr_duration() -> None:
     assert wake_short is not None and wake_short < now_ms + 15 * 60 * 1000
 
     # compute_farm_independent_wake_at_ms 同样受 30 分钟单查上限钳制
-    from backend.engine.three_module_loop import compute_farm_independent_wake_at_ms
+    from backend.engine.modules.island.farm import compute_farm_independent_wake_at_ms
 
     ind_wake_ms, ind_tag = compute_farm_independent_wake_at_ms(
         now_ms=now_ms,
@@ -895,7 +895,7 @@ def test_treasure_loot_list_unverified_uses_short_transient_retry_instead_of_nex
     None
 ):
     """实机回归（13:06:54 现场）：目标档位仍有剩余货轮但点击「货轮列表」未验真时，不得睡到 33 分钟后下轮刷新，须 30s 短冷却重试。"""
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_TRANSIENT_RETRY_S,
     )
 
@@ -932,7 +932,7 @@ def test_treasure_loot_transient_dispatch_failure_uses_short_retry_when_stock_re
     None
 ):
     """实机回归：目标档位仍有货轮，但前往后未检测到货轮详情/选队弹窗时，须 30s 短冷却重试而非睡到下轮刷新。"""
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_TRANSIENT_RETRY_S,
     )
 
@@ -966,7 +966,7 @@ def test_treasure_loot_transient_dispatch_failure_uses_short_retry_when_stock_re
 
 def test_treasure_loot_list_ocr_misses_all_rows_uses_short_retry() -> None:
     """实机回归：总览明示目标档位有船，但货轮列表行 OCR 瞬态未识出任何目标行时，须 30s 短冷却重试而非睡到下小时。"""
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_TRANSIENT_RETRY_S,
     )
 
@@ -1051,7 +1051,7 @@ def test_treasure_loot_busy_fleet_without_repeat_attack_still_wakes_on_return() 
 
 def test_observe_treasure_loot_list_tolerates_whitespace_in_title() -> None:
     """回归：OCR 将标题识别为「货轮 列表」等含空格变体时仍正向验真货轮列表弹窗。"""
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         observe_treasure_loot_list,
     )
 
@@ -1126,12 +1126,12 @@ def test_treasure_loot_dispatch_uses_world_fleet_bar_march_countdown_for_repeat_
 def test_treasure_loot_empty_stock_arms_post_loot_repair_once_per_hour() -> None:
     """实机需求：发现目标档位货轮已无剩余时，立即写入 loot_repair_due_at 并通过 peer_drafts 唤醒 TaskScheduler 中休眠的修船槽位。"""
     from backend.engine.core.scheduler import TaskScheduler
-    from backend.engine.modules.world.treasure_loot_repair import (
+    from backend.engine.modules.world.treasure_loot.repair import (
         WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
         WorldTreasureLootRepairTask,
         shanghai_hour_key,
     )
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_REPAIR_DONE_HOUR_KEY,
         LOOT_REPAIR_DUE_AT_KEY,
         LOOT_REPAIR_TRIGGER_HOUR_KEY,
@@ -1202,11 +1202,11 @@ def test_treasure_loot_repair_task_repairs_idle_and_waits_for_marching_fleet() -
         FLEET_DETAIL_SAFE_DISMISS_PT,
     )
     from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
-    from backend.engine.modules.world.treasure_loot_repair import (
+    from backend.engine.modules.world.treasure_loot.repair import (
         WorldTreasureLootRepairTask,
         shanghai_hour_key,
     )
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_REPAIR_DONE_HOUR_KEY,
         LOOT_REPAIR_DUE_AT_KEY,
         LOOT_REPAIR_TRIGGER_HOUR_KEY,
@@ -1430,10 +1430,10 @@ def _build_treasure_loot_repair_contract_harness(
     fail_entry: bool = False,
     preempt_after_first_fleet: bool = False,
 ) -> tuple[Any, ModuleRegistry, ContractTestHarness]:
-    from backend.engine.modules.world.treasure_loot_repair import (
+    from backend.engine.modules.world.treasure_loot.repair import (
         WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
     )
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_REPAIR_DUE_AT_KEY,
     )
     from backend.vision.templates import VisionTemplateStore
@@ -1531,7 +1531,7 @@ def _build_treasure_loot_repair_contract_harness(
 
 
 def _build_treasure_loot_repair_scenario() -> TaskContractScenario:
-    from backend.engine.modules.world.treasure_loot_repair import (
+    from backend.engine.modules.world.treasure_loot.repair import (
         WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
     )
 
@@ -1629,12 +1629,12 @@ def test_treasure_loot_midrun_threshold_splits_healthy_dispatch_and_damaged_repa
         FLEET_DETAIL_SAFE_DISMISS_PT,
     )
     from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
-    from backend.engine.modules.world.treasure_loot_repair import (
+    from backend.engine.modules.world.treasure_loot.repair import (
         WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
         WorldTreasureLootRepairTask,
         resolve_fleet_max_durabilities,
     )
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_FLEET_MAX_DUR_KEY_PREFIX,
         LOOT_REPAIR_DONE_HOUR_KEY,
         LOOT_REPAIR_DUE_AT_KEY,
@@ -1796,10 +1796,10 @@ def test_treasure_loot_repair_never_wakes_on_loot_next_and_waits_for_garrisoned_
 ):
     """实机回归（14:01/14:14 现场）：未武装时 repair 绝不借用 loot_next 误醒；清空后遇交战舰队或详情未验真须等待补修不误写 done_hour。"""
     from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
-    from backend.engine.modules.world.treasure_loot_repair import (
+    from backend.engine.modules.world.treasure_loot.repair import (
         WorldTreasureLootRepairTask,
     )
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_REPAIR_DONE_HOUR_KEY,
         LOOT_REPAIR_DUE_AT_KEY,
     )
@@ -1935,7 +1935,7 @@ def test_fleet_repair_safe_pt_never_hits_forbidden_zone_under_jitter() -> None:
 def test_treasure_loot_battle_polls_every_5s_on_world_map_until_return_countdown() -> None:
     """实机优化：多舰队混合态（一队打仗、一队行军）须进入大地图原位 5s 快查，且部分槽位漏识时不提前退出，全员进返航后精准卡点。"""
     from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_BATTLE_POLL_INTERVAL_S,
     )
 
@@ -2048,7 +2048,7 @@ def test_treasure_loot_battle_polls_every_5s_on_world_map_until_return_countdown
 def test_treasure_loot_battle_poll_wakes_promptly_on_idle_and_propagates_hard_interrupt() -> None:
     """原位 5s 快查期间舰队归港转 IDLE 时按防活锁最小退避（2s）唤醒，且硬中断在底栏读数期间原样穿透绝不被吞。"""
     from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
-    from backend.engine.modules.world.treasure_loot_vision import LOOT_IDLE_RECHECK_MIN_S
+    from backend.engine.modules.world.treasure_loot.vision import LOOT_IDLE_RECHECK_MIN_S
     from backend.vision.ports import OperationInterruptedError
 
     unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
@@ -2549,8 +2549,8 @@ def test_treasure_loot_outside_hours_never_misreports_daily_full_and_aligns_lega
     """实机回归：07:59:09 不在允许时段 [8..19, 21..23] 时，绝不可误报「今日货轮领奖次数已满（0/3）」并睡到次日 00:00。"""
     from datetime import datetime
 
+    from backend.engine.core.contracts import WakeupQueryView
     from backend.engine.mock_engine import SHANGHAI_TZ
-    from backend.engine.three_module_loop import resolve_earliest_treasure_loot_due_ms
 
     hours_cfg = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23]
     ts_075346 = int(datetime(2026, 12, 29, 7, 53, 46, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
@@ -2583,7 +2583,7 @@ def test_treasure_loot_outside_hours_never_misreports_daily_full_and_aligns_lega
         }
     }
 
-    # --- 1. evaluate_eligibility & resolve_earliest_treasure_loot_due_ms 对齐旧库遗留的 07:59:09 ---
+    # --- 1. evaluate_eligibility & resolve_next_wakeup 对齐旧库遗留的 07:59:09 ---
     legacy_runtime_state = {
         "cooldowns": {f"{WORLD_TREASURE_LOOT_MODULE_ID}:{LOOT_COOLDOWN_KEY}": ts_075909}
     }
@@ -2599,15 +2599,14 @@ def test_treasure_loot_outside_hours_never_misreports_daily_full_and_aligns_lega
     )
     assert elig.status.value == "waiting_schedule"
     assert elig.wake_at_ms == ts_080005
-    assert (
-        resolve_earliest_treasure_loot_due_ms(
-            None,
-            runtime_state=legacy_runtime_state,
-            desired_config=cfg_always,
+    cand = WorldTreasureLootModule().resolve_next_wakeup(
+        WakeupQueryView(
             now_ms=ts_075346,
+            desired_config=cfg_always,
+            runtime_state=legacy_runtime_state,
         )
-        == ts_080005
     )
+    assert cand is not None and cand.wake_at_ms == ts_080005
 
     # --- 2. 非手动触发在 07:59:09 进场+执行 -> 0 点击短路并排程至 08:00:05，绝不误报已满 ---
     unit_a, _reg_a, h_a, state_a = _build_loot_contract_harness(
@@ -2742,10 +2741,10 @@ def test_treasure_loot_inline_repair_repairs_damaged_and_dispatches_healthy_in_s
     None
 ):
     """混合场景：选队弹窗发现舰队 1 健康(96%)、舰队 2 残血(40%<44%)时，在弹窗内原地点右侧免费维修并直发健康队，绝不退回基地绕道大世界修船。"""
-    from backend.engine.modules.world.treasure_loot_repair import (
+    from backend.engine.modules.world.treasure_loot.repair import (
         WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
     )
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_REPAIR_DUE_AT_KEY,
         LOOT_REPAIR_MID_RUN_MASK_KEY,
     )
@@ -2868,7 +2867,7 @@ def test_treasure_loot_inline_repair_all_idle_damaged_schedules_by_min_countdown
     from datetime import datetime
 
     from backend.engine.mock_engine import SHANGHAI_TZ
-    from backend.engine.modules.world.treasure_loot_repair import (
+    from backend.engine.modules.world.treasure_loot.repair import (
         WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
     )
 
@@ -2971,10 +2970,10 @@ def test_treasure_loot_inline_repair_all_idle_damaged_schedules_by_min_countdown
 
 def test_treasure_loot_inline_repair_partial_failure_falls_back_only_unrepaired() -> None:
     """部分兜底场景：舰队 1 弹窗直修成功、舰队 2 弹窗证明拒签 -> 仅将未修上的舰队 2 写入 mid_run_mask=2 交由大世界维修兜底。"""
-    from backend.engine.modules.world.treasure_loot_repair import (
+    from backend.engine.modules.world.treasure_loot.repair import (
         WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
     )
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_REPAIR_MID_RUN_MASK_KEY,
     )
 
@@ -3063,7 +3062,7 @@ def test_treasure_loot_open_list_succeeds_under_marquee_banner_without_false_ret
     None
 ):
     """实机回归（09:05:43）：点击「货轮列表」后列表已弹出但全服横幅盖住标题时，须直接验真列表并出征，不误判失败也不重复补点。"""
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_LIST_GO_COL_ROI,
         LOOT_LIST_TITLE_ROI,
         LOOT_OVERVIEW_TITLE_ROI,
@@ -3111,7 +3110,7 @@ def test_treasure_loot_open_list_retry_uses_dynamic_ocr_btn_pt_and_logs_on_failu
     """实机回归（12:10:00 现场）：首击被吞仍停总览页时补点采用按钮动态 OCR 坐标；若最终仍未验真，须输出结构化诊断日志。"""
     import logging
 
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_OPEN_LIST_BTN_ROI,
     )
 
@@ -3187,7 +3186,7 @@ def test_treasure_loot_enters_and_clicks_bottom_list_button_when_banners_occlude
 ):
     """横幅遮挡总览页顶部标题及余船计数时，须凭底部「货轮列表」验真进场、不误判无船跳过，并首击直接命中该按钮坐标进入列表出征。"""
     from backend.engine.core.contracts import WithdrawReason
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_MEGA_REMAIN_ROI,
         LOOT_MEDIUM_REMAIN_ROI,
         LOOT_OPEN_LIST_BTN_ROI,

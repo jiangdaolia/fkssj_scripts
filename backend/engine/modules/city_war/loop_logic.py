@@ -4,20 +4,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Mapping, Sequence
-from zoneinfo import ZoneInfo
+from typing import Sequence
 
+from backend.engine.core.time_window import (
+    CITY_WAR_WINDOW_END_MIN,
+    CITY_WAR_WINDOW_START_MIN,
+    SHANGHAI_TZ,
+    current_city_war_window_end_ms,
+    is_city_war_exclusive_active,
+    is_within_city_war_window,
+    resolve_enabled_city_war_fleet_indices as resolve_enabled_fleet_indices,
+)
 from backend.engine.modules.city_war.vision import (
     CityWarFleetSlot,
     CityWarFleetState,
     CityWarShortcut,
 )
-
-SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-
-# 城战开放时间窗（北京时间 19:58–21:00 准时结束，避免耽误 21:00 整点抢货轮）
-CITY_WAR_WINDOW_START_MIN: int = 19 * 60 + 58
-CITY_WAR_WINDOW_END_MIN: int = 21 * 60
+# 城战开战热身宽限与定时唤醒时间点（核心时间窗边界常量见 core/time_window.py）
 CITY_WAR_PRE_OPEN_GRACE_END_MIN: int = 20 * 60 + 2
 CITY_WAR_WAKE_HOUR: int = 19
 CITY_WAR_WAKE_MINUTE: int = 59
@@ -140,29 +143,6 @@ def reconcile_garrison_suppression(
     return None, False, None
 
 
-def resolve_enabled_fleet_indices(
-    city_war_cfg: Mapping[str, Any] | None,
-) -> tuple[int, ...]:
-    """解析 `world.cityWar.fleets.{0,1,2}.enabled` 启用的舰队槽位索引（升序）。"""
-    if not isinstance(city_war_cfg, Mapping):
-        return ()
-    raw_fleets = city_war_cfg.get("fleets")
-    if not isinstance(raw_fleets, Sequence) or isinstance(raw_fleets, (str, bytes)):
-        return ()
-    indices: list[int] = []
-    for idx, item in enumerate(raw_fleets[:3]):
-        if isinstance(item, Mapping) and bool(item.get("enabled", False)):
-            indices.append(idx)
-    return tuple(indices)
-
-
-def is_within_city_war_window(now_ms: int) -> bool:
-    """判断当前北京时间是否处于城战活跃时间窗（19:58:00–20:59:59，21:00 准时结束）。"""
-    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
-    minute_of_day = dt.hour * 60 + dt.minute
-    return CITY_WAR_WINDOW_START_MIN <= minute_of_day < CITY_WAR_WINDOW_END_MIN
-
-
 def is_within_prewar_repair_window(now_ms: int) -> bool:
     """判断当前北京时间是否处于城战前舰队满血维修窗（19:45:00–19:57:59）。"""
     dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
@@ -182,34 +162,6 @@ def next_prewar_repair_window_start_ms(now_ms: int) -> int:
         minute=CITY_WAR_PREWAR_REPAIR_MINUTE,
         second=0,
         microsecond=0,
-    )
-    if target <= dt:
-        target = target + timedelta(days=1)
-    return int(target.timestamp() * 1000)
-
-
-def is_city_war_exclusive_active(
-    desired_config: Mapping[str, Any] | None, now_ms: int
-) -> bool:
-    """城战独占期判据：已开启城战（含在线宝箱或任一舰队）且当前处于城战活跃时间窗（19:58–21:00）。
-
-    城战期间其他一切日常/采集/生产/雷达任务全部暂停，21:00:00 准时释放独占权。
-    """
-    if not isinstance(desired_config, Mapping) or not is_within_city_war_window(now_ms):
-        return False
-    world = desired_config.get("world")
-    cw = world.get("cityWar") if isinstance(world, Mapping) else None
-    if not isinstance(cw, Mapping) or not bool(cw.get("enabled", False)):
-        return False
-    return bool(cw.get("online", False)) or bool(resolve_enabled_fleet_indices(cw))
-
-
-def current_city_war_window_end_ms(now_ms: int) -> int:
-    """返回当前城战独占窗口结束并恢复常态任务的时刻（当日北京时间 21:00:00）。"""
-    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
-    end_min = CITY_WAR_WINDOW_END_MIN
-    target = dt.replace(
-        hour=end_min // 60, minute=end_min % 60, second=0, microsecond=0
     )
     if target <= dt:
         target = target + timedelta(days=1)
