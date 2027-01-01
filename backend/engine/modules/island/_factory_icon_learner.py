@@ -19,6 +19,7 @@ import numpy as np
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.vision.calibration import crop_ref
+from backend.vision.templates import DEFAULT_OVERRIDE_DIR
 
 # 工厂详情区左下角大预览框（基准 894×1674，含 6px 外框裕量，内缩 6px 后为 142×142 完整内容）
 FACTORY_PREVIEW_ICON_ROI: tuple[int, int, int, int] = (70, 1272, 224, 1426)
@@ -115,7 +116,7 @@ def is_item_icon_missing(
     ctx: TaskExecutionContext | CycleContext,
     item_name: str,
 ) -> bool:
-    """判断指定官方物品名在当前视觉模板库中是否尚未拥有透明底 RGBA 图标。"""
+    """判断指定官方物品名是否缺失工厂高清透明底 RGBA 图标（含允许覆盖升级来自居民面板的低清模板）。"""
     clean_name = str(item_name or "").strip()
     if not clean_name or clean_name not in DEFAULT_RECIPE_CATALOG:
         return False
@@ -128,7 +129,32 @@ def is_item_icon_missing(
         tpl = store.get_item_template(clean_name)
     except Exception:
         return True
-    return getattr(tpl, "alpha_mask", None) is None
+    if getattr(tpl, "alpha_mask", None) is None:
+        return True
+    return str(getattr(tpl, "reference_panel", "factory")) == "resident"
+
+
+def _should_persist_factory_template(
+    ctx: TaskExecutionContext | CycleContext,
+    store: Any,
+) -> bool:
+    """隔离覆盖目录允许落盘校验；默认覆盖目录在离线夹具下禁止落盘以免污染宿主机目录。"""
+    override_dir = getattr(store, "override_dir", None)
+    if override_dir is not None:
+        try:
+            if override_dir.resolve() != DEFAULT_OVERRIDE_DIR.resolve():
+                return True
+        except Exception:
+            pass
+    ports = getattr(ctx, "ports", None)
+    is_offline_fixture = bool(
+        ports is not None
+        and (
+            hasattr(ports.window, "_frames")
+            or bool(getattr(getattr(ports, "clock", None), "is_virtual", False))
+        )
+    )
+    return not is_offline_fixture
 
 
 def maybe_learn_factory_item_icon(
@@ -136,7 +162,7 @@ def maybe_learn_factory_item_icon(
     frame_bgr: np.ndarray | None,
     item_name: str,
 ) -> bool:
-    """当工厂详情卡已选中 `item_name` 且图标库尚未收录其 RGBA 模板时，安全抽取并热注册。"""
+    """当工厂详情卡已选中 `item_name` 且图标库尚未收录其工厂高清 RGBA 模板时，安全抽取并热注册。"""
     if getattr(ctx, "dry_run", False):
         return False
     clean_name = str(item_name or "").strip()
@@ -145,15 +171,6 @@ def maybe_learn_factory_item_icon(
     store = _resolve_template_store(ctx)
     if store is None or not hasattr(store, "register_learned_item_template"):
         return False
-    ports = getattr(ctx, "ports", None)
-    # 离线虚拟时钟 / 合成帧夹具避免向本机 data/vision-overrides/ 落盘脏文件
-    is_offline_fixture = bool(
-        ports is not None
-        and (
-            hasattr(ports.window, "_frames")
-            or bool(getattr(getattr(ports, "clock", None), "is_virtual", False))
-        )
-    )
     rgba = extract_factory_preview_rgba(frame_bgr)
     if rgba is None:
         return False
@@ -162,7 +179,7 @@ def maybe_learn_factory_item_icon(
             clean_name,
             rgba,
             reference_panel="factory",
-            persist=not is_offline_fixture,
+            persist=_should_persist_factory_template(ctx, store),
         )
     except Exception:
         return False
