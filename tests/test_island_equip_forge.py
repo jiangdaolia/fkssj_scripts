@@ -297,7 +297,14 @@ class _FakeVision:
             cx = (lx1 + lx2) * 0.5
             cy = (ly1 + ly2) * 0.5
             if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
-                out.append(line)
+                # 对齐真实 OpenCVVisionPipeline.ocr_roi 契约：返回相对 ROI 左上角 (rx1, ry1) 的局部坐标
+                out.append(
+                    OcrLine(
+                        text=line.text,
+                        confidence=line.confidence,
+                        bbox=(lx1 - rx1, ly1 - ry1, lx2 - rx1, ly2 - ry1),
+                    )
+                )
         return out
 
 
@@ -924,3 +931,102 @@ def test_parse_equip_material_label_tolerates_blade_ocr_confusion_and_tab_bright
     # 纯黑帧不可误判
     blank = np.zeros((1674, 894, 3), dtype=np.uint8)
     assert detect_active_equip_tab_by_brightness(blank) is None
+
+
+def test_observe_equip_panel_card_centers_apply_roi_origin_and_dedicated_roi_reads_live_fixtures() -> (
+    None
+):
+    """复现 2027-01-01 11:18 装备厂降级：品质卡行 OCR 局部坐标须叠加 EQUIP_CARD_ROW_ROI[0]=140，且专属库存 ROI 不截断三位数。"""
+    import platform
+    from types import SimpleNamespace
+
+    from backend.engine.modules.island._equip_vision import (
+        EQUIP_CARD_ROW_ROI,
+        observe_equip_panel,
+        resolve_card_center,
+    )
+
+    # 1. 离线契约回归：严格使用相对 EQUIP_CARD_ROW_ROI 的局部 bbox（实机 11:18 原始 OCR 观测）
+    local_ocr_by_roi: dict[str, list[OcrLine]] = {
+        "equip_title": [OcrLine("装备厂", 0.99, (114.0, 15.0, 213.0, 57.0))],
+        "equip_header": [OcrLine("锻造等级24 (1600/3200)", 0.99, (30.0, 16.0, 480.0, 50.0))],
+        "equip_tabs": [OcrLine("枪械材料 防具材料 兵刃材料", 0.99, (35.0, 18.0, 742.0, 57.0))],
+        "equip_detail_name": [OcrLine("稀有枪械材料", 0.99, (108.0, 12.0, 298.0, 47.0))],
+        "equip_primary_btn": [OcrLine("开始锻造 2000", 0.99, (59.0, 15.0, 208.0, 108.0))],
+        "equip_card_row": [
+            OcrLine("618/40", 0.99, (120.0, 16.0, 208.0, 43.0)),
+            OcrLine("420/160", 0.99, (266.0, 16.0, 368.0, 43.0)),
+            OcrLine("71/400", 0.99, (442.0, 16.0, 530.0, 45.0)),
+        ],
+        "equip_detail_progress": [OcrLine("618/40", 0.99, (76.0, 11.0, 173.0, 40.0))],
+        "equip_detail_dedicated": [OcrLine("618", 0.99, (67.0, 20.0, 113.0, 43.0))],
+    }
+
+    class _LocalRoiVision:
+        def ocr_roi(self, _frame_bgr: np.ndarray, _roi: tuple[int, int, int, int], **kwargs: Any) -> list[OcrLine]:
+            return list(local_ocr_by_roi.get(str(kwargs.get("roi_name", "")), ()))
+
+    ctx = TaskExecutionContext.standalone(
+        account_id=2,
+        ports=SimpleNamespace(
+            vision=_LocalRoiVision(),
+            clock=SimpleNamespace(now_ms=lambda: 0),
+        ),  # type: ignore[arg-type]
+    )
+    frame = CapturedFrame(
+        frame_id="equip_1118_local",
+        frame_bgr=np.zeros((1674, 894, 3), dtype=np.uint8),
+        timestamp_s=0.0,
+    )
+    obs = observe_equip_panel(ctx, frame)
+    assert obs.is_equip_panel is True
+    assert obs.dedicated_stock == 618
+    assert resolve_card_center(obs.card_fractions, "BLUE") == (
+        EQUIP_CARD_ROW_ROI[0] + 164.0,
+        978.0,
+    )
+    assert resolve_card_center(obs.card_fractions, "PURPLE") == (
+        EQUIP_CARD_ROW_ROI[0] + 317.0,
+        978.0,
+    )
+    assert resolve_card_center(obs.card_fractions, "ORANGE") == (
+        EQUIP_CARD_ROW_ROI[0] + 486.0,
+        978.0,
+    )
+
+    # 2. 本地 macOS 存在实机抓帧夹具时同步端到端验证真实 OCR 坐标与专属库存
+    fixture_dir = _find_equip_fixture_dir()
+    if platform.system() == "Darwin" and fixture_dir is not None:
+        from backend.vision.macos.ocr import AppleVisionOcrBackend
+        from backend.vision.pipeline import OpenCVVisionPipeline
+
+        real_vision = OpenCVVisionPipeline(ocr_backend=AppleVisionOcrBackend())
+        real_ctx = TaskExecutionContext.standalone(
+            account_id=2,
+            ports=SimpleNamespace(
+                vision=real_vision,
+                clock=SimpleNamespace(now_ms=lambda: 0),
+            ),  # type: ignore[arg-type]
+        )
+        for fname, expected_dedicated in (
+            ("02_after_shortcut.png", 758),
+            ("05_armor_tab.png", 823),
+            ("06_blade_tab.png", 860),
+        ):
+            fpath = fixture_dir / fname
+            if not fpath.exists():
+                continue
+            img = cv2.imread(str(fpath))
+            assert img is not None
+            r_obs = observe_equip_panel(
+                real_ctx,
+                CapturedFrame(frame_id=fname, frame_bgr=img, timestamp_s=0.0),
+            )
+            assert r_obs.is_equip_panel is True
+            assert r_obs.dedicated_stock == expected_dedicated
+            blue_pt = resolve_card_center(r_obs.card_fractions, "BLUE")
+            purple_pt = resolve_card_center(r_obs.card_fractions, "PURPLE")
+            orange_pt = resolve_card_center(r_obs.card_fractions, "ORANGE")
+            assert blue_pt is not None and 290.0 <= blue_pt[0] <= 325.0
+            assert purple_pt is not None and 450.0 <= purple_pt[0] <= 485.0
+            assert orange_pt is not None and 615.0 <= orange_pt[0] <= 650.0

@@ -426,7 +426,16 @@ def test_friday_window_desc_forging_score_ledger_cutoff_restart_and_card_project
             )
             rx1, ry1, rx2, ry2 = roi
             return [
-                ln
+                OcrLine(
+                    text=ln.text,
+                    confidence=ln.confidence,
+                    bbox=(
+                        ln.bbox[0] - rx1,
+                        ln.bbox[1] - ry1,
+                        ln.bbox[2] - rx1,
+                        ln.bbox[3] - ry1,
+                    ),
+                )
                 for ln in lines
                 if rx1 <= (ln.bbox[0] + ln.bbox[2]) * 0.5 <= rx2
                 and ry1 <= (ln.bbox[1] + ln.bbox[3]) * 0.5 <= ry2

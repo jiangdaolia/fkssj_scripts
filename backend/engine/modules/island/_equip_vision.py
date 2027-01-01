@@ -35,7 +35,7 @@ EQUIP_GOLD_ROI: tuple[int, int, int, int] = (145, 175, 315, 220)
 EQUIP_TABS_ROI: tuple[int, int, int, int] = (55, 800, 845, 875)
 EQUIP_CARD_ROW_ROI: tuple[int, int, int, int] = (140, 990, 780, 1055)
 EQUIP_DETAIL_NAME_ROI: tuple[int, int, int, int] = (100, 1335, 470, 1392)
-EQUIP_DETAIL_DEDICATED_ROI: tuple[int, int, int, int] = (95, 1388, 208, 1438)
+EQUIP_DETAIL_DEDICATED_ROI: tuple[int, int, int, int] = (80, 1380, 215, 1445)
 EQUIP_DETAIL_PROGRESS_ROI: tuple[int, int, int, int] = (320, 1388, 565, 1440)
 EQUIP_UNIVERSAL_CHECKBOX_ROI: tuple[int, int, int, int] = (535, 1345, 578, 1388)
 EQUIP_UNIVERSAL_CHECKBOX_PT: tuple[float, float] = (556.0, 1366.0)
@@ -441,9 +441,16 @@ def default_material_name(equip_type: str, quality_code: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _line_center(line: OcrLine) -> tuple[float, float]:
+def _line_center(
+    line: OcrLine,
+    roi: tuple[int, int, int, int] = (0, 0, 0, 0),
+) -> tuple[float, float]:
+    """将 `ocr_roi` 返回的 ROI 局部 bbox 中心还原至 894×1674 全图基准坐标。"""
     x1, y1, x2, y2 = line.bbox
-    return ((float(x1) + float(x2)) * 0.5, (float(y1) + float(y2)) * 0.5)
+    return (
+        float(roi[0]) + (float(x1) + float(x2)) * 0.5,
+        float(roi[1]) + (float(y1) + float(y2)) * 0.5,
+    )
 
 
 def _format_duration_display(seconds: int | None, fallback: str) -> str:
@@ -535,7 +542,7 @@ def observe_equip_panel(
         if spec is None:
             continue
         stock_val = int(m_frac.group(1)) if m_frac.group(1) is not None else None
-        cx, _cy = _line_center(line)
+        cx, _cy = _line_center(line, EQUIP_CARD_ROW_ROI)
         card_fractions[spec.code] = (stock_val, need, (cx, 978.0))
 
     # 判定空闲 vs 锻造中
