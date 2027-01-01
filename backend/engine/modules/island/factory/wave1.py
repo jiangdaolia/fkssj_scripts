@@ -2,6 +2,20 @@
 
 from __future__ import annotations
 
+from backend.engine.modules.island.factory.layout import (
+    FACTORY_SLOT1_COUNTDOWN_ROI,
+    MAX_FACTORY_LOOP_STEPS,
+)
+from backend.engine.modules.island.factory.vision import (
+    ordered_recipes_for_building,
+    resolve_recipe_slot_index,
+)
+from backend.engine.modules.island.factory.ledger_sync import (
+    _observed_queue_occupied_fac,
+    _reconcile_queue_delta_and_credit_stock_fac,
+)
+from backend.engine.modules.island.factory.navigation import _select_recipe_slot_fac
+
 from collections.abc import Sequence
 from typing import Any
 
@@ -17,6 +31,7 @@ from backend.engine.factory_progress_ledger import (
     compute_queue_next_claim_at_ms,
     decay_slot1_remaining_s,
     project_building_progress,
+    sanitize_factory_countdown_seconds,
 )
 from backend.engine.shared.time_utils import parse_duration_seconds_optional
 from backend.engine.shared.vision_io import (
@@ -24,22 +39,22 @@ from backend.engine.shared.vision_io import (
     ocr_roi,
     raise_if_interrupted,
 )
-from backend.engine.modules.island.factory_unified.click_ops import (
-    _FactoryRingNavigator,
+from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.click_ops import (
     _expand_queue_slots,
     _observe_building_panel_queue,
     resolve_entry_queue_under_5s,
 )
-from backend.engine.modules.island.factory_unified.collect_instant_ops import (
+from backend.engine.modules.island.factory.stock_scan import (
     read_detail_card_snapshot,
     sync_detail_card_truth,
 )
-from backend.engine.modules.island.factory_unified.instant_ops import (
+from backend.engine.modules.island.factory.instant_ops import (
     drain_consumed_empty_instant_refills,
     top_up_empty_building_instants,
 )
-from backend.engine.modules.island.factory_unified.runtime import UnifiedProduceRuntime
-from backend.engine.modules.island.factory_unified.special_buildings import (
+from backend.engine.modules.island.factory.runtime import UnifiedProduceRuntime
+from backend.engine.modules.island.factory.special_buildings import (
     service_special_building,
 )
 from backend.engine.pipeline_types import FactoryPass2BuildingResult
@@ -52,11 +67,6 @@ from backend.engine.recipe_dag import (
 _SLOT1_COUNTDOWN_DRIFT_TOLERANCE_S: float = 2.0
 
 
-def _fac_module() -> Any:
-    """延迟加载 `island.factory` 模块，避免子包导入期与 `factory.py` 循环依赖。"""
-    from backend.engine.modules.island import factory as fac
-
-    return fac
 
 
 def _read_slot1_countdown_from_frame(
@@ -66,20 +76,16 @@ def _read_slot1_countdown_from_frame(
     """从当前工厂面板帧直接 OCR 第 1 槽倒计时（0 额外点击/切厂）。"""
     if getattr(ctx, "ports", None) is None:
         return None
-    fac = _fac_module()
     cd_text = " ".join(
         line.text.strip()
         for line in ocr_roi(
             ctx,
             frame,
-            fac.FACTORY_SLOT1_COUNTDOWN_ROI,
+            FACTORY_SLOT1_COUNTDOWN_ROI,
             roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
         )
     )
     cd_raw = parse_duration_seconds_optional(cd_text)
-    from backend.engine.factory_progress_ledger import (
-        sanitize_factory_countdown_seconds,
-    )
 
     return sanitize_factory_countdown_seconds(cd_raw)
 
@@ -112,7 +118,6 @@ def calibrate_missing_crop_ingredients_for_empty_building(
     if runtime.preempted_now or runtime.no_change_limit_hit:
         return set()
 
-    fac = _fac_module()
     regular_targets = runtime.current_regular_targets()
     unlocked_map = runtime.current_unlocked_map()
     unlocked_for_bldg = unlocked_map.get(official_name)
@@ -176,10 +181,10 @@ def calibrate_missing_crop_ingredients_for_empty_building(
         if not still_missing:
             continue
 
-        slot_idx = fac.resolve_recipe_slot_index(
+        slot_idx = resolve_recipe_slot_index(
             node, ordered_recipes=bldg_ordered, fallback_idx=0
         )
-        fac._select_recipe_slot_fac(
+        _select_recipe_slot_fac(
             runtime.ctx,
             official_name=official_name,
             node=node,
@@ -257,8 +262,7 @@ def _service_special_building_wave1(
     produce_allowed: bool,
 ) -> None:
     """Wave 1 首圈顺手原地处理选种厂与兵工厂（0 额外切厂、0 进厂/途中气泡点击）。"""
-    fac = _fac_module()
-    bldg_ordered = fac.ordered_recipes_for_building(runtime.ctx.recipes, official_name)
+    bldg_ordered = ordered_recipes_for_building(runtime.ctx.recipes, official_name)
     snap1 = runtime.stage1_factories.get(official_name)
     prev_dyn_sp = runtime.state.dynamic.buildings.get(official_name)
     now_sp_ms = runtime.ctx.now_ms()
@@ -478,10 +482,9 @@ async def run_wave1_ring_and_instant_convergence(
     navigator: _FactoryRingNavigator,
 ) -> None:
     """第 1 波：首圈全厂巡检（`< 5s` 判空 + 空厂秒产 OCR 复核 + 选种/兵工厂顺手处理）+ 跨厂秒产收敛。"""
-    fac = _fac_module()
     start_official: str | None = None
 
-    for step_idx in range(fac.MAX_FACTORY_LOOP_STEPS):
+    for step_idx in range(MAX_FACTORY_LOOP_STEPS):
         raise_if_interrupted(runtime.ctx)  # type: ignore[arg-type]
         if step_idx > 0:
             # 离厂单次收气泡铁律：仅在离开上一座建筑切向下一建筑前最多点 1 次气泡
@@ -550,7 +553,7 @@ async def run_wave1_ring_and_instant_convergence(
             continue
 
         # (1.2) 常规生产建筑：观测解锁格、在产队列、库存与第 1 槽倒计时（0 进厂气泡点击）
-        bldg_ordered = fac.ordered_recipes_for_building(
+        bldg_ordered = ordered_recipes_for_building(
             runtime.ctx.recipes, official_name
         )
         need_inspect_cells = runtime.first_pass_uncalibrated or (
@@ -577,7 +580,7 @@ async def run_wave1_ring_and_instant_convergence(
                 prev_dyn_bldg.next_claim_at_ms is not None
                 and now_ms_cur >= int(prev_dyn_bldg.next_claim_at_ms)
             )
-            vis_occ_now = fac._observed_queue_occupied_fac(runtime.ctx, frame)
+            vis_occ_now = _observed_queue_occupied_fac(runtime.ctx, frame)
             if not claim_due and vis_occ_now == len(prev_dyn_bldg.queue_slots):
                 live_rem_s = _read_slot1_countdown_from_frame(runtime.ctx, frame)
                 eff_rem_s = live_rem_s if live_rem_s is not None else adjusted_rem_s
@@ -684,7 +687,7 @@ async def run_wave1_ring_and_instant_convergence(
             obs_tuple_pre = _expand_queue_slots(
                 slot_items, bldg_in_progress, queue_occupied=queue_occupied
             )
-            fac._reconcile_queue_delta_and_credit_stock_fac(
+            _reconcile_queue_delta_and_credit_stock_fac(
                 runtime.ctx,
                 runtime.state,
                 building=official_name,

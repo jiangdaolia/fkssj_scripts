@@ -15,6 +15,15 @@
 
 from __future__ import annotations
 
+from backend.engine.modules.island.factory.vision import (
+    ordered_recipes_for_building,
+    resolve_recipe_slot_index,
+)
+from backend.engine.modules.island.factory.ledger_sync import (
+    _deduct_ingredients_fac,
+    _reconcile_queue_delta_and_credit_stock_fac,
+)
+
 from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -45,29 +54,24 @@ from backend.engine.factory_wave2_planner import (
     plan_wave2_buildings,
 )
 from backend.engine.shared.vision_io import raise_if_interrupted
-from backend.engine.modules.island.factory_unified.click_ops import (
-    _FactoryRingNavigator,
+from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.click_ops import (
     _click_and_probe_slot1_unknown,
     _click_queue_single_no_probe,
     _expand_queue_slots,
     _observe_building_panel_queue,
     resolve_entry_queue_under_5s,
 )
-from backend.engine.modules.island.factory_unified.instant_ops import (
+from backend.engine.modules.island.factory.instant_ops import (
     drain_consumed_empty_instant_refills,
     empty_building_needs_instant_refill,
     top_up_empty_building_instants,
 )
-from backend.engine.modules.island.factory_unified.runtime import UnifiedProduceRuntime
+from backend.engine.modules.island.factory.runtime import UnifiedProduceRuntime
 
 _DURATION_EPSILON_S: float = 1e-9
 
 
-def _fac_module() -> Any:
-    """延迟加载 `island.factory` 模块，避免子包导入期与 `factory.py` 循环依赖。"""
-    from backend.engine.modules.island import factory as fac
-
-    return fac
 
 
 @dataclass(frozen=True)
@@ -280,7 +284,6 @@ def _dispatch_wave2_click_outcome(
     补秒产后同步校验 `slot1_blocked_buildings` / `empty_buildings`，若他项触发自愈降级塞住队首则
     立即返回 `"return"` 退出空厂续排，保留动态账本槽 1。
     """
-    fac = _fac_module()
     navigator.frame = post_frame
 
     if outcome == "preempted":
@@ -316,7 +319,7 @@ def _dispatch_wave2_click_outcome(
     runtime.consecutive_no_change = 0
     if ev is not None:
         runtime.action_evidences.append(ev)
-    fac._deduct_ingredients_fac(node, runtime.raw_inventory)
+    _deduct_ingredients_fac(node, runtime.raw_inventory)
     produced = max(1, node.yield_per_batch)
 
     if outcome == "crafted_instant":
@@ -373,7 +376,6 @@ def _execute_single_wave2_building(
     planned_is_empty: bool,
 ) -> None:
     """进入单座常规厂完成第 2 波执行（每厂最多进 1 次，0 跨厂折返，严守 4 条非空不变量）。"""
-    fac = _fac_module()
     if not navigator.navigate_to(
         bldg,
         ring_size_hint=len(runtime.visited_order),
@@ -383,7 +385,7 @@ def _execute_single_wave2_building(
             runtime.preempted_now = True
         return
 
-    bldg_ordered = fac.ordered_recipes_for_building(runtime.ctx.recipes, bldg)
+    bldg_ordered = ordered_recipes_for_building(runtime.ctx.recipes, bldg)
     bldg_scroll = {"row3": False}
     fw_stock_cfg = (
         int(runtime.fac_proj.fresh_water.effective_stock)
@@ -442,7 +444,7 @@ def _execute_single_wave2_building(
     if obs_occ == 0:
         # 现场确认为空厂（包括原短剩余非空厂自然完工清空 -> 自动转空厂逻辑！）
         if not is_empty_target:
-            fac._reconcile_queue_delta_and_credit_stock_fac(
+            _reconcile_queue_delta_and_credit_stock_fac(
                 runtime.ctx,
                 runtime.state,
                 building=bldg,
@@ -630,7 +632,7 @@ def _execute_single_wave2_building(
         if node is None:
             bldg_skipped_items.add(decision.item)
             continue
-        slot_idx = fac.resolve_recipe_slot_index(
+        slot_idx = resolve_recipe_slot_index(
             node, ordered_recipes=bldg_ordered, fallback_idx=0
         )
         already_sel = last_selected_item == decision.item

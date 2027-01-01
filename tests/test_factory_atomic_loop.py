@@ -1436,8 +1436,8 @@ def test_observe_building_panel_queue_parses_zero_countdown_as_zero_not_none_and
     None
 ):
     """PR #184 Spec #10 & Standards #4: 00:00 倒计时必须解析为 0.0 而非 None；死函数 fill_non_empty_building_instant_slots 已移除。"""
-    from backend.engine.modules.island.factory_unified import instant_ops
-    from backend.engine.modules.island.factory_unified.click_ops import (
+    from backend.engine.modules.island.factory import instant_ops
+    from backend.engine.modules.island.factory.click_ops import (
         _observe_building_panel_queue,
     )
 

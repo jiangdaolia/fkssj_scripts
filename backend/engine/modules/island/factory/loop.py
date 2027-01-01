@@ -9,8 +9,15 @@
 
 from __future__ import annotations
 
+from backend.engine.modules.island.factory.layout import FACT_FACTORY_SNAPSHOT
+from backend.engine.modules.island.factory.vision import ordered_recipes_for_building
+from backend.engine.modules.island.factory.ledger_sync import (
+    _factory_loop_direction,
+    _resolve_projection_fac,
+    _sync_factory_daily_calibration_fac,
+)
+
 from collections.abc import Mapping
-from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import (
@@ -22,25 +29,23 @@ from backend.engine.factory_progress_bridge import (
     persist_factory_progress_state,
     resolve_factory_progress_state,
 )
-from backend.engine.modules.island._factory_stock_scan import (
+from backend.engine.modules.island.factory.stock_scan import (
     refresh_building_stock_after_claim,
 )
 from backend.engine.shared.vision_io import raise_if_interrupted
-from backend.engine.modules.island.factory_unified.click_ops import (
-    _FactoryRingNavigator,
-)
-from backend.engine.modules.island.factory_unified.finalize import (
+from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.finalize import (
     finalize_step4,
     handle_step0_short_circuit,
 )
-from backend.engine.modules.island.factory_unified.instant_ops import (
+from backend.engine.modules.island.factory.instant_ops import (
     _has_unrecoverable_base_shortage,  # noqa: F401 - 供单测兼容引用
 )
-from backend.engine.modules.island.factory_unified.runtime import UnifiedProduceRuntime
-from backend.engine.modules.island.factory_unified.wave1 import (
+from backend.engine.modules.island.factory.runtime import UnifiedProduceRuntime
+from backend.engine.modules.island.factory.wave1 import (
     run_wave1_ring_and_instant_convergence,
 )
-from backend.engine.modules.island.factory_unified.wave2 import (
+from backend.engine.modules.island.factory.wave2 import (
     _ProjectedQueueSnapshot,  # noqa: F401 - 供单测兼容引用
     _collect_short_non_empty_buildings,  # noqa: F401 - 供单测兼容引用
     _project_non_empty_queue_at,  # noqa: F401 - 供单测兼容引用
@@ -49,11 +54,6 @@ from backend.engine.modules.island.factory_unified.wave2 import (
 from backend.vision.ports import CapturedFrame
 
 
-def _fac_module() -> Any:
-    """延迟加载 `island.factory` 模块，避免子包导入期与 `factory.py` 循环依赖。"""
-    from backend.engine.modules.island import factory as fac
-
-    return fac
 
 
 async def execute_unified_factory_produce(
@@ -63,11 +63,10 @@ async def execute_unified_factory_produce(
     task_id: str,
 ) -> TaskExecutionDraft:
     """执行单次 HUD 进出原子工厂闭环（Wave 1 -> 纯内存离线规划 -> Wave 2 -> 收工发布快照）。"""
-    fac = _fac_module()
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
-    proj = fac._resolve_projection_fac(ctx)
+    proj = _resolve_projection_fac(ctx)
     state = resolve_factory_progress_state(ctx)
-    fac._sync_factory_daily_calibration_fac(ctx, state)
+    _sync_factory_daily_calibration_fac(ctx, state)
 
     ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
     short_circuit_kind = str(ps.get("short_circuit") or "")
@@ -95,7 +94,7 @@ async def execute_unified_factory_produce(
 
     runtime = UnifiedProduceRuntime(ctx, proj=proj, state=state, task_id=task_id)
     snap_fact_val = (
-        ctx.fact_store.get_value(fac.FACT_FACTORY_SNAPSHOT)
+        ctx.fact_store.get_value(FACT_FACTORY_SNAPSHOT)
         if ctx.fact_store is not None
         else None
     )
@@ -111,7 +110,7 @@ async def execute_unified_factory_produce(
             return
         runtime.any_claimed_freed = True
         runtime.update_building_result(bldg_name, claimed_freed_storage=True)
-        bldg_recipes = fac.ordered_recipes_for_building(runtime.ctx.recipes, bldg_name)
+        bldg_recipes = ordered_recipes_for_building(runtime.ctx.recipes, bldg_name)
         refreshed_frame, refreshed_map, refreshed_cap = (
             refresh_building_stock_after_claim(
                 runtime.ctx,
@@ -136,7 +135,7 @@ async def execute_unified_factory_produce(
         initial_building=initial_entry_p[1],
         initial_level=initial_entry_p[2],
         initial_raw_title=initial_entry_p[3],
-        loop_direction=fac._factory_loop_direction(ctx),
+        loop_direction=_factory_loop_direction(ctx),
         proj=proj,
         ring_order=initial_ring_order,
         on_after_claim=_handle_after_claim,

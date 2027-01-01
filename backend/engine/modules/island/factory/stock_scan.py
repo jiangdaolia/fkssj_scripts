@@ -15,6 +15,31 @@
 
 from __future__ import annotations
 
+from backend.engine.modules.island.factory.layout import (
+    FACTORY_DETAIL_ROI,
+    FACTORY_INGREDIENTS_ROI,
+    FACTORY_RECIPE_COL_X1S,
+    FACTORY_RECIPE_COL_X2S,
+    FACTORY_RECIPE_ROW_Y1S,
+    FACTORY_RECIPE_ROW_Y2S,
+    FACTORY_RECIPE_SCROLL_FROM_PT,
+    FACTORY_RECIPE_SCROLL_TO_PT,
+)
+from backend.engine.modules.island.factory.vision import (
+    _read_produce_button_duration_seconds_fac,
+    detect_unlocked_green_recipe_cells,
+    extract_degreened_recipe_template,
+    parse_detail_stock_cap,
+    parse_detail_stock_quantity,
+    parse_factory_detail_stock,
+    parse_recipe_ingredient_stocks,
+)
+from backend.engine.modules.island.factory.ledger_sync import _is_live_rhythm_fac
+from backend.engine.modules.island.factory.navigation import (
+    _safe_drag_fac,
+    click_factory_recipe_slot,
+)
+
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -26,7 +51,7 @@ from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
     apply_detail_card_truth_sync,
 )
-from backend.engine.modules.island._factory_icon_learner import (
+from backend.engine.modules.island.factory.icon_learner import (
     extract_factory_preview_rgba,
     is_item_icon_missing,
     maybe_learn_factory_item_icon,
@@ -57,11 +82,6 @@ class FactoryGreenCellScanResult:
     detail_fallback_items: tuple[str, ...]
 
 
-def _fac_module() -> Any:
-    """延迟加载 `island.factory`，避免模块导入期循环依赖。"""
-    from backend.engine.modules.island import factory as fac
-
-    return fac
 
 
 def _merge_stock_cap(
@@ -81,11 +101,10 @@ def read_detail_roi_lines(
     frame: CapturedFrame,
 ) -> list[Any]:
     """读取左下角配方详情卡 OCR 行（优先 `factory_recipe_detail`，空结果回退 `factory_detail`）。"""
-    fac = _fac_module()
     lines = ocr_roi(
         ctx,
         frame,
-        fac.FACTORY_DETAIL_ROI,
+        FACTORY_DETAIL_ROI,
         roi_name="factory_recipe_detail",  # type: ignore[arg-type]
     )
     if lines:
@@ -93,7 +112,7 @@ def read_detail_roi_lines(
     return ocr_roi(
         ctx,
         frame,
-        fac.FACTORY_DETAIL_ROI,
+        FACTORY_DETAIL_ROI,
         roi_name="factory_detail",  # type: ignore[arg-type]
     )
 
@@ -128,18 +147,17 @@ def read_detail_card_snapshot(
 
     返回 `(observed_stock, observed_ingredients, observed_cap)`，不修改任何库存或账本状态。
     """
-    fac = _fac_module()
     detail_lines = read_detail_roi_lines(ctx, frame)
-    obs_stock = fac.parse_detail_stock_quantity(detail_lines)
-    obs_cap = fac.parse_detail_stock_cap(detail_lines)
+    obs_stock = parse_detail_stock_quantity(detail_lines)
+    obs_cap = parse_detail_stock_cap(detail_lines)
 
     ing_lines = ocr_roi(
         ctx,
         frame,
-        fac.FACTORY_INGREDIENTS_ROI,
+        FACTORY_INGREDIENTS_ROI,
         roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
     )
-    obs_ings = fac.parse_recipe_ingredient_stocks(ing_lines, node)
+    obs_ings = parse_recipe_ingredient_stocks(ing_lines, node)
     return obs_stock, obs_ings, obs_cap
 
 
@@ -211,7 +229,6 @@ def extract_green_cell_templates(
     row_slot_bases: Mapping[int, int] | None = None,
 ) -> tuple[set[str], list[tuple[str, np.ndarray, np.ndarray]]]:
     """统一提取已解锁绿色配方格的物品名集合与去绿底同面板自匹配模板。"""
-    fac = _fac_module()
     unlocked: set[str] = set()
     templates: list[tuple[str, np.ndarray, np.ndarray]] = []
     for r, c, _gr in green_cells:
@@ -227,10 +244,10 @@ def extract_green_cell_templates(
         rec_node = ordered_recipes[slot_idx]
         unlocked.add(rec_node.item)
         cell_img = frame_bgr[
-            fac.FACTORY_RECIPE_ROW_Y1S[r] : fac.FACTORY_RECIPE_ROW_Y2S[r],
-            fac.FACTORY_RECIPE_COL_X1S[c] : fac.FACTORY_RECIPE_COL_X2S[c],
+            FACTORY_RECIPE_ROW_Y1S[r] : FACTORY_RECIPE_ROW_Y2S[r],
+            FACTORY_RECIPE_COL_X1S[c] : FACTORY_RECIPE_COL_X2S[c],
         ]
-        extracted = fac.extract_degreened_recipe_template(cell_img)
+        extracted = extract_degreened_recipe_template(cell_img)
         if extracted is not None:
             templates.append((rec_node.item, extracted[0], extracted[1]))
     return unlocked, templates
@@ -254,7 +271,6 @@ def scan_factory_green_cells_with_badge_digits(
     initial_stock_cap: int | None = None,
 ) -> FactoryGreenCellScanResult:
     """一屏字模识别全部已解锁绿格原始库存，仅对低置信/存疑格单点详情卡兜底。"""
-    fac = _fac_module()
     reader = badge_reader or read_factory_badge_stocks
 
     latest_frame = frame
@@ -274,10 +290,10 @@ def scan_factory_green_cells_with_badge_digits(
         default_ing_lines = ocr_roi(
             ctx,
             frame,
-            fac.FACTORY_INGREDIENTS_ROI,
+            FACTORY_INGREDIENTS_ROI,
             roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
         )
-        default_obs_ing = fac.parse_recipe_ingredient_stocks(
+        default_obs_ing = parse_recipe_ingredient_stocks(
             default_ing_lines, ordered_recipes[0]
         )
         if "绿洲原种" in default_obs_ing:
@@ -292,7 +308,7 @@ def scan_factory_green_cells_with_badge_digits(
     ) -> None:
         nonlocal latest_frame, bldg_stock_cap, oasis_seed_observed
         detail_fallback_items.append(rec_node.item)
-        fac.click_factory_recipe_slot(
+        click_factory_recipe_slot(
             ctx,
             c,
             r,
@@ -303,8 +319,8 @@ def scan_factory_green_cells_with_badge_digits(
         if official_name == "选种厂" and oasis_seed_observed is not None:
             # 选种厂全部种子共用「绿洲原种」，首帧已读出时免去逐格重复 OCR 原料区
             det_lines = read_detail_roi_lines(ctx, latest_frame)
-            obs_stock = fac.parse_detail_stock_quantity(det_lines)
-            live_cap = fac.parse_detail_stock_cap(det_lines)
+            obs_stock = parse_detail_stock_quantity(det_lines)
+            live_cap = parse_detail_stock_cap(det_lines)
             obs_ings: dict[str, int] = {}
             sync_detail_card_truth(
                 ctx,
@@ -332,7 +348,7 @@ def scan_factory_green_cells_with_badge_digits(
         ):
             oasis_seed_observed = max(0, int(obs_ings["绿洲原种"]))
         if rec_node.duration_seconds is None:
-            raw_dur = fac._read_produce_button_duration_seconds_fac(
+            raw_dur = _read_produce_button_duration_seconds_fac(
                 ctx, latest_frame
             )
             if raw_dur is not None and raw_dur > 0:
@@ -362,10 +378,10 @@ def scan_factory_green_cells_with_badge_digits(
         badge_results = reader(
             screen_frame.frame_bgr,
             screen_cells,
-            col_x1s=fac.FACTORY_RECIPE_COL_X1S,
-            col_x2s=fac.FACTORY_RECIPE_COL_X2S,
-            row_y1s=fac.FACTORY_RECIPE_ROW_Y1S,
-            row_y2s=fac.FACTORY_RECIPE_ROW_Y2S,
+            col_x1s=FACTORY_RECIPE_COL_X1S,
+            col_x2s=FACTORY_RECIPE_COL_X2S,
+            row_y1s=FACTORY_RECIPE_ROW_Y1S,
+            row_y2s=FACTORY_RECIPE_ROW_Y2S,
         )
 
         for r, c, _gr in screen_cells:
@@ -408,7 +424,7 @@ def scan_factory_green_cells_with_badge_digits(
                         is_live_real
                         and extract_factory_preview_rgba(screen_frame.frame_bgr) is not None
                     ):
-                        fac.click_factory_recipe_slot(
+                        click_factory_recipe_slot(
                             ctx,
                             c,
                             r,
@@ -433,26 +449,26 @@ def scan_factory_green_cells_with_badge_digits(
     if len(ordered_recipes) > 10 and (
         (level is not None and level > 10) or tenth_unlocked
     ):
-        fac._safe_drag_fac(
+        _safe_drag_fac(
             ctx,
-            fac.FACTORY_RECIPE_SCROLL_FROM_PT[0],
-            fac.FACTORY_RECIPE_SCROLL_FROM_PT[1],
-            fac.FACTORY_RECIPE_SCROLL_TO_PT[0],
-            fac.FACTORY_RECIPE_SCROLL_TO_PT[1],
+            FACTORY_RECIPE_SCROLL_FROM_PT[0],
+            FACTORY_RECIPE_SCROLL_FROM_PT[1],
+            FACTORY_RECIPE_SCROLL_TO_PT[0],
+            FACTORY_RECIPE_SCROLL_TO_PT[1],
             label=f"{label_prefix}:scroll_recipe_row3:{official_name}",
         )
         scrolled_frame = capture_frame(ctx)  # type: ignore[arg-type]
         latest_frame = scrolled_frame
-        row3_green = fac.detect_unlocked_green_recipe_cells(
+        row3_green = detect_unlocked_green_recipe_cells(
             scrolled_frame.frame_bgr, row_indices=(1,)
         )
         _scan_screen(scrolled_frame, row3_green, row_slot_bases={1: 10})
-        fac._safe_drag_fac(
+        _safe_drag_fac(
             ctx,
-            fac.FACTORY_RECIPE_SCROLL_TO_PT[0],
-            fac.FACTORY_RECIPE_SCROLL_TO_PT[1],
-            fac.FACTORY_RECIPE_SCROLL_FROM_PT[0],
-            fac.FACTORY_RECIPE_SCROLL_FROM_PT[1],
+            FACTORY_RECIPE_SCROLL_TO_PT[0],
+            FACTORY_RECIPE_SCROLL_TO_PT[1],
+            FACTORY_RECIPE_SCROLL_FROM_PT[0],
+            FACTORY_RECIPE_SCROLL_FROM_PT[1],
             label=f"{label_prefix}:scroll_recipe_top:{official_name}",
         )
         latest_frame = capture_frame(ctx)  # type: ignore[arg-type]
@@ -462,7 +478,7 @@ def scan_factory_green_cells_with_badge_digits(
     if bldg_stock_cap is None:
         default_detail_lines = read_detail_roi_lines(ctx, frame)
         bldg_stock_cap = _merge_stock_cap(
-            bldg_stock_cap, fac.parse_detail_stock_cap(default_detail_lines)
+            bldg_stock_cap, parse_detail_stock_cap(default_detail_lines)
         )
     need_cap_fallback = bldg_stock_cap is None
     need_oasis_fallback = official_name == "选种厂" and oasis_seed_observed is None
@@ -509,14 +525,13 @@ def refresh_building_stock_after_claim(
 
     返回 `(latest_frame, refreshed_bldg_stock, observed_stock_cap)`。
     """
-    fac = _fac_module()
     latest_frame = frame
     refreshed: dict[str, int] = dict(bldg_stock) if bldg_stock is not None else {}
     observed_cap: int | None = None
-    green_cells = fac.detect_unlocked_green_recipe_cells(frame.frame_bgr)
+    green_cells = detect_unlocked_green_recipe_cells(frame.frame_bgr)
 
     if allow_detail_fallback is None:
-        eff_fallback = bool(fac._is_live_rhythm_fac(ctx))
+        eff_fallback = bool(_is_live_rhythm_fac(ctx))
     else:
         eff_fallback = bool(allow_detail_fallback)
 
@@ -544,10 +559,10 @@ def refresh_building_stock_after_claim(
             badge_results = reader(
                 frame.frame_bgr,
                 green_cells,
-                col_x1s=fac.FACTORY_RECIPE_COL_X1S,
-                col_x2s=fac.FACTORY_RECIPE_COL_X2S,
-                row_y1s=fac.FACTORY_RECIPE_ROW_Y1S,
-                row_y2s=fac.FACTORY_RECIPE_ROW_Y2S,
+                col_x1s=FACTORY_RECIPE_COL_X1S,
+                col_x2s=FACTORY_RECIPE_COL_X2S,
+                row_y1s=FACTORY_RECIPE_ROW_Y1S,
+                row_y2s=FACTORY_RECIPE_ROW_Y2S,
             )
             pre_set = frozenset(pre_inspected_items)
             row_slot_bases = {0: 0, 1: 5}
@@ -570,9 +585,9 @@ def refresh_building_stock_after_claim(
 
     detail_lines = read_detail_roi_lines(ctx, latest_frame)
     observed_cap = _merge_stock_cap(
-        observed_cap, fac.parse_detail_stock_cap(detail_lines)
+        observed_cap, parse_detail_stock_cap(detail_lines)
     )
-    detail_named = fac.parse_factory_detail_stock(detail_lines)
+    detail_named = parse_factory_detail_stock(detail_lines)
     for item_name, qty in detail_named.items():
         clean_qty = _sync_live_raw_stock(
             ctx, state, raw_inventory, item_name, qty

@@ -20,11 +20,10 @@ from backend.engine.modules.island.factory import (
     FACTORY_RECIPE_ROW_Y1S,
     FACTORY_RECIPE_ROW_Y2S,
     IslandFactoryModule,
-)
-from backend.engine.modules.island.factory_unified.click_ops import (
     _FactoryRingNavigator,
     choose_shortest_ring_direction,
 )
+from backend.engine.modules.island.factory import collect_ops as fac_collect_ops
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.schema.assets import load_static_asset_bundle
 from backend.vision.ports import CapturedFrame, OcrLine
@@ -742,7 +741,7 @@ def test_factory_ring_navigator_uses_bidirectional_shortest_path_and_falls_back_
             state["idx"] = (state["idx"] + 1) % len(ring)
         return True
 
-    monkeypatch.setattr(fac, "_step_factory_ring_common", _fake_step)
+    monkeypatch.setattr(fac_collect_ops, "_step_factory_ring_common", _fake_step)
 
     def _ocr(
         _roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any

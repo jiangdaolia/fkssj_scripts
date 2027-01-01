@@ -1,10 +1,10 @@
-"""统一工厂排产单格选品、详情卡校真、环状导航、5 秒探测与共享点击动作封装。"""
+"""基地生产建筑面板队列观测、单次排产探测与 `< 5s` 判空收口（L7）。"""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
@@ -19,14 +19,50 @@ from backend.engine.factory_progress_ledger import (
     classify_entry_queue_snapshot,
     record_building_action_mutation,
 )
-from backend.engine.modules.island._factory_slot1_drain import (
+from backend.engine.modules.island.factory.layout import (
+    FACTORY_CLAIMABLE_ROI,
+    FACTORY_DETAIL_ROI,
+    FACTORY_PRODUCE_BTN_PT,
+    FACTORY_QUEUE_ROI,
+    FACTORY_SLOT1_COUNTDOWN_ROI,
+    FACTORY_TOAST_ROI,
+)
+from backend.engine.modules.island.factory.vision import (
+    _extract_detail_fingerprint_fac,
+    count_visual_occupied_queue_slots,
+    detect_unlocked_green_recipe_cells,
+    identify_queue_slots_self_referenced,
+    parse_detail_stock_cap,
+    parse_factory_detail_stock,
+)
+from backend.engine.modules.island.factory.ledger_sync import (
+    _confirm_instant_permanent_fac,
+    _confirm_long_non_instant_fac,
+    _is_instant_probe_enabled_fac,
+    _observed_queue_occupied_fac,
+    _post_click_settle_s_fac,
+    check_recipe_detail_precondition,
+)
+from backend.engine.modules.island.factory.navigation import (
+    _dismiss_shortage_modal_fac,
+    _safe_click_fac,
+    _select_recipe_slot_fac,
+)
+from backend.engine.modules.island.factory.produce_ops import _probe_and_drain_non_empty_slot1_fac
+from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.runtime import UnifiedProduceRuntime
+from backend.engine.modules.island.factory.slot1_drain import (
     DEFAULT_SLOT1_NON_INSTANT_PROBE_S,
     DEFAULT_SLOT1_PROBE_POLL_S,
 )
-from backend.engine.modules.island._factory_stock_scan import (
+from backend.engine.modules.island.factory.stock_scan import (
     extract_green_cell_templates,
     read_detail_card_truth as _read_detail_card_truth,
     scan_factory_green_cells_with_badge_digits,
+)
+from backend.engine.recipe_dag import (
+    DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS,
+    RecipeNode,
 )
 from backend.engine.shared.time_utils import (
     parse_duration_seconds,
@@ -36,21 +72,10 @@ from backend.engine.shared.time_utils import (
 from backend.engine.shared.vision_io import (
     capture_frame,
     ocr_roi,
-    raise_if_interrupted,
     sleep_interruptible,
+    sleep_preemptible,
 )
-from backend.engine.shared.vision_io import sleep_preemptible
-from backend.engine.recipe_dag import (
-    DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS,
-    RecipeNode,
-)
-from backend.engine.scheduling_projector import SchedulingProjection
 from backend.vision.ports import CapturedFrame
-
-if TYPE_CHECKING:
-    from backend.engine.modules.island.factory_unified.runtime import (
-        UnifiedProduceRuntime,
-    )
 
 ClickOutcome = Literal[
     "crafted_instant",
@@ -64,242 +89,6 @@ ClickOutcome = Literal[
     "no_change",
     "preempted",
 ]
-
-
-def _fac_module() -> Any:
-    """延迟加载 `island.factory` 模块，避免子包导入期与 `factory.py` 循环依赖。"""
-    from backend.engine.modules.island import factory as fac
-
-    return fac
-
-
-def choose_shortest_ring_direction(
-    ring_order: Sequence[str],
-    current_building: str | None,
-    target_building: str,
-    *,
-    forward_direction: str = "prev",
-) -> tuple[str, int]:
-    """根据已知环状建筑顺序，在左箭头 `<` 与右箭头 `>` 之间选择最短切厂方向。
-
-    约定 `ring_order` 按 `forward_direction`（默认 `"prev"`）步进记录：
-    - 沿 `forward_direction` 步数为 `(tgt_idx - cur_idx) % n`；
-    - 沿反方向步数为 `(cur_idx - tgt_idx) % n`；
-    - 仅当反方向严格更短时切反方向，步数相等时保留 `forward_direction`。
-    """
-    fwd = "next" if forward_direction == "next" else "prev"
-    rev = "prev" if fwd == "next" else "next"
-    if (
-        not current_building
-        or current_building == target_building
-        or len(ring_order) < 2
-    ):
-        return fwd, 0
-    try:
-        cur_idx = ring_order.index(current_building)
-        tgt_idx = ring_order.index(target_building)
-    except ValueError:
-        return fwd, len(ring_order)
-    n = len(ring_order)
-    fwd_steps = (tgt_idx - cur_idx) % n
-    rev_steps = (cur_idx - tgt_idx) % n
-    if rev_steps < fwd_steps:
-        return rev, rev_steps
-    return fwd, fwd_steps
-
-
-class _FactoryRingNavigator:
-    """工厂双向 `< / >` 最短路径环状导航共享封装（去重切厂、收气泡与标题解析）。"""
-
-    def __init__(
-        self,
-        ctx: TaskExecutionContext,
-        *,
-        initial_frame: CapturedFrame,
-        initial_building: str | None,
-        initial_level: int | None,
-        initial_raw_title: str,
-        loop_direction: str,
-        proj: SchedulingProjection,
-        ring_order: Sequence[str] = (),
-        on_after_claim: Callable[["_FactoryRingNavigator"], None] | None = None,
-        on_pass_building: Callable[["_FactoryRingNavigator"], None] | None = None,
-    ) -> None:
-        self.ctx = ctx
-        self.frame: CapturedFrame = initial_frame
-        self.building: str | None = initial_building
-        self.level: int | None = initial_level
-        self.raw_title: str = initial_raw_title
-        self.loop_direction = loop_direction
-        self.proj = proj
-        self.ring_order: list[str] = list(ring_order)
-        self.preempted: bool = False
-        self._on_after_claim = on_after_claim
-        self._on_pass_building = on_pass_building
-        self._in_pass_callback: bool = False
-
-    def set_ring_order(self, ring_order: Sequence[str]) -> None:
-        """更新沿 `self.loop_direction` 步进观测到的最新工厂环顺序。"""
-        cleaned = [b for b in ring_order if b]
-        if cleaned:
-            self.ring_order = cleaned
-
-    def _collect_allowed_for(self, building: str | None) -> bool:
-        if not building:
-            return bool(self.proj.factory.gain_enabled)
-        policy = self.proj.factory.get_building(building)
-        if policy is not None:
-            return bool(policy.collect_enabled)
-        return bool(self.proj.factory.gain_enabled)
-
-    def claim_visible_bubble(self) -> bool:
-        fac = _fac_module()
-        if self.building is None:
-            return False
-        prev_frame = self.frame
-        updated = fac._claim_visible_bubble_before_leave_fac(
-            self.ctx,
-            prev_frame,
-            official_name=self.building,
-            collect_allowed=self._collect_allowed_for(self.building),
-            label_prefix="task_produce",
-        )
-        if updated is not None and updated is not prev_frame:
-            self.frame = updated
-            if self._on_after_claim is not None:
-                bubble_still_present = False
-                if getattr(self.ctx, "ports", None) is not None:
-                    post_claim_text = "".join(
-                        line.text
-                        for line in ocr_roi(
-                            self.ctx,
-                            updated,
-                            fac.FACTORY_CLAIMABLE_ROI,
-                            roi_name="factory_claimable",  # type: ignore[arg-type]
-                        )
-                    )
-                    bubble_still_present = (
-                        "可领取" in post_claim_text or "领取" in post_claim_text
-                    )
-                if not bubble_still_present:
-                    self._on_after_claim(self)
-            return True
-        return False
-
-    def step_once(
-        self,
-        *,
-        stage_prefix: str = "task_produce",
-        claim_before_leave: bool = True,
-        direction: str | None = None,
-    ) -> bool:
-        fac = _fac_module()
-        raise_if_interrupted(self.ctx)  # type: ignore[arg-type]
-        if self.ctx.should_preempt():
-            self.preempted = True
-            return False
-        if claim_before_leave:
-            self.claim_visible_bubble()
-        eff_direction = direction or self.loop_direction
-        if not fac._step_factory_ring_common(
-            self.ctx,
-            eff_direction,
-            frame=self.frame,
-            panel_verified=True,
-            stage_prefix=stage_prefix,
-        ):
-            return False
-        nxt_frame = capture_frame(self.ctx)  # type: ignore[arg-type]
-        fac._dismiss_shortage_modal_fac(
-            self.ctx, nxt_frame, label="stage3_6_shortage_modal_close"
-        )
-        title_lines = ocr_roi(
-            self.ctx,
-            nxt_frame,
-            fac.FACTORY_TITLE_ROI,
-            roi_name="factory_title",  # type: ignore[arg-type]
-        )
-        official_name, level, raw_title = fac.parse_factory_title(title_lines)
-        if official_name is None:
-            nxt_frame, official_name, level, raw_title = (
-                fac._recapture_factory_title_once_if_needed_fac(
-                    self.ctx,
-                    nxt_frame,
-                    official_name,
-                    level,
-                    raw_title,
-                    shortage_label="stage3_6_shortage_modal_close",
-                )
-            )
-        self.frame = nxt_frame
-        self.building = official_name
-        self.level = level
-        self.raw_title = raw_title
-        return True
-
-    def navigate_to(
-        self,
-        target_building: str,
-        *,
-        ring_order: Sequence[str] | None = None,
-        ring_size_hint: int = 15,
-        stage_prefix: str = "task_produce",
-    ) -> bool:
-        fac = _fac_module()
-        if self.building == target_building:
-            return True
-        order = tuple(ring_order) if ring_order is not None else tuple(self.ring_order)
-        chosen_dir, _est_steps = choose_shortest_ring_direction(
-            order,
-            self.building,
-            target_building,
-            forward_direction=self.loop_direction,
-        )
-        max_steps = max(fac.MAX_FACTORY_LOOP_STEPS, max(1, ring_size_hint) + 2)
-        remaining_steps = max_steps
-        fell_back = False
-        first_hop = True
-        while remaining_steps > 0:
-            remaining_steps -= 1
-            # 离厂单次收气泡铁律（ADR-0024）：仅离开当前停留建筑的第 1 步收取气泡，
-            # 途经中间建筑跳步时绝不多余点击气泡。
-            stepped = self.step_once(
-                stage_prefix=stage_prefix,
-                claim_before_leave=first_hop,
-                direction=chosen_dir,
-            )
-            first_hop = False
-            if not stepped:
-                if self.preempted:
-                    return False
-                if chosen_dir != self.loop_direction and not fell_back:
-                    # 反向箭头（如右侧 > 锚点证明拒签）不可用时无缝回退主方向，并补足完整单向步数预算
-                    fell_back = True
-                    chosen_dir = self.loop_direction
-                    remaining_steps = max(remaining_steps, max_steps - 1)
-                    if not self.step_once(
-                        stage_prefix=stage_prefix,
-                        claim_before_leave=False,
-                        direction=chosen_dir,
-                    ):
-                        return False
-                else:
-                    return False
-            if self.building == target_building:
-                return True
-            if (
-                self.building is not None
-                and self._on_pass_building is not None
-                and not self._in_pass_callback
-            ):
-                self._in_pass_callback = True
-                try:
-                    self._on_pass_building(self)
-                finally:
-                    self._in_pass_callback = False
-                if self.preempted:
-                    return False
-        return self.building == target_building
 
 
 def _read_monotonic_s(ctx: TaskExecutionContext) -> float | None:
@@ -336,9 +125,8 @@ def _observe_building_panel_queue(
     int | None,
 ]:
     """观测当前常规厂面板的已解锁绿格、自匹配模板、6 槽在产队列与第 1 槽倒计时。"""
-    fac = _fac_module()
 
-    green_cells = fac.detect_unlocked_green_recipe_cells(frame.frame_bgr)
+    green_cells = detect_unlocked_green_recipe_cells(frame.frame_bgr)
     templates: list[tuple[str, Any, Any]] = []
     bldg_unlocked: set[str] = set()
     bldg_stock: dict[str, int] = {}
@@ -371,10 +159,10 @@ def _observe_building_panel_queue(
         detail_lines = ocr_roi(
             ctx,
             latest_frame,
-            fac.FACTORY_DETAIL_ROI,
+            FACTORY_DETAIL_ROI,
             roi_name="factory_detail",  # type: ignore[arg-type]
         )
-        parsed_det = fac.parse_factory_detail_stock(detail_lines)
+        parsed_det = parse_factory_detail_stock(detail_lines)
         for item_name, qty in parsed_det.items():
             clean_q = max(0, int(qty))
             bldg_stock[item_name] = clean_q
@@ -382,7 +170,7 @@ def _observe_building_panel_queue(
             state.dynamic.stock[item_name] = clean_q
             if ctx.ledger is not None:
                 ctx.observe_live_stock(item_name, clean_q)
-        obs_cap = fac.parse_detail_stock_cap(detail_lines)
+        obs_cap = parse_detail_stock_cap(detail_lines)
         if obs_cap is not None:
             bldg_stock_cap = obs_cap
         if official_name == "选种厂" and ordered_recipes:
@@ -404,7 +192,7 @@ def _observe_building_panel_queue(
     slot_items: list[str | None] | None = None
     bldg_in_progress: dict[str, int] = {}
     if templates:
-        slot_items = fac.identify_queue_slots_self_referenced(
+        slot_items = identify_queue_slots_self_referenced(
             latest_frame.frame_bgr, templates
         )
         for s_it in slot_items:
@@ -414,7 +202,7 @@ def _observe_building_panel_queue(
         queue_lines = ocr_roi(
             ctx,
             latest_frame,
-            fac.FACTORY_QUEUE_ROI,
+            FACTORY_QUEUE_ROI,
             roi_name="factory_queue",  # type: ignore[arg-type]
         )
         bldg_in_progress = parse_named_counts(queue_lines)
@@ -422,7 +210,7 @@ def _observe_building_panel_queue(
     matched_cnt = sum(bldg_in_progress.values())
     queue_occupied = min(
         DEFAULT_QUEUE_CAPACITY,
-        max(matched_cnt, fac._observed_queue_occupied_fac(ctx, latest_frame)),
+        max(matched_cnt, _observed_queue_occupied_fac(ctx, latest_frame)),
     )
 
     slot1_remaining_s: float | None = None
@@ -432,7 +220,7 @@ def _observe_building_panel_queue(
             for line in ocr_roi(
                 ctx,
                 latest_frame,
-                fac.FACTORY_SLOT1_COUNTDOWN_ROI,
+                FACTORY_SLOT1_COUNTDOWN_ROI,
                 roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
             )
         )
@@ -511,13 +299,12 @@ def _inspect_probe_frame(
     ctx: TaskExecutionContext,
     frame: CapturedFrame,
 ) -> tuple[int, int, int | None, tuple[tuple[int, int], ...], str, bool]:
-    fac = _fac_module()
     s1_text = " ".join(
         line.text.strip()
         for line in ocr_roi(
             ctx,
             frame,
-            fac.FACTORY_SLOT1_COUNTDOWN_ROI,
+            FACTORY_SLOT1_COUNTDOWN_ROI,
             roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
         )
     )
@@ -528,14 +315,14 @@ def _inspect_probe_frame(
 
     clean_r_secs = sanitize_factory_countdown_seconds(raw_r_secs)
     r_secs = int(clean_r_secs) if clean_r_secs is not None else 0
-    q_cnt = fac._observed_queue_occupied_fac(ctx, frame)
-    d_qty, d_fracs = fac._extract_detail_fingerprint_fac(ctx, frame)
+    q_cnt = _observed_queue_occupied_fac(ctx, frame)
+    d_qty, d_fracs = _extract_detail_fingerprint_fac(ctx, frame)
     c_text = "".join(
         line.text
         for line in ocr_roi(
             ctx,
             frame,
-            fac.FACTORY_CLAIMABLE_ROI,
+            FACTORY_CLAIMABLE_ROI,
             roi_name="factory_claimable",  # type: ignore[arg-type]
         )
     )
@@ -564,9 +351,8 @@ def _select_validate_and_click_produce_once(
     - 非秒产所需原料命中严格高于当前目标优先级的高优模块禁耗品 -> `"priority_yield"`（绝不点产、绝不伪造缺料弹窗）；
     - 详情卡物理原料不足 -> `"shortage"`。
     """
-    fac = _fac_module()
 
-    fac._select_recipe_slot_fac(
+    _select_recipe_slot_fac(
         ctx,
         official_name=official_name,
         node=node,
@@ -577,7 +363,7 @@ def _select_validate_and_click_produce_once(
         already_selected=already_selected,
     )
     detail_frame = capture_frame(ctx)  # type: ignore[arg-type]
-    if fac._dismiss_shortage_modal_fac(
+    if _dismiss_shortage_modal_fac(
         ctx, detail_frame, label="stage3_6_shortage_modal_close"
     ):
         return _SingleClickAttemptResult(
@@ -592,7 +378,7 @@ def _select_validate_and_click_produce_once(
             early_outcome="priority_yield", frame=detail_frame
         )
 
-    gate = fac.check_recipe_detail_precondition(
+    gate = check_recipe_detail_precondition(
         ctx,
         detail_frame,
         node=node,
@@ -614,28 +400,28 @@ def _select_validate_and_click_produce_once(
                 early_outcome="shortage", frame=detail_frame
             )
 
-    pre_detail_qty, pre_detail_fracs = fac._extract_detail_fingerprint_fac(
+    pre_detail_qty, pre_detail_fracs = _extract_detail_fingerprint_fac(
         ctx, detail_frame
     )
     if pre_detail_qty is None:
         pre_detail_qty = pre_obs_stock
-    pre_visual_slots = fac.count_visual_occupied_queue_slots(detail_frame.frame_bgr)
-    pre_queue_count = fac._observed_queue_occupied_fac(ctx, detail_frame)
+    pre_visual_slots = count_visual_occupied_queue_slots(detail_frame.frame_bgr)
+    pre_queue_count = _observed_queue_occupied_fac(ctx, detail_frame)
 
-    fac._safe_click_fac(
+    _safe_click_fac(
         ctx,
-        fac.FACTORY_PRODUCE_BTN_PT[0],
-        fac.FACTORY_PRODUCE_BTN_PT[1],
+        FACTORY_PRODUCE_BTN_PT[0],
+        FACTORY_PRODUCE_BTN_PT[1],
         label=f"stage4:produce:{official_name}:{node.item}",
         safe_radius_px=6.0,
         settle_s=0.0,
     )
-    safe_settle = fac._post_click_settle_s_fac(ctx)
+    safe_settle = _post_click_settle_s_fac(ctx)
     if safe_settle > 0.0:
         sleep_interruptible(ctx, safe_settle)  # type: ignore[arg-type]
 
     post_frame = capture_frame(ctx)  # type: ignore[arg-type]
-    if fac._dismiss_shortage_modal_fac(
+    if _dismiss_shortage_modal_fac(
         ctx, post_frame, label="stage3_6_shortage_modal_close"
     ):
         return _SingleClickAttemptResult(
@@ -647,7 +433,7 @@ def _select_validate_and_click_produce_once(
         for line in ocr_roi(
             ctx,
             post_frame,
-            fac.FACTORY_TOAST_ROI,
+            FACTORY_TOAST_ROI,
             roi_name="factory_toast",  # type: ignore[arg-type]
         )
     )
@@ -664,7 +450,7 @@ def _select_validate_and_click_produce_once(
         slot1_text,
         has_claim_ui,
     ) = _inspect_probe_frame(ctx, post_frame)
-    post_visual_slots = fac.count_visual_occupied_queue_slots(post_frame.frame_bgr)
+    post_visual_slots = count_visual_occupied_queue_slots(post_frame.frame_bgr)
     queue_increased = (
         post_q_cnt > pre_queue_count or post_visual_slots > pre_visual_slots
     )
@@ -732,7 +518,6 @@ def _click_and_probe_slot1_unknown(
       写入 `daily.observed_effective_durations_s` 并标记当日非秒产，返回 `("queued_long", unit_dur_s, rem_s, ev, frame)`；
     - 严禁依赖「可领取」气泡判秒产，保持 50ms 软抢占与人工退让硬中断。
     """
-    fac = _fac_module()
 
     attempt = _select_validate_and_click_produce_once(
         ctx,
@@ -774,14 +559,14 @@ def _click_and_probe_slot1_unknown(
             if getattr(ctx, "ports", None) is not None:
                 for _ in range(6):
                     final_f = capture_frame(ctx)  # type: ignore[arg-type]
-                    if fac._observed_queue_occupied_fac(ctx, final_f) <= 0:
+                    if _observed_queue_occupied_fac(ctx, final_f) <= 0:
                         break
                     if sleep_preemptible(ctx, 0.2):
                         break
         # 离厂单次收气泡铁律（ADR-0024）：第 1 槽探测确认秒产后绝不在途中点击「可领取」气泡，
         # 统一留待离开当前生产建筑前由单一离厂边界钩子收口。
         produced = max(1, node.yield_per_batch)
-        fac._confirm_instant_permanent_fac(ctx, state, node.item)
+        _confirm_instant_permanent_fac(ctx, state, node.item)
         record_building_action_mutation(
             state,
             building=official_name,
@@ -827,7 +612,7 @@ def _click_and_probe_slot1_unknown(
         if prev_obs_raw is not None and float(prev_obs_raw) > 0.0
         else None
     )
-    probe_enabled = fac._is_instant_probe_enabled_fac(ctx)
+    probe_enabled = _is_instant_probe_enabled_fac(ctx)
     waited_s = 0.0
     latest_f = post_frame
     final_rem_secs = attempt.rem_secs
@@ -858,7 +643,7 @@ def _click_and_probe_slot1_unknown(
 
             poll_f = capture_frame(ctx)  # type: ignore[arg-type]
             latest_f = poll_f
-            if fac._dismiss_shortage_modal_fac(
+            if _dismiss_shortage_modal_fac(
                 ctx, poll_f, label="stage3_6_shortage_modal_close"
             ):
                 return "shortage_modal", None, None, None, poll_f
@@ -920,7 +705,7 @@ def _click_and_probe_slot1_unknown(
         rem_out_s = unit_duration_s
         should_mark_refreshed = probe_enabled
 
-    fac._confirm_long_non_instant_fac(
+    _confirm_long_non_instant_fac(
         ctx,
         state,
         node.item,
@@ -976,7 +761,6 @@ def _click_queue_single_no_probe(
     CapturedFrame,
 ]:
     """零探测等待单次排入 1 件（用于已知耗时非秒产、第 2~6 槽未知项、非空厂空位补秒产）。"""
-    fac = _fac_module()
 
     attempt = _select_validate_and_click_produce_once(
         ctx,
@@ -1001,7 +785,7 @@ def _click_queue_single_no_probe(
         and (attempt.post_stock_increased or attempt.is_short_cd)
     ):
         produced = max(1, node.yield_per_batch)
-        fac._confirm_instant_permanent_fac(ctx, state, node.item)
+        _confirm_instant_permanent_fac(ctx, state, node.item)
         record_building_action_mutation(
             state,
             building=official_name,
@@ -1113,7 +897,6 @@ def _poll_wait_queue_drain_5s(
 
     返回 `(preempted, queue_occupied, slot_items, bldg_in_progress, slot1_remaining_s)`。
     """
-    fac = _fac_module()
     timeout = max(0.0, float(timeout_s))
     step_poll = max(0.1, float(poll_s))
     start_mono = _read_monotonic_s(runtime.ctx)
@@ -1145,7 +928,7 @@ def _poll_wait_queue_drain_5s(
         new_slot_items: list[str | None] | None = None
         new_in_prog: dict[str, int] = {}
         if templates:
-            new_slot_items = fac.identify_queue_slots_self_referenced(
+            new_slot_items = identify_queue_slots_self_referenced(
                 poll_frame.frame_bgr, templates
             )
             for s_it in new_slot_items:
@@ -1155,7 +938,7 @@ def _poll_wait_queue_drain_5s(
             q_lines = ocr_roi(
                 runtime.ctx,
                 poll_frame,
-                fac.FACTORY_QUEUE_ROI,
+                FACTORY_QUEUE_ROI,
                 roi_name="factory_queue",  # type: ignore[arg-type]
             )
             new_in_prog = parse_named_counts(q_lines)
@@ -1163,7 +946,7 @@ def _poll_wait_queue_drain_5s(
         matched_cnt = sum(new_in_prog.values())
         new_occ = min(
             DEFAULT_QUEUE_CAPACITY,
-            max(matched_cnt, fac._observed_queue_occupied_fac(runtime.ctx, poll_frame)),
+            max(matched_cnt, _observed_queue_occupied_fac(runtime.ctx, poll_frame)),
         )
         new_rem_s: float | None = None
         if new_occ > 0:
@@ -1172,7 +955,7 @@ def _poll_wait_queue_drain_5s(
                 for line in ocr_roi(
                     runtime.ctx,
                     poll_frame,
-                    fac.FACTORY_SLOT1_COUNTDOWN_ROI,
+                    FACTORY_SLOT1_COUNTDOWN_ROI,
                     roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
                 )
             )
@@ -1219,7 +1002,6 @@ def resolve_entry_queue_under_5s(
             slot1_remaining_s=None,
         )
 
-    fac = _fac_module()
     raw_slots_for_cls = _expand_queue_slots(
         slot_items, cur_in_prog, queue_occupied=queue_occupied
     )
@@ -1269,7 +1051,7 @@ def resolve_entry_queue_under_5s(
 
     if (
         entry_cls.classification == "fallback_probe_5s"
-        and fac._is_instant_probe_enabled_fac(runtime.ctx)
+        and _is_instant_probe_enabled_fac(runtime.ctx)
     ):
         slot1_item = (
             slot_items[0]
@@ -1281,7 +1063,7 @@ def resolve_entry_queue_under_5s(
         )
         pre_wait_in_prog = dict(cur_in_prog)
         if not slot1_known_non_instant:
-            drain_res = fac._probe_and_drain_non_empty_slot1_fac(
+            drain_res = _probe_and_drain_non_empty_slot1_fac(
                 runtime.ctx,
                 runtime.state,
                 frame=navigator.frame,
@@ -1362,7 +1144,7 @@ def resolve_entry_queue_under_5s(
             else next(iter(cur_in_prog.keys()), "")
         )
         if slot1_head and slot1_head != "__unknown__":
-            fac._confirm_long_non_instant_fac(
+            _confirm_long_non_instant_fac(
                 runtime.ctx, runtime.state, slot1_head, None
             )
             runtime.effective_instant_items.discard(slot1_head)
@@ -1374,3 +1156,19 @@ def resolve_entry_queue_under_5s(
         bldg_in_progress=cur_in_prog,
         slot1_remaining_s=slot1_remaining_s,
     )
+
+
+__all__ = [
+    "EntryQueueResolution",
+    "_SingleClickAttemptResult",
+    "_click_and_probe_slot1_unknown",
+    "_click_queue_single_no_probe",
+    "_credit_dequeued_items",
+    "_expand_queue_slots",
+    "_inspect_probe_frame",
+    "_observe_building_panel_queue",
+    "_poll_wait_queue_drain_5s",
+    "_read_monotonic_s",
+    "_select_validate_and_click_produce_once",
+    "resolve_entry_queue_under_5s",
+]

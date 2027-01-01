@@ -1,4 +1,4 @@
-"""选种厂与兵工厂专属排产封装及安全增量库存同步（CODING_STANDARDS #2）。"""
+"""特殊生产建筑（选种厂 / 兵工厂）原地评估与排产执行（L9）。"""
 
 from __future__ import annotations
 
@@ -20,57 +20,34 @@ from backend.engine.factory_progress_ledger import (
     estimate_queue_known_remaining_s,
     needs_daily_slot1_duration_refresh,
 )
-from backend.engine.shared.vision_io import ocr_roi
-from backend.engine.modules.island.factory_unified.click_ops import (
-    _FactoryRingNavigator,
-    _click_and_probe_slot1_unknown,
-)
 from backend.engine.pipeline_types import FactoryPass2BuildingResult
 from backend.engine.recipe_dag import (
     normalize_factory_to_short,
     plan_arsenal_factory_restock,
 )
+from backend.engine.modules.island.factory.layout import FACTORY_INGREDIENTS_ROI
+from backend.engine.modules.island.factory.vision import (
+    ordered_recipes_for_building,
+    parse_recipe_ingredient_stocks,
+    resolve_recipe_slot_index,
+)
+from backend.engine.modules.island.factory.ledger_sync import (
+    _deduct_ingredients_fac,
+    _has_ingredients_fac,
+    sync_free_stock_delta_to_raw,
+)
+from backend.engine.modules.island.factory.produce_ops import _try_click_produce_once_fac
+from backend.engine.modules.island.factory.seed_factory import (
+    build_seed_factory_three_tier_plan,
+    execute_seed_factory_three_tier_plan,
+)
+from backend.engine.modules.island.factory.click_ops import _click_and_probe_slot1_unknown
+from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
 from backend.engine.seed_factory_planner import (
     SeedFactoryPlan,
     SeedFactoryPlanEntry,
 )
-
-
-def _fac_module() -> Any:
-    """延迟加载 `island.factory` 模块，避免子包导入期与 `factory.py` 循环依赖。"""
-    from backend.engine.modules.island import factory as fac
-
-    return fac
-
-
-def sync_free_stock_delta_to_raw(
-    before_free: Mapping[str, int],
-    after_free: Mapping[str, int],
-    raw_inventory: dict[str, int],
-    *,
-    newly_calibrated_items: Collection[str] = (),
-    ledger_stock: Mapping[str, int] | None = None,
-) -> None:
-    """仅按自由工作库存增量（或详情卡新校真总库存）同步回 `raw_inventory`。
-
-    严禁全表按 `raw[k] = free[k] + reserved[k]` 反写，杜绝把已被空厂秒产合法消耗至低于
-    `reserved` 的无关物品虚增回 `reserved`。
-    """
-    calibrated_set = set(newly_calibrated_items)
-    all_keys = set(before_free.keys()) | set(after_free.keys()) | calibrated_set
-    for key in all_keys:
-        before_v = int(before_free.get(key, 0))
-        after_v = int(after_free.get(key, 0))
-        delta = after_v - before_v
-        if delta != 0:
-            raw_inventory[key] = max(0, int(raw_inventory.get(key, 0)) + delta)
-        elif (
-            key in calibrated_set
-            and ledger_stock is not None
-            and key in ledger_stock
-        ):
-            # 若详情卡刚校真了某项总库存（但因 raw <= reserved 导致 free 维持 0），直接同步总库存真值
-            raw_inventory[key] = max(0, int(ledger_stock[key]))
+from backend.engine.shared.vision_io import ocr_roi
 
 
 @dataclass(frozen=True)
@@ -233,12 +210,11 @@ def service_special_building(
     level: int | None = None,
 ) -> None:
     """选种厂（三层护绿洲原种）与兵工厂（6 项独立水位）专属排产与安全增量库存同步。"""
-    fac = _fac_module()
     ctx = runtime.ctx
     proj = runtime.proj
     fac_proj = proj.factory
 
-    bldg_ordered = fac.ordered_recipes_for_building(ctx.recipes, official_name)
+    bldg_ordered = ordered_recipes_for_building(ctx.recipes, official_name)
     bldg_scroll = {"row3": False}
     working_stock = dict(runtime.raw_inventory)
     shortage_dismissed = shortage_dismissed_init
@@ -248,10 +224,10 @@ def service_special_building(
             ing_lines = ocr_roi(
                 ctx,
                 navigator.frame,
-                fac.FACTORY_INGREDIENTS_ROI,
+                FACTORY_INGREDIENTS_ROI,
                 roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
             )
-            obs_ing = fac.parse_recipe_ingredient_stocks(ing_lines, bldg_ordered[0])
+            obs_ing = parse_recipe_ingredient_stocks(ing_lines, bldg_ordered[0])
             if "绿洲原种" in obs_ing:
                 oasis_qty = max(0, int(obs_ing["绿洲原种"]))
                 runtime.raw_inventory["绿洲原种"] = oasis_qty
@@ -323,7 +299,7 @@ def service_special_building(
             )
             next_q_state = None
 
-            seed_plan = fac.build_seed_factory_three_tier_plan(
+            seed_plan = build_seed_factory_three_tier_plan(
                 ctx,
                 seed_stock=working_stock,
                 seed_in_production=runtime.in_progress_by_item,
@@ -364,7 +340,7 @@ def service_special_building(
                 for k, v in seed_order_gaps.items()
                 if k not in runtime.effective_instant_items
             }
-            sf_exec = fac.execute_seed_factory_three_tier_plan(
+            sf_exec = execute_seed_factory_three_tier_plan(
                 ctx,
                 plan=seed_plan,
                 free_slots=free_slots,
@@ -523,7 +499,7 @@ def service_special_building(
     )
     can_probe_arsenal_slot1 = (
         getattr(ctx, "ports", None) is not None
-        and getattr(fac._try_click_produce_once_fac, "__qualname__", "")
+        and getattr(_try_click_produce_once_fac, "__qualname__", "")
         == "_try_click_produce_once_fac"
     )
 
@@ -591,7 +567,7 @@ def service_special_building(
                 or runtime.no_change_limit_hit
             ):
                 break
-            if not fac._has_ingredients_fac(node, runtime.raw_inventory):
+            if not _has_ingredients_fac(node, runtime.raw_inventory):
                 break
             use_arsenal_slot1_probe = (
                 arsenal_is_empty
@@ -601,7 +577,7 @@ def service_special_building(
             )
             probe_rem_s: float | None = None
             if use_arsenal_slot1_probe:
-                slot_idx_arsenal = fac.resolve_recipe_slot_index(
+                slot_idx_arsenal = resolve_recipe_slot_index(
                     node, ordered_recipes=bldg_ordered, fallback_idx=idx_item
                 )
                 probe_outcome, _probe_unit_s, probe_rem_s, ev, probe_f = (
@@ -629,7 +605,7 @@ def service_special_building(
                 else:
                     outcome = probe_outcome
             else:
-                outcome, obs_flag, ev = fac._try_click_produce_once_fac(
+                outcome, obs_flag, ev = _try_click_produce_once_fac(
                     ctx,
                     official_name=official_name,
                     node=node,
@@ -668,7 +644,7 @@ def service_special_building(
             runtime.consecutive_no_change = 0
             if ev is not None:
                 runtime.action_evidences.append(ev)
-            fac._deduct_ingredients_fac(node, runtime.raw_inventory)
+            _deduct_ingredients_fac(node, runtime.raw_inventory)
             produced = max(1, node.yield_per_batch)
             if outcome == "crafted_instant":
                 runtime.raw_inventory[item_name] = (
@@ -723,3 +699,13 @@ def service_special_building(
             cur_arsenal_res.shortage_modal_dismissed + shortage_dismissed
         ),
     )
+
+
+__all__ = [
+    "SeedFactoryQueueAssessment",
+    "_executed_seed_plan_snapshot",
+    "_record_special_building_dynamic_state",
+    "assess_seed_factory_queue",
+    "service_special_building",
+    "sync_free_stock_delta_to_raw",
+]

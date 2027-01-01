@@ -17,15 +17,16 @@ from backend.engine.factory_progress_ledger import (
     FactoryDynamicProgress,
 )
 from backend.engine.modules.island import factory as fac
-from backend.engine.modules.island._factory_stock_scan import (
+from backend.engine.modules.island.factory import collect_ops as fac_collect_ops
+from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.loop import (
+    _collect_short_non_empty_buildings,
+)
+from backend.engine.modules.island.factory.runtime import UnifiedProduceRuntime
+from backend.engine.modules.island.factory.stock_scan import (
     refresh_building_stock_after_claim,
     scan_factory_green_cells_with_badge_digits,
 )
-from backend.engine.modules.island.factory_unified.click_ops import _FactoryRingNavigator
-from backend.engine.modules.island.factory_unified.loop import (
-    _collect_short_non_empty_buildings,
-)
-from backend.engine.modules.island.factory_unified.runtime import UnifiedProduceRuntime
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.engine.safety_runtime import SafetyRuntime
 from backend.engine.scheduling_projector import project_scheduling_config
@@ -79,7 +80,7 @@ def test_factory_pacing_settle_tightened_without_affecting_non_factory_modules(
 ) -> None:
     """工厂默认切厂/选格收紧至 0.10s、离厂收气泡收紧至 0.18s、jitter_scale=0 确定性中值 0.29s，非工厂默认保持 0.20s。"""
     from backend.engine.shared import vision_io
-    from backend.engine.modules.island.factory_unified import collect_instant_ops
+    from backend.engine.modules.island.factory import collect_ops as collect_instant_ops
     from backend.engine.real_engine import RealSchedulerConfig
     from backend.vision.humanized_input import HumanizedInputConfig
 
@@ -327,7 +328,7 @@ def test_navigator_triggers_on_pass_building_and_on_after_claim(
     )
     monkeypatch.setattr(_FactoryRingNavigator, "step_once", _fake_step_once)
     monkeypatch.setattr(
-        fac,
+        fac_collect_ops,
         "_claim_visible_bubble_before_leave_fac",
         lambda *_args, **_kw: claimed_frame,
     )
@@ -386,7 +387,7 @@ async def test_seed_factory_scan_uses_single_screen_badge_ocr_zero_slot_clicks(
         }
 
     monkeypatch.setattr(
-        "backend.engine.modules.island._factory_stock_scan.read_factory_badge_stocks",
+        "backend.engine.modules.island.factory.stock_scan.read_factory_badge_stocks",
         _fake_badge_reader,
     )
 

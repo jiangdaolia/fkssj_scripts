@@ -25,7 +25,7 @@ from backend.engine.modules.island.factory import (
     FACT_FACTORY_SNAPSHOT,
     IslandFactoryModule,
 )
-from backend.engine.modules.island.factory_unified.skip_gate import (
+from backend.engine.modules.island.factory.skip_gate import (
     evaluate_produce_skip_decision,
 )
 from backend.engine.modules.island.farm import IslandFarmModule
@@ -1447,7 +1447,7 @@ def test_191_skip_gate_treats_seed_factory_under_5s_as_empty_for_instant_work() 
     """第 0 步跳过门禁与 Wave 1 `< 5s` 判空对齐：选种厂剩余 `< 5s` 且仅缺已知秒产时放行进厂。"""
     from backend.engine.factory_progress_bridge import resolve_factory_progress_state
     from backend.engine.factory_progress_ledger import BuildingQueueState
-    from backend.engine.modules.island.factory_unified.skip_gate import (
+    from backend.engine.modules.island.factory.skip_gate import (
         _has_special_building_pending_work,
     )
 

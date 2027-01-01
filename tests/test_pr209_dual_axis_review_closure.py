@@ -55,7 +55,7 @@ from backend.engine.modules.island.cargo import (
     IslandCargoModule,
 )
 from backend.engine.modules.island.factory import build_seed_factory_three_tier_plan
-from backend.engine.modules.island.factory_unified.skip_gate import (
+from backend.engine.modules.island.factory.skip_gate import (
     evaluate_produce_skip_decision,
     extract_farm_seed_demands,
     resolve_active_demand_rows as skip_gate_resolve_active_demand_rows,
