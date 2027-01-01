@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import re
-from pathlib import Path
 from typing import Any, Literal, Mapping
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -15,6 +14,12 @@ from backend.engine.capabilities import (
     resolve_account_card_capabilities,
 )
 from backend.engine.core.task_control import build_static_scheduler_snapshot
+from backend.routes.deps import (
+    get_optional_assets,
+    get_optional_engines,
+    get_runtime_artifacts_dir,
+    get_store,
+)
 from backend.store.database import StateStore
 
 router = APIRouter(prefix="/api/game-accounts", tags=["runtime-state"])
@@ -30,10 +35,6 @@ _SNAPSHOT_MEDIA_TYPES: dict[str, str] = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
 }
-
-
-def _get_store(request: Request) -> StateStore:
-    return request.app.state.store
 
 
 def _resolve_capabilities_for_account(
@@ -161,15 +162,15 @@ async def get_account_evt_state(
     stateVersion: int | None = Query(default=None, description="上次收到的快照 revision"),
     chatCursor: str | None = Query(default=None, description="聊天频道游标"),
 ) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     acc = store.get_account(id)
     snap = store.get_runtime_snapshot(id)
     if acc is None or snap is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{id} 不存在")
 
     active_epoch = str(snap["epoch"])
-    assets = getattr(request.app.state, "assets", None)
-    engines = getattr(request.app.state, "engines", None)
+    assets = get_optional_assets(request)
+    engines = get_optional_engines(request)
     capabilities = _resolve_capabilities_for_account(
         store,
         acc,
@@ -283,7 +284,7 @@ async def get_account_evt_history(
     cursor: str | None = Query(default=None),
     module: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     try:
         result = store.query_evt_history(
             id,
@@ -316,7 +317,7 @@ async def get_account_wave_logs(
     module: str | None = Query(default=None),
     issuesOnly: bool = Query(default=False),
 ) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     try:
         result = store.query_wave_logs(
             id,
@@ -360,7 +361,7 @@ async def get_runtime_snapshot_artifact(
     ):
         raise HTTPException(status_code=400, detail="非法脱敏截图文件名")
 
-    artifacts_root = Path(request.app.state.runtime_artifacts_dir)
+    artifacts_root = get_runtime_artifacts_dir(request)
     snapshots_root = (artifacts_root / "snapshots").resolve()
     account_dir = (snapshots_root / str(account_id)).resolve()
     if not account_dir.is_relative_to(snapshots_root):
