@@ -20,7 +20,7 @@ from backend.engine.assembly import build_default_fact_store
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.modules.island._floater_patrol import (
+from backend.engine.modules.island.floater.geometry import (
     PATROL_EDGE_MAD_THRESHOLD,
     PATROL_MAX_ROWS,
     PATROL_STEP_H_PX,
@@ -590,9 +590,11 @@ async def test_rejected_seabeast_never_reclicked_across_overlapping_serpentine_r
     tmp_path: Path,
 ) -> None:
     """Issue #249：误触海兽弹出红返回面板后记入本轮跨视口去重记忆，后续重叠行/列不再重复点击海兽。"""
-    from backend.engine.modules.island._floater_patrol import (
-        _RejectedNonFloaterMemory,
-        _handle_non_hud_overlay_after_click,
+    from backend.engine.modules.island.floater.geometry import (
+        RejectedNonFloaterMemory as _RejectedNonFloaterMemory,
+    )
+    from backend.engine.modules.island.floater.overlay import (
+        handle_non_hud_overlay_after_click as _handle_non_hud_overlay_after_click,
     )
     from backend.vision.ports import FloaterDetection
 
@@ -973,10 +975,12 @@ def test_floater_retreat_closes_trade_close_x_and_dedups_drifted_seabeast_or_fle
     tmp_path: Path,
 ) -> None:
     """实机事故回归：撤退必须验签关闭 `trade_close_x`；远征舰队面板按大半径去重，跨行 450px 漂移模板仍能命中海兽。"""
-    from backend.engine.modules.island._floater_patrol import (
-        _RejectedNonFloaterMemory,
-        _handle_non_hud_overlay_after_click,
-        _safe_retreat_to_clean_hud,
+    from backend.engine.modules.island.floater.geometry import (
+        RejectedNonFloaterMemory as _RejectedNonFloaterMemory,
+    )
+    from backend.engine.modules.island.floater.overlay import (
+        handle_non_hud_overlay_after_click as _handle_non_hud_overlay_after_click,
+        safe_retreat_to_clean_hud as _safe_retreat_to_clean_hud,
     )
     from backend.vision.ports import FloaterDetection
 

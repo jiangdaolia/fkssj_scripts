@@ -23,7 +23,7 @@ from tests.helpers.ast_architecture import (
 ISLAND_ROOT = REPO_ROOT / "backend" / "engine" / "modules" / "island"
 RESIDENT_PKG_ROOT = ISLAND_ROOT / "resident"
 CARGO_PKG_ROOT = ISLAND_ROOT / "cargo"
-MUSEUM_VISION_PATH = ISLAND_ROOT / "_museum_vision.py"
+MUSEUM_NAV_PATH = ISLAND_ROOT / "museum" / "nav.py"
 
 RETIRED_FLAT_FILES: tuple[str, ...] = (
     "backend/engine/modules/island/resident.py",
@@ -195,13 +195,13 @@ def test_cargo_subpackage_strict_unidirectional_dag_and_zero_lazy_imports() -> N
 
 
 def test_museum_vision_decoupled_from_private_cargo_module() -> None:
-    """`island/_museum_vision.py` 仅从 `island.cargo` 公开视觉模块引用坐标，严禁依赖 `_cargo_*` 私有模块。"""
-    assert MUSEUM_VISION_PATH.is_file()
+    """`island/museum/nav.py` 仅从 `island.cargo` 公开视觉模块引用坐标，严禁依赖 `_cargo_*` 私有模块。"""
+    assert MUSEUM_NAV_PATH.is_file()
     records = _iter_import_records(
-        MUSEUM_VISION_PATH.read_text(encoding="utf-8"),
-        module_name="backend.engine.modules.island._museum_vision",
+        MUSEUM_NAV_PATH.read_text(encoding="utf-8"),
+        module_name="backend.engine.modules.island.museum.nav",
         is_package_init=False,
-        filename=MUSEUM_VISION_PATH.relative_to(REPO_ROOT).as_posix(),
+        filename=MUSEUM_NAV_PATH.relative_to(REPO_ROOT).as_posix(),
     )
     private_cargo_hits = [
         f"L{lineno}: {target}.{sym}"
@@ -209,7 +209,7 @@ def test_museum_vision_decoupled_from_private_cargo_module() -> None:
         if "_cargo_" in target or (sym and "_cargo_" in sym)
     ]
     assert private_cargo_hits == [], (
-        "_museum_vision.py 不得继续依赖私有 _cargo_* 模块：\n" + "\n".join(private_cargo_hits)
+        "museum/nav.py 不得继续依赖私有 _cargo_* 模块：\n" + "\n".join(private_cargo_hits)
     )
 
     public_cargo_imports = [
@@ -219,7 +219,7 @@ def test_museum_vision_decoupled_from_private_cargo_module() -> None:
     ]
     imported_syms = {sym for _t, sym in public_cargo_imports}
     assert {"TRADE_PORT_SHORTCUT_PT", "TRADE_CLOSE_X_PT"}.issubset(imported_syms), (
-        f"_museum_vision.py 应从公开模块 island.cargo.vision 导入港口快捷坐标，实际：{public_cargo_imports}"
+        f"museum/nav.py 应从公开模块 island.cargo.vision 导入港口快捷坐标，实际：{public_cargo_imports}"
     )
 
 

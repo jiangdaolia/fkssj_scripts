@@ -13,6 +13,7 @@ from __future__ import annotations
 from backend.engine.shared import (
     card_builder,
     fulfillment,
+    matrix_panel,
     modals,
     module_state,
     navigation,
@@ -32,6 +33,7 @@ __all__ = [
     "CardBuilder",
     "card_builder",
     "fulfillment",
+    "matrix_panel",
     "modals",
     "module_state",
     "navigation",

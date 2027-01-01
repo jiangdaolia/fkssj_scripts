@@ -10,7 +10,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from backend.engine.modules.island._pet_breed_vision import (
+from backend.engine.modules.island.pet_breed.vision import (
     PET_CARD_ROW_ROI,
     PET_CLAIM_CARD_SAFE_PT,
     PET_DEFAULT_SPECIES_TABS,
@@ -406,7 +406,7 @@ def test_live_fixtures_pet_breed_replay() -> None:
 
 def test_ocr_line_xyxy_centers_dedicated_stock_and_duration_cleanup() -> None:
     """回归：验证 (x1, y1, x2, y2) 中心计算、未勾快速兑换时优先进度条库存、以及培育时长去除时钟前缀。"""
-    from backend.engine.modules.island._pet_breed_vision import (
+    from backend.engine.modules.island.pet_breed.vision import (
         PET_DETAIL_DEDICATED_ROI,
         PET_DETAIL_NAME_ROI,
         PET_DETAIL_PROGRESS_ROI,

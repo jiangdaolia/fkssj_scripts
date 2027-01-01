@@ -17,11 +17,12 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.assembly import build_default_module_registry
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.modules.island._museum_card import (
+from backend.engine.modules.island.museum.card import (
     MUSEUM_CARD_NAME,
     build_museum_card,
 )
-from backend.engine.modules.island._museum_vision import (
+from backend.engine.modules.island.museum.nav import pan_to_museum_building
+from backend.engine.modules.island.museum.vision import (
     MUSEUM_COMPLETE_CLAIM_BTN_PT,
     MUSEUM_COOLDOWN_KEY,
     MUSEUM_DEFAULT_CYCLE_MS,
@@ -35,7 +36,6 @@ from backend.engine.modules.island._museum_vision import (
     clamp_safe_lower_button_point,
     compute_next_museum_due_ms,
     find_ocr_button_center,
-    pan_to_museum_building,
     parse_countdown_seconds,
     parse_form_team_supplies_sufficient,
 )
@@ -1240,7 +1240,7 @@ def test_museum_dual_source_vision_status_pill_fallback_badge_and_padlock() -> N
     """双源视觉观测：整槽 1x OCR 为空时回退底部胶囊 OCR、紧缩卡槽白锁识锁、地图右上绿勾与中央暗化锁头正交判定。"""
     import cv2
 
-    from backend.engine.modules.island._museum_vision import (
+    from backend.engine.modules.island.museum.vision import (
         MUSEUM_MAP_CARD_BOUNDS,
         MUSEUM_TEAM_SLOT_BOX_ROIS,
         observe_map_nodes,
@@ -1329,7 +1329,7 @@ def test_museum_dual_source_vision_status_pill_fallback_badge_and_padlock() -> N
 
 def test_museum_map_node_sorting_prefers_highest_unlocked_or_configured_maps() -> None:
     """未配置 maps 时按编号降序优先高图；配置数字 ID 或中文名时按配置顺序优先。"""
-    from backend.engine.modules.island._museum_vision import observe_map_nodes
+    from backend.engine.modules.island.museum.vision import observe_map_nodes
 
     frame = CapturedFrame(
         frame_bgr=np.full((1674, 894, 3), (85, 95, 110), dtype=np.uint8),
@@ -1514,7 +1514,7 @@ def test_museum_team_slot_noise_ocr_falls_back_to_status_pill_and_padlock() -> N
     """整槽 1x OCR 返回无意义噪点（如 '快仏'）时不得短路，须回退底部胶囊识别「已完成」且不屏蔽锁头判定。"""
     import cv2
 
-    from backend.engine.modules.island._museum_vision import (
+    from backend.engine.modules.island.museum.vision import (
         MUSEUM_TEAM_SLOT_BOX_ROIS,
         observe_team_slots,
     )
@@ -1746,10 +1746,10 @@ async def test_museum_failed_claim_does_not_misclassify_as_slots_unrecognized() 
 def test_reset_cargo_camera_for_museum_zero_drag_and_invalidates_stage1_cache() -> None:
     """博物馆经贸易港口快捷入口复位后直点左上角进馆：全程零拖拽，且正常/异常均清零阶段 1 镜头缓存。"""
     from backend.engine.modules.island.cargo.vision import TRADE_PORT_SHORTCUT_PT
-    from backend.engine.modules.island._museum_vision import (
+    from backend.engine.modules.island.museum.nav import reset_cargo_camera_for_museum
+    from backend.engine.modules.island.museum.vision import (
         MUSEUM_FROM_CARGO_DEFAULT_PT,
         MUSEUM_FROM_CARGO_FALLBACK_PTS,
-        reset_cargo_camera_for_museum,
     )
     from backend.engine.modules.island.resident.vision import RESIDENT_SHORTCUT_PT
     from backend.vision.templates import VisionTemplateStore
@@ -1832,10 +1832,10 @@ def test_museum_building_anchor_uses_open_sign_offset_and_avoids_forbidden_zones
     None
 ):
     """实机仅识出相邻黄船 OPEN 招牌时自动偏移锁定博物馆核心，且全部默认/备选/推导点击点零重叠 10 类黑名单。"""
-    from backend.engine.modules.island._museum_vision import (
+    from backend.engine.modules.island.museum.nav import locate_museum_building_click_point
+    from backend.engine.modules.island.museum.vision import (
         MUSEUM_BUILDING_DEFAULT_PT,
         MUSEUM_BUILDING_FALLBACK_PTS,
-        locate_museum_building_click_point,
     )
     from backend.vision.templates import VisionTemplateStore
 
@@ -1886,7 +1886,7 @@ def test_museum_and_homeland_use_strictly_separate_entry_shortcuts() -> None:
         PAN_TO_COMMAND_CENTER_END,
         PAN_TO_COMMAND_CENTER_START,
     )
-    from backend.engine.modules.island._museum_vision import (
+    from backend.engine.modules.island.museum.vision import (
         MUSEUM_PAN_END_PT,
         MUSEUM_PAN_START_PT,
     )
@@ -1911,7 +1911,7 @@ def _paint_form_team_duration_dots(
     """在合成「组建小队」帧上绘制三枚探宝时长单选圆钮（选中项为白边+亮绿实心，其余为灰底）。"""
     import cv2
 
-    from backend.engine.modules.island._museum_vision import MUSEUM_DURATION_RADIO_PTS
+    from backend.engine.modules.island.museum.vision import MUSEUM_DURATION_RADIO_PTS
 
     img = base_bgr.copy()
     for fac, (cx, cy) in MUSEUM_DURATION_RADIO_PTS.items():
@@ -1937,7 +1937,7 @@ def test_museum_factor_normalization_and_radio_dot_observation() -> None:
     """校验探宝倍数规整、周期毫秒计算与单选圆钮绿点状态观测（含实机 10_form_team_modal 夹具）。"""
     import cv2
 
-    from backend.engine.modules.island._museum_vision import (
+    from backend.engine.modules.island.museum.vision import (
         museum_cycle_ms_for_factor,
         normalize_museum_factor,
         observe_form_team_selected_factor,
@@ -2173,7 +2173,7 @@ def _run_form_team_factor_scenario(
     emit_countdown: bool = True,
 ) -> tuple[Any, dict[str, Any], _RecordingAuditSink]:
     """构建支持 4/8/12 小时单选与按档位变更物资需求的博物馆探宝端到端测试台。"""
-    from backend.engine.modules.island._museum_vision import MUSEUM_FACTOR_HOURS
+    from backend.engine.modules.island.museum.vision import MUSEUM_FACTOR_HOURS
 
     cfg: dict[str, Any] = {
         "island": {"museum": {"enabled": True, "factor": configured_factor, "maps": []}}

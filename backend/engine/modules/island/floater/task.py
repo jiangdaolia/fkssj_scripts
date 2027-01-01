@@ -1,16 +1,4 @@
-"""基地大地图外海漂浮物 3 小时零缩放环海平移打捞模块（`island.floater`，ADR-0009 / ADR-0011 / ADR-0014 / ADR-0033）。
-
-职责边界：
-- 归属九大玩法域 `island`，以自身一等能力键 `island.floater` 参与 `island:采集` 与「资源」复合能力聚合；
-- 作为扁平调度自治任务单元 `island.floater:scan`（`P3`, `preemptible=True`, `leaves_clean_hud=False`），
-  开启 `gather.floater` 后每 3 小时冷却到期即无条件执行全外海巡航打捞（不再因基础原料满仓跳过，避免遗漏宝箱/浮标/广告浮物），
-  并持久化记录上次巡海完成时间戳 `floaterLastScannedAt`，以此动态推算下次巡海时间；
-- 实机经装备厂确定性复位后先快速归位至西北角（左上角），随后沿左上到右下小步幅 S 型（蛇形往复行）
-  全图覆盖平移（严禁滚轮缩放，针对四边 HUD 图标遮挡保留高重叠率，每步滑完截一帧即判别），
-  并结合全海面孤立漂浮物检测、微平移避 10 类付费硬黑名单（打捞后自动回正防行漂移）与四态打捞闭环；
-- 严禁在 `frames_processed == 0` 时误报 `verified_noop_reason="no_floater_detected"`，
-  任何退出路径必停流并在镜头平移后调用 `invalidate_stage1_camera_reset`。
-"""
+"""基地大地图外海漂浮物 3 小时零缩放环海平移打捞任务单元与模块宿主（`island.floater`，ADR-0033）。"""
 
 from __future__ import annotations
 
@@ -42,16 +30,8 @@ from backend.engine.core.time_window import (
     SECOND_HALF_HOUR_WINDOW_REASON,
     align_to_second_half_hour_ms,
 )
-from backend.engine.shared.card_builder import CardBuilder
-from backend.engine.shared.time_utils import format_shanghai_hhmmss
-from backend.engine.modules.island._floater_patrol import run_sea_patrol_salvage
 from backend.engine.modules.island._wakeup_helpers import extract_positive_int
-from backend.engine.shared.vision_io import (
-    ocr_roi,
-    raise_if_interrupted,
-    require_ports,
-    sync_runtime_state_to_ctx,
-)
+from backend.engine.modules.island.floater.patrol import run_sea_patrol_salvage
 from backend.engine.modules.island.gather.materials import (
     RAW_MATERIAL_BAR_ROI,
     build_basic_material_grid,
@@ -60,11 +40,15 @@ from backend.engine.modules.island.gather.materials import (
 )
 from backend.engine.modules.island.hud_facts import HudBaselineFactProvider
 from backend.engine.pipeline_types import BasicMaterialStatus, FloaterScanResult
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.time_utils import format_shanghai_hhmmss
+from backend.engine.shared.vision_io import (
+    ocr_roi,
+    raise_if_interrupted,
+    require_ports,
+    sync_runtime_state_to_ctx,
+)
 from backend.vision.ports import CapturedFrame
-
-# ---------------------------------------------------------------------------
-# 外海漂浮物 3 小时巡航打捞常量
-# ---------------------------------------------------------------------------
 
 FLOATER_COOLDOWN_MS = 3 * 60 * 60 * 1000
 FLOATER_STREAM_FPS = 6.0
@@ -83,7 +67,9 @@ def _is_floater_enabled_from_config(desired_config: Mapping[str, Any] | None) ->
     return bool(gather_cfg.get("floater", False))
 
 
-def _resolve_last_scanned_from_runtime(runtime_state: Mapping[str, Any] | None) -> int | None:
+def _resolve_last_scanned_from_runtime(
+    runtime_state: Mapping[str, Any] | None,
+) -> int | None:
     if not isinstance(runtime_state, Mapping):
         return None
     raw = runtime_state.get("floaterLastScannedAt")
@@ -99,13 +85,17 @@ def _resolve_last_scanned_from_runtime(runtime_state: Mapping[str, Any] | None) 
 align_floater_due_to_second_half_hour_ms = align_to_second_half_hour_ms
 
 
-def _resolve_next_due_from_runtime(runtime_state: Mapping[str, Any] | None) -> int | None:
+def _resolve_next_due_from_runtime(
+    runtime_state: Mapping[str, Any] | None,
+) -> int | None:
     """优先依据持久化的上次完成时间 `floaterLastScannedAt + FLOATER_COOLDOWN_MS` 并对齐至后半小时计算下次时间，缺失时再回退 `floaterNextDueAt`。"""
     if not isinstance(runtime_state, Mapping):
         return None
     last_scanned = _resolve_last_scanned_from_runtime(runtime_state)
     if last_scanned is not None:
-        return align_floater_due_to_second_half_hour_ms(last_scanned + FLOATER_COOLDOWN_MS)
+        return align_floater_due_to_second_half_hour_ms(
+            last_scanned + FLOATER_COOLDOWN_MS
+        )
     next_due = runtime_state.get("floaterNextDueAt")
     if isinstance(next_due, bool) or next_due is None:
         return None
@@ -132,7 +122,9 @@ def _sample_raw_owned_map(
 ) -> dict[str, int]:
     if frame is None:
         return {}
-    bar_lines = ocr_roi(ctx, frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar")
+    bar_lines = ocr_roi(
+        ctx, frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
+    )
     if not bar_lines:
         return {}
     cached_caps = ctx.material_cap_cache.get_caps(epoch=ctx.epoch)
@@ -142,9 +134,7 @@ def _sample_raw_owned_map(
         cached_caps=cached_caps,
     )
     return {
-        mat: int(st.owned)
-        for mat, st in statuses.items()
-        if st.owned is not None
+        mat: int(st.owned) for mat, st in statuses.items() if st.owned is not None
     }
 
 
@@ -189,7 +179,6 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 reason="cooldown_active",
                 persistent=True,
             )
-        # 仅在每小时后半小时（:30~:59）执行，前半小时顺延至本小时 :30:00 避开整点万吨抢船
         window_start = align_floater_due_to_second_half_hour_ms(view.now_ms)
         if view.now_ms < window_start:
             return TaskEligibility.waiting_schedule(
@@ -197,14 +186,11 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 reason=SECOND_HALF_HOUR_WINDOW_REASON,
                 persistent=True,
             )
-        # ADR-0033：每 3 小时无条件巡海打捞全量目标（含特殊漂浮物/浮标/激励广告浮物），不再因基础原料满仓跳过
         return TaskEligibility.runnable()
 
     def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
         if not view.is_task_allowed("island.floater", self.descriptor.task_id):
             return None
-        # 与引擎默认 5~10 分钟随机休眠分支（cycle_loop_policy=None）保持行为等价：
-        # 漂浮物作为 P3 背景巡海任务，仅在单模块独立循环或最短生产唤醒策略下参与休眠唤醒汇聚。
         policy = view.cycle_loop_policy
         if not view.independent_module_loops and not (
             policy is not None and policy.use_shortest_production_wakeup
@@ -254,7 +240,9 @@ class IslandFloaterScanTask(BaseAutonomousTask):
         if not _is_floater_enabled_from_config(ctx.desired_config):
             self._record_result(
                 ctx,
-                FloaterScanResult(enabled=False, scanned=False, skipped_reason="switch_disabled"),
+                FloaterScanResult(
+                    enabled=False, scanned=False, skipped_reason="switch_disabled"
+                ),
             )
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
@@ -331,8 +319,11 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 },
             )
 
-        # ADR-0033：0 帧采集、0 视口扫描或归位/巡航中途异常中止严禁伪装为 no_floater_detected 或写入 3h 冷却
-        if patrol.frames_processed == 0 or patrol.viewports_visited == 0 or bool(patrol.aborted_reason):
+        if (
+            patrol.frames_processed == 0
+            or patrol.viewports_visited == 0
+            or bool(patrol.aborted_reason)
+        ):
             skip_reason = (
                 "no_frames_captured"
                 if patrol.frames_processed == 0
@@ -360,7 +351,6 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 no_change_attempts=max(1, patrol.no_change_attempts),
             )
 
-        # 检测到目标并尝试点击但全部无变化 -> 假阳性拦截，不写 3h 冷却，不标 made_progress=True
         if patrol.floaters_clicked == 0 and patrol.no_change_attempts > 0:
             res = FloaterScanResult(
                 enabled=True,
@@ -379,7 +369,9 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             )
 
         scanned_at = ctx.now_ms()
-        new_next_due = align_floater_due_to_second_half_hour_ms(scanned_at + FLOATER_COOLDOWN_MS)
+        new_next_due = align_floater_due_to_second_half_hour_ms(
+            scanned_at + FLOATER_COOLDOWN_MS
+        )
         if ctx.sink is not None:
             saved_rt = await ctx.sink.update_runtime_state(
                 ctx.account_id,
@@ -406,7 +398,6 @@ class IslandFloaterScanTask(BaseAutonomousTask):
         self._record_result(ctx, res)
 
         if patrol.floaters_clicked == 0:
-            # 已实帧巡海验真外海当前无未标记漂浮物 -> 合法静默完结并暴露 3 小时持久化冷却
             return TaskExecutionDraft.waiting_schedule(
                 new_next_due,
                 persistent=True,
@@ -422,7 +413,9 @@ class IslandFloaterScanTask(BaseAutonomousTask):
         if patrol.ad_floaters_claimed > 0:
             detail_parts.append(f"含激励广告 {patrol.ad_floaters_claimed} 次")
         if patrol.rows_swept > 0:
-            detail_parts.append(f"S型覆盖 {patrol.rows_swept} 行 / {patrol.viewports_visited} 视口")
+            detail_parts.append(
+                f"S型覆盖 {patrol.rows_swept} 行 / {patrol.viewports_visited} 视口"
+            )
         elif patrol.viewports_visited > 1:
             detail_parts.append(f"巡航 {patrol.viewports_visited} 个海面视口")
 
@@ -524,7 +517,9 @@ class IslandFloaterModule(BaseGameplayModule):
             .latest(latest_status, latest_title, latest_desc)
             .set_header_stats(
                 [
-                    *build_resource_card_base_header_stats(ctx, include_floater_fallback=False),
+                    *build_resource_card_base_header_stats(
+                        ctx, include_floater_fallback=False
+                    ),
                     {"label": "漂浮物", "value": floater_label},
                 ]
             )

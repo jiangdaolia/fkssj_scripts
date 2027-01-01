@@ -41,7 +41,7 @@ from backend.engine.modules.hero.free_recruit import (
     parse_free_recruit_countdown_s as parse_free_recruit_countdown_seconds,
     read_free_recruit_next_due_ms as read_free_recruit_cooldown_ms,
 )
-from backend.engine.modules.island._museum_vision import parse_countdown_seconds
+from backend.engine.modules.island.museum.vision import parse_countdown_seconds
 from backend.engine.modules.island.resident.vision import _FRACTION_TOKEN_RE
 from backend.engine.shared.time_utils import parse_duration_seconds_optional
 from backend.engine.modules.island.farm import format_farm_wait_summary

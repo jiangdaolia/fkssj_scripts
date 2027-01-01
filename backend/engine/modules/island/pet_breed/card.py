@@ -5,25 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from backend.engine.core.context import CycleContext
-from backend.engine.core.contracts import CardContribution
-from backend.engine.shared.card_builder import CardBuilder
-from backend.engine.shared.module_state import read_module_cooldown_ms
-from backend.engine.shared.time_utils import (
-    format_duration_hhmmss,
-    format_shanghai_hhmmss,
-)
-from backend.engine.shared.weekly_policy import (
-    evaluate_weekly_gating,
-    format_shanghai_window_label,
-    format_weekly_score_display,
-)
-from backend.engine.modules.island._pet_breed_state import (
+from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.core.contracts import CardContribution, TaskEventContribution
+from backend.engine.modules.island.pet_breed.state import (
     PET_BREED_RUNTIME_SNAPSHOT_KEY,
     compute_pet_weekly_suppressed_wake_ms,
     is_pet_daily_breed_done_today,
 )
-from backend.engine.modules.island._pet_breed_vision import (
+from backend.engine.modules.island.pet_breed.vision import (
     PET_BREED_COOLDOWN_KEY,
     PET_QUALITY_BY_CODE,
     PET_QUALITY_SPECS,
@@ -35,79 +24,42 @@ from backend.engine.modules.island._pet_breed_vision import (
     normalize_pet_species_list,
     resolve_allowed_pet_qualities,
 )
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.matrix_panel import (
+    append_matrix_card_tables,
+    build_material_matrix_rows,
+    build_weekly_gating_kv_items,
+    build_weekly_gating_score_stat,
+    restore_cached_matrix_slots,
+)
+from backend.engine.shared.module_state import read_module_cooldown_ms
+from backend.engine.shared.time_utils import (
+    format_duration_hhmmss,
+    format_shanghai_hhmmss,
+    live_now_ms,
+)
+from backend.engine.shared.weekly_policy import (
+    evaluate_weekly_gating,
+    format_shanghai_window_label,
+    format_weekly_score_display,
+)
 
 PET_CARD_NAME = "海兽"
 
-
-def _restore_cached_snapshot(
-    ctx: CycleContext,
-) -> tuple[dict[tuple[str, str], PetGeneStockSlot], dict[str, Any]]:
-    raw = ctx.runtime_state.get(PET_BREED_RUNTIME_SNAPSHOT_KEY)
-    if not isinstance(raw, Mapping):
-        return {}, {}
-    slots: dict[tuple[str, str], PetGeneStockSlot] = {}
-    raw_slots = raw.get("geneSlots")
-    if isinstance(raw_slots, list):
-        for item in raw_slots:
-            if not isinstance(item, Mapping):
-                continue
-            parsed = PetGeneStockSlot.from_dict(item)
-            if parsed is not None:
-                slots[(parsed.species, parsed.quality_code)] = parsed
-    return slots, dict(raw)
+_PET_MATRIX_TABLE_META: dict[str, Any] = {
+    "title": "海兽基因材料矩阵",
+    "kind": "materialMatrix",
+}
+_PET_RECENT_OPS_META: dict[str, Any] = {"title": "最近操作"}
 
 
-def _build_gene_matrix_rows(
-    *,
-    gene_slots: Mapping[tuple[str, str], PetGeneStockSlot],
-    gold: int | None,
-    selected_species: tuple[str, ...],
-    allowed_qualities: tuple[str, ...],
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    species_scope = selected_species or PET_SPECIES_ALL[:4]
-    for species in species_scope:
-        for spec in PET_QUALITY_SPECS:
-            slot = gene_slots.get((species, spec.code))
-            if slot is None and spec.code == "RED":
-                continue
-            mat_name = (
-                slot.material_name
-                if (slot is not None and slot.material_name)
-                else default_pet_gene_name(species, spec.code)
-            )
-            stock = slot.material_stock if slot is not None else None
-            need = slot.material_need if slot is not None else spec.material_need
-            gold_cost = slot.gold_cost if slot is not None else spec.gold_cost
-            dur_text = (
-                slot.duration_text
-                if (slot is not None and slot.duration_text)
-                else spec.default_duration_text
-            )
-            universal = (
-                slot.universal_stock
-                if (slot is not None and slot.universal_stock is not None)
-                else 0
-            )
-            stock_str = str(stock) if stock is not None else "--"
-            gold_str = str(gold) if gold is not None else "--"
-            is_selected = (species in selected_species) and (spec.code in allowed_qualities)
-            rows.append(
-                {
-                    "type": species,
-                    "quality": spec.label,
-                    "color": spec.color,
-                    "materials": f"{mat_name} {stock_str}/{need}、金币 {gold_str}/{gold_cost}",
-                    "time": dur_text,
-                    "universal": universal,
-                    "materialStock": stock if stock is not None else 0,
-                    "materialNeed": need,
-                    "selected": is_selected,
-                    "unlocked": True,
-                    "unlockText": "",
-                }
-            )
-    return rows
+def _parse_cached_pet_slot(
+    item: Mapping[str, Any],
+) -> tuple[tuple[str, str], PetGeneStockSlot] | None:
+    parsed = PetGeneStockSlot.from_dict(item)
+    if parsed is None:
+        return None
+    return (parsed.species, parsed.quality_code), parsed
 
 
 def build_pet_breed_card(
@@ -127,7 +79,12 @@ def build_pet_breed_card(
     allowed_qualities = resolve_allowed_pet_qualities(cfg_map.get("breedMinQuality"))
     daily_breed_enabled = bool(cfg_map.get("dailyBreed", False))
 
-    cached_genes, cached_meta = _restore_cached_snapshot(ctx)
+    cached_genes, cached_meta = restore_cached_matrix_slots(
+        ctx.runtime_state,
+        snapshot_key=PET_BREED_RUNTIME_SNAPSHOT_KEY,
+        slots_field="geneSlots",
+        parse_slot=_parse_cached_pet_slot,
+    )
     gene_slots: dict[tuple[str, str], PetGeneStockSlot] = dict(cached_genes)
     if result is not None and result.gene_slots:
         gene_slots.update(result.gene_slots)
@@ -255,21 +212,13 @@ def build_pet_breed_card(
             else f"下次复检 {format_shanghai_hhmmss(next_due_ms)}"
         )
 
-    slot_summary = (
-        f"培育 {breeding_cnt} / 空闲 {empty_cnt}"
-        if unlocked_cnt > 0
-        else "--"
-    )
+    slot_summary = f"培育 {breeding_cnt} / 空闲 {empty_cnt}" if unlocked_cnt > 0 else "--"
     lv_text = (
         f"Lv.{breed_level} ({exp_cur}/{exp_total})"
         if (breed_level is not None and exp_cur is not None and exp_total is not None)
         else (f"Lv.{breed_level}" if breed_level is not None else "--")
     )
-    daily_text = (
-        ("已完成" if daily_done else "待执行")
-        if daily_breed_enabled
-        else "未开启"
-    )
+    daily_text = ("已完成" if daily_done else "待执行") if daily_breed_enabled else "未开启"
 
     stats: list[dict[str, Any]] = [
         {"label": "培育槽位", "value": slot_summary},
@@ -301,33 +250,11 @@ def build_pet_breed_card(
                 ),
             }
         )
-        score_label_title = (
-            "周活动面板积分"
-            if weekly_decision.score_source == "panel_truth"
-            else "周活动估算积分"
-        )
-        score_value = (
-            f"{weekly_decision.effective_score}/{weekly_decision.target_score}"
-            if weekly_decision.target_score is not None
-            else str(weekly_decision.effective_score)
-        )
-        stats.append(
-            {
-                "label": score_label_title,
-                "value": score_value,
-                "color": "green" if weekly_decision.score_reached else "blue",
-            }
-        )
+        stats.append(build_weekly_gating_score_stat(weekly_decision))
 
     details: list[dict[str, Any]] = []
     if enabled and weekly_decision.gating_active:
-        details.append({"label": "活动日门控", "value": weekly_decision.summary})
-        details.append(
-            {
-                "label": "周活动积分",
-                "value": format_weekly_score_display(weekly_decision),
-            }
-        )
+        details.extend(build_weekly_gating_kv_items(weekly_decision))
         if is_weekly_suppressed and next_due_ms is not None:
             details.append(
                 {
@@ -339,7 +266,9 @@ def build_pet_breed_card(
         slot_desc_parts = []
         for s in raw_slots:
             if s.state == "breeding":
-                slot_desc_parts.append(f"槽{s.slot_index}: 培育中({format_duration_hhmmss(s.remaining_s)})")
+                slot_desc_parts.append(
+                    f"槽{s.slot_index}: 培育中({format_duration_hhmmss(s.remaining_s)})"
+                )
             elif s.state == "empty":
                 slot_desc_parts.append(f"槽{s.slot_index}: 空闲")
             elif s.state == "locked":
@@ -382,31 +311,18 @@ def build_pet_breed_card(
                 }
             )
 
-    matrix_rows = _build_gene_matrix_rows(
-        gene_slots=gene_slots,
+    species_scope = selected_species or PET_SPECIES_ALL[:4]
+    matrix_rows = build_material_matrix_rows(
+        categories=species_scope,
+        quality_specs=PET_QUALITY_SPECS,
+        slots=gene_slots,
         gold=gold if isinstance(gold, int) else None,
-        selected_species=selected_species,
-        allowed_qualities=allowed_qualities,
+        default_name_fn=default_pet_gene_name,
+        is_selected_fn=lambda sp, q: (sp in selected_species) and (q in allowed_qualities),
+        skip_missing_qualities=frozenset({"RED"}),
     )
 
-    tables: list[dict[str, Any]] = []
-    if matrix_rows:
-        tables.append(
-            {
-                "title": "海兽基因材料矩阵",
-                "kind": "materialMatrix",
-                "rows": matrix_rows,
-            }
-        )
-    if recent_ops:
-        tables.append(
-            {
-                "title": "最近操作",
-                "rows": recent_ops[:10],
-            }
-        )
-
-    return (
+    builder = (
         CardBuilder(PET_CARD_NAME, module_id=module_id, updated_at=now_ms)
         .latest(status, title, summary)
         .set_header_stats(stats)
@@ -420,7 +336,6 @@ def build_pet_breed_card(
             if slot_grid_items
             else None
         )
-        .set_tables(tables)
         .update_meta(
             {
                 "nextDueAtMs": next_due_ms,
@@ -432,5 +347,85 @@ def build_pet_breed_card(
                 "weeklyTargetScore": weekly_decision.target_score,
             }
         )
-        .build()
     )
+    append_matrix_card_tables(
+        builder,
+        matrix_rows=matrix_rows,
+        recent_ops=recent_ops,
+        matrix_table_meta=_PET_MATRIX_TABLE_META,
+        recent_ops_meta=_PET_RECENT_OPS_META,
+        include_empty_matrix=False,
+        include_empty_recent_ops=False,
+    )
+    return builder.build()
+
+
+def build_pet_breed_event(
+    ctx: TaskExecutionContext,
+    result: PetBreedResult | None,
+) -> TaskEventContribution | None:
+    """根据本轮海兽培育执行结果构造面向事件流的 `TaskEventContribution`。"""
+    if not isinstance(result, PetBreedResult):
+        return None
+    if not result.verified:
+        return TaskEventContribution(
+            module=PET_CARD_NAME,
+            title="海兽培育室巡检异常",
+            status="warning",
+            desc=result.skipped_reason or "海兽培育室界面验真失败",
+        )
+    if result.bred_count > 0:
+        names = "、".join(
+            f"{PET_QUALITY_BY_CODE[e['qualityCode']].label if e.get('qualityCode') in PET_QUALITY_BY_CODE else ''}{e.get('species', '')}"
+            for e in result.bred_entries
+        )
+        claim_tag = (
+            f"领取 {result.claimed_count} 次并" if result.claimed_count > 0 else ""
+        )
+        daily_tag = "（含每日养一只）" if result.daily_breed_triggered else ""
+        rem_desc = (
+            f"最早约 {result.shortest_remaining_s // 60} 分 {result.shortest_remaining_s % 60} 秒后成熟"
+            if (
+                result.shortest_remaining_s is not None
+                and result.shortest_remaining_s > 0
+            )
+            else "已按倒计时排程"
+        )
+        weekly_decision = evaluate_weekly_gating("pet", now_ms=live_now_ms(ctx), ctx=ctx)
+        if weekly_decision.gating_active:
+            score_text = format_weekly_score_display(weekly_decision)
+            rem_desc = f"{rem_desc} · 周活动 {score_text}"
+        return TaskEventContribution(
+            module=PET_CARD_NAME,
+            title=f"海兽培育室：{claim_tag}开始培育 {names}{daily_tag}",
+            status="success",
+            desc=rem_desc,
+            meta={
+                "claimedCount": result.claimed_count,
+                "bredCount": result.bred_count,
+                "dailyBreedTriggered": result.daily_breed_triggered,
+                "shortestRemainingSeconds": result.shortest_remaining_s,
+                "weeklyScoreDelta": result.weekly_score_delta,
+                "weeklyScoreSource": weekly_decision.score_source,
+            },
+        )
+    if result.claimed_count > 0:
+        return TaskEventContribution(
+            module=PET_CARD_NAME,
+            title=f"海兽培育室：已领取成熟海兽（{result.claimed_count} 次）",
+            status="success",
+            desc=result.skipped_reason or "本轮领取完成",
+        )
+    return TaskEventContribution(
+        module=PET_CARD_NAME,
+        title="海兽培育室巡检完成",
+        status="info",
+        desc=result.skipped_reason or "当前培育进行中，已按最短倒计时排程",
+    )
+
+
+__all__ = [
+    "PET_CARD_NAME",
+    "build_pet_breed_card",
+    "build_pet_breed_event",
+]

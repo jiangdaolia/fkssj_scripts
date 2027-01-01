@@ -19,11 +19,11 @@ from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.scheduler import TaskScheduler, detect_changed_task_targets
 from backend.engine.mock_engine import SHANGHAI_TZ, format_shanghai_day
 from backend.engine.shared.weekly_policy import WEEKLY_LEDGER_MODULE_ID
-from backend.engine.modules.island._equip_card import (
+from backend.engine.modules.island.equip.card import (
     EQUIP_RUNTIME_SNAPSHOT_KEY,
     build_equip_card,
 )
-from backend.engine.modules.island._equip_vision import (
+from backend.engine.modules.island.equip.vision import (
     EQUIP_COOLDOWN_KEY,
     EQUIP_SHORTCUT_BADGE_ROI,
     EquipMaterialSlot,
