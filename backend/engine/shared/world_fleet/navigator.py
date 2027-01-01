@@ -121,14 +121,16 @@ class WorldNavigator:
 
     @staticmethod
     def _verify_radar(ctx: TaskExecutionContext, frame: CapturedFrame) -> RadarMapVerification | None:
-        verifier = getattr(require_ports(ctx).vision, "verify_radar_fullscreen_map", None)
+        world_safety = getattr(require_ports(ctx).vision, "world_safety", None)
+        verifier = getattr(world_safety, "verify_radar_fullscreen_map", None)
         if not callable(verifier):
             return None
         return verifier(frame.frame_bgr, frame_id=frame.frame_id)
 
     @staticmethod
     def _classify_overlay(ctx: TaskExecutionContext, frame: CapturedFrame) -> Any:
-        classifier = getattr(require_ports(ctx).vision, "classify_world_overlay", None)
+        world_safety = getattr(require_ports(ctx).vision, "world_safety", None)
+        classifier = getattr(world_safety, "classify_world_overlay", None)
         if not callable(classifier):
             return None
         return classifier(frame.frame_bgr, frame_id=frame.frame_id)
@@ -292,7 +294,8 @@ class WorldNavigator:
         """凭当前实时帧签发的 `radar_fullscreen_map` 证明单次点击图钉，并复核底卡是否展开。"""
         frm = frame if frame is not None else capture_frame(ctx)
         ports = require_ports(ctx)
-        issuer = getattr(ports.vision, "issue_radar_fullscreen_map_proof", None)
+        world_safety = getattr(ports.vision, "world_safety", None)
+        issuer = getattr(world_safety, "issue_radar_fullscreen_map_proof", None)
         clicker = getattr(ports.input_driver, "click_with_context_proof", None)
         if not callable(issuer) or not callable(clicker):
             return PinSelection(selected=False, frame=frm, reason="视觉管线或输入驱动不支持强上下文证明点击")

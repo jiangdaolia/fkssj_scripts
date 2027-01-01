@@ -1777,12 +1777,12 @@ def test_verify_homeland_workshop_on_all_live_fixtures_or_synthetic_parity(
 
         # 1. 非工坊帧必须拒绝
         for fid in sorted(non_workshop_ids):
-            ver = bundle.vision.verify_homeland_workshop(frames[fid], frame_id=fid)
+            ver = bundle.vision.homeland_safety.verify_homeland_workshop(frames[fid], frame_id=fid)
             assert ver.verified is False, f"非工坊帧 {fid} 不应通过工坊验真"
 
         # 2. 全部 15 帧干净工坊帧必须 100% 返回 verified=True, modal_open=False
         for fid in clean_workshop_ids:
-            ver = bundle.vision.verify_homeland_workshop(frames[fid], frame_id=fid)
+            ver = bundle.vision.homeland_safety.verify_homeland_workshop(frames[fid], frame_id=fid)
             assert ver.verified is True, f"干净工坊帧 {fid} 验真失败: {ver.reasons}"
             assert ver.modal_open is False, f"干净工坊帧 {fid} 误报模态: {ver.modal_kind}"
             assert ver.modal_kind == "none"
@@ -1795,14 +1795,14 @@ def test_verify_homeland_workshop_on_all_live_fixtures_or_synthetic_parity(
 
         # 3. 全部 5 帧工坊模态帧必须精准分类、发布对应 Layer A 禁区，且允许对应模态时放行单锚点关窗证明
         for fid, (expected_kind, expected_hazard_kinds) in modal_expectations.items():
-            ver_blocked = bundle.vision.verify_homeland_workshop(frames[fid], frame_id=fid)
+            ver_blocked = bundle.vision.homeland_safety.verify_homeland_workshop(frames[fid], frame_id=fid)
             assert ver_blocked.verified is False
             assert ver_blocked.modal_open is True
             assert ver_blocked.modal_kind == expected_kind, (
                 f"模态帧 {fid} 期望 {expected_kind}，实际 {ver_blocked.modal_kind}"
             )
 
-            ver_allowed = bundle.vision.verify_homeland_workshop(
+            ver_allowed = bundle.vision.homeland_safety.verify_homeland_workshop(
                 frames[fid],
                 frame_id=fid,
                 allow_modal_kinds=(expected_kind,),  # type: ignore[arg-type]
@@ -1815,7 +1815,7 @@ def test_verify_homeland_workshop_on_all_live_fixtures_or_synthetic_parity(
                 assert hk in hazard_kinds, f"{fid} 缺少 Layer A 禁区 {hk}"
 
             if expected_kind == "order_tree":
-                close_proof = bundle.vision.issue_homeland_workshop_click_proof(
+                close_proof = bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
                     frames[fid],
                     frame_id=fid,
                     target=HOMELAND_MODAL_OUTSIDE_SAFE_PT,
@@ -1848,7 +1848,7 @@ def test_verify_homeland_workshop_on_all_live_fixtures_or_synthetic_parity(
         "homeland_modal_title",
         [OcrLine("+60", 0.95, (0, 18, 48, 42)), OcrLine("+12", 0.95, (288, 20, 334, 42))],
     )
-    ver_clean = bundle.vision.verify_homeland_workshop(clean_frame, frame_id="ci_clean")
+    ver_clean = bundle.vision.homeland_safety.verify_homeland_workshop(clean_frame, frame_id="ci_clean")
     assert ver_clean.verified is True
     assert ver_clean.modal_open is False
     assert ver_clean.modal_kind == "none"
@@ -1861,7 +1861,7 @@ def test_verify_homeland_workshop_on_all_live_fixtures_or_synthetic_parity(
     ):
         bundle.ocr.register(fid, "homeland_shelter_anchor", [OcrLine("庇护所", 0.95, (28, 39, 108, 70))])
         bundle.ocr.register(fid, "homeland_modal_body", [OcrLine(title_txt, 0.98, (180, 20, 340, 70))])
-        ver_m = bundle.vision.verify_homeland_workshop(
+        ver_m = bundle.vision.homeland_safety.verify_homeland_workshop(
             img,
             frame_id=fid,
             allow_modal_kinds=(kind,),  # type: ignore[arg-type]
@@ -1874,7 +1874,7 @@ def test_verify_homeland_workshop_on_all_live_fixtures_or_synthetic_parity(
             assert rk in h_kinds
         if kind == "order_tree":
             assert (
-                bundle.vision.issue_homeland_workshop_click_proof(
+                bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
                     img,
                     frame_id=fid,
                     target=HOMELAND_MODAL_OUTSIDE_SAFE_PT,

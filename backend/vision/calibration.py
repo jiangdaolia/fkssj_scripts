@@ -270,23 +270,49 @@ ContextKind = Literal[
     "activity_week_order_entry",
     "resident_free_refresh",
 ]
-STRONG_CONTEXT_KINDS: frozenset[str] = frozenset(
-    {
-        "radar_fullscreen_map",
-        "world_target_cta",
-        "homeland_workshop",
-        "world_fleet_free_repair",
-        "museum_form_team_duration",
-        "world_treasure_loot_entry",
-        "activity_week_order_entry",
-        "resident_free_refresh",
-    }
-)
-CONTEXT_PROOF_MAX_OFFSET_PX: float = 16.0
+@dataclass(frozen=True)
+class StrongContextRule:
+    """单类强上下文证明的声明式校验规则（将具体玩法范围约束从底层 Proof 类解耦）。"""
+
+    kind: str
+    y_bounds: tuple[float, float] | None = None
+    allowed_action_words: tuple[str, ...] | None = None
+
+
 # 全屏海图有效图钉区（含右侧禁区图钉如 (792, 520) 与他屏局部禁区重叠位如 (668, 955)）
 RADAR_PIN_ZONE_Y_RANGE: tuple[float, float] = (300.0, 1320.0)
 # 世界大地图目标弹窗动态动作按钮白名单动作词
 WORLD_CTA_ACTION_WORDS: tuple[str, ...] = ("打捞", "占领", "征收", "攻击", "探查", "解救", "救助")
+
+STRONG_CONTEXT_RULES: dict[str, StrongContextRule] = {
+    "radar_fullscreen_map": StrongContextRule(
+        kind="radar_fullscreen_map",
+        y_bounds=RADAR_PIN_ZONE_Y_RANGE,
+    ),
+    "world_target_cta": StrongContextRule(
+        kind="world_target_cta",
+        allowed_action_words=WORLD_CTA_ACTION_WORDS,
+    ),
+    "homeland_workshop": StrongContextRule(kind="homeland_workshop"),
+    "world_fleet_free_repair": StrongContextRule(kind="world_fleet_free_repair"),
+    "museum_form_team_duration": StrongContextRule(kind="museum_form_team_duration"),
+    "world_treasure_loot_entry": StrongContextRule(kind="world_treasure_loot_entry"),
+    "activity_week_order_entry": StrongContextRule(kind="activity_week_order_entry"),
+    "resident_free_refresh": StrongContextRule(kind="resident_free_refresh"),
+}
+
+STRONG_CONTEXT_KINDS: frozenset[str] = frozenset(STRONG_CONTEXT_RULES.keys())
+CONTEXT_PROOF_MAX_OFFSET_PX: float = 16.0
+
+
+def register_strong_context_rule(rule: StrongContextRule) -> None:
+    """注册或更新一条强上下文证明校验规则。"""
+    STRONG_CONTEXT_RULES[rule.kind] = rule
+
+
+def get_strong_context_rule(context_kind: str) -> StrongContextRule | None:
+    """查询指定 `context_kind` 对应的声明式强上下文规则。"""
+    return STRONG_CONTEXT_RULES.get(context_kind)
 
 
 class ContextProofRejectedError(PermissionError):
@@ -332,7 +358,8 @@ class StrongContextProof:
             raise PermissionError(
                 "StrongContextProof 仅允许 OpenCVVisionPipeline 基于当前实时帧多锚点正向验真后签发，严禁手工构造"
             )
-        if self.context_kind not in STRONG_CONTEXT_KINDS:
+        rule = get_strong_context_rule(self.context_kind)
+        if rule is None:
             raise ValueError(f"Unsupported strong context kind: {self.context_kind!r}")
         if not str(self.frame_id or "").strip():
             raise ValueError("StrongContextProof.frame_id must be non-empty")
@@ -344,10 +371,10 @@ class StrongContextProof:
         layer_a = sorted(name for name in zones if forbidden_zone_layer(name) == "A")
         if layer_a:
             raise PermissionError(f"Layer A 禁区永不豁免，拒绝签发：{layer_a}")
-        if self.context_kind == "radar_fullscreen_map":
-            lo, hi = RADAR_PIN_ZONE_Y_RANGE
+        if rule.y_bounds is not None:
+            lo, hi = rule.y_bounds
             if not (lo <= float(self.y) <= hi):
-                raise ValueError(f"radar_fullscreen_map 目标点 y={self.y} 超出图钉有效区 [{lo}, {hi}]")
+                raise ValueError(f"{self.context_kind} 目标点 y={self.y} 超出有效区 [{lo}, {hi}]")
         object.__setattr__(self, "exempted_zones", zones)
         object.__setattr__(
             self,

@@ -1,7 +1,7 @@
-"""家园工坊强上下文视觉验真与专属 Layer A 硬禁区签发 Mixin（ADR-0013 / ADR-0032，Issue #215）。
+"""家园工坊强上下文视觉验真与专属 Layer A 硬禁区签发协作者（ADR-0013 / ADR-0032 / ADR-0040）。
 
-由 `OpenCVVisionPipeline` 以 mixin 形式承载，确保 `homeland_workshop` 强上下文证明
-**仅能**由视觉管线基于当前实时帧正交双锚点（左下「仓库」+ 右下「庇护所」且非基地 `clean_hud` / 非缺货弹窗）
+由 `OpenCVVisionPipeline` 显式组合于 `pipeline.homeland_safety`，确保 `homeland_workshop` 强上下文证明
+**仅能**由视觉验真器基于当前实时帧正交双锚点（左下「仓库」+ 右下「庇护所」且非基地 `clean_hud` / 非缺货弹窗）
 正向验真后签发，并同步向 `LayerAHazardBoard` 发布工坊专属永不豁免 Layer A 硬禁区：
 - 顶栏钻石区 `(385, 95, 540, 175)`
 - 底部 `卖出` / 红色 `删除` 按钮 `(580, 1490, 710, 1620)`
@@ -18,24 +18,26 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Mapping, Sequence
 
-import cv2
 import numpy as np
 
 from backend.vision.calibration import (
     REF_WIN_H,
     REF_WIN_W,
-    LayerAHazardBoard,
     LiveLayerAHazard,
     StrongContextProof,
     _issue_strong_context_proof,
-    crop_ref,
     forbidden_zone_layer,
 )
-from backend.vision.world_safety import normalize_ocr_text
+from backend.vision.primitives import (
+    DIAMOND_FEATURE_KEYWORDS,
+    clamp_ref_bbox,
+    mean_hsv_v,
+    normalize_ocr_text,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
-    from backend.vision.calibration import VisionCalibration
-    from backend.vision.ports import HudAnchorCheckResult, OcrLine
+    from backend.vision.pipeline import OpenCVVisionPipeline
+    from backend.vision.ports import OcrLine
 
 # ---------------------------------------------------------------------------
 # 工坊正交锚点与模态检测 ROI（894×1674 基准，实测对齐 ADR-0032）
@@ -64,7 +66,7 @@ HOMELAND_STAMINA_DIAMOND_ROW_RECT: tuple[int, int, int, int] = (515, 885, 805, 1
 HOMELAND_STAMINA_CASH_PACK_RECT: tuple[int, int, int, int] = (40, 1190, 855, 1425)
 HOMELAND_WAREHOUSE_EXPAND_DIAMOND_RECT: tuple[int, int, int, int] = (270, 620, 440, 730)
 
-_DIAMOND_BUBBLE_KEYWORDS: tuple[str, ...] = ("💎", "钻石", "购买泡泡", "解锁泡泡")
+_DIAMOND_BUBBLE_KEYWORDS: tuple[str, ...] = (*DIAMOND_FEATURE_KEYWORDS, "购买泡泡", "解锁泡泡")
 
 HomelandModalKind = Literal[
     "none",
@@ -92,26 +94,10 @@ class HomelandWorkshopVerification:
     hazards: tuple[LiveLayerAHazard, ...] = ()
 
 
-def _clamp_box(x1: float, y1: float, x2: float, y2: float) -> tuple[int, int, int, int]:
-    ix1 = max(0, min(REF_WIN_W - 2, int(round(x1))))
-    iy1 = max(0, min(REF_WIN_H - 2, int(round(y1))))
-    ix2 = max(ix1 + 1, min(REF_WIN_W, int(round(x2))))
-    iy2 = max(iy1 + 1, min(REF_WIN_H, int(round(y2))))
-    return (ix1, iy1, ix2, iy2)
-
-
-def _mean_v_value(frame_ref: np.ndarray, roi: tuple[int, int, int, int]) -> float:
-    crop = crop_ref(frame_ref, *roi)
-    if crop.size == 0:
-        return 255.0
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    return float(hsv[:, :, 2].mean())
-
-
 def measure_homeland_modal_dimming(frame_ref: np.ndarray) -> tuple[bool, float, float]:
     """基于顶/底背景暗化正交结构锚点判定工坊是否存在模态遮挡，返回 `(dimmed, top_v, bot_v)`。"""
-    top_v = _mean_v_value(frame_ref, HOMELAND_MODAL_DIM_TOP_ROI)
-    bot_v = _mean_v_value(frame_ref, HOMELAND_MODAL_DIM_BOT_ROI)
+    top_v = mean_hsv_v(frame_ref, HOMELAND_MODAL_DIM_TOP_ROI)
+    bot_v = mean_hsv_v(frame_ref, HOMELAND_MODAL_DIM_BOT_ROI)
     dimmed = (top_v < HOMELAND_MODAL_TOP_V_THRESHOLD) or (bot_v < HOMELAND_MODAL_BOT_V_THRESHOLD)
     return dimmed, top_v, bot_v
 
@@ -239,7 +225,7 @@ def build_static_homeland_hazards(
         )
 
     for raw_rect in extra_diamond_bubbles:
-        clamped = _clamp_box(*raw_rect)
+        clamped = clamp_ref_bbox(*raw_rect, min_size=1)
         hazards.append(
             LiveLayerAHazard(
                 "homeland_diamond_bubble",
@@ -251,30 +237,14 @@ def build_static_homeland_hazards(
     return hazards
 
 
-class HomelandSafetyContextMixin:
-    """由 `OpenCVVisionPipeline` 继承的家园工坊强上下文视觉验证与禁区公告板混入类。"""
+class HomelandSafetyVerifier:
+    """显式组合于 `pipeline.homeland_safety` 的家园工坊强上下文视觉验证与禁区公告板协作者。"""
 
-    _hazard_board: LayerAHazardBoard | None
-
-    if TYPE_CHECKING:  # pragma: no cover - 由 OpenCVVisionPipeline 提供
-
-        @property
-        def calibration(self) -> VisionCalibration: ...
-
-        def check_clean_hud(self, frame_ref: np.ndarray) -> HudAnchorCheckResult: ...
-
-        def detect_shortage_modal(
-            self, frame_ref: np.ndarray, *, frame_id: str | None = None
-        ) -> tuple[bool, str]: ...
-
-        def ocr_roi(
-            self,
-            frame_ref: np.ndarray,
-            roi: tuple[int, int, int, int],
-            *,
-            frame_id: str | None = None,
-            roi_name: str | None = None,
-        ) -> list[OcrLine]: ...
+    def __init__(self, pipeline: OpenCVVisionPipeline) -> None:
+        self._pipeline = pipeline
+        self._recent_homeland_ver_cache: list[
+            tuple[np.ndarray, tuple[object, ...], HomelandWorkshopVerification]
+        ] = []
 
     def _safe_homeland_ocr(
         self,
@@ -285,7 +255,9 @@ class HomelandSafetyContextMixin:
         roi_name: str,
     ) -> list[OcrLine]:
         try:
-            return list(self.ocr_roi(frame_ref, roi, frame_id=frame_id, roi_name=roi_name))
+            return list(
+                self._pipeline.ocr_roi(frame_ref, roi, frame_id=frame_id, roi_name=roi_name)
+            )
         except RuntimeError:
             return []
 
@@ -330,11 +302,12 @@ class HomelandSafetyContextMixin:
             if not any(kw in text or kw in norm for kw in _DIAMOND_BUBBLE_KEYWORDS):
                 continue
             bx1, by1, bx2, by2 = ln.bbox
-            abs_box = _clamp_box(
+            abs_box = clamp_ref_bbox(
                 rx1 + bx1 - 45,
                 ry1 + by1 - 45,
                 rx1 + bx2 + 45,
                 ry1 + by2 + 45,
+                min_size=1,
             )
             hazards.append(
                 LiveLayerAHazard(
@@ -362,18 +335,20 @@ class HomelandSafetyContextMixin:
         )
         hazards.extend(self._detect_board_diamond_bubble_hazards(frame_ref, frame_id=frame_id))
         result = tuple(hazards)
-        if self._hazard_board is not None:
-            self._hazard_board.publish(frame_id, result)
+        board = self._pipeline.hazard_board
+        if board is not None:
+            board.publish(frame_id, result)
         return result
 
     def clear_homeland_layer_a_hazards(self, frame_id: str = "homeland_exit") -> None:
         """离开家园工坊返回基地主界面后清空工坊专属 Layer A 公告板条目。"""
-        if self._hazard_board is None:
+        board = self._pipeline.hazard_board
+        if board is None:
             return
         remaining = tuple(
-            h for h in self._hazard_board.snapshot() if not h.kind.startswith("homeland_")
+            h for h in board.snapshot() if not h.kind.startswith("homeland_")
         )
-        self._hazard_board.publish(str(frame_id), remaining)
+        board.publish(str(frame_id), remaining)
 
     def verify_homeland_workshop(
         self,
@@ -396,7 +371,7 @@ class HomelandSafetyContextMixin:
 
         # 同帧强引用缓存：同一实时帧内连续批量点击/批量拖拽复用验真结果，避免 N 次操作重复触发 N 遍全盘 OCR；
         # 绝不跨帧复用，且当测试挂载可编程 ocr_backend._resolver 时跳过缓存，stub 变更注册表时自动失效。
-        ocr_backend = getattr(self, "ocr_backend", None)
+        ocr_backend = self._pipeline.ocr_backend
         cache_enabled = ocr_backend is None or getattr(ocr_backend, "_resolver", None) is None
         ocr_seq = int(getattr(ocr_backend, "_mutation_seq", 0)) if ocr_backend is not None else 0
         ver_cache_key = (
@@ -405,21 +380,20 @@ class HomelandSafetyContextMixin:
             tuple(allow_modal_kinds),
             tuple(tuple(int(v) for v in rect) for rect in extra_diamond_bubbles),
         )
+        board = self._pipeline.hazard_board
         if cache_enabled:
-            ver_cache = getattr(self, "_recent_homeland_ver_cache", None)
-            if isinstance(ver_cache, list):
-                for cached_arr, cached_key, cached_ver in ver_cache:
-                    if cached_arr is frame_ref and cached_key == ver_cache_key:
-                        if self._hazard_board is not None and cached_ver.hazards:
-                            self._hazard_board.publish(fid, cached_ver.hazards)
-                        return cached_ver
+            for cached_arr, cached_key, cached_ver in self._recent_homeland_ver_cache:
+                if cached_arr is frame_ref and cached_key == ver_cache_key:
+                    if board is not None and cached_ver.hazards:
+                        board.publish(fid, cached_ver.hazards)
+                    return cached_ver
 
-        hud = self.check_clean_hud(frame_ref)
+        hud = self._pipeline.check_clean_hud(frame_ref)
         if hud.is_clean_hud:
             reasons.append("is_clean_hud")
 
         try:
-            shortage, _ = self.detect_shortage_modal(frame_ref, frame_id=fid)
+            shortage, _ = self._pipeline.detect_shortage_modal(frame_ref, frame_id=fid)
         except RuntimeError:
             shortage = False
         if shortage:
@@ -500,13 +474,9 @@ class HomelandSafetyContextMixin:
             hazards=hazards,
         )
         if cache_enabled:
-            ver_cache = getattr(self, "_recent_homeland_ver_cache", None)
-            if not isinstance(ver_cache, list):
-                ver_cache = []
-                setattr(self, "_recent_homeland_ver_cache", ver_cache)
-            ver_cache.append((frame_ref, ver_cache_key, result))
-            if len(ver_cache) > 4:
-                del ver_cache[0]
+            self._recent_homeland_ver_cache.append((frame_ref, ver_cache_key, result))
+            if len(self._recent_homeland_ver_cache) > 4:
+                del self._recent_homeland_ver_cache[0]
         return result
 
     def _homeland_exempted_zones_for_points(
@@ -520,7 +490,7 @@ class HomelandSafetyContextMixin:
                 return None
             if any(h.contains(px, py) for h in hazards):
                 return None
-            zones = self.calibration.zones_containing(px, py)
+            zones = self._pipeline.calibration.zones_containing(px, py)
             if any(forbidden_zone_layer(name) == "A" for name in zones):
                 return None
             exempted.update(zones)
@@ -624,7 +594,7 @@ __all__ = [
     "HOMELAND_WAREHOUSE_ANCHOR_ROI",
     "HOMELAND_WAREHOUSE_EXPAND_DIAMOND_RECT",
     "HomelandModalKind",
-    "HomelandSafetyContextMixin",
+    "HomelandSafetyVerifier",
     "HomelandWorkshopVerification",
     "build_static_homeland_hazards",
     "classify_homeland_modal_title",

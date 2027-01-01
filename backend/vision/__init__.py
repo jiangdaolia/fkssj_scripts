@@ -41,6 +41,8 @@ from backend.vision.calibration import (
     REQUIRED_PANEL_SCALE_NAMES,
     SHADOWABLE_BACKGROUND_ZONE,
     SIDEBAR_EXPANDED_ASPECT_THRESHOLD,
+    STRONG_CONTEXT_KINDS,
+    STRONG_CONTEXT_RULES,
     WORLD_CTA_ACTION_WORDS,
     ContextProofRejectedError,
     ForbiddenClickZone,
@@ -49,6 +51,7 @@ from backend.vision.calibration import (
     Rect,
     SeaMaskConfig,
     StrongContextProof,
+    StrongContextRule,
     VerifiedAnchorProof,
     VisionCalibration,
     build_sea_mask_ref,
@@ -56,8 +59,10 @@ from backend.vision.calibration import (
     check_forbidden_click_under_context,
     crop_ref,
     forbidden_zone_layer,
+    get_strong_context_rule,
     is_valid_verified_anchor_proof,
     normalize_to_ref_frame,
+    register_strong_context_rule,
 )
 from backend.vision.factory_badge_digits import (
     DEFAULT_FACTORY_DIGIT_ASSET_DIR,
@@ -84,18 +89,22 @@ from backend.vision.humanized_input import (
     HumanizedInputConfig,
     HumanizedInputDriver,
 )
-from backend.vision.pipeline import (
-    RED_BACK_BUTTON_ROI,
-    SHORTAGE_MODAL_TITLE_ROI,
+from backend.vision.floater_vision import (
     CooldownTracker,
     FloaterDetector,
+)
+from backend.vision.pipeline import (
     OpenCVVisionPipeline,
+    make_core_circle_mask,
+    match_template_multiscale_core,
+)
+from backend.vision.primitives import (
+    RED_BACK_BUTTON_ROI,
+    SHORTAGE_MODAL_TITLE_ROI,
     blue_pixel_ratio,
     green_pixel_ratio,
     has_red_back_btn,
     has_red_numerator,
-    make_core_circle_mask,
-    match_template_multiscale_core,
     parse_fraction,
 )
 from backend.vision.ports import (
@@ -180,9 +189,19 @@ from backend.vision.testing import (
     build_offline_platform_ports,
     default_test_window_geometry,
 )
+from backend.vision.homeland_safety import HomelandSafetyVerifier
+from backend.vision.museum_safety import MuseumSafetyVerifier
+from backend.vision.resident_safety import ResidentSafetyVerifier
+from backend.vision.right_col_entry import (
+    TREASURE_LOOT_ENTRY_SPEC,
+    WEEK_ORDER_ENTRY_SPEC,
+    RightColumnEntrySpec,
+    RightColumnEntryVerifier,
+)
 from backend.vision.world_safety import (
     RadarMapVerification,
     WorldOverlayClassification,
+    WorldSafetyVerifier,
     WorldTargetCtaVerification,
 )
 
@@ -320,9 +339,22 @@ __all__ = [
     "check_forbidden_click_under_context",
     "forbidden_zone_layer",
     "ContextClickAuditSink",
+    "HomelandSafetyVerifier",
+    "MuseumSafetyVerifier",
     "RadarMapVerification",
+    "ResidentSafetyVerifier",
+    "RightColumnEntrySpec",
+    "RightColumnEntryVerifier",
+    "STRONG_CONTEXT_KINDS",
+    "STRONG_CONTEXT_RULES",
+    "StrongContextRule",
+    "TREASURE_LOOT_ENTRY_SPEC",
+    "WEEK_ORDER_ENTRY_SPEC",
     "WorldOverlayClassification",
+    "WorldSafetyVerifier",
     "WorldTargetCtaVerification",
+    "get_strong_context_rule",
+    "register_strong_context_rule",
     "AD_CLOSE_FENCE_RECT",
     "AD_MAX_SAFE_RADIUS_PX",
     "AD_MODAL_ROI",
