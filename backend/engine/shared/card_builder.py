@@ -175,9 +175,10 @@ class CardBuilder:
         level: str,
         message: str,
         *,
+        text_key: str = "message",
         extra: Mapping[str, str] | None = None,
     ) -> CardBuilder:
-        payload: dict[str, str] = {"level": str(level), "message": str(message)}
+        payload: dict[str, str] = {"level": str(level), str(text_key): str(message)}
         if extra:
             payload.update({str(k): str(v) for k, v in extra.items()})
         self._alert = payload
@@ -185,6 +186,12 @@ class CardBuilder:
 
     def clear_alert(self) -> CardBuilder:
         self._alert = None
+        return self
+
+    def set_raw_layout(self, raw_layout: Mapping[str, Any] | None) -> CardBuilder:
+        self._raw_layout = (
+            copy.deepcopy(dict(raw_layout)) if raw_layout is not None else None
+        )
         return self
 
     def set_meta(self, key: str, value: Any) -> CardBuilder:

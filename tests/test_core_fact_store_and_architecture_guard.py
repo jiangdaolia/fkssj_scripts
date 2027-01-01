@@ -14,12 +14,16 @@
 from __future__ import annotations
 
 import ast
-from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from tests.helpers.ast_architecture import (
+    REPO_ROOT,
+    module_name_for_path as _module_name_for_path,
+    resolve_import_from_target as _resolve_import_from_target,
+)
+
 CORE_ROOT = REPO_ROOT / "backend" / "engine" / "core"
 
 FORBIDDEN_MODULE_PREFIX = "backend.engine.modules"
@@ -30,41 +34,6 @@ CORE_MODULES_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         ("backend/engine/core/registry.py", "build_default_module_registry"),
     }
 )
-
-
-def _module_name_for_path(py_path: Path, repo_root: Path = REPO_ROOT) -> str:
-    rel = py_path.resolve().relative_to(repo_root.resolve())
-    parts = list(rel.with_suffix("").parts)
-    if parts and parts[-1] == "__init__":
-        parts = parts[:-1]
-    return ".".join(parts)
-
-
-def _resolve_import_from_target(
-    current_module: str,
-    *,
-    is_package_init: bool,
-    module: str | None,
-    level: int,
-) -> str:
-    """将 `ast.ImportFrom`（含相对导入）解析为全限定模块名。"""
-    if level == 0:
-        return module or ""
-    pkg_parts = (
-        current_module.split(".")
-        if is_package_init
-        else current_module.split(".")[:-1]
-    )
-    up = level - 1
-    if up > len(pkg_parts):
-        base_parts: list[str] = []
-    elif up > 0:
-        base_parts = pkg_parts[:-up]
-    else:
-        base_parts = list(pkg_parts)
-    if module:
-        return ".".join([*base_parts, module])
-    return ".".join(base_parts)
 
 
 def _matches_forbidden_modules(target: str) -> bool:

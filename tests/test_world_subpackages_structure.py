@@ -25,8 +25,14 @@ import pytest
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import TaskOutcomeStatus
 from backend.vision.ports import CapturedFrame
+from tests.helpers.ast_architecture import (
+    REPO_ROOT,
+    find_graph_cycles,
+    has_retired_python_source,
+    iter_import_records as _iter_import_records,
+    module_name_for_path as _module_name_for_path,
+)
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 WORLD_ROOT = REPO_ROOT / "backend" / "engine" / "modules" / "world"
 RADAR_PKG_ROOT = WORLD_ROOT / "radar"
 TREASURE_LOOT_PKG_ROOT = WORLD_ROOT / "treasure_loot"
@@ -80,87 +86,6 @@ RETIRED_FLAT_SUBMODULE_NAMES: frozenset[str] = frozenset(
         "backend.engine.modules.world._treasure_loot_card",
     }
 )
-
-
-def _module_name_for_path(py_path: Path, repo_root: Path = REPO_ROOT) -> str:
-    rel = py_path.resolve().relative_to(repo_root.resolve())
-    parts = list(rel.with_suffix("").parts)
-    if parts and parts[-1] == "__init__":
-        parts = parts[:-1]
-    return ".".join(parts)
-
-
-def _resolve_import_from(
-    current_module: str,
-    *,
-    is_package_init: bool,
-    module: str | None,
-    level: int,
-) -> str:
-    if level == 0:
-        return module or ""
-    pkg_parts = (
-        current_module.split(".")
-        if is_package_init
-        else current_module.split(".")[:-1]
-    )
-    up = level - 1
-    if up > len(pkg_parts):
-        base_parts: list[str] = []
-    elif up > 0:
-        base_parts = pkg_parts[:-up]
-    else:
-        base_parts = list(pkg_parts)
-    return ".".join([*base_parts, module]) if module else ".".join(base_parts)
-
-
-def _iter_import_records(
-    source: str,
-    *,
-    module_name: str,
-    is_package_init: bool,
-    filename: str = "<memory>",
-) -> list[tuple[int, tuple[str, ...], str, str | None]]:
-    tree = ast.parse(source, filename=filename)
-    records: list[tuple[int, tuple[str, ...], str, str | None]] = []
-
-    class _Visitor(ast.NodeVisitor):
-        def __init__(self) -> None:
-            self._scope: list[str] = []
-
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self._scope.append(node.name)
-            self.generic_visit(node)
-            self._scope.pop()
-
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self._scope.append(node.name)
-            self.generic_visit(node)
-            self._scope.pop()
-
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            self._scope.append(f"class:{node.name}")
-            self.generic_visit(node)
-            self._scope.pop()
-
-        def visit_Import(self, node: ast.Import) -> None:
-            scope = tuple(self._scope)
-            for alias in node.names:
-                records.append((node.lineno, scope, alias.name, None))
-
-        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-            scope = tuple(self._scope)
-            resolved = _resolve_import_from(
-                module_name,
-                is_package_init=is_package_init,
-                module=node.module,
-                level=node.level,
-            )
-            for alias in node.names:
-                records.append((node.lineno, scope, resolved, alias.name))
-
-    _Visitor().visit(tree)
-    return records
 
 
 def _resolve_intra_package_target(
@@ -222,25 +147,7 @@ def analyze_subpackage_dag(
                 )
 
     # 三色 DFS 环检测
-    color: dict[str, int] = {name: 0 for name in known}
-    stack: list[str] = []
-    cycles: list[list[str]] = []
-
-    def _dfs(node: str) -> None:
-        color[node] = 1
-        stack.append(node)
-        for nxt in sorted(graph[node]):
-            if color[nxt] == 1:
-                idx = stack.index(nxt)
-                cycles.append([*stack[idx:], nxt])
-            elif color[nxt] == 0:
-                _dfs(nxt)
-        stack.pop()
-        color[node] = 2
-
-    for node in sorted(known):
-        if color[node] == 0:
-            _dfs(node)
+    cycles = find_graph_cycles(graph)
 
     return cycles, layer_violations, lazy_violations
 
@@ -326,7 +233,7 @@ def test_world_treasure_loot_subpackage_is_strict_unidirectional_acyclic_dag() -
 
 def test_legacy_flat_world_files_deleted_and_zero_residual_imports() -> None:
     still_present = [
-        rel for rel in RETIRED_FLAT_WORLD_FILES if (REPO_ROOT / rel).exists()
+        rel for rel in RETIRED_FLAT_WORLD_FILES if has_retired_python_source(REPO_ROOT / rel)
     ]
     assert still_present == [], (
         "旧平铺文件必须物理删除（不得保留双轨兼容壳）：\n" + "\n".join(still_present)

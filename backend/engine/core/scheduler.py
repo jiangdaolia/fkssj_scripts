@@ -47,7 +47,7 @@ from backend.engine.core.scheduler_policy import (
     TaskSlot,
     resolve_configured_task_priorities,
 )
-from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.core.time_window import format_shanghai_day
 from backend.engine.rewarded_ad_ledger import extract_external_jump_fault
 from backend.engine.safety_runtime import (
     CircuitBreakerReport,

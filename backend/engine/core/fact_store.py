@@ -33,7 +33,7 @@ from backend.engine.core.contracts import (
     FactRequirement,
     FactScope,
 )
-from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.core.time_window import format_shanghai_day
 from backend.vision.ports import CapturedFrame
 
 FACT_HUD_TOP_BAR: str = "hud.top_bar"

@@ -47,6 +47,61 @@ def test_shanghai_day_and_hour_formatting_boundaries() -> None:
         time_utils.format_shanghai_day_int("2026-12")
 
 
+def test_shanghai_formatters_converge_to_single_authoritative_source_in_core_time_window() -> None:
+    """`format_shanghai_day` / `format_shanghai_hhmmss` 单一真值源沉淀于 `core/time_window.py`，无重复实现且零 `mock_engine` 寄生导入。"""
+    import ast
+
+    from backend.engine.core import time_window
+    from backend.engine.safety import models as safety_models
+    from tests.helpers.ast_architecture import REPO_ROOT, iter_import_records, module_name_for_path
+
+    # 1. 对象身份唯一性（core.time_window -> shared.time_utils / safety.models 直接复用）
+    assert time_utils.format_shanghai_day is time_window.format_shanghai_day
+    assert time_utils.format_shanghai_hhmmss is time_window.format_shanghai_hhmmss
+    assert safety_models.format_shanghai_day is time_window.format_shanghai_day
+    assert safety_models.format_shanghai_hhmmss is time_window.format_shanghai_hhmmss
+
+    # 2. zero_text 边界语义等价
+    assert time_window.format_shanghai_hhmmss(None) == "--"
+    assert time_window.format_shanghai_hhmmss(0) == "--"
+    assert time_window.format_shanghai_hhmmss(-1) == "--"
+    assert time_window.format_shanghai_hhmmss(0, zero_text="") == ""
+    assert time_window.format_shanghai_hhmmss(0, zero_text=None) == "08:00:00"
+    assert time_window.format_shanghai_hhmmss(None, zero_text=None) == "--"
+
+    # 3. AST 检查：shared/time_utils.py 与 safety/models.py 均不得重复定义两个格式化函数
+    for rel in ("backend/engine/shared/time_utils.py", "backend/engine/safety/models.py"):
+        tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+        dup_defs = [
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name in {"format_shanghai_day", "format_shanghai_hhmmss"}
+        ]
+        assert dup_defs == [], f"{rel} 存在重复的上海时区格式化实现：{dup_defs}"
+
+    # 4. AST 检查：backend/engine/runtime/ 与 backend/engine/core/ 不得再从 mock_engine 导入 format_shanghai_day
+    mock_day_imports: list[str] = []
+    for subdir in ("backend/engine/runtime", "backend/engine/core"):
+        for py_path in sorted((REPO_ROOT / subdir).rglob("*.py")):
+            rel = py_path.relative_to(REPO_ROOT).as_posix()
+            for lineno, _scope, target, sym in iter_import_records(
+                py_path.read_text(encoding="utf-8"),
+                module_name=module_name_for_path(py_path),
+                is_package_init=py_path.name == "__init__.py",
+                filename=rel,
+            ):
+                if target == "backend.engine.mock_engine" and sym in {
+                    "format_shanghai_day",
+                    "format_shanghai_hhmmss",
+                }:
+                    mock_day_imports.append(f"{rel}:{lineno}: from {target} import {sym}")
+    assert mock_day_imports == [], (
+        "runtime/ 与 core/ 不应从 mock_engine 导入上海时区格式化函数：\n"
+        + "\n".join(mock_day_imports)
+    )
+
+
 def test_normalize_shanghai_day_token_handles_int_and_str_forms() -> None:
     assert time_utils.normalize_shanghai_day_token(20261220) == "2026-12-20"
     assert time_utils.normalize_shanghai_day_token("20261220") == "2026-12-20"

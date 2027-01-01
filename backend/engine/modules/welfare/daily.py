@@ -8,7 +8,7 @@
      验真弹窗打开与领奖前后变化，使用领奖后实时帧签发 `hangup_close_x` 关窗，未验真绝不写 5h 冷却）；
   3. `welfare.daily:redeem_codes`（`P3` / `cycle` / `preemptible=True` 逐码检查点，无待核销码合法静默完结，
      仅存在真实成功核销证据时方置 `made_progress=True`）；
-- 所有点击经 `_vision_helpers.safe_click` / `click_verified_modal_control` 走 10 类付费硬黑名单护栏；
+- 所有点击经 `shared.vision_io.safe_click` / `shared.modals.click_verified_modal_control` 走 10 类付费硬黑名单护栏；
 - 自包含「福利」卡片 `CardContribution`（含 `todayTotals` 与核销回执表）。
 """
 

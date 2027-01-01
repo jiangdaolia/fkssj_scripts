@@ -202,7 +202,7 @@ def build_factory_card(ctx: CycleContext) -> CardContribution:
         or bool(visited_buildings)
     )
 
-    # 原生表 1：净需求缺口表
+    # 原生表 1：模块需求表
     inst_by_bldg, long_by_bldg, _, _ = _extract_gap_maps_fac(ctx)
     instant_craft_gaps: dict[str, int] = {}
     for bldg_map in inst_by_bldg.values():
@@ -294,8 +294,8 @@ def build_factory_card(ctx: CycleContext) -> CardContribution:
     factory_tables: list[dict[str, Any]] = [
         {
             "id": "factory_net_gaps",
-            "label": "净需求缺口表",
-            "title": "净需求缺口表",
+            "label": "模块需求表",
+            "title": "模块需求表",
             "columns": [
                 {"key": "item", "label": "商品"},
                 {"key": "type", "label": "排产类型"},

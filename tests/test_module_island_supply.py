@@ -1294,7 +1294,7 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
     assert pass2_bldgs["选种厂"].long_idle_queued == {"小麦种子": 1}
     assert set(pass2_bldgs["兵工厂"].long_idle_queued.keys()) <= {"耐火砖"}
 
-    # 5) 「工厂」卡片投影：严禁伪造 endsAt，包含净需求缺口表与当日实测秒产清单表
+    # 5) 「工厂」卡片投影：严禁伪造 endsAt，包含模块需求表与当日实测秒产清单表
     cards = assembler.assemble_cards(ctx)
     fac_card = cards["工厂"]
     assert "metrics" not in fac_card["layout"]

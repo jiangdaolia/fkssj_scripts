@@ -6,6 +6,7 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.shared.fulfillment import resolve_demand_table
 from backend.engine.pipeline_types import TradeFulfillmentResult
 
@@ -101,36 +102,21 @@ def build_trade_port_card(ctx: CycleContext, *, module_id: str) -> CardContribut
         fallback_unmet=trade.unmet_demands if trade is not None else None,
     )
     unmet_text = "、".join(f"{k}×{v}" for k, v in live_unmet.items()) or "无"
-    kv_list = [
-        {
-            "label": "每日装货上限",
-            "value": (
-                f"{daily_used}/{daily_limit}"
-                if daily_limit > 0
-                else f"{daily_used} 次（不限）"
-            ),
-        },
-        {"label": "模块需求表登记", "value": unmet_text},
-    ]
-
     departed_any = trade is not None and any(b.ship_departed for b in trade.berths)
-    return CardContribution(
-        card_name="贸易港口",
-        module_id=module_id,
-        updated_at=now_ms,
-        latest={
-            "ts": now_ms,
-            "status": (
+    return (
+        CardBuilder("贸易港口", module_id=module_id, updated_at=now_ms)
+        .latest(
+            (
                 "success"
                 if total_loaded > 0
                 else ("running" if ctx.projection.trade.enabled else "waiting")
             ),
-            "title": (
+            (
                 f"贸易港口本轮装船 {total_loaded} 箱（今日批量 {daily_used} 次）"
                 if trade is not None
                 else ("贸易订单已接入" if ctx.projection.trade.enabled else "贸易订单未开启")
             ),
-            "desc": (
+            (
                 f"模块需求表登记：{unmet_text}"
                 if trade is not None
                 else (
@@ -139,24 +125,30 @@ def build_trade_port_card(ctx: CycleContext, *, module_id: str) -> CardContribut
                     else "每日装货上限：不限"
                 )
             ),
-        },
-        header_stats=[
+        )
+        .add_header_stat(
+            "今日装货",
+            f"{daily_used}/{daily_limit}" if daily_limit > 0 else f"{daily_used} 次",
+            color="green" if total_loaded > 0 else "blue",
+        )
+        .add_header_stat("本轮装船", f"{total_loaded} 箱")
+        .add_header_stat("回头交单", "已发船" if departed_any else "未触发")
+        .set_overview(
             {
-                "label": "今日装货",
-                "value": f"{daily_used}/{daily_limit}" if daily_limit > 0 else f"{daily_used} 次",
-                "color": "green" if total_loaded > 0 else "blue",
-            },
-            {"label": "本轮装船", "value": f"{total_loaded} 箱"},
-            {
-                "label": "回头交单",
-                "value": "已发船" if departed_any else "未触发",
-            },
-        ],
-        overview={
-            "schemaVersion": 1,
-            "kind": "cargo",
-            "serverTime": now_ms // 1000,
-            "ships": ships_payload,
-        },
-        kv_list=kv_list,
+                "schemaVersion": 1,
+                "kind": "cargo",
+                "serverTime": now_ms // 1000,
+                "ships": ships_payload,
+            }
+        )
+        .add_kv(
+            "每日装货上限",
+            (
+                f"{daily_used}/{daily_limit}"
+                if daily_limit > 0
+                else f"{daily_used} 次（不限）"
+            ),
+        )
+        .add_kv("模块需求表登记", unmet_text)
+        .build()
     )

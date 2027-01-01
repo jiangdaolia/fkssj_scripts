@@ -18,6 +18,8 @@ from backend.engine.core.time_window import (
     SECOND_HALF_HOUR_WINDOW_REASON,
     SHANGHAI_TZ,
     align_to_second_half_hour_ms,
+    format_shanghai_day,
+    format_shanghai_hhmmss,
     is_in_second_half_hour,
 )
 from backend.vision.ports import OcrLine
@@ -29,12 +31,6 @@ def live_now_ms(ctx: Any) -> int:
     if ports is not None:
         return int(ports.clock.now_ms())
     return int(ctx.now_ms())
-
-
-def format_shanghai_day(ts_ms: int) -> str:
-    """将毫秒时间戳格式化为北京时间自然日 `YYYY-MM-DD`。"""
-    dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%Y-%m-%d")
 
 
 def today_shanghai_str(now_ms: int) -> str:
@@ -87,14 +83,6 @@ def format_shanghai_hhmm(ts_ms: int | None) -> str:
         return "--"
     dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=SHANGHAI_TZ)
     return dt.strftime("%H:%M")
-
-
-def format_shanghai_hhmmss(ts_ms: int | None) -> str:
-    """将毫秒时间戳格式化为北京时间 `HH:MM:SS`（缺失或非正数返回 `'--'`）。"""
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
 
 
 def format_shanghai_md_hhmm(ts_ms: int | None) -> str:

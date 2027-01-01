@@ -18,7 +18,15 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from tests.helpers.ast_architecture import (
+    REPO_ROOT,
+    find_graph_cycles,
+    has_retired_python_source,
+    iter_import_records as _iter_import_records,
+    load_package_sources,
+    module_name_for_path as _module_name_for_path,
+)
+
 BACKEND_ROOT = REPO_ROOT / "backend"
 ISLAND_ROOT = BACKEND_ROOT / "engine" / "modules" / "island"
 FACTORY_PKG_ROOT = ISLAND_ROOT / "factory"
@@ -70,90 +78,6 @@ FACTORY_DAG_LAYER_RANK: dict[str, int] = {
 }
 
 
-def _module_name_for_path(py_path: Path, repo_root: Path = REPO_ROOT) -> str:
-    rel = py_path.resolve().relative_to(repo_root.resolve())
-    parts = list(rel.with_suffix("").parts)
-    if parts and parts[-1] == "__init__":
-        parts = parts[:-1]
-    return ".".join(parts)
-
-
-def _resolve_import_from_target(
-    current_module: str,
-    *,
-    is_package_init: bool,
-    module: str | None,
-    level: int,
-) -> str:
-    if level == 0:
-        return module or ""
-    pkg_parts = (
-        current_module.split(".")
-        if is_package_init
-        else current_module.split(".")[:-1]
-    )
-    up = level - 1
-    if up > len(pkg_parts):
-        base_parts: list[str] = []
-    elif up > 0:
-        base_parts = pkg_parts[:-up]
-    else:
-        base_parts = list(pkg_parts)
-    if module:
-        return ".".join([*base_parts, module])
-    return ".".join(base_parts)
-
-
-def _iter_import_records(
-    source: str,
-    *,
-    module_name: str,
-    is_package_init: bool = False,
-    filename: str = "<memory>",
-) -> list[tuple[int, tuple[str, ...], str, str | None]]:
-    """提取源码中全部导入记录 `(lineno, scope_stack, target_module, imported_symbol)`。"""
-    tree = ast.parse(source, filename=filename)
-    records: list[tuple[int, tuple[str, ...], str, str | None]] = []
-
-    class _Visitor(ast.NodeVisitor):
-        def __init__(self) -> None:
-            self._scope: list[str] = []
-
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self._scope.append(node.name)
-            self.generic_visit(node)
-            self._scope.pop()
-
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self._scope.append(node.name)
-            self.generic_visit(node)
-            self._scope.pop()
-
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            self._scope.append(f"class:{node.name}")
-            self.generic_visit(node)
-            self._scope.pop()
-
-        def visit_Import(self, node: ast.Import) -> None:
-            scope = tuple(self._scope)
-            for alias in node.names:
-                records.append((node.lineno, scope, alias.name, None))
-
-        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-            scope = tuple(self._scope)
-            resolved = _resolve_import_from_target(
-                module_name,
-                is_package_init=is_package_init,
-                module=node.module,
-                level=node.level,
-            )
-            for alias in node.names:
-                records.append((node.lineno, scope, resolved, alias.name))
-
-    _Visitor().visit(tree)
-    return records
-
-
 def _resolve_intra_factory_dep(
     target: str,
     sym: str | None,
@@ -195,26 +119,7 @@ def find_factory_import_cycles(
             if dep is not None and dep in known_modules:
                 graph[mod].add(dep)
 
-    state: dict[str, int] = {mod: 0 for mod in known_modules}  # 0=white, 1=gray, 2=black
-    stack: list[str] = []
-    cycles: list[list[str]] = []
-
-    def _dfs(node: str) -> None:
-        state[node] = 1
-        stack.append(node)
-        for nxt in sorted(graph[node]):
-            if state[nxt] == 1:
-                idx = stack.index(nxt)
-                cycles.append([*stack[idx:], nxt])
-            elif state[nxt] == 0:
-                _dfs(nxt)
-        stack.pop()
-        state[node] = 2
-
-    for mod in sorted(known_modules):
-        if state[mod] == 0:
-            _dfs(mod)
-    return cycles
+    return find_graph_cycles(graph)
 
 
 def find_factory_layer_and_lazy_import_violations(
@@ -286,16 +191,7 @@ def find_fac_module_symbol_violations(
 
 
 def _load_factory_package_sources() -> dict[str, tuple[str, bool]]:
-    sources: dict[str, tuple[str, bool]] = {}
-    if not FACTORY_PKG_ROOT.is_dir():
-        return sources
-    for py_path in sorted(FACTORY_PKG_ROOT.rglob("*.py")):
-        mod_name = _module_name_for_path(py_path)
-        sources[mod_name] = (
-            py_path.read_text(encoding="utf-8"),
-            py_path.name == "__init__.py",
-        )
-    return sources
+    return load_package_sources(FACTORY_PKG_ROOT, repo_root=REPO_ROOT)
 
 
 # ==================== 1. 工厂子包落地与旧文件彻底退场 ====================
@@ -308,7 +204,9 @@ def test_factory_subpackage_exists_and_legacy_files_retired() -> None:
 
     for rel_path in RETIRED_FACTORY_LEGACY_PATHS:
         legacy_path = REPO_ROOT / rel_path
-        assert not legacy_path.exists(), f"旧工厂文件/目录尚未删除: {rel_path}"
+        assert not has_retired_python_source(legacy_path), (
+            f"旧工厂文件/目录仍残留 Python 源码: {rel_path}"
+        )
 
     sources = _load_factory_package_sources()
     assert set(sources.keys()) == set(FACTORY_DAG_LAYER_RANK.keys()), (
@@ -443,3 +341,30 @@ def test_synthetic_factory_dag_guard_detects_cycles_reverse_layers_lazy_and_fac_
     )
     fac_hits = find_fac_module_symbol_violations(bad_fac_src, filename="synthetic.py")
     assert len(fac_hits) >= 2, f"必须检出 _fac_module 定义与调用，实际: {fac_hits}"
+
+
+def test_retired_directory_guard_ignores_leftover_pycache_but_rejects_python_sources(
+    tmp_path: Path,
+) -> None:
+    """切分支残留 `.gitignore` 的 `__pycache__/` 目录不应误报；一旦含 `.py` 源码或退场文件存在必须拦截。"""
+    missing_dir = tmp_path / "factory_unified_missing"
+    assert not has_retired_python_source(missing_dir)
+
+    pycache_only_dir = tmp_path / "factory_unified"
+    cache_dir = pycache_only_dir / "__pycache__"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "legacy.cpython-312.pyc").write_bytes(b"pyc-bytes")
+    assert not has_retired_python_source(pycache_only_dir), (
+        "仅残留 __pycache__/*.pyc 的已删目录不应触发误报"
+    )
+
+    nested_py = pycache_only_dir / "sub" / "reappeared.py"
+    nested_py.parent.mkdir(parents=True)
+    nested_py.write_text("x = 1\n", encoding="utf-8")
+    assert has_retired_python_source(pycache_only_dir), (
+        "退场目录下重新出现任意 .py 源码必须被拦截"
+    )
+
+    retired_file = tmp_path / "factory.py"
+    retired_file.write_text("x = 1\n", encoding="utf-8")
+    assert has_retired_python_source(retired_file)

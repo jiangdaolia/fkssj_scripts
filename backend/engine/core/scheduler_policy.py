@@ -25,8 +25,10 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.fact_store import FactStore
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.core.time_window import is_city_war_exclusive_active
-from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.core.time_window import (
+    format_shanghai_day,
+    is_city_war_exclusive_active,
+)
 from backend.engine.scheduling_projector import SchedulingProjection
 
 _TIER_KEYS: tuple[str, ...] = ("P0", "P1", "P2", "P3")

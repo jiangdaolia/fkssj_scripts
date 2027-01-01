@@ -2,99 +2,22 @@
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from tests.helpers.ast_architecture import (
+    REPO_ROOT,
+    find_graph_cycles,
+    has_retired_python_source,
+    iter_import_records as _iter_imports,
+    load_package_sources as _load_package_sources,
+    module_name_for_path as _module_name_for_path,
+)
+
 ISLAND_ROOT = REPO_ROOT / "backend" / "engine" / "modules" / "island"
 GATHER_ROOT = ISLAND_ROOT / "gather"
 HOMELAND_ROOT = ISLAND_ROOT / "homeland"
-
-
-def _module_name_for_path(py_path: Path, repo_root: Path = REPO_ROOT) -> str:
-    rel = py_path.resolve().relative_to(repo_root.resolve())
-    parts = list(rel.with_suffix("").parts)
-    if parts and parts[-1] == "__init__":
-        parts = parts[:-1]
-    return ".".join(parts)
-
-
-def _resolve_import_from(
-    current_module: str,
-    *,
-    is_package_init: bool,
-    module: str | None,
-    level: int,
-) -> str:
-    if level == 0:
-        return module or ""
-    pkg_parts = (
-        current_module.split(".")
-        if is_package_init
-        else current_module.split(".")[:-1]
-    )
-    up = level - 1
-    if up > len(pkg_parts):
-        base_parts: list[str] = []
-    elif up > 0:
-        base_parts = pkg_parts[:-up]
-    else:
-        base_parts = list(pkg_parts)
-    if module:
-        return ".".join([*base_parts, module])
-    return ".".join(base_parts)
-
-
-def _iter_imports(
-    source: str,
-    *,
-    module_name: str,
-    is_package_init: bool,
-    filename: str,
-) -> list[tuple[int, tuple[str, ...], str, str | None]]:
-    tree = ast.parse(source, filename=filename)
-    records: list[tuple[int, tuple[str, ...], str, str | None]] = []
-
-    class _Visitor(ast.NodeVisitor):
-        def __init__(self) -> None:
-            self._scope: list[str] = []
-
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self._scope.append(node.name)
-            self.generic_visit(node)
-            self._scope.pop()
-
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self._scope.append(node.name)
-            self.generic_visit(node)
-            self._scope.pop()
-
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            self._scope.append(f"class:{node.name}")
-            self.generic_visit(node)
-            self._scope.pop()
-
-        def visit_Import(self, node: ast.Import) -> None:
-            scope = tuple(self._scope)
-            for alias in node.names:
-                records.append((node.lineno, scope, alias.name, None))
-
-        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-            scope = tuple(self._scope)
-            resolved = _resolve_import_from(
-                module_name,
-                is_package_init=is_package_init,
-                module=node.module,
-                level=node.level,
-            )
-            for alias in node.names:
-                records.append((node.lineno, scope, resolved, alias.name))
-
-    _Visitor().visit(tree)
-    return records
 
 
 def find_subpackage_cycles_and_lazy_imports(
@@ -136,36 +59,8 @@ def find_subpackage_cycles_and_lazy_imports(
                     f"{mod}:{lineno} ({'.'.join(scope)}): {detail}"
                 )
 
-    state: dict[str, int] = {mod: 0 for mod in known}
-    stack: list[str] = []
-    cycles: list[list[str]] = []
-
-    def _dfs(node: str) -> None:
-        state[node] = 1
-        stack.append(node)
-        for nxt in sorted(graph[node]):
-            if state[nxt] == 1:
-                idx = stack.index(nxt)
-                cycles.append([*stack[idx:], nxt])
-            elif state[nxt] == 0:
-                _dfs(nxt)
-        stack.pop()
-        state[node] = 2
-
-    for mod in sorted(known):
-        if state[mod] == 0:
-            _dfs(mod)
+    cycles = find_graph_cycles(graph)
     return cycles, lazy_violations
-
-
-def _load_package_sources(pkg_dir: Path) -> dict[str, tuple[str, bool]]:
-    sources: dict[str, tuple[str, bool]] = {}
-    for py_path in sorted(pkg_dir.rglob("*.py")):
-        sources[_module_name_for_path(py_path)] = (
-            py_path.read_text(encoding="utf-8"),
-            py_path.name == "__init__.py",
-        )
-    return sources
 
 
 # ---------------------------------------------------------------------------
@@ -410,7 +305,9 @@ RETIRED_FLAT_HOMELAND_MODULES: frozenset[str] = frozenset(
 def test_homeland_subpackage_strict_dag_zero_lazy_and_flat_files_retired() -> None:
     """`island/homeland/` 收拢为严格单向无环子包，旧平铺文件全量删除且全仓零 `_homeland_*` 导入残留。"""
     still_present = [
-        rel for rel in RETIRED_FLAT_HOMELAND_FILES if (REPO_ROOT / rel).exists()
+        rel
+        for rel in RETIRED_FLAT_HOMELAND_FILES
+        if has_retired_python_source(REPO_ROOT / rel)
     ]
     assert still_present == [], "旧平铺家园文件必须彻底删除：\n" + "\n".join(still_present)
 
