@@ -447,7 +447,7 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
     assert bundle.clock.now_ms() - t_before >= 1500
 
     # 2. 模块需求表登记与多级配方净需（贸易运行时尚无前置库存快照，过渡口径写入弹窗净缺额 酒精×2；零数字预留）
-    from backend.engine.core.demand_table import compute_priority_deducted_demands
+    from backend.engine.demand_deduction_planner import compute_priority_deducted_demands
 
     trade_out_s1 = ctx_done.get_module_output("island.cargo")
     assert trade_out_s1 is not None and trade_out_s1.crates_loaded_now == 2
@@ -1189,7 +1189,7 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
         "guild.order:recruit",
         "island.resident:deliver",
     ]
-    from backend.engine.core.demand_table import compute_priority_deducted_demands
+    from backend.engine.demand_deduction_planner import compute_priority_deducted_demands
 
     assert ctx_done.demand_table is not None
     assert not ctx_done.demand_table.has_source("museum")
