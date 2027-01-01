@@ -341,6 +341,6 @@ def test_classify_world_overlay_requires_world_card_and_buy_plus_diamond_dual_fe
     _register_scan(bundle, "card_diamond_only", [("钻石奖励", (300, 500, 460, 540))])
     _register_scan(bundle, "card_buy_only", [("购买说明", (300, 500, 460, 540))])
 
-    assert bundle.vision.classify_world_overlay(blank, frame_id="blank_buy") is None
-    assert bundle.vision.classify_world_overlay(card_only, frame_id="card_diamond_only") is None
-    assert bundle.vision.classify_world_overlay(card_only, frame_id="card_buy_only") is None
+    assert bundle.vision.world_safety.classify_world_overlay(blank, frame_id="blank_buy") is None
+    assert bundle.vision.world_safety.classify_world_overlay(card_only, frame_id="card_diamond_only") is None
+    assert bundle.vision.world_safety.classify_world_overlay(card_only, frame_id="card_buy_only") is None

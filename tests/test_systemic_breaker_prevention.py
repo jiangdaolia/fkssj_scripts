@@ -213,8 +213,8 @@ def test_world_target_popup_harmless_blank_sea_exit_without_relaxing_cta_whiteli
         [OcrLine("探索", 0.99, (90, 24, 165, 68))],
     )
 
-    assert bundle.vision.issue_world_target_cta_proof(frame, frame_id="world_unknown_cta") is None
-    overlay = bundle.vision.classify_world_overlay(frame, frame_id="world_unknown_cta")
+    assert bundle.vision.world_safety.issue_world_target_cta_proof(frame, frame_id="world_unknown_cta") is None
+    overlay = bundle.vision.world_safety.classify_world_overlay(frame, frame_id="world_unknown_cta")
     assert overlay is not None
     assert overlay.kind == "world_target_popup"
     assert overlay.dismiss_pt is not None

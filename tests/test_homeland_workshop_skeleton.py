@@ -107,7 +107,7 @@ def test_homeland_workshop_context_proof_allows_safe_board_click_and_drag_and_au
     )
     _bind_workshop_ocr(bundle.ocr, frame_id="ws_1")
 
-    ver = bundle.vision.verify_homeland_workshop(ws_frame, frame_id="ws_1")
+    ver = bundle.vision.homeland_safety.verify_homeland_workshop(ws_frame, frame_id="ws_1")
     assert ver.verified is True
     assert ver.warehouse_anchor_ok is True
     assert ver.shelter_anchor_ok is True
@@ -118,7 +118,7 @@ def test_homeland_workshop_context_proof_allows_safe_board_click_and_drag_and_au
         bundle.humanized_input.click(778.0, 719.0, label="raw_board_col6")
 
     # 2. 凭视觉管线签发的 homeland_workshop 强上下文证明可安全点击第 6 列棋盘格并写入审计
-    click_proof = bundle.vision.issue_homeland_workshop_click_proof(
+    click_proof = bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
         ws_frame, frame_id="ws_1", target=(778.0, 719.0)
     )
     assert isinstance(click_proof, StrongContextProof)
@@ -133,7 +133,7 @@ def test_homeland_workshop_context_proof_allows_safe_board_click_and_drag_and_au
         bundle.humanized_input.click_with_context_proof(click_proof, label="replay")
 
     # 3. 凭拖拽证明把第 6 列 (778, 937) 拖至第 4 行第 0 列 (160, 937)（双端分别重叠 Layer B/C）
-    drag_proof = bundle.vision.issue_homeland_workshop_drag_proof(
+    drag_proof = bundle.vision.homeland_safety.issue_homeland_workshop_drag_proof(
         ws_frame, frame_id="ws_1", start=(778.0, 937.0), end=(160.0, 937.0)
     )
     assert drag_proof is not None
@@ -148,7 +148,7 @@ def test_homeland_workshop_context_proof_allows_safe_board_click_and_drag_and_au
     # 重放/伪造/篡改/超容差拖拽证明一律拒绝
     with pytest.raises(ContextProofRejectedError):
         bundle.humanized_input.drag_with_context_proof(drag_proof, label="replay_drag")
-    fresh_drag = bundle.vision.issue_homeland_workshop_drag_proof(
+    fresh_drag = bundle.vision.homeland_safety.issue_homeland_workshop_drag_proof(
         ws_frame, frame_id="ws_1", start=(778.0, 937.0), end=(160.0, 937.0)
     )
     assert fresh_drag is not None
@@ -202,13 +202,13 @@ def test_homeland_workshop_permanently_blocks_all_layer_a_hazards() -> None:
     ):
         pt = _rect_center(hazard_rect)
         assert (
-            bundle.vision.issue_homeland_workshop_click_proof(
+            bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
                 ws_frame, frame_id="ws_clean", target=pt
             )
             is None
         )
         assert (
-            bundle.vision.issue_homeland_workshop_drag_proof(
+            bundle.vision.homeland_safety.issue_homeland_workshop_drag_proof(
                 ws_frame, frame_id="ws_clean", start=(226.5, 609.8), end=pt
             )
             is None
@@ -219,7 +219,7 @@ def test_homeland_workshop_permanently_blocks_all_layer_a_hazards() -> None:
     # 钻石泡泡位置 (50 + 320 = 370, 430 + 385 = 815) 也进入 Layer A 公告板并拒签发
     bubble_pt = (370.0, 815.0)
     assert (
-        bundle.vision.issue_homeland_workshop_click_proof(
+        bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
             ws_frame, frame_id="ws_clean", target=bubble_pt
         )
         is None
@@ -231,7 +231,7 @@ def test_homeland_workshop_permanently_blocks_all_layer_a_hazards() -> None:
     shop_frame = _make_workshop_frame(modal_dim=True)
     _bind_workshop_ocr(bundle.ocr, frame_id="ws_shop", modal_title="商店")
     assert (
-        bundle.vision.issue_homeland_workshop_click_proof(
+        bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
             shop_frame,
             frame_id="ws_shop",
             target=_rect_center(HOMELAND_SHOP_DAILY_DIAMOND_RECT),
@@ -240,7 +240,7 @@ def test_homeland_workshop_permanently_blocks_all_layer_a_hazards() -> None:
         is None
     )
     assert (
-        bundle.vision.issue_homeland_workshop_click_proof(
+        bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
             shop_frame,
             frame_id="ws_shop",
             target=_rect_center(HOMELAND_SHOP_HOT_SALE_RECT),
@@ -248,7 +248,7 @@ def test_homeland_workshop_permanently_blocks_all_layer_a_hazards() -> None:
         )
         is None
     )
-    free_chest_proof = bundle.vision.issue_homeland_workshop_click_proof(
+    free_chest_proof = bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
         shop_frame,
         frame_id="ws_shop",
         target=(700.0, 713.0),
@@ -263,7 +263,7 @@ def test_homeland_workshop_permanently_blocks_all_layer_a_hazards() -> None:
     for forbidden_rect in (HOMELAND_STAMINA_DIAMOND_ROW_RECT, HOMELAND_STAMINA_CASH_PACK_RECT):
         fpt = _rect_center(forbidden_rect)
         assert (
-            bundle.vision.issue_homeland_workshop_click_proof(
+            bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
                 stamina_frame,
                 frame_id="ws_stamina",
                 target=fpt,
@@ -273,7 +273,7 @@ def test_homeland_workshop_permanently_blocks_all_layer_a_hazards() -> None:
         )
         with pytest.raises(ForbiddenClickError):
             bundle.humanized_input.click(fpt[0], fpt[1], label="try_stamina_paid")
-    free_stamina_proof = bundle.vision.issue_homeland_workshop_click_proof(
+    free_stamina_proof = bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
         stamina_frame,
         frame_id="ws_stamina",
         target=(657.0, 812.0),
@@ -287,7 +287,7 @@ def test_homeland_workshop_permanently_blocks_all_layer_a_hazards() -> None:
     _bind_workshop_ocr(bundle.ocr, frame_id="ws_wh", modal_title="仓库")
     wh_pt = _rect_center(HOMELAND_WAREHOUSE_EXPAND_DIAMOND_RECT)
     assert (
-        bundle.vision.issue_homeland_workshop_click_proof(
+        bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
             wh_frame,
             frame_id="ws_wh",
             target=wh_pt,
@@ -311,7 +311,7 @@ def test_drag_with_context_proof_releases_mouse_up_on_mid_drag_interrupt() -> No
         context_audit_sink=audit,
     )
     _bind_workshop_ocr(bundle.ocr, frame_id="ws_int")
-    proof = bundle.vision.issue_homeland_workshop_drag_proof(
+    proof = bundle.vision.homeland_safety.issue_homeland_workshop_drag_proof(
         ws_frame, frame_id="ws_int", start=(778.0, 937.0), end=(226.5, 937.0)
     )
     assert proof is not None
@@ -1610,7 +1610,7 @@ def test_verify_homeland_workshop_tolerates_shelter_ocr_variants_and_rejects_non
         "homeland_shelter_anchor",
         [OcrLine(shelter_ocr, 0.92, (28, 39, 108, 70))] if shelter_ocr else [],
     )
-    ver = bundle.vision.verify_homeland_workshop(ws_frame, frame_id="ws_ocr_var")
+    ver = bundle.vision.homeland_safety.verify_homeland_workshop(ws_frame, frame_id="ws_ocr_var")
     assert ver.warehouse_anchor_ok is True
     assert ver.shelter_anchor_ok is expected_ok
     assert ver.verified is expected_ok
@@ -1644,25 +1644,25 @@ def test_homeland_same_frame_cache_deduplicates_burst_ocr_and_never_reuses_acros
     bundle.ocr.recognize = _counting_recognize  # type: ignore[method-assign]
 
     # 同一帧 f1：1 次验真 + 10 次点击证明 + 6 次拖拽证明 -> 全部复用同帧缓存，不增加额外 OCR
-    ver1 = bundle.vision.verify_homeland_workshop(f1, frame_id="f1")
+    ver1 = bundle.vision.homeland_safety.verify_homeland_workshop(f1, frame_id="f1")
     assert ver1.verified is True
     calls_after_first_ver = call_count
     assert calls_after_first_ver >= 3
 
     for _ in range(10):
-        proof = bundle.vision.issue_homeland_workshop_click_proof(
+        proof = bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
             f1, frame_id="f1", target=(200.0, 600.0), action_word="产出"
         )
         assert proof is not None
     for _ in range(6):
-        dproof = bundle.vision.issue_homeland_workshop_drag_proof(
+        dproof = bundle.vision.homeland_safety.issue_homeland_workshop_drag_proof(
             f1, frame_id="f1", start=(200.0, 600.0), end=(310.0, 600.0), action_word="drag_merge"
         )
         assert dproof is not None
     assert call_count == calls_after_first_ver
 
     # 换新帧 f2：必须重新验真（绝不跨帧复用）
-    ver2 = bundle.vision.verify_homeland_workshop(f2, frame_id="f2")
+    ver2 = bundle.vision.homeland_safety.verify_homeland_workshop(f2, frame_id="f2")
     assert ver2.verified is True
     assert call_count > calls_after_first_ver
 

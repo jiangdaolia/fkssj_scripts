@@ -70,7 +70,8 @@ def click_radar_with_proof(
     label: str,
 ) -> bool:
     ports = require_ports(ctx)
-    issuer = getattr(ports.vision, "issue_radar_fullscreen_map_proof", None)
+    world_safety = getattr(ports.vision, "world_safety", None)
+    issuer = getattr(world_safety, "issue_radar_fullscreen_map_proof", None)
     clicker = getattr(ports.input_driver, "click_with_context_proof", None)
     if not callable(issuer) or not callable(clicker):
         return False
@@ -88,12 +89,14 @@ def click_radar_with_proof(
 
 
 def classify_overlay(ctx: TaskExecutionContext, frame: CapturedFrame) -> Any:
-    fn = getattr(require_ports(ctx).vision, "classify_world_overlay", None)
+    world_safety = getattr(require_ports(ctx).vision, "world_safety", None)
+    fn = getattr(world_safety, "classify_world_overlay", None)
     return fn(frame.frame_bgr, frame_id=frame.frame_id) if callable(fn) else None
 
 
 def detect_hazards(ctx: TaskExecutionContext, frame: CapturedFrame) -> tuple[Any, ...]:
-    fn = getattr(require_ports(ctx).vision, "detect_layer_a_hazards", None)
+    world_safety = getattr(require_ports(ctx).vision, "world_safety", None)
+    fn = getattr(world_safety, "detect_layer_a_hazards", None)
     if not callable(fn):
         return ()
     try:
@@ -103,7 +106,8 @@ def detect_hazards(ctx: TaskExecutionContext, frame: CapturedFrame) -> tuple[Any
 
 
 def verify_radar(ctx: TaskExecutionContext, frame: CapturedFrame) -> Any:
-    fn = getattr(require_ports(ctx).vision, "verify_radar_fullscreen_map", None)
+    world_safety = getattr(require_ports(ctx).vision, "world_safety", None)
+    fn = getattr(world_safety, "verify_radar_fullscreen_map", None)
     return fn(frame.frame_bgr, frame_id=frame.frame_id) if callable(fn) else None
 
 

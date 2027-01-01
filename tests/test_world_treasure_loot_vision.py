@@ -274,13 +274,13 @@ def test_live_fixtures_treasure_loot_replay_and_entry_proof() -> None:
                 else []
             )
         )
-        proof = pipeline.verify_world_treasure_loot_entry(bgr, frame_id=stem)
+        proof = pipeline.right_col.verify_treasure_loot_entry(bgr, frame_id=stem)
         assert proof is not None
         assert proof.context_kind == "world_treasure_loot_entry"
         assert proof.exempted_zones == frozenset({"right_shop_and_packs_col"})
 
         # 右侧栏滚动证明严格避开 trial_sweep_diamond_btn 且仅豁免 right_shop_and_packs_col
-        scroll_proof = pipeline.verify_world_right_col_scroll(
+        scroll_proof = pipeline.right_col.verify_scroll(
             bgr, start_y=980.0, end_y=720.0, frame_id=f"{stem}_scroll"
         )
         assert scroll_proof is not None
@@ -289,7 +289,7 @@ def test_live_fixtures_treasure_loot_replay_and_entry_proof() -> None:
     # 负样本：纯黑无货轮图标帧严禁签发入口证明
     blank = np.zeros((1674, 894, 3), dtype=np.uint8)
     assert (
-        pipeline.verify_world_treasure_loot_entry(blank, frame_id="neg_blank") is None
+        pipeline.right_col.verify_treasure_loot_entry(blank, frame_id="neg_blank") is None
     )
 
     # 2. 10_treasure_loot_panel: 总览弹窗
@@ -415,7 +415,7 @@ def test_verify_world_treasure_loot_list_close_context_proof() -> None:
             else []
         )
     )
-    proof = pipeline.verify_world_treasure_loot_list_close(frame, frame_id="list_1")
+    proof = pipeline.right_col.verify_treasure_loot_list_close(frame, frame_id="list_1")
     assert proof is not None
     assert proof.x == 825.0 and proof.y == 323.0
     assert proof.exempted_zones == frozenset({"right_shop_and_packs_col"})
@@ -423,7 +423,7 @@ def test_verify_world_treasure_loot_list_close_context_proof() -> None:
     # 非列表页严禁签发
     pipeline.ocr_backend = SimpleNamespace(recognize=lambda crop, **kw: [])
     assert (
-        pipeline.verify_world_treasure_loot_list_close(frame, frame_id="not_list")
+        pipeline.right_col.verify_treasure_loot_list_close(frame, frame_id="not_list")
         is None
     )
 
@@ -446,7 +446,7 @@ def test_verify_world_treasure_loot_entry_ocr_fallback_when_red_dot_lowers_templ
         return []
 
     pipeline.ocr_backend = SimpleNamespace(recognize=_fake_ocr)
-    proof = pipeline.verify_world_treasure_loot_entry(frame, frame_id="red_dot_entry")
+    proof = pipeline.right_col.verify_treasure_loot_entry(frame, frame_id="red_dot_entry")
     assert proof is not None
     assert proof.context_kind == "world_treasure_loot_entry"
     assert 832.0 <= proof.x <= 868.0
@@ -500,12 +500,12 @@ def test_verify_world_treasure_loot_entry_masked_match_over_busy_building_backgr
     pipeline.ocr_backend = SimpleNamespace(recognize=_bottom_only_ocr)
 
     # 1. 正样本：杂乱建筑背景 + 红点下仍必须通过前景掩码通道命中
-    proof = pipeline.verify_world_treasure_loot_entry(frame_pos, frame_id="busy_bg_ship")
+    proof = pipeline.right_col.verify_treasure_loot_entry(frame_pos, frame_id="busy_bg_ship")
     assert proof is not None
     assert abs(proof.x - 830.0) <= 4.0
     assert abs(proof.y - 774.0) <= 4.0
     assert proof.exempted_zones == frozenset({"right_shop_and_packs_col"})
-    diag_pos = pipeline.get_last_treasure_loot_entry_diagnostics()
+    diag_pos = pipeline.right_col.get_last_treasure_loot_diagnostics()
     assert diag_pos["matched_key"] in {
         "treasure_loot_ship_masked",
         "treasure_loot_ship_icon",
@@ -519,10 +519,10 @@ def test_verify_world_treasure_loot_entry_masked_match_over_busy_building_backgr
         ("solid_white", np.full((1674, 894, 3), 255, dtype=np.uint8)),
     ):
         assert (
-            pipeline.verify_world_treasure_loot_entry(neg_frame, frame_id=neg_name)
+            pipeline.right_col.verify_treasure_loot_entry(neg_frame, frame_id=neg_name)
             is None
         )
-        diag_neg = pipeline.get_last_treasure_loot_entry_diagnostics()
+        diag_neg = pipeline.right_col.get_last_treasure_loot_diagnostics()
         assert diag_neg["reason"] == "no_match"
 
 
@@ -543,7 +543,7 @@ def test_verify_world_treasure_loot_entry_ocr_fallback_tolerates_single_char_gli
                 else []
             )
         )
-        proof = pipeline.verify_world_treasure_loot_entry(frame, frame_id="ocr_glitch")
+        proof = pipeline.right_col.verify_treasure_loot_entry(frame, frame_id="ocr_glitch")
         assert proof is not None, f"should match OCR fallback for {good_text!r}"
         assert "treasure_loot_ocr_label" in proof.anchor_scores
         assert 832.0 <= proof.x <= 868.0
@@ -562,8 +562,8 @@ def test_verify_world_treasure_loot_entry_ocr_fallback_tolerates_single_char_gli
             else []
         )
     )
-    assert pipeline.verify_world_treasure_loot_entry(frame, frame_id="ocr_neg") is None
-    diag = pipeline.get_last_treasure_loot_entry_diagnostics()
+    assert pipeline.right_col.verify_treasure_loot_entry(frame, frame_id="ocr_neg") is None
+    diag = pipeline.right_col.get_last_treasure_loot_diagnostics()
     assert "周活动" in diag["right_col_ocr"]
 
 
@@ -668,8 +668,8 @@ def test_verify_world_treasure_loot_entry_high_masked_consensus_low_edge() -> No
         )
     )
 
-    proof = pipeline.verify_world_treasure_loot_entry(frame_pos, frame_id="low_edge_ship")
-    diag = pipeline.get_last_treasure_loot_entry_diagnostics()
+    proof = pipeline.right_col.verify_treasure_loot_entry(frame_pos, frame_id="low_edge_ship")
+    diag = pipeline.right_col.get_last_treasure_loot_diagnostics()
     assert float(diag["edge_at_m"]) < 0.28, f"test fixture should exercise low edge_at_m, got {diag}"
     assert proof is not None, f"expected match under high masked consensus, diag={diag}"
     assert abs(proof.x - 830.0) <= 4.0
@@ -677,7 +677,7 @@ def test_verify_world_treasure_loot_entry_high_masked_consensus_low_edge() -> No
     assert diag["matched_key"] == "treasure_loot_ship_masked"
 
     # 去掉小船的同一高频杂纹负样本严禁误报
-    assert pipeline.verify_world_treasure_loot_entry(bg, frame_id="low_edge_neg") is None
+    assert pipeline.right_col.verify_treasure_loot_entry(bg, frame_id="low_edge_neg") is None
 
     # 实机夹具 02_after_back.png（edge_at_m≈0.1856, max_m≈0.8289）无 OCR 兜底也须直通命中
     for root in (REPO_ROOT / FIXTURE_RELATIVE_DIR, _git_common_dir_fixture_root()):
@@ -687,10 +687,10 @@ def test_verify_world_treasure_loot_entry_high_masked_consensus_low_edge() -> No
         if live_png.is_file():
             live_bgr = cv2.imread(str(live_png))
             assert live_bgr is not None
-            live_proof = pipeline.verify_world_treasure_loot_entry(
+            live_proof = pipeline.right_col.verify_treasure_loot_entry(
                 live_bgr, frame_id="live_02_after_back"
             )
-            live_diag = pipeline.get_last_treasure_loot_entry_diagnostics()
+            live_diag = pipeline.right_col.get_last_treasure_loot_diagnostics()
             assert live_proof is not None, f"live 02_after_back failed: {live_diag}"
             assert abs(live_proof.x - 830.0) <= 4.0
             assert abs(live_proof.y - 774.0) <= 4.0

@@ -143,3 +143,50 @@ def test_top_level_cli_package_split_and_module_entrypoint() -> None:
     assert proc.returncode == 0, proc.stderr or proc.stdout
     for subcmd in ("doctor", "verify-anchors", "scan-factory", "capture-fixture", "run-task"):
         assert subcmd in proc.stdout, f"`python -m backend.cli --help` 缺少子命令 {subcmd}"
+
+
+def test_vision_pipeline_uses_explicit_composition_with_zero_mixins_and_single_primitives() -> None:
+    """ADR-0040 / #362 守卫：视觉管线零 Mixin 继承、零业务验真透传、退役 activity_entry.py 且共享原语单一权威。"""
+    import ast
+
+    from backend.vision.floater_vision import CooldownTracker, FloaterDetector
+    from backend.vision.pipeline import OpenCVVisionPipeline
+    from backend.vision.primitives import (
+        has_red_back_btn,
+        hsv_pixel_ratio,
+        sleep_interruptible_loop,
+    )
+
+    # 1. 彻底移除旧 activity_entry.py Mixin 壳
+    assert not has_retired_python_source(VISION_ROOT / "activity_entry.py"), (
+        "backend/vision/activity_entry.py 必须彻底退役并由 right_col_entry.RightColumnEntryVerifier 取代"
+    )
+
+    # 2. OpenCVVisionPipeline 零 Mixin 多重继承、零根类业务透传
+    assert OpenCVVisionPipeline.__bases__ == (object,)
+    pipeline_src = (VISION_ROOT / "pipeline.py").read_text(encoding="utf-8")
+    tree = ast.parse(pipeline_src, filename="backend/vision/pipeline.py")
+    class_defs = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    assert "FloaterDetector" not in class_defs, "pipeline.py 严禁回潮定义重复 FloaterDetector"
+    assert "CooldownTracker" not in class_defs, "pipeline.py 严禁回潮定义重复 CooldownTracker"
+    assert class_defs["OpenCVVisionPipeline"].bases == [], (
+        "OpenCVVisionPipeline 严禁恢复多重继承 Mixin 基类"
+    )
+
+    # 3. 四个业务安全文件严禁残留 *ContextMixin 类定义
+    for rel_name in ("world_safety.py", "homeland_safety.py", "resident_safety.py"):
+        mod_tree = ast.parse((VISION_ROOT / rel_name).read_text(encoding="utf-8"))
+        mixin_names = [
+            node.name
+            for node in mod_tree.body
+            if isinstance(node, ast.ClassDef) and node.name.endswith("Mixin")
+        ]
+        assert mixin_names == [], f"{rel_name} 严禁残留 Mixin 类：{mixin_names}"
+
+    # 4. 关键共享原语唯一权威定义在 primitives.py 与 floater_vision.py
+    assert FloaterDetector.__module__ == "backend.vision.floater_vision"
+    assert CooldownTracker.__module__ == "backend.vision.floater_vision"
+    assert has_red_back_btn.__module__ == "backend.vision.primitives"
+    assert hsv_pixel_ratio.__module__ == "backend.vision.primitives"
+    assert sleep_interruptible_loop.__module__ == "backend.vision.primitives"
+

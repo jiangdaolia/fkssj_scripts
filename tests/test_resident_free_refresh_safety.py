@@ -128,7 +128,7 @@ def test_resident_free_refresh_proof_issues_once_audits_jsonl_and_blocks_ordinar
     assert len(bundle.raw_input.clicks) == 0
 
     # 2. 同帧多锚点验真签发 resident_free_refresh 强上下文证明
-    proof = bundle.vision.verify_resident_free_refresh(frame, frame_id="f_free")
+    proof = bundle.vision.resident_safety.verify_resident_free_refresh(frame, frame_id="f_free")
     assert proof is not None
     assert proof.context_kind == "resident_free_refresh"
     assert proof.frame_id == "f_free"
@@ -162,8 +162,8 @@ def test_resident_free_refresh_proof_issues_once_audits_jsonl_and_blocks_ordinar
     # 5. 跨帧作废：新帧签发证明后，旧帧未消费证明立即失效
     _register_normal_free_refresh_ocr(bundle.ocr, frame_id="f_old")
     _register_normal_free_refresh_ocr(bundle.ocr, frame_id="f_new")
-    proof_old = bundle.vision.verify_resident_free_refresh(frame, frame_id="f_old")
-    proof_new = bundle.vision.verify_resident_free_refresh(frame, frame_id="f_new")
+    proof_old = bundle.vision.resident_safety.verify_resident_free_refresh(frame, frame_id="f_old")
+    proof_new = bundle.vision.resident_safety.verify_resident_free_refresh(frame, frame_id="f_new")
     assert proof_old is not None and proof_new is not None
     with pytest.raises(ContextProofRejectedError):
         bundle.ports.input_driver.click_with_context_proof(
@@ -183,7 +183,7 @@ def test_resident_free_refresh_rejects_clean_hud_cooldown_paid_ad_and_popup_fram
 
     # 1. 干净主界面
     f_hud = synthesize_clean_hud_frame(store)
-    assert vis.verify_resident_free_refresh(f_hud, frame_id="neg_hud") is None
+    assert vis.resident_safety.verify_resident_free_refresh(f_hud, frame_id="neg_hud") is None
 
     # 2. 冷却态帧（无亮蓝刷新按钮 + 橙黄立即完成 + 协商倒计时）
     f_cd = _build_normal_plaza_frame(store, mode="cooldown", active_tab=0)
@@ -191,7 +191,7 @@ def test_resident_free_refresh_rejects_clean_hud_cooldown_paid_ad_and_popup_fram
     ocr.register("neg_cd", "resident_cooldown_hint", [OcrLine("正在与居民协商改变需求,倒计时:", 0.98)])
     ocr.register("neg_cd", "resident_cooldown_timer", [OcrLine("2分17秒", 0.98)])
     ocr.register("neg_cd", "resident_cooldown_speedup", [OcrLine("立即完成", 0.98)])
-    assert vis.verify_resident_free_refresh(f_cd, frame_id="neg_cd") is None
+    assert vis.resident_safety.verify_resident_free_refresh(f_cd, frame_id="neg_cd") is None
 
     # 3. 含钻石或激励广告字样的刷新按钮（即使外观仍呈蓝色也必须拒签）
     f_norm = _build_normal_plaza_frame(store, mode="normal_green", active_tab=1)
@@ -205,7 +205,7 @@ def test_resident_free_refresh_rejects_clean_hud_cooldown_paid_ad_and_popup_fram
         _register_normal_free_refresh_ocr(
             ocr, frame_id=fid, refresh_label=bad_refresh_label
         )
-        assert vis.verify_resident_free_refresh(f_norm, frame_id=fid) is None, (
+        assert vis.resident_safety.verify_resident_free_refresh(f_norm, frame_id=fid) is None, (
             f"Expected rejection for refresh_label={bad_refresh_label!r}"
         )
 
@@ -213,22 +213,22 @@ def test_resident_free_refresh_rejects_clean_hud_cooldown_paid_ad_and_popup_fram
     _register_normal_free_refresh_ocr(
         ocr, frame_id="neg_cd_hint", cooldown_hint="正在与居民协商改变需求,倒计时:"
     )
-    assert vis.verify_resident_free_refresh(f_norm, frame_id="neg_cd_hint") is None
+    assert vis.resident_safety.verify_resident_free_refresh(f_norm, frame_id="neg_cd_hint") is None
 
     _register_normal_free_refresh_ocr(
         ocr, frame_id="neg_cd_timer", cooldown_timer="7分21秒"
     )
-    assert vis.verify_resident_free_refresh(f_norm, frame_id="neg_cd_timer") is None
+    assert vis.resident_safety.verify_resident_free_refresh(f_norm, frame_id="neg_cd_timer") is None
 
     _register_normal_free_refresh_ocr(
         ocr, frame_id="neg_speedup_txt", cooldown_speedup="立即完成"
     )
-    assert vis.verify_resident_free_refresh(f_norm, frame_id="neg_speedup_txt") is None
+    assert vis.resident_safety.verify_resident_free_refresh(f_norm, frame_id="neg_speedup_txt") is None
 
     # 5. 物品详情浮层遮挡态（含黄色购买按钮禁区）必须拒签
     f_popup = _build_normal_plaza_frame(store, mode="popup", active_tab=0)
     _register_normal_free_refresh_ocr(ocr, frame_id="neg_popup")
-    assert vis.verify_resident_free_refresh(f_popup, frame_id="neg_popup") is None
+    assert vis.resident_safety.verify_resident_free_refresh(f_popup, frame_id="neg_popup") is None
 
 
 def test_resident_free_refresh_and_popup_detector_share_025_threshold_no_blind_spot() -> None:
@@ -257,9 +257,9 @@ def test_resident_free_refresh_and_popup_detector_share_025_threshold_no_blind_s
 
     _register_normal_free_refresh_ocr(ocr, frame_id="neg_popup_030")
     assert is_resident_item_popup_open(f_borderline) is True
-    assert vis.verify_resident_free_refresh(f_borderline, frame_id="neg_popup_030") is None
+    assert vis.resident_safety.verify_resident_free_refresh(f_borderline, frame_id="neg_popup_030") is None
     assert (
-        vis.get_last_resident_free_refresh_diagnostics().get("reason")
+        vis.resident_safety.get_last_resident_free_refresh_diagnostics().get("reason")
         == "item_popup_buy_hazard"
     )
 
@@ -334,10 +334,10 @@ def test_resident_free_refresh_live_21_frame_replay_zero_skipped() -> None:
     )
 
     for fid, img in frames.items():
-        proof = vis.verify_resident_free_refresh(img, frame_id=fid)
+        proof = vis.resident_safety.verify_resident_free_refresh(img, frame_id=fid)
         if fid in positive_ids:
             assert proof is not None, (
-                f"Expected proof for positive frame {fid}, diag={vis.get_last_resident_free_refresh_diagnostics()}"
+                f"Expected proof for positive frame {fid}, diag={vis.resident_safety.get_last_resident_free_refresh_diagnostics()}"
             )
             assert proof.context_kind == "resident_free_refresh"
             assert proof.exempted_zones == frozenset({"resident_active_refresh"})
