@@ -13,6 +13,10 @@ from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import EntryVerificationResult
+from backend.engine.modules.battle._challenge_vision import (
+    parse_challenge_tickets,
+    parse_self_rank,
+)
 from backend.engine.modules.battle._trial_layout import (
     CHALLENGE_BOTTOM_TAB_PT,
     RED_BACK_PT,
@@ -87,12 +91,10 @@ LEAGUE_CONGRATS_KEYWORDS: tuple[str, ...] = (
 
 _ACCUMULATED_LABELED_RE = re.compile(r"累积收益\s*[:：]?\s*(\d+)\s*/\s*(\d+)")
 _ACCUMULATED_RATIO_RE = re.compile(r"(?<!\d)(\d+)\s*/\s*(\d{3,})(?!\d)")
-_TICKET_RATIO_RE = re.compile(r"(?<!\d)(\d{1,2})\s*/\s*(\d{1,2})(?!\d)")
 _POWER_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(亿|万)?")
 _HOURLY_RATE_RE = re.compile(r"(\d+)\s*/\s*小时")
 _COIN_INT_RE = re.compile(r"(?<!\d)(\d{1,9})(?!\d)")
 _DAN_RE = re.compile(r"本组段位\s*[:：]\s*([^\s:：/]+)")
-_SELF_RANK_RE = re.compile(r"我的排名\s*[:：]?\s*(\d+)")
 _SELF_SCORE_RE = re.compile(r"积分\s*[:：]?\s*(\d+)")
 
 
@@ -147,15 +149,8 @@ def parse_league_accumulated(text: str) -> tuple[int, int] | None:
 
 
 def parse_league_tickets(text: str) -> tuple[int, int] | None:
-    """解析跨服积分赛挑战券比例（例如 `0/10`、`1/10`、`10/10`）。"""
-    cleaned = str(text or "").replace(",", "").replace("，", "").strip()
-    if not cleaned:
-        return None
-    for m in _TICKET_RATIO_RE.finditer(cleaned):
-        cur, cap = int(m.group(1)), int(m.group(2))
-        if 1 <= cap <= 50 and 0 <= cur <= cap:
-            return cur, cap
-    return None
+    """解析跨服积分赛挑战券比例（例如 `0/10`、`1/10`、`10/10`，委托挑战域共享解析原语）。"""
+    return parse_challenge_tickets(text, allow_overflow=False)
 
 
 def parse_league_power(text: str) -> int | None:
@@ -232,12 +227,11 @@ def parse_league_dan(text: str) -> str | None:
 
 
 def parse_league_self_rank_and_score(text: str) -> tuple[str | None, str | None]:
-    """解析底部个人栏「我的排名: 10」与「积分 1255」。"""
+    """解析底部个人栏「我的排名: 10」与「积分 1255」（排名解析委托挑战域共享原语）。"""
     cleaned = str(text or "").replace(",", "").replace("，", "").strip()
     if not cleaned:
         return None, None
-    rank_m = _SELF_RANK_RE.search(cleaned)
-    rank_text = rank_m.group(1) if rank_m else None
+    rank_text = parse_self_rank(cleaned)
     score_m = _SELF_SCORE_RE.search(cleaned)
     score_text = score_m.group(1) if score_m else None
     if score_text is None and "积分" in cleaned:

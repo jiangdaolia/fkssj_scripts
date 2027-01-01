@@ -1,27 +1,9 @@
-"""联盟募兵玩法模块 `guild.order`（ADR-0006 / ADR-0007 / ADR-0009 / ADR-0014 / ADR-0027）。
-
-职责：
-- 暴露一等自治任务单元 `guild.order:recruit`（`demand_source="guild"`, `establishes_reservation=True`,
-  `preemptible=True`, `finish_scope=FinishScope.DAILY`, `requires_facts=("island.factory:snapshot",)`）；
-- 联盟大厅 / 城市列表（支持 3×3 网格动态定位推荐城）/ 推荐城市募兵弹窗强正交进场验真；
-- 整行分数区 OCR 自适应 1/2/3/4+ 任意数量募兵槽位（不再依赖 4 张种子物品图标模板），
-  配合中心核 `TM_CCOEFF_NORMED` 复核杜绝浅紫背景误匹配为「衣服」；
-- 物理齐备且无高优禁耗品冲突时直接整单提交；存在未收录物品缺货时点击「募兵」唤起「所需产品不足」弹窗，
-  复用 `_shortage_modal.py` 一屏按 179 词典解析 `<物品名>还需: <净缺口>` 并经 `VerifiedAnchorProof`
-  安全关闭，按 ADR-0027 总需量口径写入 `ModuleDemandTable` 并进入 `waiting_schedule` 定时重检；
-- 槽位分数读取失败或缺货弹窗解析失败一律返回 `degraded` 触发降级留证，绝不静默伪报「无单可交」；
-- 多层弹窗自内向外幂等规范撤退（缺货弹窗 → 募兵弹窗 → 城市列表 → 联盟大厅回主界面）；
-- 向「联盟」复合卡片仅贡献「联盟募兵」独立 section。
-"""
+"""联盟募兵一等自治任务与薄宿主模块（`guild.order` → `guild.order:recruit`）。"""
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from typing import Any
-
-import cv2
-import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
@@ -44,7 +26,23 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.modules.guild.order.card import build_guild_order_card
+from backend.engine.modules.guild.order.vision import (
+    ALLIANCE_BOTTOM_TAB_PT,
+    ALLIANCE_CITIES_CLOSE_X_PT,
+    ALLIANCE_CITIES_ENTRY_PT,
+    ALLIANCE_CITIES_TITLE_ROI,
+    FACT_FACTORY_SNAPSHOT,
+    GUILD_DEMAND_HEADER_ROI,
+    GUILD_SUBMIT_BTN_PT,
+    GUILD_SUBMIT_BTN_ROI,
+    find_recommended_city,
+    parse_and_close_shortage_modal,
+    read_guild_slots,
+    resolve_guild_settings,
+    slots_signature,
+)
+from backend.engine.pipeline_types import GuildFulfillmentResult, GuildSlotSnapshot
 from backend.engine.shared.fulfillment import (
     build_demand_recheck_waiting_draft,
     build_modal_table_demands,
@@ -54,10 +52,8 @@ from backend.engine.shared.fulfillment import (
     set_consumer_demands,
 )
 from backend.engine.shared.modals import (
-    close_shortage_modal_verified,
     dismiss_shortage_modal_if_present,
     is_shortage_modal_open,
-    read_shortage_modal_deficits,
 )
 from backend.engine.shared.navigation import withdraw_via_red_back_to_clean_hud
 from backend.engine.shared.time_utils import live_now_ms
@@ -71,302 +67,10 @@ from backend.engine.shared.vision_io import (
     ocr_roi,
     post_click_settle_s as _settle_s,
     raise_if_interrupted,
-    require_ports,
     safe_click,
     sync_daily_ledger_to_ctx as _sync_daily_ledger,
 )
-from backend.engine.pipeline_types import (
-    GuildFulfillmentResult,
-    GuildSlotSnapshot,
-)
-from backend.vision.calibration import crop_ref
-from backend.vision.pipeline import (
-    green_pixel_ratio,
-    has_red_numerator,
-    parse_fraction,
-)
 from backend.vision.ports import CapturedFrame
-
-# ---------------------------------------------------------------------------
-# 联盟募兵专属 ROI 与点击坐标（基准 894×1674，严禁点击物品图标，100% 避开付费黑名单）
-# ---------------------------------------------------------------------------
-
-ALLIANCE_BOTTOM_TAB_PT: tuple[float, float] = (643.0, 1610.0)
-ALLIANCE_CITIES_ENTRY_PT: tuple[float, float] = (290.0, 480.0)
-ALLIANCE_CITIES_CLOSE_X_PT: tuple[float, float] = (826.0, 334.0)
-ALLIANCE_CITIES_TITLE_ROI: tuple[int, int, int, int] = (200, 300, 700, 420)
-ALLIANCE_REC_CITY_CARD_PT: tuple[float, float] = (185.0, 550.0)
-ALLIANCE_REC_BADGE_ROI: tuple[int, int, int, int] = (55, 570, 115, 630)
-# 联盟城市列表可见 3×3 城市卡片坐标与左侧推荐绿标 ROI（首项固定对齐左上推荐首格）
-ALLIANCE_CITY_GRID_CELLS: tuple[tuple[tuple[float, float], tuple[int, int, int, int]], ...] = (
-    ((185.0, 550.0), (55, 570, 115, 630)),
-    ((447.0, 550.0), (323, 570, 383, 630)),
-    ((710.0, 550.0), (591, 570, 651, 630)),
-    ((185.0, 870.0), (55, 890, 115, 950)),
-    ((447.0, 870.0), (323, 890, 383, 950)),
-    ((710.0, 870.0), (591, 890, 651, 950)),
-    ((185.0, 1190.0), (55, 1210, 115, 1270)),
-    ((447.0, 1190.0), (323, 1210, 383, 1270)),
-    ((710.0, 1190.0), (591, 1210, 651, 1270)),
-)
-GUILD_DEMAND_HEADER_ROI: tuple[int, int, int, int] = (70, 900, 830, 960)
-GUILD_FRACTION_ROW_ROI: tuple[int, int, int, int] = (70, 1070, 825, 1140)
-GUILD_SUBMIT_BTN_ROI: tuple[int, int, int, int] = (300, 1315, 595, 1425)
-GUILD_SLOT_XS: tuple[int, int, int] = (256, 447, 634)
-GUILD_ICON_CY = 1020
-# 落在蓝色「募兵」按钮下半区（y=1380，安全半径 6px -> y>=1374），严格避开 shortage_modal_buy_diamond (y2=1350)
-GUILD_SUBMIT_BTN_PT: tuple[float, float] = (447.0, 1380.0)
-GUILD_TEMPLATE_CCOEFF_MIN: float = 0.45
-
-FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
-DEFAULT_GUILD_DAILY_LIMIT = 5
-
-_FRACTION_TOKEN_RE = re.compile(r"(\d[\d,，]*)\s*[/／]\s*(\d[\d,，]*)")
-
-
-def _resolve_guild_settings(view_or_ctx: Any) -> dict[str, Any]:
-    proj = getattr(view_or_ctx, "projection", None)
-    if proj is not None and getattr(proj, "guild_recruitment", None) is not None:
-        gr = proj.guild_recruitment
-        return {
-            "enabled": bool(gr.enabled),
-            "effective_daily_limit": max(1, int(gr.effective_daily_limit)),
-            "require_recommended_city": bool(gr.require_recommended_city),
-            "decompose_shortage_to_factory": bool(gr.decompose_shortage_to_factory),
-            "shortage_action": str(gr.shortage_action),
-        }
-    gcfg = view_or_ctx.get_config_slice("guild")
-    if not isinstance(gcfg, Mapping):
-        return {
-            "enabled": False,
-            "effective_daily_limit": DEFAULT_GUILD_DAILY_LIMIT,
-            "require_recommended_city": True,
-            "decompose_shortage_to_factory": True,
-            "shortage_action": "produce",
-        }
-    enabled = bool(gcfg.get("enabled", False)) and bool(gcfg.get("order", False))
-    try:
-        raw_lim = int(gcfg.get("orderDailyLimit", 0) or 0)
-    except (TypeError, ValueError):
-        raw_lim = 0
-    eff_lim = raw_lim if raw_lim > 0 else DEFAULT_GUILD_DAILY_LIMIT
-    shortage_action = str(gcfg.get("orderShortage") or "produce").strip()
-    return {
-        "enabled": enabled,
-        "effective_daily_limit": max(1, eff_lim),
-        "require_recommended_city": bool(gcfg.get("orderRecommendedOnly", True)),
-        "decompose_shortage_to_factory": shortage_action != "aid",
-        "shortage_action": shortage_action,
-    }
-
-
-def _identify_verified_guild_item(
-    ports: Any,
-    frame_bgr: np.ndarray,
-    icon_roi: tuple[int, int, int, int],
-) -> str | None:
-    """尽力匹配募兵槽位图标，并用中心 70% 核 `TM_CCOEFF_NORMED >= 0.45` 复核防误匹配。
-
-    杜绝浅紫色募兵卡片背景被 `TM_SQDIFF_NORMED` 误判为「衣服」；模板库未收录的物品安全返回 `None`。
-    """
-    vision = getattr(ports, "vision", None)
-    if vision is None:
-        return None
-    match = vision.identify_item_in_roi(
-        frame_bgr, icon_roi, panel="guild", min_margin=0.06
-    )
-    if match is None or not getattr(match, "matched", True) or not match.item_name:
-        return None
-    store = getattr(vision, "template_store", None)
-    if store is None or not hasattr(store, "get_item_template"):
-        return match.item_name
-    try:
-        tpl_entry = store.get_item_template(match.item_name)
-    except Exception:
-        return match.item_name
-    if getattr(tpl_entry, "alpha_mask", None) is not None:
-        return match.item_name
-    tpl_bgr = getattr(tpl_entry, "image_bgr", None)
-    if tpl_bgr is None or tpl_bgr.size == 0 or tpl_bgr.ndim != 3:
-        return match.item_name
-    th, tw = tpl_bgr.shape[:2]
-    my, mx = int(round(th * 0.15)), int(round(tw * 0.15))
-    core = tpl_bgr[my : th - my, mx : tw - mx]
-    if core.size == 0:
-        return match.item_name
-    scale = float(getattr(match, "scale", 0.85) or 0.85)
-    sw = max(4, int(round(core.shape[1] * scale)))
-    sh = max(4, int(round(core.shape[0] * scale)))
-    roi_bgr = crop_ref(frame_bgr, *icon_roi)
-    if roi_bgr is None or roi_bgr.shape[0] < sh or roi_bgr.shape[1] < sw:
-        return None
-    scaled_core = cv2.resize(core, (sw, sh), interpolation=cv2.INTER_AREA)
-    res = cv2.matchTemplate(roi_bgr, scaled_core, cv2.TM_CCOEFF_NORMED)
-    _, max_val, _, _ = cv2.minMaxLoc(res)
-    if not np.isfinite(float(max_val)) or float(max_val) < GUILD_TEMPLATE_CCOEFF_MIN:
-        return None
-    return match.item_name
-
-
-def _read_guild_slots(
-    ctx: TaskExecutionContext | CycleContext,
-    frame: CapturedFrame,
-) -> list[GuildSlotSnapshot]:
-    """自适应读取联盟募兵 1/2/3/4+ 任意数量槽位的 `<拥有>/<需求>`、红字缺货态与尽力图标名。
-
-    优先单次整行 OCR `GUILD_FRACTION_ROW_ROI`（不受槽位个数与间距变化影响）；
-    若离线旧单测未注册 `guild_fraction_row`，自动回退 `guild_slot_0..2` 兼容路径。
-    """
-    ports = require_ports(ctx)
-    row_lines = ocr_roi(
-        ctx, frame, GUILD_FRACTION_ROW_ROI, roi_name="guild_fraction_row"
-    )
-    row_tokens: list[tuple[float, tuple[int, int, int, int], int, int]] = []
-    rx1, ry1, rx2, ry2 = GUILD_FRACTION_ROW_ROI
-    for line_idx, line in enumerate(row_lines):
-        text = line.text or ""
-        matches = list(_FRACTION_TOKEN_RE.finditer(text))
-        if not matches:
-            continue
-        bbox = line.bbox
-        if bbox is not None and len(matches) == 1:
-            abs_x1 = max(rx1, rx1 + int(bbox[0]))
-            abs_y1 = max(ry1, ry1 + int(bbox[1]))
-            abs_x2 = min(rx2, rx1 + int(bbox[2]))
-            abs_y2 = min(ry2, ry1 + int(bbox[3]))
-            if abs_x2 <= abs_x1:
-                abs_x1, abs_x2 = rx1, rx2
-            if abs_y2 <= abs_y1:
-                abs_y1, abs_y2 = ry1, ry2
-            x_center_ref = (float(abs_x1) + float(abs_x2)) / 2.0
-            row_tokens.append(
-                (
-                    x_center_ref,
-                    (abs_x1, abs_y1, abs_x2, abs_y2),
-                    int(matches[0].group(1).replace(",", "").replace("，", "")),
-                    int(matches[0].group(2).replace(",", "").replace("，", "")),
-                )
-            )
-        else:
-            line_x1 = rx1 + int(bbox[0]) if bbox is not None else rx1
-            line_x2 = rx1 + int(bbox[2]) if bbox is not None else rx2
-            line_y1 = max(ry1, ry1 + int(bbox[1])) if bbox is not None else ry1
-            line_y2 = min(ry2, ry1 + int(bbox[3])) if bbox is not None else ry2
-            span_w = max(1.0, float(line_x2 - line_x1))
-            seg_w = span_w / float(len(matches))
-            for m_idx, m in enumerate(matches):
-                seg_x1 = int(round(line_x1 + m_idx * seg_w))
-                seg_x2 = int(round(line_x1 + (m_idx + 1) * seg_w))
-                x_center_ref = (float(seg_x1) + float(seg_x2)) / 2.0
-                row_tokens.append(
-                    (
-                        x_center_ref + line_idx * 0.01,
-                        (max(rx1, seg_x1), line_y1, min(rx2, max(seg_x1 + 1, seg_x2)), line_y2),
-                        int(m.group(1).replace(",", "").replace("，", "")),
-                        int(m.group(2).replace(",", "").replace("，", "")),
-                    )
-                )
-
-    if row_tokens:
-        row_tokens.sort(key=lambda item: item[0])
-        slots: list[GuildSlotSnapshot] = []
-        for idx, (cx_ref, abs_box, owned, need) in enumerate(row_tokens):
-            sx = int(round(max(70.0, min(824.0, cx_ref))))
-            icon_roi = (sx - 64, GUILD_ICON_CY - 64, sx + 64, GUILD_ICON_CY + 64)
-            item_name = _identify_verified_guild_item(ports, frame.frame_bgr, icon_roi)
-            red = has_red_numerator(crop_ref(frame.frame_bgr, *abs_box))
-            sufficient = bool(need > 0 and owned >= need and not red)
-            slots.append(
-                GuildSlotSnapshot(
-                    slot_index=idx,
-                    item_name=item_name,
-                    owned=owned,
-                    need=need,
-                    sufficient=sufficient,
-                    red_numerator=red,
-                )
-            )
-        return slots
-
-    # 兼容回退路径：离线旧单测仅注册 guild_slot_0..2
-    fallback_slots: list[GuildSlotSnapshot] = []
-    for idx, sx in enumerate(GUILD_SLOT_XS):
-        icon_roi = (sx - 64, GUILD_ICON_CY - 64, sx + 64, GUILD_ICON_CY + 64)
-        item_name = _identify_verified_guild_item(ports, frame.frame_bgr, icon_roi)
-        frac_roi_box = (sx - 65, 1075, sx + 65, 1135)
-        frac_lines = ocr_roi(ctx, frame, frac_roi_box, roi_name=f"guild_slot_{idx}")
-        frac = parse_fraction("".join(line.text for line in frac_lines))
-        red = has_red_numerator(crop_ref(frame.frame_bgr, *frac_roi_box))
-        owned = frac[0] if frac is not None else None
-        need = frac[1] if frac is not None else None
-        sufficient = bool(
-            owned is not None
-            and need is not None
-            and need > 0
-            and owned >= need
-            and not red
-        )
-        fallback_slots.append(
-            GuildSlotSnapshot(
-                slot_index=idx,
-                item_name=item_name,
-                owned=owned,
-                need=need,
-                sufficient=sufficient,
-                red_numerator=red,
-            )
-        )
-    return fallback_slots
-
-
-def _find_recommended_city(
-    ctx: TaskExecutionContext | CycleContext,
-    cities_frame: CapturedFrame,
-) -> tuple[bool, tuple[float, float], str]:
-    """扫描联盟城市列表可见 3×3 网格，定位带推荐绿标/「推荐」字样的城市卡片坐标。"""
-    first_card_pt, first_badge_roi = ALLIANCE_CITY_GRID_CELLS[0]
-    first_crop = crop_ref(cities_frame.frame_bgr, *first_badge_roi)
-    badge_ocr = "".join(
-        line.text
-        for line in ocr_roi(
-            ctx, cities_frame, first_badge_roi, roi_name="guild_recommended_badge"
-        )
-    )
-    if (green_pixel_ratio(first_crop) > 0.10) or ("推荐" in badge_ocr):
-        return True, first_card_pt, badge_ocr
-
-    for card_pt, badge_roi in ALLIANCE_CITY_GRID_CELLS[1:]:
-        cell_crop = crop_ref(cities_frame.frame_bgr, *badge_roi)
-        if green_pixel_ratio(cell_crop) > 0.10:
-            return True, card_pt, badge_ocr
-
-    return False, first_card_pt, badge_ocr
-
-
-_build_guild_modal_table_demands = build_modal_table_demands
-
-
-def _parse_and_close_shortage_modal(
-    ctx: TaskExecutionContext | CycleContext,
-    modal_frame: CapturedFrame,
-    *,
-    close_label: str,
-) -> tuple[dict[str, int], list[str], bool]:
-    """解析「所需产品不足」弹窗全部缺口官方物品名并安全关闭弹窗。"""
-    deficits, invalid_entries = read_shortage_modal_deficits(
-        ctx,
-        modal_frame,
-        roi_name="guild_shortage_list",
-        save_crop_tag="guild_shortage",
-    )
-    closed = close_shortage_modal_verified(ctx, modal_frame, label=close_label)
-    if not closed:
-        closed = dismiss_shortage_modal_if_present(ctx, modal_frame, label=close_label)
-    return deficits, invalid_entries, closed
-
-
-def _slots_signature(slots: list[GuildSlotSnapshot]) -> tuple[tuple[str | None, int | None, int | None], ...]:
-    return tuple((s.item_name, s.owned, s.need) for s in slots)
 
 
 class GuildOrderRecruitTask(BaseAutonomousTask):
@@ -420,7 +124,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         self._module_id = module_id
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
-        gr = _resolve_guild_settings(view)
+        gr = resolve_guild_settings(view)
         if not gr["enabled"]:
             return TaskEligibility.disabled("网页配置开关未开启")
         completed_today = int(view.daily_ledger.get("guildOrdersCompleted", 0) or 0)
@@ -437,7 +141,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         _ = session
         raise_if_interrupted(ctx)
         wait_s = _settle_s(ctx)
-        gr = _resolve_guild_settings(ctx)
+        gr = resolve_guild_settings(ctx)
 
         safe_click(
             ctx,
@@ -467,7 +171,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             if _match_anchor(ctx, cities_frame, aname):
                 cities_anchors.append(aname)
 
-        has_recommended, rec_city_pt, badge_ocr = _find_recommended_city(
+        has_recommended, rec_city_pt, badge_ocr = find_recommended_city(
             ctx, cities_frame
         )
 
@@ -530,7 +234,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             kw in header_text for kw in ("物资需求", "刷新", "需求")
         ) or ("募兵" in btn_text)
 
-        probed_slots = _read_guild_slots(ctx, recruit_frame)
+        probed_slots = read_guild_slots(ctx, recruit_frame)
         any_valid_fraction = any(
             (s.owned is not None and s.need is not None and s.need > 0)
             for s in probed_slots
@@ -560,6 +264,44 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             },
         )
 
+    async def _record_verified_submit(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        known_needed_totals: Mapping[str, int],
+        completed_today: int,
+        daily_limit: int,
+        before_sig: tuple[tuple[str | None, int | None, int | None], ...],
+        after_sig: tuple[tuple[str | None, int | None, int | None], ...],
+        frame_id: str,
+        action_evidences: list[ActionEvidence],
+    ) -> int:
+        """提交验证通过后统一扣减库存、累增日台账并追加正交动作证据。"""
+        for it, qty in known_needed_totals.items():
+            record_consumer_stock_spent(ctx, "guild", it, qty)
+        new_completed = completed_today + 1
+        if ctx.sink is not None:
+            await ctx.sink.increment_guild_orders_completed(
+                ctx.account_id,
+                1,
+                now_ms=live_now_ms(ctx),
+            )
+        updated_dl = dict(ctx.daily_ledger)
+        updated_dl["guildOrdersCompleted"] = new_completed
+        _sync_daily_ledger(ctx, updated_dl)
+        action_evidences.append(
+            ActionEvidence(
+                kind="guild_order_submitted",
+                summary=f"联盟募兵提交第 {new_completed}/{daily_limit} 单",
+                before=before_sig,
+                after=after_sig,
+                delta=1,
+                verified=True,
+                frame_id=frame_id,
+            )
+        )
+        return new_completed
+
     async def execute(
         self,
         ctx: TaskExecutionContext,
@@ -571,7 +313,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         raise_if_interrupted(ctx)
         task_id = self.descriptor.task_id
         wait_s = _settle_s(ctx)
-        gr = _resolve_guild_settings(ctx)
+        gr = resolve_guild_settings(ctx)
 
         now_ms = live_now_ms(ctx)
         if ctx.sink is not None:
@@ -660,7 +402,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         max_in_panel_rounds = max(1, gr["effective_daily_limit"] - completed_today + 1)
         for _round_idx in range(max_in_panel_rounds):
             raise_if_interrupted(ctx)
-            slots = cached_slots if cached_slots is not None else _read_guild_slots(ctx, current_frame)
+            slots = cached_slots if cached_slots is not None else read_guild_slots(ctx, current_frame)
             cached_slots = None
             for s in slots:
                 if s.item_name and s.owned is not None:
@@ -698,7 +440,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 and not yielded_by_higher_priority
                 and completed_today < gr["effective_daily_limit"]
             ):
-                before_sig = _slots_signature(slots)
+                before_sig = slots_signature(slots)
                 before_frame = current_frame
                 safe_click(
                     ctx,
@@ -718,14 +460,14 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                             shortage_dismissed += 1
                         pending_needed_totals = dict(known_needed_totals)
                     else:
-                        deficits, invalid_entries, closed = _parse_and_close_shortage_modal(
+                        deficits, invalid_entries, closed = parse_and_close_shortage_modal(
                             ctx,
                             post_frame,
                             close_label="task:guild:shortage_modal_close",
                         )
                         if closed:
                             shortage_dismissed += 1
-                        modal_totals = _build_guild_modal_table_demands(ctx, deficits)
+                        modal_totals = build_modal_table_demands(ctx, deficits)
                         if modal_totals:
                             pending_needed_totals = modal_totals
                         elif gr["decompose_shortage_to_factory"]:
@@ -738,56 +480,35 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                             wait_recheck_without_demands = True
                     break
 
-                # 正交状态跃迁验证：提交后库存扣减/槽位刷新变化 或 画面发生显著变化
-                after_slots = _read_guild_slots(ctx, post_frame)
-                after_sig = _slots_signature(after_slots)
+                after_slots = read_guild_slots(ctx, post_frame)
+                after_sig = slots_signature(after_slots)
                 submit_mad = _frame_mad(before_frame.frame_bgr, post_frame.frame_bgr)
-                transition_verified = bool(after_sig != before_sig or submit_mad >= 3.0)
-
-                if not transition_verified:
+                if not bool(after_sig != before_sig or submit_mad >= 3.0):
                     no_change_attempts += 1
                     cached_slots = after_slots
                     if no_change_attempts >= 3:
                         break
                     continue
 
-                for it, qty in known_needed_totals.items():
-                    record_consumer_stock_spent(ctx, "guild", it, qty)
-                completed_today += 1
-                submitted_in_visit += 1
-                if ctx.sink is not None:
-                    await ctx.sink.increment_guild_orders_completed(
-                        ctx.account_id,
-                        1,
-                        now_ms=live_now_ms(ctx),
-                    )
-                updated_dl = dict(ctx.daily_ledger)
-                updated_dl["guildOrdersCompleted"] = completed_today
-                _sync_daily_ledger(ctx, updated_dl)
-
-                action_evidences.append(
-                    ActionEvidence(
-                        kind="guild_order_submitted",
-                        summary=f"联盟募兵提交第 {completed_today}/{gr['effective_daily_limit']} 单",
-                        before=before_sig,
-                        after=after_sig,
-                        delta=1,
-                        verified=True,
-                        frame_id=post_frame.frame_id,
-                    )
+                completed_today = await self._record_verified_submit(
+                    ctx,
+                    known_needed_totals=known_needed_totals,
+                    completed_today=completed_today,
+                    daily_limit=gr["effective_daily_limit"],
+                    before_sig=before_sig,
+                    after_sig=after_sig,
+                    frame_id=post_frame.frame_id,
+                    action_evidences=action_evidences,
                 )
+                submitted_in_visit += 1
 
                 if completed_today >= gr["effective_daily_limit"]:
                     hit_daily_limit = True
                     pending_needed_totals = {}
                     break
-
-                # 单次提交落账后安全检查点：响应高优跨档软抢占
                 if ctx.should_preempt():
                     preempted_now = True
                     break
-
-                # 复用已读取的下一单槽位，避免重复识别
                 cached_slots = after_slots
                 continue
 
@@ -796,7 +517,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 if all_items_identified:
                     pending_needed_totals = dict(known_needed_totals)
                 elif (not all_physically_ok) and gr["decompose_shortage_to_factory"]:
-                    # 高优礼让且物理缺货时，同样可经缺货弹窗补齐缺口登记
                     safe_click(
                         ctx,
                         GUILD_SUBMIT_BTN_PT[0],
@@ -808,21 +528,20 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                     modal_frame = capture_frame(ctx)
                     current_frame = modal_frame
                     if is_shortage_modal_open(ctx, modal_frame):
-                        deficits, _inv, closed = _parse_and_close_shortage_modal(
+                        deficits, _inv, closed = parse_and_close_shortage_modal(
                             ctx,
                             modal_frame,
                             close_label="task:guild:shortage_modal_close",
                         )
                         if closed:
                             shortage_dismissed += 1
-                        pending_needed_totals = _build_guild_modal_table_demands(ctx, deficits)
+                        pending_needed_totals = build_modal_table_demands(ctx, deficits)
                     if not pending_needed_totals:
                         wait_recheck_without_demands = True
                 else:
                     wait_recheck_without_demands = True
                 break
 
-            # 物理缺货路径：全部图标已知则零点击直接写表；存在未知图标时走「所需产品不足」弹窗一屏 179 词典读缺口
             if all_items_identified:
                 pending_needed_totals = dict(known_needed_totals)
                 break
@@ -832,7 +551,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 wait_recheck_without_demands = True
                 break
 
-            before_sig = _slots_signature(slots)
+            before_sig = slots_signature(slots)
             before_frame = current_frame
             safe_click(
                 ctx,
@@ -845,14 +564,14 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             modal_frame = capture_frame(ctx)
             current_frame = modal_frame
             if is_shortage_modal_open(ctx, modal_frame):
-                deficits, invalid_entries, closed = _parse_and_close_shortage_modal(
+                deficits, invalid_entries, closed = parse_and_close_shortage_modal(
                     ctx,
                     modal_frame,
                     close_label="task:guild:shortage_modal_close",
                 )
                 if closed:
                     shortage_dismissed += 1
-                modal_totals = _build_guild_modal_table_demands(ctx, deficits)
+                modal_totals = build_modal_table_demands(ctx, deficits)
                 if modal_totals:
                     pending_needed_totals = modal_totals
                 else:
@@ -862,35 +581,21 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                     )
                 break
 
-            # 若误判缺货实际已整单提交，则按正向跃迁补记账；否则明确失败降级留证
-            after_slots = _read_guild_slots(ctx, modal_frame)
-            after_sig = _slots_signature(after_slots)
+            after_slots = read_guild_slots(ctx, modal_frame)
+            after_sig = slots_signature(after_slots)
             submit_mad = _frame_mad(before_frame.frame_bgr, modal_frame.frame_bgr)
             if after_sig != before_sig or submit_mad >= 3.0:
-                for it, qty in known_needed_totals.items():
-                    record_consumer_stock_spent(ctx, "guild", it, qty)
-                completed_today += 1
-                submitted_in_visit += 1
-                if ctx.sink is not None:
-                    await ctx.sink.increment_guild_orders_completed(
-                        ctx.account_id,
-                        1,
-                        now_ms=live_now_ms(ctx),
-                    )
-                updated_dl = dict(ctx.daily_ledger)
-                updated_dl["guildOrdersCompleted"] = completed_today
-                _sync_daily_ledger(ctx, updated_dl)
-                action_evidences.append(
-                    ActionEvidence(
-                        kind="guild_order_submitted",
-                        summary=f"联盟募兵提交第 {completed_today}/{gr['effective_daily_limit']} 单",
-                        before=before_sig,
-                        after=after_sig,
-                        delta=1,
-                        verified=True,
-                        frame_id=modal_frame.frame_id,
-                    )
+                completed_today = await self._record_verified_submit(
+                    ctx,
+                    known_needed_totals=known_needed_totals,
+                    completed_today=completed_today,
+                    daily_limit=gr["effective_daily_limit"],
+                    before_sig=before_sig,
+                    after_sig=after_sig,
+                    frame_id=modal_frame.frame_id,
+                    action_evidences=action_evidences,
                 )
+                submitted_in_visit += 1
                 if completed_today >= gr["effective_daily_limit"]:
                     hit_daily_limit = True
                     pending_needed_totals = {}
@@ -928,10 +633,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                     demand_source="guild",
                 )
 
-        skipped_reason = ""
-        if hit_daily_limit:
-            skipped_reason = "guild_daily_limit_reached"
-
+        skipped_reason = "guild_daily_limit_reached" if hit_daily_limit else ""
         prev_res: GuildFulfillmentResult | None = ctx.get_module_output(self._module_id)
         ever_submitted = bool(
             submitted_in_visit > 0 or (prev_res is not None and prev_res.submitted_now)
@@ -1057,7 +759,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 )
             return False
 
-        # 自内向外多层弹窗幂等撤退：缺货弹窗 → 募兵弹窗 ✕ → 城市列表 ✕ → 联盟大厅红返回
         withdraw_via_red_back_to_clean_hud(
             ctx,
             label_prefix="task:guild",
@@ -1104,137 +805,10 @@ class GuildOrderModule(BaseGameplayModule):
         return {"guildOrderTimes": guild_orders_today}
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
-        """向「联盟」复合卡片仅贡献「联盟募兵」独立 section（经 CardAssembler 自动聚合 partial / connected）。"""
-        now_ms = ctx.now_ms()
-        gr = ctx.projection.guild_recruitment
-        guild: GuildFulfillmentResult | None = ctx.get_module_output(self.descriptor.module_id)
-
-        submitted_now = bool(guild is not None and guild.submitted_now)
-        today_done = int(ctx.daily_ledger.get("guildOrdersCompleted", 0) or 0)
-        if guild is not None:
-            today_done = max(today_done, guild.orders_completed_today)
-
-        has_rec = guild.has_recommended_city if guild is not None else False
-        if not gr.enabled:
-            sec_status = "网页配置未开启联盟募兵"
-        elif submitted_now:
-            sec_status = "本轮已向联盟推荐城市提交募兵"
-        elif guild is not None and guild.skipped_reason:
-            sec_status = f"本轮跳过：{guild.skipped_reason}"
-        elif guild is not None and guild.unmet_demands:
-            sec_status = (
-                "物资不足（未启用需求写表），等待定时重检"
-                if guild.shortage_blocked_by_aid
-                else "已登记模块需求表，等待定时重检"
-            )
-        else:
-            sec_status = "待实机同步推荐城市募兵槽位"
-
-        requirements: list[dict[str, Any]] = []
-        if guild is not None:
-            if guild.slots and all(slot.item_name for slot in guild.slots):
-                requirements = [
-                    {
-                        "name": str(slot.item_name),
-                        "count": int(slot.need or 0),
-                    }
-                    for slot in guild.slots
-                ]
-            elif guild.unmet_demands:
-                requirements = [
-                    {"name": item_name, "count": int(qty)}
-                    for item_name, qty in guild.unmet_demands.items()
-                ]
-            else:
-                requirements = [
-                    {
-                        "name": slot.item_name or f"槽位#{slot.slot_index + 1}",
-                        "count": int(slot.need or 0),
-                    }
-                    for slot in guild.slots
-                ]
-
-        sections = [
-            {
-                "id": "guild_order",
-                "kind": "order",
-                "title": "联盟募兵（推荐城市优先）",
-                "known": guild is not None,
-                "status": sec_status,
-                "count": today_done,
-                "limit": gr.effective_daily_limit,
-                "targetCity": "联盟推荐城市" if has_rec else "待识别推荐城市",
-                "recommended": bool(has_rec),
-                "nextRefreshAt": None,
-                "requirements": requirements,
-            }
-        ]
-
-        kv_list = [
-            {
-                "label": "上限来源",
-                "value": (
-                    f"安全熔断兜底（日≤{gr.effective_daily_limit}）"
-                    if gr.using_default_circuit_breaker
-                    else f"网页设定（日≤{gr.effective_daily_limit}）"
-                ),
-            },
-            {"label": "缺货策略", "value": gr.shortage_action},
-        ]
-        if not gr.guild_aid_connected:
-            kv_list.append(
-                {"label": "联盟互助/科技/城战", "value": "尚未实现（仅同步联盟募兵）"}
-            )
-
-        return (
-            CardBuilder("联盟", module_id=self.descriptor.module_id, updated_at=now_ms)
-            .latest(
-                (
-                    "success"
-                    if submitted_now
-                    else ("running" if gr.enabled else "waiting")
-                ),
-                (
-                    f"联盟募兵本轮已提交（今日 {today_done}/{gr.effective_daily_limit}）"
-                    if submitted_now
-                    else ("联盟募兵子模块已接入" if gr.enabled else "联盟募兵未开启")
-                ),
-                sec_status,
-            )
-            .set_overview_kind("guild")
-            .set_sections(sections)
-            .add_header_stat(
-                "今日募兵",
-                f"{today_done}/{gr.effective_daily_limit}",
-                color="green" if submitted_now else "blue",
-            )
-            .add_header_stat(
-                "上限来源",
-                "安全熔断兜底" if gr.using_default_circuit_breaker else "网页设定",
-            )
-            .add_header_stat("缺货策略", gr.shortage_action)
-            .set_kv_list(kv_list)
-            .set_meta("schedulingProjection", ctx.projection_summary["guildRecruitment"])
-            .build()
-        )
+        return build_guild_order_card(ctx, module_id=self.descriptor.module_id)
 
 
 __all__ = [
-    "ALLIANCE_BOTTOM_TAB_PT",
-    "ALLIANCE_CITIES_CLOSE_X_PT",
-    "ALLIANCE_CITIES_ENTRY_PT",
-    "ALLIANCE_CITIES_TITLE_ROI",
-    "ALLIANCE_CITY_GRID_CELLS",
-    "ALLIANCE_REC_BADGE_ROI",
-    "ALLIANCE_REC_CITY_CARD_PT",
-    "FACT_FACTORY_SNAPSHOT",
-    "GUILD_DEMAND_HEADER_ROI",
-    "GUILD_FRACTION_ROW_ROI",
-    "GUILD_ICON_CY",
-    "GUILD_SLOT_XS",
-    "GUILD_SUBMIT_BTN_PT",
-    "GUILD_SUBMIT_BTN_ROI",
-    "GUILD_TEMPLATE_CCOEFF_MIN",
     "GuildOrderModule",
     "GuildOrderRecruitTask",
 ]

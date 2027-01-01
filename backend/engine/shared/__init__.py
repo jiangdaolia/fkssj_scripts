@@ -22,6 +22,7 @@ from backend.engine.shared import (
     star_up_vision,
     time_utils,
     vision_io,
+    weekly_cultivation,
     weekly_policy,
     world_fleet,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "star_up_vision",
     "time_utils",
     "vision_io",
+    "weekly_cultivation",
     "weekly_policy",
     "world_fleet",
 ]
