@@ -533,7 +533,8 @@ class WorldFleetService:
     # ------------------------------------------------------------------
 
     def _publish_layer_a_hazards(self, ctx: TaskExecutionContext, frame: CapturedFrame) -> None:
-        detector = getattr(require_ports(ctx).vision, "detect_layer_a_hazards", None)
+        world_safety = getattr(require_ports(ctx).vision, "world_safety", None)
+        detector = getattr(world_safety, "detect_layer_a_hazards", None)
         if callable(detector):
             try:
                 detector(frame.frame_bgr, frame_id=frame.frame_id)

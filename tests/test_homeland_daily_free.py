@@ -200,14 +200,14 @@ def test_dimmed_shop_and_stamina_modals_verify_with_shelter_anchor_and_block_pai
         [OcrLine("购买体力", 0.98, (150, 160, 337, 212))],
     )
 
-    shop_ver = bundle.vision.verify_homeland_workshop(
+    shop_ver = bundle.vision.homeland_safety.verify_homeland_workshop(
         shop_img, frame_id="shop_dim", allow_modal_kinds=("shop",)
     )
     assert shop_ver.verified is True
     assert shop_ver.modal_kind == "shop"
     # 商店免费宝箱放行，钻石特惠与热卖区永久拦截
     assert (
-        bundle.vision.issue_homeland_workshop_click_proof(
+        bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
             shop_img, frame_id="shop_dim", target=(700.0, 713.0), allow_modal_kinds=("shop",)
         )
         is not None
@@ -215,7 +215,7 @@ def test_dimmed_shop_and_stamina_modals_verify_with_shelter_anchor_and_block_pai
     for rect in (HOMELAND_SHOP_DAILY_DIAMOND_RECT, HOMELAND_SHOP_HOT_SALE_RECT):
         cx, cy = (rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0
         assert (
-            bundle.vision.issue_homeland_workshop_click_proof(
+            bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
                 shop_img, frame_id="shop_dim", target=(cx, cy), allow_modal_kinds=("shop",)
             )
             is None
@@ -223,14 +223,14 @@ def test_dimmed_shop_and_stamina_modals_verify_with_shelter_anchor_and_block_pai
         with pytest.raises(ForbiddenClickError):
             bundle.humanized_input.click(cx, cy, label="shop_paid_block")
 
-    stam_ver = bundle.vision.verify_homeland_workshop(
+    stam_ver = bundle.vision.homeland_safety.verify_homeland_workshop(
         stamina_img, frame_id="stamina_dim", allow_modal_kinds=("buy_stamina",)
     )
     assert stam_ver.verified is True
     assert stam_ver.modal_kind == "buy_stamina"
     # 上方免费 +100 放行，100 钻行与 3 元现金礼包横幅永久拦截
     assert (
-        bundle.vision.issue_homeland_workshop_click_proof(
+        bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
             stamina_img,
             frame_id="stamina_dim",
             target=(657.0, 812.0),
@@ -241,7 +241,7 @@ def test_dimmed_shop_and_stamina_modals_verify_with_shelter_anchor_and_block_pai
     for rect in (HOMELAND_STAMINA_DIAMOND_ROW_RECT, HOMELAND_STAMINA_CASH_PACK_RECT):
         cx, cy = (rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0
         assert (
-            bundle.vision.issue_homeland_workshop_click_proof(
+            bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
                 stamina_img,
                 frame_id="stamina_dim",
                 target=(cx, cy),
@@ -1323,20 +1323,20 @@ def test_real_live_modal_fixtures_or_ci_parity_block_all_paid_rows_and_allow_fre
     bundle.ocr.register("live_stamina", "homeland_shelter_anchor", [OcrLine("庇护所", 0.90, (28, 42, 116, 67))])
     bundle.ocr.register("live_stamina", "homeland_modal_title", [OcrLine("购买体力", 0.99, (150, 160, 337, 212))])
 
-    assert bundle.vision.issue_homeland_workshop_click_proof(
+    assert bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
         shop_img, frame_id="live_shop", target=SHOP_FREE_CHEST_BTN_PT, allow_modal_kinds=("shop",)
     ) is not None
     for rect in (HOMELAND_SHOP_DAILY_DIAMOND_RECT, HOMELAND_SHOP_HOT_SALE_RECT):
         pt = ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0)
-        assert bundle.vision.issue_homeland_workshop_click_proof(
+        assert bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
             shop_img, frame_id="live_shop", target=pt, allow_modal_kinds=("shop",)
         ) is None
 
-    assert bundle.vision.issue_homeland_workshop_click_proof(
+    assert bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
         stamina_img, frame_id="live_stamina", target=STAMINA_FREE_BTN_PT, allow_modal_kinds=("buy_stamina",)
     ) is not None
     for rect in (HOMELAND_STAMINA_DIAMOND_ROW_RECT, HOMELAND_STAMINA_CASH_PACK_RECT):
         pt = ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0)
-        assert bundle.vision.issue_homeland_workshop_click_proof(
+        assert bundle.vision.homeland_safety.issue_homeland_workshop_click_proof(
             stamina_img, frame_id="live_stamina", target=pt, allow_modal_kinds=("buy_stamina",)
         ) is None

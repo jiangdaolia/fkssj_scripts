@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from backend.vision.ports import InterruptCheck, OperationInterruptedError, PlatformError
+from backend.vision.primitives import sleep_interruptible_loop
 
 # 脚本自身注入 Quartz CGEvent 时写入 kCGEventSourceUserData 的唯一签名（ASCII "FKSS"），
 # 供 HumanActivityMonitor 精准过滤脚本事件，避免自触发人工退让。
@@ -441,39 +442,15 @@ class SystemRuntimeClock:
         interrupt_check: InterruptCheck | None = None,
         slice_s: float = 0.05,
     ) -> float:
-        remaining = max(0.0, float(duration_s))
-        step = max(0.005, float(slice_s))
-        start = self.monotonic()
-
-        if interrupt_check is not None:
-            reason = interrupt_check()
-            if reason is not None:
-                raise OperationInterruptedError(reason, signal_kind=reason)
-
-        if self._sleep_fn is time.sleep and self._monotonic_fn is time.monotonic:
-            # 真机墙钟按目标截止时刻收口，避免每 50ms 切片内 interrupt_check() 开销把 0.6s 叠加膨胀成 1.5~3s
-            deadline = start + remaining
-            while True:
-                left = deadline - self.monotonic()
-                if left <= 1e-9:
-                    break
-                self._sleep_fn(min(step, left))
-                if interrupt_check is not None:
-                    reason = interrupt_check()
-                    if reason is not None:
-                        raise OperationInterruptedError(reason, signal_kind=reason)
-            return max(0.0, self.monotonic() - start)
-
-        while remaining > 1e-9:
-            dt = min(step, remaining)
-            self._sleep_fn(dt)
-            remaining -= dt
-            if interrupt_check is not None:
-                reason = interrupt_check()
-                if reason is not None:
-                    raise OperationInterruptedError(reason, signal_kind=reason)
-
-        return max(0.0, self.monotonic() - start)
+        use_deadline = self._sleep_fn is time.sleep and self._monotonic_fn is time.monotonic
+        return sleep_interruptible_loop(
+            duration_s=duration_s,
+            sleep_step_fn=self._sleep_fn,
+            monotonic_fn=self.monotonic,
+            interrupt_check=interrupt_check,
+            slice_s=slice_s,
+            use_deadline=use_deadline,
+        )
 
     async def sleep_async_interruptible(
         self,

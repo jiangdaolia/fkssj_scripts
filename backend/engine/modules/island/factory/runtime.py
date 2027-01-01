@@ -17,10 +17,8 @@ from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
-from backend.engine.core.demand_table import (
-    OrderedDemandRow,
-    PriorityDeductedDemandPlan,
-)
+from backend.engine.core.demand_table import OrderedDemandRow
+from backend.engine.demand_deduction_planner import PriorityDeductedDemandPlan
 from backend.engine.core.executor import DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
 from backend.engine.factory_production_planner import (
     DEFAULT_QUEUE_CAPACITY,

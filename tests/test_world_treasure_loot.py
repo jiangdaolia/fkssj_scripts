@@ -301,7 +301,7 @@ def _build_loot_contract_harness(
 
     h.bundle.ports.window.capture_frame = _capture  # type: ignore[method-assign]
     h.bundle.ports.vision.ocr_roi = _ocr_roi  # type: ignore[method-assign]
-    h.bundle.ports.vision.verify_world_treasure_loot_entry = _fake_verify_entry  # type: ignore[attr-defined]
+    h.bundle.ports.vision.right_col.verify_treasure_loot_entry = _fake_verify_entry  # type: ignore[method-assign]
     h.bundle.ports.input_driver.click = _wrapped_click  # type: ignore[method-assign]
     h.bundle.ports.input_driver.click_with_context_proof = _fake_click_ctx  # type: ignore[method-assign]
     fleet_svc.read_fleet_select = _fake_read_fleet_select  # type: ignore[method-assign]
@@ -579,7 +579,7 @@ def test_treasure_loot_withdraw_clicks_overview_red_x_and_list_dismiss() -> None
         # 点左侧空白 (32, 800) 在总览页上故意不关闭，复现实机行为
 
     # 场景 A：无 verify_world_treasure_loot_list_close 时退化走空白关闭列表，再点红 X 关总览
-    h.bundle.ports.vision.verify_world_treasure_loot_list_close = None  # type: ignore[attr-defined]
+    h.bundle.ports.vision.right_col.verify_treasure_loot_list_close = None  # type: ignore[assignment]
     h.bundle.ports.input_driver.click = _strict_click  # type: ignore[method-assign]
     asyncio.run(unit.withdraw(h.ctx, reason=WithdrawReason.COMPLETED))
     assert state["screen"] == "hud"
@@ -592,7 +592,7 @@ def test_treasure_loot_withdraw_clicks_overview_red_x_and_list_dismiss() -> None
     # 场景 B：当 vision 提供 verify_world_treasure_loot_list_close 时，优先走 StrongContextProof 点白 X (825, 323)
     state["screen"] = "list"
     proof_clicks: list[tuple[float, float, str]] = []
-    h.bundle.ports.vision.verify_world_treasure_loot_list_close = (  # type: ignore[attr-defined]
+    h.bundle.ports.vision.right_col.verify_treasure_loot_list_close = (  # type: ignore[method-assign]
         lambda frame_bgr, **kw: SimpleNamespace(
             x=825.0, y=323.0, context_kind="world_treasure_loot_entry"
         )
@@ -2432,9 +2432,9 @@ def test_enter_right_col_scroll_uses_narrow_bend_retries_stuck_drag_and_skips_sc
 
     h_a.bundle.ports.window.capture_frame = _capture_a  # type: ignore[method-assign]
     h_a.bundle.ports.vision.ocr_roi = _ocr_a  # type: ignore[method-assign]
-    h_a.bundle.ports.vision.verify_world_treasure_loot_entry = _verify_entry_a  # type: ignore[attr-defined]
-    h_a.bundle.ports.vision.verify_world_right_col_scroll = _verify_scroll_a  # type: ignore[attr-defined]
-    h_a.bundle.ports.vision.get_last_treasure_loot_entry_diagnostics = lambda: {  # type: ignore[attr-defined]
+    h_a.bundle.ports.vision.right_col.verify_treasure_loot_entry = _verify_entry_a  # type: ignore[method-assign]
+    h_a.bundle.ports.vision.right_col.verify_scroll = _verify_scroll_a  # type: ignore[method-assign]
+    h_a.bundle.ports.vision.right_col.get_last_treasure_loot_diagnostics = lambda: {  # type: ignore[method-assign]
         "max_b": 0.27,
         "max_m": 0.26,
         "edge_at_m": 0.02,
@@ -2462,9 +2462,9 @@ def test_enter_right_col_scroll_uses_narrow_bend_retries_stuck_drag_and_skips_sc
         frame_bgr=synthesize_clean_hud_frame(), timestamp_s=1.0, frame_id="sc_b"
     )
     h_b.bundle.ports.vision.ocr_roi = lambda frame_bgr, roi, **kw: []  # type: ignore[method-assign]
-    h_b.bundle.ports.vision.verify_world_treasure_loot_entry = lambda frame_bgr, **kw: None  # type: ignore[attr-defined]
-    h_b.bundle.ports.vision.verify_world_right_col_scroll = _verify_scroll_a  # type: ignore[attr-defined]
-    h_b.bundle.ports.vision.get_last_treasure_loot_entry_diagnostics = lambda: {  # type: ignore[attr-defined]
+    h_b.bundle.ports.vision.right_col.verify_treasure_loot_entry = lambda frame_bgr, **kw: None  # type: ignore[method-assign]
+    h_b.bundle.ports.vision.right_col.verify_scroll = _verify_scroll_a  # type: ignore[method-assign]
+    h_b.bundle.ports.vision.right_col.get_last_treasure_loot_diagnostics = lambda: {  # type: ignore[method-assign]
         "max_b": 0.25,
         "max_m": 0.26,
         "edge_at_m": 0.01,
@@ -2504,7 +2504,7 @@ def test_enter_right_col_scroll_uses_narrow_bend_retries_stuck_drag_and_skips_sc
             else []
         )
     )
-    h_c.bundle.ports.vision.verify_world_treasure_loot_entry = (  # type: ignore[attr-defined]
+    h_c.bundle.ports.vision.right_col.verify_treasure_loot_entry = (  # type: ignore[method-assign]
         lambda frame_bgr, **kw: (
             _issue_strong_context_proof(
                 context_kind="world_treasure_loot_entry",
@@ -2519,8 +2519,8 @@ def test_enter_right_col_scroll_uses_narrow_bend_retries_stuck_drag_and_skips_sc
             else None
         )
     )
-    h_c.bundle.ports.vision.verify_world_right_col_scroll = _verify_scroll_a  # type: ignore[attr-defined]
-    h_c.bundle.ports.vision.get_last_treasure_loot_entry_diagnostics = lambda: {  # type: ignore[attr-defined]
+    h_c.bundle.ports.vision.right_col.verify_scroll = _verify_scroll_a  # type: ignore[method-assign]
+    h_c.bundle.ports.vision.right_col.get_last_treasure_loot_diagnostics = lambda: {  # type: ignore[method-assign]
         "max_b": 0.21,
         "max_m": 0.22,
         "edge_at_m": 0.01,
@@ -2801,8 +2801,8 @@ def test_treasure_loot_inline_repair_repairs_damaged_and_dispatches_healthy_in_s
         state["hazard_refreshes"] += 1
         return ()
 
-    h.bundle.ports.vision.issue_fleet_free_repair_proof = _issue_proof  # type: ignore[attr-defined]
-    h.bundle.ports.vision.detect_layer_a_hazards = _detect_hazards  # type: ignore[attr-defined]
+    h.bundle.ports.vision.world_safety.issue_fleet_free_repair_proof = _issue_proof  # type: ignore[method-assign]
+    h.bundle.ports.vision.world_safety.detect_layer_a_hazards = _detect_hazards  # type: ignore[method-assign]
     h.bundle.ports.input_driver.click_with_context_proof = _click_proof  # type: ignore[method-assign]
 
     def _fleet_select(ctx: Any, frame: Any) -> FleetSelectSnapshot:
@@ -2894,7 +2894,7 @@ def test_treasure_loot_inline_repair_all_idle_damaged_schedules_by_min_countdown
     state["repaired_rows"] = set()
     state["proof_clicks"] = []
 
-    h.bundle.ports.vision.issue_fleet_free_repair_proof = (  # type: ignore[attr-defined]
+    h.bundle.ports.vision.world_safety.issue_fleet_free_repair_proof = (  # type: ignore[method-assign]
         lambda _img, *, frame_id, row_index, require_low_durability_text=True: (
             {"kind": "world_fleet_free_repair", "row": row_index, "frame_id": frame_id}
             if row_index not in state["repaired_rows"]
@@ -2996,7 +2996,7 @@ def test_treasure_loot_inline_repair_partial_failure_falls_back_only_unrepaired(
         }
     state["repaired_rows"] = set()
     # 仅放行第 0 行，第 1 行返回 None 模拟弹窗直修失败
-    h.bundle.ports.vision.issue_fleet_free_repair_proof = (  # type: ignore[attr-defined]
+    h.bundle.ports.vision.world_safety.issue_fleet_free_repair_proof = (  # type: ignore[method-assign]
         lambda _img, *, frame_id, row_index, require_low_durability_text=True: (
             {"kind": "world_fleet_free_repair", "row": row_index, "frame_id": frame_id}
             if row_index == 0 and row_index not in state["repaired_rows"]

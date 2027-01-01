@@ -18,10 +18,14 @@ import cv2
 import numpy as np
 import pytest
 
-from backend.vision.activity_entry import _load_week_order_entry_template
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
-from backend.vision.pipeline import OpenCVVisionPipeline, _load_treasure_loot_ship_template
+from backend.vision.pipeline import OpenCVVisionPipeline
 from backend.vision.ports import OcrLine
+from backend.vision.right_col_entry import (
+    TREASURE_LOOT_ENTRY_SPEC,
+    WEEK_ORDER_ENTRY_SPEC,
+    load_right_col_entry_template,
+)
 from backend.vision.templates import VisionTemplateStore
 from tests.helpers.task_contract_matrix import synthesize_clean_hud_frame
 from tests.helpers.world_radar_fixtures import REPO_ROOT, _git_common_dir_fixture_root
@@ -81,8 +85,8 @@ def _place_entry_icon(frame: np.ndarray, tpl: np.ndarray, x: int = 789, y: int =
 
 def test_right_col_entry_verifiers_fallback_to_full_bottom_nav_ocr_when_narrow_roi_empty() -> None:
     """窄底栏 ROI OCR 返回空时，全宽底栏 OCR 命中「世界/联盟/基地」应使三处右侧栏门禁全部放行。"""
-    ship_loaded = _load_treasure_loot_ship_template()
-    week_loaded = _load_week_order_entry_template()
+    ship_loaded = load_right_col_entry_template(TREASURE_LOOT_ENTRY_SPEC)
+    week_loaded = load_right_col_entry_template(WEEK_ORDER_ENTRY_SPEC)
     assert ship_loaded is not None and week_loaded is not None
     ship_tpl, _, _ = ship_loaded
     week_tpl, _, _ = week_loaded
@@ -101,23 +105,23 @@ def test_right_col_entry_verifiers_fallback_to_full_bottom_nav_ocr_when_narrow_r
         ],
     )
 
-    loot_proof = pipeline.verify_world_treasure_loot_entry(ship_frame, frame_id="full_fb_loot")
+    loot_proof = pipeline.right_col.verify_treasure_loot_entry(ship_frame, frame_id="full_fb_loot")
     assert loot_proof is not None
     assert loot_proof.context_kind == "world_treasure_loot_entry"
 
-    scroll_proof = pipeline.verify_world_right_col_scroll(ship_frame, frame_id="full_fb_scroll")
+    scroll_proof = pipeline.right_col.verify_scroll(ship_frame, frame_id="full_fb_scroll")
     assert scroll_proof is not None
     assert scroll_proof.context_kind == "world_treasure_loot_entry"
 
-    week_proof = pipeline.verify_activity_week_order_entry(week_frame, frame_id="full_fb_week")
+    week_proof = pipeline.right_col.verify_week_order_entry(week_frame, frame_id="full_fb_week")
     assert week_proof is not None
     assert week_proof.context_kind == "activity_week_order_entry"
 
 
 def test_right_col_entry_verifiers_fallback_to_clean_hud_anchors_when_bottom_ocr_all_empty() -> None:
     """底栏窄/全宽 OCR 均偶发漏读时，只要画面为干净基地 HUD（四锚点命中且无红返回），三处右侧栏门禁均应放行。"""
-    ship_loaded = _load_treasure_loot_ship_template()
-    week_loaded = _load_week_order_entry_template()
+    ship_loaded = load_right_col_entry_template(TREASURE_LOOT_ENTRY_SPEC)
+    week_loaded = load_right_col_entry_template(WEEK_ORDER_ENTRY_SPEC)
     assert ship_loaded is not None and week_loaded is not None
     ship_tpl, _, _ = ship_loaded
     week_tpl, _, _ = week_loaded
@@ -130,15 +134,15 @@ def test_right_col_entry_verifiers_fallback_to_clean_hud_anchors_when_bottom_ocr
     pipeline = OpenCVVisionPipeline(template_store=store)
     pipeline.ocr_backend = _make_roi_aware_ocr(narrow_lines=[], full_lines=[])
 
-    assert pipeline.verify_world_treasure_loot_entry(ship_frame, frame_id="hud_fb_loot") is not None
-    assert pipeline.verify_world_right_col_scroll(ship_frame, frame_id="hud_fb_scroll") is not None
-    assert pipeline.verify_activity_week_order_entry(week_frame, frame_id="hud_fb_week") is not None
+    assert pipeline.right_col.verify_treasure_loot_entry(ship_frame, frame_id="hud_fb_loot") is not None
+    assert pipeline.right_col.verify_scroll(ship_frame, frame_id="hud_fb_scroll") is not None
+    assert pipeline.right_col.verify_week_order_entry(week_frame, frame_id="hud_fb_week") is not None
 
 
 def test_right_col_entry_verifiers_still_reject_non_hud_and_red_back_panels() -> None:
     """非主界面或带红返回按钮的弹窗画面，在底栏 OCR 为空时仍必须拒签并报 bottom_nav_missing。"""
-    ship_loaded = _load_treasure_loot_ship_template()
-    week_loaded = _load_week_order_entry_template()
+    ship_loaded = load_right_col_entry_template(TREASURE_LOOT_ENTRY_SPEC)
+    week_loaded = load_right_col_entry_template(WEEK_ORDER_ENTRY_SPEC)
     assert ship_loaded is not None and week_loaded is not None
     ship_tpl, _, _ = ship_loaded
     week_tpl, _, _ = week_loaded
@@ -158,11 +162,11 @@ def test_right_col_entry_verifiers_still_reject_non_hud_and_red_back_panels() ->
     for label, frame in (("non_hud", non_hud), ("hud_with_red", hud_with_red)):
         sf = _place_entry_icon(frame, ship_tpl, x=790, y=900)
         wf = _place_entry_icon(frame, week_tpl, x=789, y=966)
-        assert pipeline.verify_world_treasure_loot_entry(sf, frame_id=f"{label}_loot") is None
-        assert pipeline.get_last_treasure_loot_entry_diagnostics()["reason"] == "bottom_nav_missing"
-        assert pipeline.verify_world_right_col_scroll(sf, frame_id=f"{label}_scroll") is None
-        assert pipeline.verify_activity_week_order_entry(wf, frame_id=f"{label}_week") is None
-        assert pipeline.get_last_week_order_entry_diagnostics()["reason"] == "bottom_nav_missing"
+        assert pipeline.right_col.verify_treasure_loot_entry(sf, frame_id=f"{label}_loot") is None
+        assert pipeline.right_col.get_last_treasure_loot_diagnostics()["reason"] == "bottom_nav_missing"
+        assert pipeline.right_col.verify_scroll(sf, frame_id=f"{label}_scroll") is None
+        assert pipeline.right_col.verify_week_order_entry(wf, frame_id=f"{label}_week") is None
+        assert pipeline.right_col.get_last_week_order_diagnostics()["reason"] == "bottom_nav_missing"
 
 
 @pytest.mark.skipif(
@@ -188,12 +192,12 @@ def test_live_2106_degraded_snapshots_pass_bottom_nav_and_match_treasure_loot_wi
         padded = np.full((REF_WIN_H, REF_WIN_W, 3), 255, dtype=np.uint8)
         padded[REF_WIN_H - raw.shape[0] :, :, :] = raw
 
-        loot_proof = pipeline.verify_world_treasure_loot_entry(padded, frame_id=snap_path.stem)
+        loot_proof = pipeline.right_col.verify_treasure_loot_entry(padded, frame_id=snap_path.stem)
         assert loot_proof is not None, f"{snap_path.name} 应直接命中右侧栏搁浅的货轮图标"
-        assert pipeline.verify_world_right_col_scroll(padded, frame_id=f"{snap_path.stem}_scroll") is not None
+        assert pipeline.right_col.verify_scroll(padded, frame_id=f"{snap_path.stem}_scroll") is not None
 
-        pipeline.verify_activity_week_order_entry(padded, frame_id=f"{snap_path.stem}_week")
-        week_diag = pipeline.get_last_week_order_entry_diagnostics()
+        pipeline.right_col.verify_week_order_entry(padded, frame_id=f"{snap_path.stem}_week")
+        week_diag = pipeline.right_col.get_last_week_order_diagnostics()
         assert week_diag.get("reason") != "bottom_nav_missing", (
             f"{snap_path.name} 在干净基地主界面下绝不得再误报 bottom_nav_missing: {week_diag}"
         )

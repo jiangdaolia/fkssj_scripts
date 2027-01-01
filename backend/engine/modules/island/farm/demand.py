@@ -14,10 +14,10 @@ from collections.abc import Collection, Mapping
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.demand_table import (
     FARM_DEMAND_SOURCE,
-    compute_priority_deducted_demands,
     resolve_active_demand_rows,
     resolve_demand_table,
 )
+from backend.engine.demand_deduction_planner import compute_priority_deducted_demands
 from backend.engine.recipe_dag import (
     CANONICAL_CROP_ORDER,
     CropNetGap,

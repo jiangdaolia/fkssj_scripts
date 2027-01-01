@@ -14,11 +14,13 @@ from backend.engine.core.demand_table import (
     DemandTableEntry,
     ModuleDemandTable,
     OrderedDemandRow,
+    resolve_demand_source_rank,
+    resolve_effective_demand_priority,
+)
+from backend.engine.demand_deduction_planner import (
     PriorityDeductedDemandPlan,
     compute_higher_priority_forbidden_items,
     compute_priority_deducted_demands,
-    resolve_demand_source_rank,
-    resolve_effective_demand_priority,
 )
 from backend.engine.recipe_dag import (
     DEFAULT_RECIPE_CATALOG,

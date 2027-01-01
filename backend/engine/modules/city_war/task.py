@@ -431,7 +431,8 @@ class CityWarTask(BaseAutonomousTask):
     ) -> bool:
         """通过视觉管线签发单帧单次 `world_fleet_free_repair` 强上下文证明点击免费 `维修` 按钮。"""
         ports = require_ports(ctx)
-        issuer = getattr(ports.vision, "issue_fleet_free_repair_proof", None)
+        world_safety = getattr(ports.vision, "world_safety", None)
+        issuer = getattr(world_safety, "issue_fleet_free_repair_proof", None)
         clicker = getattr(ports.input_driver, "click_with_context_proof", None)
         if not callable(issuer) or not callable(clicker):
             return False
@@ -448,7 +449,8 @@ class CityWarTask(BaseAutonomousTask):
     def _republish_layer_a_hazards(
         self, ctx: TaskExecutionContext, frame: CapturedFrame
     ) -> None:
-        detector = getattr(require_ports(ctx).vision, "detect_layer_a_hazards", None)
+        world_safety = getattr(require_ports(ctx).vision, "world_safety", None)
+        detector = getattr(world_safety, "detect_layer_a_hazards", None)
         if callable(detector):
             try:
                 detector(frame.frame_bgr, frame_id=frame.frame_id)

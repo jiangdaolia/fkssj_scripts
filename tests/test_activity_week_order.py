@@ -388,6 +388,14 @@ class _StubWorld:
             )
         return None
 
+    @property
+    def right_col(self) -> Any:
+        return SimpleNamespace(
+            get_last_week_order_diagnostics=self.get_last_week_order_entry_diagnostics,
+            verify_week_order_entry=self.verify_activity_week_order_entry,
+            verify_scroll=self.verify_world_right_col_scroll,
+        )
+
     def get_last_week_order_entry_diagnostics(self) -> dict[str, Any]:
         return dict(self._last_week_order_entry_diag)
 

@@ -42,6 +42,7 @@ from backend.vision.ports import (
     OperationInterruptedError,
     RuntimeClock,
 )
+from backend.vision.primitives import sleep_clock_interruptible
 
 
 @dataclass(frozen=True)
@@ -300,10 +301,8 @@ class HumanizedInputDriver:
 
     def sleep_interruptible(self, duration_s: float) -> float:
         """可切片中断等待（50~100ms 切片）。"""
-        if duration_s <= 0.0:
-            self._raise_if_interrupted()
-            return 0.0
-        return self.clock.sleep_interruptible(
+        return sleep_clock_interruptible(
+            self.clock,
             duration_s,
             interrupt_check=self._check_interrupt,
             slice_s=self.config.wait_slice_s,

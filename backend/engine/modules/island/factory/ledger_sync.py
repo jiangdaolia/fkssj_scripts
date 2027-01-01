@@ -12,9 +12,9 @@ from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.demand_table import (
     FARM_DEMAND_SOURCE,
     OrderedDemandRow,
-    PriorityDeductedDemandPlan,
     resolve_active_demand_rows as resolve_active_demand_rows_core,
 )
+from backend.engine.demand_deduction_planner import PriorityDeductedDemandPlan
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.factory_production_planner import (
     compute_factory_demand_plan,

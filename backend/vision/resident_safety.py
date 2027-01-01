@@ -1,6 +1,6 @@
-"""居民订单免费刷新强上下文证明（`resident_free_refresh`）视觉验真 Mixin（ADR-0013 / ADR-0038 / #326）。
+"""居民订单免费刷新强上下文证明（`resident_free_refresh`）视觉验真协作者（ADR-0013 / ADR-0038 / ADR-0040）。
 
-由 `OpenCVVisionPipeline` 混入，保持 Layer C `resident_active_refresh` 默认 100% 拦截不变；
+由 `OpenCVVisionPipeline` 显式组合于 `pipeline.resident_safety`，保持 Layer C `resident_active_refresh` 默认 100% 拦截不变；
 仅当同帧多锚点正向验真全部满足且无任何冷却/加速/钻石/广告/浮层特征时，签发单帧单次消费
 `StrongContextProof(context_kind="resident_free_refresh")` 放行 `(788, 1562)`。
 """
@@ -11,7 +11,6 @@ import re
 import time
 from typing import TYPE_CHECKING, Any
 
-import cv2
 import numpy as np
 
 from backend.vision.calibration import (
@@ -19,13 +18,19 @@ from backend.vision.calibration import (
     _issue_strong_context_proof,
     crop_ref,
 )
+from backend.vision.primitives import (
+    DIAMOND_BUY_KEYWORDS,
+    bright_blue_pixel_ratio,
+    contains_any_keyword,
+    green_pixel_ratio,
+    has_red_back_btn,
+    hsv_pixel_ratio,
+    orange_pixel_ratio,
+    white_pixel_ratio,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
-    from backend.vision.ports import (
-        HudAnchorCheckResult,
-        OcrLine,
-        TemplateMatchResult,
-    )
+    from backend.vision.pipeline import OpenCVVisionPipeline
 
 # ---------------------------------------------------------------------------
 # 居民广场免费刷新、冷却禁区与浮层标定常量（单源定义，894×1674 基准）
@@ -71,9 +76,7 @@ _COOLDOWN_HINT_NEGATIVE_TOKENS: tuple[str, ...] = (
     "倒计时",
     "冷却",
     "立即完成",
-    "购买",
-    "钻石",
-    "💎",
+    *DIAMOND_BUY_KEYWORDS,
     "广告",
     "视频",
     "加速",
@@ -92,33 +95,6 @@ _DURATION_PATTERN_RE = re.compile(
     r"\d+\s*(?:小时|分钟|分|秒)|(?<!\d)\d{1,2}\s*[:：]\s*\d{2}(?!\d)"
 )
 _FRACTION_RE = re.compile(r"(\d+)\s*[/／]\s*(\d+)")
-
-
-def bright_blue_pixel_ratio(roi_bgr: np.ndarray) -> float:
-    """计算 ROI 内高亮度亮蓝按钮像素占比（排斥底栏深蓝 V≈128，锁定免费刷新按钮 V>=175）。"""
-    if roi_bgr is None or roi_bgr.size == 0 or roi_bgr.ndim != 3:
-        return 0.0
-    hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array([95, 100, 175]), np.array([125, 255, 255]))
-    return float((mask > 0).mean())
-
-
-def white_pixel_ratio(roi_bgr: np.ndarray) -> float:
-    """计算 ROI 内高亮度纯白像素占比（用于识别免费刷新按钮居中白色双向箭头）。"""
-    if roi_bgr is None or roi_bgr.size == 0 or roi_bgr.ndim != 3:
-        return 0.0
-    hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array([0, 0, 200]), np.array([180, 45, 255]))
-    return float((mask > 0).mean())
-
-
-def orange_pixel_ratio(roi_bgr: np.ndarray) -> float:
-    """计算 ROI 内高饱和橙黄色像素占比（用于识别冷却期「立即完成」与浮层黄色钻石购买禁区）。"""
-    if roi_bgr is None or roi_bgr.size == 0 or roi_bgr.ndim != 3:
-        return 0.0
-    hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array([14, 120, 150]), np.array([34, 255, 255]))
-    return float((mask > 0).mean())
 
 
 def has_free_refresh_button_visual(frame_bgr: np.ndarray) -> bool:
@@ -153,66 +129,22 @@ def _submit_btn_green_or_blue_ratio(frame_bgr: np.ndarray) -> tuple[float, float
     roi = crop_ref(frame_bgr, *RESIDENT_SUBMIT_BTN_ROI)
     if roi is None or roi.size == 0 or roi.ndim != 3:
         return 0.0, 0.0
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    green_mask = cv2.inRange(hsv, np.array([35, 90, 110]), np.array([85, 255, 255]))
-    blue_mask = cv2.inRange(hsv, np.array([95, 80, 80]), np.array([130, 255, 255]))
-    return float((green_mask > 0).mean()), float((blue_mask > 0).mean())
+    return (
+        green_pixel_ratio(roi),
+        hsv_pixel_ratio(roi, (95, 80, 80), (130, 255, 255)),
+    )
 
 
-def _has_red_back_visual(frame_bgr: np.ndarray) -> bool:
-    roi = crop_ref(frame_bgr, 20, 1515, 130, 1615)
-    if roi is None or roi.size == 0 or roi.ndim != 3:
-        return False
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    m1 = cv2.inRange(hsv, np.array([0, 110, 110]), np.array([12, 255, 255]))
-    m2 = cv2.inRange(hsv, np.array([165, 110, 110]), np.array([180, 255, 255]))
-    return float((cv2.bitwise_or(m1, m2) > 0).mean()) > 0.12
+class ResidentSafetyVerifier:
+    """居民订单免费刷新强上下文验真协作者（显式组合于 `pipeline.resident_safety`）。"""
 
-
-class ResidentSafetyContextMixin:
-    """居民订单免费刷新强上下文验真 Mixin（由 `OpenCVVisionPipeline` 混入）。"""
-
-    if TYPE_CHECKING:  # pragma: no cover
-
-        def check_clean_hud(
-            self,
-            frame_bgr: np.ndarray,
-        ) -> HudAnchorCheckResult: ...
-
-        def detect_shortage_modal(
-            self,
-            frame_bgr: np.ndarray,
-            *,
-            frame_id: str | None = None,
-        ) -> tuple[bool, list[OcrLine]]: ...
-
-        def match_ui_anchor(
-            self,
-            frame_bgr: np.ndarray,
-            anchor_name: str,
-            *,
-            threshold: float | None = None,
-        ) -> TemplateMatchResult: ...
-
-        def ocr_roi(
-            self,
-            frame_bgr: np.ndarray,
-            roi: tuple[int, int, int, int],
-            *,
-            frame_id: str | None = None,
-            roi_name: str | None = None,
-        ) -> list[OcrLine]: ...
-
-        def _exempted_zones_for_target(
-            self,
-            x: float,
-            y: float,
-        ) -> frozenset[str] | None: ...
+    def __init__(self, pipeline: OpenCVVisionPipeline) -> None:
+        self._pipeline = pipeline
+        self._last_resident_free_refresh_diag: dict[str, Any] = {}
 
     def get_last_resident_free_refresh_diagnostics(self) -> dict[str, Any]:
         """返回最近一次 `verify_resident_free_refresh` 的诊断快照（供安全审计与排障）。"""
-        diag = getattr(self, "_last_resident_free_refresh_diag", None)
-        return dict(diag) if isinstance(diag, dict) else {}
+        return dict(self._last_resident_free_refresh_diag)
 
     def verify_resident_free_refresh(
         self,
@@ -231,12 +163,12 @@ class ResidentSafetyContextMixin:
             return None
 
         # 1. 非干净主界面 + 非缺货弹窗
-        hud = self.check_clean_hud(frame_bgr)
+        hud = self._pipeline.check_clean_hud(frame_bgr)
         if hud.is_clean_hud:
             diag["reason"] = "clean_hud"
             return None
         try:
-            shortage, _ = self.detect_shortage_modal(frame_bgr, frame_id=fid)
+            shortage, _ = self._pipeline.detect_shortage_modal(frame_bgr, frame_id=fid)
         except RuntimeError:
             diag["reason"] = "ocr_unavailable"
             return None
@@ -244,9 +176,9 @@ class ResidentSafetyContextMixin:
             diag["reason"] = "shortage_modal"
             return None
 
-        # 2. 居民广场返回锚点在场（模板匹配或红返回视觉锚点）
-        red_match = self.match_ui_anchor(frame_bgr, "red_back_btn")
-        red_back_ok = bool(red_match.matched or _has_red_back_visual(frame_bgr))
+        # 2. 居民广场返回锚点在场（模板匹配或统一红返回视觉锚点）
+        red_match = self._pipeline.match_ui_anchor(frame_bgr, "red_back_btn")
+        red_back_ok = bool(red_match.matched or has_red_back_btn(frame_bgr))
         diag["red_back_score"] = round(float(red_match.score), 4)
         if not red_back_ok:
             diag["reason"] = "red_back_missing"
@@ -284,37 +216,37 @@ class ResidentSafetyContextMixin:
 
         # 5. 正向 + 负向 OCR 多锚点同帧验真
         try:
-            progress_lines = self.ocr_roi(
+            progress_lines = self._pipeline.ocr_roi(
                 frame_bgr,
                 RESIDENT_PROGRESS_TITLE_ROI,
                 frame_id=fid,
                 roi_name="resident_plaza_title",
             )
-            header_lines = self.ocr_roi(
+            header_lines = self._pipeline.ocr_roi(
                 frame_bgr,
                 RESIDENT_HEADER_ROI,
                 frame_id=fid,
                 roi_name="resident_order_header",
             )
-            refresh_lines = self.ocr_roi(
+            refresh_lines = self._pipeline.ocr_roi(
                 frame_bgr,
                 RESIDENT_REFRESH_LABEL_ROI,
                 frame_id=fid,
                 roi_name="resident_refresh_label",
             )
-            hint_lines = self.ocr_roi(
+            hint_lines = self._pipeline.ocr_roi(
                 frame_bgr,
                 RESIDENT_COOLDOWN_HINT_ROI,
                 frame_id=fid,
                 roi_name="resident_cooldown_hint",
             )
-            timer_lines = self.ocr_roi(
+            timer_lines = self._pipeline.ocr_roi(
                 frame_bgr,
                 RESIDENT_COOLDOWN_TIMER_ROI,
                 frame_id=fid,
                 roi_name="resident_cooldown_timer",
             )
-            speedup_lines = self.ocr_roi(
+            speedup_lines = self._pipeline.ocr_roi(
                 frame_bgr,
                 RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI,
                 frame_id=fid,
@@ -352,15 +284,15 @@ class ResidentSafetyContextMixin:
         if "刷新" not in refresh_text:
             diag["reason"] = "refresh_label_missing"
             return None
-        if any(tok in refresh_text for tok in _REFRESH_FORBIDDEN_OCR_TOKENS) or _DURATION_PATTERN_RE.search(
+        if contains_any_keyword(refresh_text, _REFRESH_FORBIDDEN_OCR_TOKENS) or _DURATION_PATTERN_RE.search(
             refresh_text
         ):
             diag["reason"] = "refresh_label_paid_or_timer"
             return None
-        if any(tok in hint_text for tok in _COOLDOWN_HINT_NEGATIVE_TOKENS):
+        if contains_any_keyword(hint_text, _COOLDOWN_HINT_NEGATIVE_TOKENS):
             diag["reason"] = "cooldown_or_paid_hint_present"
             return None
-        if any(tok in speedup_text for tok in _SPEEDUP_NEGATIVE_TOKENS):
+        if contains_any_keyword(speedup_text, _SPEEDUP_NEGATIVE_TOKENS):
             diag["reason"] = "speedup_or_paid_btn_present"
             return None
         if _DURATION_PATTERN_RE.search(timer_text):
@@ -369,7 +301,7 @@ class ResidentSafetyContextMixin:
 
         # 6. 精确校验豁免禁区：仅允许豁免 Layer C `resident_active_refresh`，绝不越权
         tx, ty = RESIDENT_REFRESH_BTN_PT
-        exempted = self._exempted_zones_for_target(tx, ty)
+        exempted = self._pipeline.exempted_zones_for_target(tx, ty)
         if exempted != frozenset({"resident_active_refresh"}):
             diag["reason"] = "zone_rejected"
             return None
@@ -406,7 +338,7 @@ __all__ = [
     "RESIDENT_REFRESH_LABEL_ROI",
     "RESIDENT_REFRESH_WHITE_ARROW_THRESHOLD",
     "RESIDENT_SUBMIT_BTN_ROI",
-    "ResidentSafetyContextMixin",
+    "ResidentSafetyVerifier",
     "bright_blue_pixel_ratio",
     "has_cooldown_speedup_button_visual",
     "has_free_refresh_button_visual",

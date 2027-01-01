@@ -93,7 +93,8 @@ def verify_workshop_frame(
 ) -> HomelandWorkshopVerification:
     """在当前帧执行工坊双锚点正交验真并同步刷新 `LayerAHazardBoard`。"""
     ports = require_ports(ctx)
-    verifier = getattr(ports.vision, "verify_homeland_workshop", None)
+    homeland_safety = getattr(ports.vision, "homeland_safety", None)
+    verifier = getattr(homeland_safety, "verify_homeland_workshop", None)
     if not callable(verifier):
         return HomelandWorkshopVerification(
             verified=False,
@@ -113,7 +114,8 @@ def clear_homeland_hazards(ctx: CycleContext, *, frame_id: str = "homeland_exit"
     ports = getattr(ctx, "ports", None)
     if ports is None:
         return
-    cleaner = getattr(ports.vision, "clear_homeland_layer_a_hazards", None)
+    homeland_safety = getattr(ports.vision, "homeland_safety", None)
+    cleaner = getattr(homeland_safety, "clear_homeland_layer_a_hazards", None)
     if callable(cleaner):
         cleaner(frame_id=frame_id)
 
@@ -165,7 +167,8 @@ def homeland_context_click(
     """
     raise_if_interrupted(ctx)
     ports = require_ports(ctx)
-    issuer = getattr(ports.vision, "issue_homeland_workshop_click_proof", None)
+    homeland_safety = getattr(ports.vision, "homeland_safety", None)
+    issuer = getattr(homeland_safety, "issue_homeland_workshop_click_proof", None)
     if not callable(issuer):
         return False
     proof = issuer(
@@ -228,7 +231,8 @@ def homeland_context_drag(
     """
     raise_if_interrupted(ctx)
     ports = require_ports(ctx)
-    issuer = getattr(ports.vision, "issue_homeland_workshop_drag_proof", None)
+    homeland_safety = getattr(ports.vision, "homeland_safety", None)
+    issuer = getattr(homeland_safety, "issue_homeland_workshop_drag_proof", None)
     if not callable(issuer):
         return False
     proof = issuer(
