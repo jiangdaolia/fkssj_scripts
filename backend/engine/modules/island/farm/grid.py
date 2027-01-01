@@ -1,4 +1,4 @@
-"""零拖动 1 号田锚定、HUD 复位换排与固定邻格偏移步进状态模型（ADR-0017）。
+"""零拖动 1 号田锚定、HUD 复位换排与固定邻格偏移步进状态模型（Layer 2，ADR-0017）。
 
 核心契约：
 1. 农田固定每排 4 块（东北→西南：`1→2→3→4`、`5→6→7→8`、`9→10→11→12`），满排后新排向西北外扩；
@@ -18,7 +18,10 @@ from typing import Any, Literal
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
-from backend.engine.modules.island._farm_vision import (
+from backend.engine.shared.vision_io import raise_if_interrupted
+from backend.vision.ports import CapturedFrame
+
+from .vision import (
     FARM_MAX_COLUMNS,
     FARM_NEIGHBOR_NW_PT,
     FARM_NEIGHBOR_SW_PT,
@@ -26,8 +29,6 @@ from backend.engine.modules.island._farm_vision import (
     FARM_PLOTS_PER_COLUMN,
     has_locked_plot_cost_capsules,
 )
-from backend.engine.shared.vision_io import raise_if_interrupted
-from backend.vision.ports import CapturedFrame
 
 PlotStatus = Literal[
     "unknown",
