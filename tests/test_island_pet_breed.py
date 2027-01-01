@@ -17,7 +17,7 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.modules.island._pet_breed_vision import (
+from backend.engine.modules.island.pet_breed.vision import (
     PET_BREED_COOLDOWN_KEY,
     PET_BREED_FINISH_BUFFER_MS,
     PET_CLAIM_CARD_SAFE_PT,
@@ -29,16 +29,18 @@ from backend.engine.modules.island._pet_breed_vision import (
     PetBreedResult,
     PetBreedSlotState,
 )
-from backend.engine.modules.island._pet_card import (
+from backend.engine.modules.island.pet_breed.card import (
     PET_CARD_NAME,
     build_pet_breed_card,
+)
+from backend.engine.modules.island.pet_breed.state import (
+    persist_pet_breed_state as _persist_pet_breed_state,
 )
 from backend.engine.modules.island.pet_breed import (
     PET_BREED_MODULE_ID,
     PET_BREED_TASK_ID,
     IslandPetBreedModule,
     IslandPetBreedTask,
-    _persist_pet_breed_state,
     is_pet_breed_enabled,
 )
 from backend.vision.ports import CapturedFrame, HudAnchorCheckResult, OcrLine
@@ -282,11 +284,11 @@ def test_pet_breed_claim_and_daily_breed_and_cooldown_persistence(monkeypatch: A
         )
 
     monkeypatch.setattr(
-        "backend.engine.modules.island.pet_breed.observe_pet_breed_panel",
+        "backend.engine.modules.island.pet_breed.task.observe_pet_breed_panel",
         _fake_observe,
     )
     monkeypatch.setattr(
-        "backend.engine.modules.island.pet_breed._check_congrats_overlay",
+        "backend.engine.modules.island.pet_breed.task._check_congrats_overlay",
         lambda ctx, frame: bool(state["congrats"]),
     )
 
@@ -671,7 +673,7 @@ def test_pet_breed_multi_wait_sources_take_min_when_empty_slot_unfilled(monkeypa
         )
 
     monkeypatch.setattr(
-        "backend.engine.modules.island.pet_breed.observe_pet_breed_panel",
+        "backend.engine.modules.island.pet_breed.task.observe_pet_breed_panel",
         _fake_observe,
     )
     ctx, _driver, sink = _make_ctx(
@@ -724,7 +726,7 @@ def test_pet_breed_aborts_when_selected_species_or_quality_mismatch(monkeypatch:
         )
 
     monkeypatch.setattr(
-        "backend.engine.modules.island.pet_breed.observe_pet_breed_panel",
+        "backend.engine.modules.island.pet_breed.task.observe_pet_breed_panel",
         _fake_observe,
     )
     ctx, driver, _sink = _make_ctx(

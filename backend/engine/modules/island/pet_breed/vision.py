@@ -2,15 +2,12 @@
 
 基于 894×1674 基准坐标系实机标定（夹具目录 `data/runtime-artifacts/fixtures/pet_breed_live/`）：
 - 左侧快捷栏海兽培育室入口 `PET_SHORTCUT_PT = (65.0, 775.0)`，完工绿勾角标位于 `(72, 715, 122, 768)`；
-- 顶部右侧「可领取」卡片位于 `(700, 505, 885, 660)`，安全点击点取左偏走廊 `(730.0, 585.0)`，
-  严格避开背景右侧商城列 `right_shop_and_packs_col`（`x1 = 755`）-25px，零命中黑名单；
+- 顶部右侧「可领取」卡片位于 `(700, 505, 885, 660)`，安全点击点取左偏走廊 `(730.0, 585.0)`；
 - 3 个培育槽位位于 `y = 780..968`，通过底部倒计时条 OCR（`breeding`）与内部高光/锁孔像素特征
   精确区分 `breeding` / `empty`（白十字 `+`）/ `locked`（锁图标），绝不误点锁位；
-- 品种标签栏位于 `y = 985..1065`（S1 含装甲鳌蟹/机械章鱼/铁炮鲨鱼/声波海豚，最右侧声波海豚取左偏安全点
-  `(710.0, 1025.0)` 避让 `right_shop_and_packs_col`），品质卡位于 `y = 1110..1248`，详情栏位于 `y = 1320..1430`；
+- 品种标签栏位于 `y = 985..1065`，品质卡位于 `y = 1110..1248`，详情栏位于 `y = 1320..1430`；
 - 「快速兑换」（万能海兽图纸）复选框位于 `(535, 1335, 578, 1378)`（点击 `(556.0, 1356.0)`），勾选时呈现亮绿对勾；
-- 「培育」主按钮安全点击点取右半区 `(525.0, 1575.0)`，严格避让全部付费硬黑名单区域；
-- 严禁点击「自动培育」、「升级」、「兑换」、「海兽一览」、「喂养TA」及任何钻石弹窗。
+- 「培育」主按钮安全点击点取右半区 `(525.0, 1575.0)`，严格避让全部付费硬黑名单区域。
 """
 
 from __future__ import annotations
@@ -24,9 +21,17 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.island._equip_vision import (
-    parse_equip_countdown_s,
-    parse_equip_gold,
+from backend.engine.shared.matrix_panel import (
+    QualityTierSpec,
+    is_green_roi_active,
+    order_quality_codes,
+    parse_cn_gold,
+    parse_hms_countdown_s,
+    parse_stock_fraction,
+    resolve_quality_card_center,
+    roi_line_center,
+    rotate_after_last,
+    select_matrix_candidate,
 )
 from backend.engine.shared.vision_io import ocr_roi
 from backend.vision.ports import CapturedFrame, OcrLine
@@ -100,7 +105,6 @@ PET_SPECIES_ALL: tuple[str, ...] = (
     "铁甲人鱼",
 )
 
-# S1 四品种默认安全点击点（声波海豚取左偏 x=710 < 755 避开 right_shop_and_packs_col）
 PET_DEFAULT_SPECIES_TABS: dict[str, tuple[float, float]] = {
     "装甲鳌蟹": (135.0, 1025.0),
     "机械章鱼": (340.0, 1025.0),
@@ -108,7 +112,6 @@ PET_DEFAULT_SPECIES_TABS: dict[str, tuple[float, float]] = {
     "声波海豚": (710.0, 1025.0),
 }
 
-# 基因名称简称映射（如「稀有海豚基因」->「声波海豚」）
 _PET_SPECIES_ALIASES: tuple[tuple[str, str], ...] = (
     ("海豚", "声波海豚"),
     ("鲨鱼", "铁炮鲨鱼"),
@@ -119,7 +122,6 @@ _PET_SPECIES_ALIASES: tuple[tuple[str, str], ...] = (
     ("人鱼", "铁甲人鱼"),
 )
 
-# S1 三卡默认中心坐标（S2 四卡出现时由卡面 `X/80 /400 /800 /1600` 动态定位覆盖）
 PET_DEFAULT_CARD_CENTERS_S1: dict[str, tuple[float, float]] = {
     "BLUE": (275.0, 1175.0),
     "PURPLE": (470.0, 1175.0),
@@ -132,17 +134,14 @@ PET_DEFAULT_CARD_CENTERS_S2: dict[str, tuple[float, float]] = {
     "RED": (669.0, 1175.0),
 }
 
-# 绿色对勾实测像素数：勾选约 556 px / 快捷栏绿勾约 525 px，未勾/无勾为 0 px
 PET_UNIVERSAL_CHECKED_MIN_GREEN_PX = 120
 PET_SHORTCUT_BADGE_MIN_GREEN_PX = 180
 
-# 槽位三分类像素阈值（实测 empty: bright=1544..1555, c_bright=330..332; locked: bright=0, c_dark=396）
 PET_SLOT_EMPTY_MIN_BRIGHT_PX = 500
 PET_SLOT_EMPTY_MIN_CENTER_BRIGHT_PX = 120
 PET_SLOT_LOCKED_MAX_BRIGHT_PX = 120
 PET_SLOT_LOCKED_MIN_CENTER_DARK_PX = 180
 
-# 物种标签栏选中态白色底板像素比例阈值（实测激活 tab 0.36..0.59，未选中 tab 0.00）
 PET_ACTIVE_TAB_MIN_WHITE_RATIO = 0.20
 PET_ACTIVE_TAB_MIN_MARGIN = 0.15
 
@@ -151,19 +150,7 @@ PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY = "weekly_aligned_due_at"
 PET_BREED_DEFAULT_RETRY_COOLDOWN_S = 1800
 PET_BREED_FINISH_BUFFER_MS = 3_000
 
-
-@dataclass(frozen=True)
-class PetQualitySpec:
-    """海兽培育品质档元信息（与 `schema.json` 蓝→紫→橙→红一致）。"""
-
-    code: str
-    label: str
-    color: str
-    material_need: int
-    gold_cost: int
-    default_duration_text: str
-    default_duration_s: int
-
+PetQualitySpec = QualityTierSpec
 
 PET_QUALITY_SPECS: tuple[PetQualitySpec, ...] = (
     PetQualitySpec("BLUE", "稀有", "blue", 80, 4_000, "04:00:00", 14_400),
@@ -232,7 +219,7 @@ class PetGeneStockSlot:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "PetGeneStockSlot | None":
+    def from_dict(cls, data: Mapping[str, Any]) -> PetGeneStockSlot | None:
         species = normalize_pet_species_name(data.get("species"))
         quality_code = normalize_pet_quality_code(data.get("qualityCode"))
         if species is None or quality_code is None:
@@ -246,7 +233,9 @@ class PetGeneStockSlot:
             material_need=_opt_int(data.get("materialNeed")) or spec.material_need,
             universal_stock=_opt_int(data.get("universalStock")),
             gold_cost=_opt_int(data.get("goldCost")) or spec.gold_cost,
-            duration_text=str(data.get("durationText") or spec.default_duration_text).strip(),
+            duration_text=str(
+                data.get("durationText") or spec.default_duration_text
+            ).strip(),
         )
 
 
@@ -340,7 +329,6 @@ class PetBreedResult:
 # 3. 纯解析辅助（品质 / 品种 / 基因名 / 金币 / 倒计时 / 绿色对勾）
 # ---------------------------------------------------------------------------
 
-_FRACTION_RE = re.compile(r"(\d+)?\s*[/／]\s*(\d+)")
 _LEVEL_RE = re.compile(r"培育等级\s*[:：]?\s*(\d+)")
 _INT_RE = re.compile(r"\d+")
 _DURATION_TOKEN_RE = re.compile(r"\d{1,2}:\d{2}:\d{2}")
@@ -401,17 +389,17 @@ def resolve_allowed_pet_qualities(
         return ()
     cap_idx = PET_QUALITIES_ASC.index(cap_code)
     base = PET_QUALITIES_ASC[: cap_idx + 1]
-    if str(quality_order or "asc").strip().lower() == "desc":
-        return tuple(reversed(base))
-    return base
+    return order_quality_codes(base, quality_order=quality_order)
 
 
 def parse_pet_gold(text: str | None) -> int | None:
-    return parse_equip_gold(text)
+    """解析海兽培育室金币文本（复用共享中文金币解析原语）。"""
+    return parse_cn_gold(text)
 
 
 def parse_pet_countdown_s(text: str | None) -> int | None:
-    return parse_equip_countdown_s(text)
+    """解析海兽培育室倒计时（复用共享 HH:MM:SS 倒计时解析原语）。"""
+    return parse_hms_countdown_s(text)
 
 
 def parse_pet_gene_label(text: str | None) -> tuple[str | None, str | None]:
@@ -435,43 +423,21 @@ def default_pet_gene_name(species: str, quality_code: str) -> str:
     return f"{label}{short}基因"
 
 
-def _parse_fraction(text: str | None) -> tuple[int | None, int] | None:
-    clean = str(text or "").strip().replace(" ", "")
-    m = _FRACTION_RE.search(clean)
-    if m is None:
-        return None
-    cur = int(m.group(1)) if m.group(1) else None
-    need = int(m.group(2))
-    return (cur, need)
-
-
-def _count_green_pixels(frame_bgr: np.ndarray, roi: tuple[int, int, int, int]) -> int:
-    if frame_bgr is None or frame_bgr.size == 0:
-        return 0
-    h, w = frame_bgr.shape[:2]
-    x1, y1, x2, y2 = roi
-    x1 = max(0, min(w, int(x1)))
-    x2 = max(0, min(w, int(x2)))
-    y1 = max(0, min(h, int(y1)))
-    y2 = max(0, min(h, int(y2)))
-    if x2 <= x1 or y2 <= y1:
-        return 0
-    crop = frame_bgr[y1:y2, x1:x2]
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array([35, 100, 100]), np.array([85, 255, 255]))
-    return int(np.count_nonzero(mask))
-
-
 def has_pet_shortcut_ready_badge(frame_bgr: np.ndarray) -> bool:
-    """检测干净主界面左侧海兽培育室快捷图标右上角是否存在绿色完工对勾。"""
-    return _count_green_pixels(frame_bgr, PET_SHORTCUT_BADGE_ROI) >= PET_SHORTCUT_BADGE_MIN_GREEN_PX
+    """检测干净主界面左侧海兽培育室快捷图标右上角是否存在绿色完工对勾（复用共享亮绿像素原语）。"""
+    return is_green_roi_active(
+        frame_bgr,
+        PET_SHORTCUT_BADGE_ROI,
+        min_green_px=PET_SHORTCUT_BADGE_MIN_GREEN_PX,
+    )
 
 
 def is_pet_universal_checkbox_checked(frame_bgr: np.ndarray) -> bool:
-    """检测海兽培育室详情栏「快速兑换」复选框当前是否处于亮绿勾选状态。"""
-    return (
-        _count_green_pixels(frame_bgr, PET_UNIVERSAL_CHECKBOX_ROI)
-        >= PET_UNIVERSAL_CHECKED_MIN_GREEN_PX
+    """检测海兽培育室详情栏「快速兑换」复选框当前是否处于亮绿勾选状态（复用共享亮绿像素原语）。"""
+    return is_green_roi_active(
+        frame_bgr,
+        PET_UNIVERSAL_CHECKBOX_ROI,
+        min_green_px=PET_UNIVERSAL_CHECKED_MIN_GREEN_PX,
     )
 
 
@@ -576,11 +542,6 @@ def _detect_highlighted_species_tab(
     return None
 
 
-def _roi_center(line: OcrLine, roi: tuple[int, int, int, int]) -> tuple[float, float]:
-    bx1, by1, bx2, by2 = line.bbox
-    return (float(roi[0] + (bx1 + bx2) * 0.5), float(roi[1] + (by1 + by2) * 0.5))
-
-
 def _clamp_species_click_pt(x: float, y: float) -> tuple[float, float]:
     """夹紧动态品种标签点击点，严格避开 `right_shop_and_packs_col` (x>=755) 与 `material_selectable_pack_use` (y<=1005)。"""
     return (min(float(x), PET_SPECIES_SAFE_MAX_X), max(PET_SPECIES_SAFE_MIN_Y, float(y)))
@@ -598,11 +559,15 @@ def resolve_pet_card_center(
     quality_code: str,
     card_fractions: Mapping[str, tuple[int | None, int, tuple[float, float]]],
 ) -> tuple[float, float]:
-    if quality_code in card_fractions:
-        return card_fractions[quality_code][2]
-    has_red = "RED" in card_fractions or len(card_fractions) >= 4
-    defaults = PET_DEFAULT_CARD_CENTERS_S2 if has_red else PET_DEFAULT_CARD_CENTERS_S1
-    return defaults.get(quality_code, PET_DEFAULT_CARD_CENTERS_S1["BLUE"])
+    pt = resolve_quality_card_center(
+        quality_code,
+        card_fractions,
+        default_centers_s1=PET_DEFAULT_CARD_CENTERS_S1,
+        default_centers_s2=PET_DEFAULT_CARD_CENTERS_S2,
+        treat_four_cards_as_s2=True,
+        fallback_key="BLUE",
+    )
+    return pt if pt is not None else PET_DEFAULT_CARD_CENTERS_S1["BLUE"]
 
 
 def observe_pet_breed_panel(
@@ -626,7 +591,6 @@ def observe_pet_breed_panel(
             raw_texts=tuple(line.text for line in (*title_lines, *header_lines)),
         )
 
-    # 1. 培育等级 & 经验
     breed_level: int | None = None
     breed_exp_cur: int | None = None
     breed_exp_total: int | None = None
@@ -634,12 +598,11 @@ def observe_pet_breed_panel(
     if m_lv is not None:
         breed_level = int(m_lv.group(1))
     for line in header_lines:
-        frac = _parse_fraction(line.text)
+        frac = parse_stock_fraction(line.text)
         if frac is not None and frac[1] >= 100:
             breed_exp_cur, breed_exp_total = frac
             break
 
-    # 2. 金币
     gold_lines = ocr_roi(ctx, frame, PET_GOLD_ROI, roi_name="pet_breed_gold")
     gold: int | None = None
     for line in gold_lines:
@@ -648,12 +611,10 @@ def observe_pet_breed_panel(
             gold = parsed_gold
             break
 
-    # 3. 顶部右侧「可领取」卡片
     claim_lines = ocr_roi(ctx, frame, PET_CLAIM_CARD_ROI, roi_name="pet_breed_claim_card")
     claim_text = " ".join(line.text for line in claim_lines)
     has_claimable = "可领取" in claim_text or "领取" in claim_text
 
-    # 4. 3 个培育槽位状态
     slot_states: list[PetBreedSlotState] = []
     for spec in PET_SLOT_SPECS:
         idx = int(spec["index"])
@@ -683,7 +644,6 @@ def observe_pet_breed_panel(
             )
         )
 
-    # 5. 判断当前下方主面板视图：空槽培育页 vs 培育中喂养页
     primary_lines = ocr_roi(ctx, frame, PET_PRIMARY_BTN_ROI, roi_name="pet_breed_primary_btn")
     primary_text = " ".join(line.text for line in primary_lines)
     tabs_lines = ocr_roi(ctx, frame, PET_SPECIES_TABS_ROI, roi_name="pet_breed_species_tabs")
@@ -693,7 +653,7 @@ def observe_pet_breed_panel(
     for line in tabs_lines:
         matched_species = _extract_matched_species(line.text)
         if len(matched_species) == 1:
-            cx, cy = _roi_center(line, PET_SPECIES_TABS_ROI)
+            cx, cy = roi_line_center(line, PET_SPECIES_TABS_ROI)
             visible_species_tabs[matched_species[0]] = _clamp_species_click_pt(cx, cy)
 
     if "喂养" in primary_text or "所需食物" in tabs_text:
@@ -725,22 +685,23 @@ def observe_pet_breed_panel(
             ),
         )
 
-    # 6. 空槽培育页：解析品质卡行、详情栏、「快速兑换」复选框、耗时与金币消耗
     card_lines = ocr_roi(ctx, frame, PET_CARD_ROW_ROI, roi_name="pet_breed_cards")
     card_fractions: dict[str, tuple[int | None, int, tuple[float, float]]] = {}
     for line in card_lines:
-        frac = _parse_fraction(line.text)
+        frac = parse_stock_fraction(line.text)
         if frac is None:
             continue
         cur_val, need_val = frac
         qspec = PET_QUALITY_BY_NEED.get(need_val)
         if qspec is None:
             continue
-        cx, cy = _roi_center(line, PET_CARD_ROW_ROI)
+        cx, cy = roi_line_center(line, PET_CARD_ROW_ROI)
         card_fractions[qspec.code] = (cur_val, need_val, _clamp_card_click_pt(cx, cy))
 
     detail_name_lines = ocr_roi(ctx, frame, PET_DETAIL_NAME_ROI, roi_name="pet_breed_detail_name")
-    raw_material_name = " ".join(line.text.strip() for line in detail_name_lines if line.text.strip())
+    raw_material_name = " ".join(
+        line.text.strip() for line in detail_name_lines if line.text.strip()
+    )
     active_species, active_quality = parse_pet_gene_label(raw_material_name)
     material_name = (
         raw_material_name if (active_species is not None or active_quality is not None) else ""
@@ -766,7 +727,7 @@ def observe_pet_breed_panel(
     progress_stock: int | None = None
     material_need: int | None = None
     for line in progress_lines:
-        frac = _parse_fraction(line.text)
+        frac = parse_stock_fraction(line.text)
         if frac is not None and frac[1] in PET_QUALITY_BY_NEED:
             progress_stock, material_need = frac
             if active_quality is None:
@@ -804,7 +765,11 @@ def observe_pet_breed_panel(
             gold_cost = parsed_cost
             break
 
-    view_mode = "empty_slot" if ("培育" in primary_text or visible_species_tabs or card_fractions) else "unknown"
+    view_mode = (
+        "empty_slot"
+        if ("培育" in primary_text or visible_species_tabs or card_fractions)
+        else "unknown"
+    )
     return PetBreedPanelObservation(
         is_pet_breed_panel=True,
         has_claimable=has_claimable,
@@ -843,7 +808,7 @@ def observe_pet_breed_panel(
 
 
 # ---------------------------------------------------------------------------
-# 5. 纯领域选单策略（品种轮换 / 最低品质上限 / 每日养一只 / 万能图纸 / 金币校验）
+# 5. 纯领域选单策略（复用共享轮换与矩阵候选评分深模块）
 # ---------------------------------------------------------------------------
 
 
@@ -853,12 +818,7 @@ def resolve_rotated_pet_species(
 ) -> tuple[str, ...]:
     """按配置白名单生成轮换顺序（不选则空；若上次培育过其中某品种，从其后一位开始轮换）。"""
     ordered = normalize_pet_species_list(configured_species)
-    if not ordered:
-        return ()
-    if last_bred_species in ordered and len(ordered) > 1:
-        idx = ordered.index(last_bred_species)
-        return ordered[idx + 1 :] + ordered[: idx + 1]
-    return ordered
+    return rotate_after_last(ordered, last_bred_species)
 
 
 def choose_pet_breed_candidate(
@@ -872,17 +832,7 @@ def choose_pet_breed_candidate(
     daily_only: bool = False,
     quality_order: str | None = None,
 ) -> PetBreedCandidate | None:
-    """从已扫描的基因矩阵中选出首个可培育目标。
-
-    规则（严格对齐 `schema.json` 与 ADR-0035）：
-    - `configured_species` 为空或 `breed_min_quality` 未选时，返回 `None`（不培育）；
-    - 外层按允许品质顺序遍历（默认 `asc` 蓝→紫→橙→红；周二窗口可按 `quality_order="desc"` 覆盖为高阶优先）；
-    - `daily_only=True`（每日养一只）始终锁定最低品质（蓝档），即使传入 `quality_order="desc"` 也绝不升档；
-    - 内层按 `configured_species` 轮换顺序尝试；
-    - 优先使用纯专属基因（`dedicated >= need`），不足时仅在 `allow_universal=True` 且
-      `dedicated + universal >= need` 时启用快速兑换；
-    - 若当前金币已知且低于该档 `gold_cost` 则跳过。
-    """
+    """从已扫描的基因矩阵中选出首个可培育目标（复用共享矩阵候选评分器）。"""
     ordered_species = resolve_rotated_pet_species(configured_species, last_bred_species)
     allowed_qualities = resolve_allowed_pet_qualities(
         breed_min_quality, quality_order=quality_order
@@ -891,39 +841,102 @@ def choose_pet_breed_candidate(
         return None
 
     qualities_to_try = (PET_QUALITIES_ASC[0],) if daily_only else allowed_qualities
+    selected = select_matrix_candidate(
+        slots,
+        categories=ordered_species,
+        qualities=qualities_to_try,
+        allow_universal=allow_universal,
+        current_gold=current_gold,
+        quality_specs_by_code=PET_QUALITY_BY_CODE,
+        primary_axis="quality",
+        require_unlocked=False,
+        require_positive_slot_need=False,
+        require_explicit_universal=False,
+    )
+    if selected is None:
+        return None
+    return PetBreedCandidate(
+        species=selected.category,
+        quality_code=selected.quality_code,
+        needs_universal=selected.needs_universal,
+        material_stock=selected.material_stock,
+        material_need=selected.material_need,
+        universal_stock=selected.universal_stock,
+        gold_cost=selected.gold_cost,
+        duration_text=selected.duration_text,
+    )
 
-    for quality_code in qualities_to_try:
-        qspec = PET_QUALITY_BY_CODE[quality_code]
-        for species in ordered_species:
-            slot = slots.get((species, quality_code))
-            if slot is None or slot.material_stock is None:
-                continue
-            need = slot.material_need if slot.material_need > 0 else qspec.material_need
-            gold_cost = slot.gold_cost if slot.gold_cost > 0 else qspec.gold_cost
-            if current_gold is not None and current_gold < gold_cost:
-                continue
-            dedicated = max(0, int(slot.material_stock))
-            universal = max(0, int(slot.universal_stock or 0))
-            if dedicated >= need:
-                return PetBreedCandidate(
-                    species=species,
-                    quality_code=quality_code,
-                    needs_universal=False,
-                    material_stock=dedicated,
-                    material_need=need,
-                    universal_stock=universal,
-                    gold_cost=gold_cost,
-                    duration_text=slot.duration_text or qspec.default_duration_text,
-                )
-            if allow_universal and (dedicated + universal) >= need:
-                return PetBreedCandidate(
-                    species=species,
-                    quality_code=quality_code,
-                    needs_universal=True,
-                    material_stock=dedicated,
-                    material_need=need,
-                    universal_stock=universal,
-                    gold_cost=gold_cost,
-                    duration_text=slot.duration_text or qspec.default_duration_text,
-                )
-    return None
+
+__all__ = [
+    "PET_ACTIVE_TAB_MIN_MARGIN",
+    "PET_ACTIVE_TAB_MIN_WHITE_RATIO",
+    "PET_BREEDING_TIMER_ROI",
+    "PET_BREED_COOLDOWN_KEY",
+    "PET_BREED_DEFAULT_RETRY_COOLDOWN_S",
+    "PET_BREED_FINISH_BUFFER_MS",
+    "PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY",
+    "PET_CARD_ROW_ROI",
+    "PET_CARD_SAFE_MAX_X",
+    "PET_CARD_SAFE_MAX_Y",
+    "PET_CARD_SAFE_MIN_Y",
+    "PET_CLAIM_CARD_ROI",
+    "PET_CLAIM_CARD_SAFE_PT",
+    "PET_CONGRATS_FOOTER_ROI",
+    "PET_CONGRATS_ROI",
+    "PET_DEFAULT_CARD_CENTERS_S1",
+    "PET_DEFAULT_CARD_CENTERS_S2",
+    "PET_DEFAULT_SPECIES_TABS",
+    "PET_DETAIL_DEDICATED_ROI",
+    "PET_DETAIL_NAME_ROI",
+    "PET_DETAIL_PROGRESS_ROI",
+    "PET_GOLD_ROI",
+    "PET_HEADER_ROI",
+    "PET_IDLE_DURATION_ROI",
+    "PET_PRIMARY_BTN_ROI",
+    "PET_QUALITIES_ASC",
+    "PET_QUALITY_BY_CODE",
+    "PET_QUALITY_BY_LABEL",
+    "PET_QUALITY_BY_NEED",
+    "PET_QUALITY_SPECS",
+    "PET_REWARD_DISMISS_PT",
+    "PET_SHORTCUT_BADGE_MIN_GREEN_PX",
+    "PET_SHORTCUT_BADGE_ROI",
+    "PET_SHORTCUT_PT",
+    "PET_SLOT_EMPTY_MIN_BRIGHT_PX",
+    "PET_SLOT_EMPTY_MIN_CENTER_BRIGHT_PX",
+    "PET_SLOT_LOCKED_MAX_BRIGHT_PX",
+    "PET_SLOT_LOCKED_MIN_CENTER_DARK_PX",
+    "PET_SLOT_SPECS",
+    "PET_SPECIES_ALL",
+    "PET_SPECIES_SAFE_MAX_X",
+    "PET_SPECIES_SAFE_MIN_Y",
+    "PET_SPECIES_TABS_ROI",
+    "PET_START_BREED_SAFE_PT",
+    "PET_TITLE_ROI",
+    "PET_UNIVERSAL_CHECKBOX_PT",
+    "PET_UNIVERSAL_CHECKBOX_ROI",
+    "PET_UNIVERSAL_CHECKED_MIN_GREEN_PX",
+    "PET_UNIVERSAL_STOCK_ROI",
+    "PetBreedCandidate",
+    "PetBreedPanelObservation",
+    "PetBreedResult",
+    "PetBreedSlotState",
+    "PetGeneStockSlot",
+    "PetQualitySpec",
+    "choose_pet_breed_candidate",
+    "classify_pet_slot_visual",
+    "default_pet_gene_name",
+    "has_pet_shortcut_ready_badge",
+    "is_pet_congrats_modal",
+    "is_pet_universal_checkbox_checked",
+    "normalize_pet_quality_code",
+    "normalize_pet_species_list",
+    "normalize_pet_species_name",
+    "observe_pet_breed_panel",
+    "parse_pet_countdown_s",
+    "parse_pet_gene_label",
+    "parse_pet_gold",
+    "resolve_allowed_pet_qualities",
+    "resolve_pet_card_center",
+    "resolve_rotated_pet_species",
+]

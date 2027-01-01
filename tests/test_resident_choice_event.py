@@ -5,7 +5,9 @@ from __future__ import annotations
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.island._floater_patrol import _handle_non_hud_overlay_after_click
+from backend.engine.modules.island.floater.overlay import (
+    handle_non_hud_overlay_after_click as _handle_non_hud_overlay_after_click,
+)
 from backend.vision.calibration import REF_TITLE_H, REF_WIN_H, REF_WIN_W, check_forbidden_click
 from backend.vision.choice_event import (
     CHOICE_EVENT_CENTER_GAP_ROI,
