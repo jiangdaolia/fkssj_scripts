@@ -13,13 +13,13 @@ from typing import Callable, Literal, Mapping, Sequence
 import cv2
 import numpy as np
 
-from backend.engine.modules.island._homeland_chains import get_default_homeland_chains
-from backend.engine.modules.island._homeland_templates import (
+from backend.engine.modules.island.homeland.chains import get_default_homeland_chains
+from backend.engine.modules.island.homeland.templates import (
     HomelandIconMatch,
     HomelandIconStore,
     normalize_homeland_item_name,
 )
-from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
+from backend.engine.modules.island.homeland.web_cache import HomelandCobwebCache
 from backend.vision.calibration import REF_WIN_W
 from backend.vision.homeland_safety import (
     HOMELAND_BOTTOM_SELL_DELETE_RECT,

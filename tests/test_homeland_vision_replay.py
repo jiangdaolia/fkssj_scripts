@@ -14,13 +14,13 @@ import cv2
 import numpy as np
 import pytest
 
-from backend.engine.modules.island._homeland_templates import (
+from backend.engine.modules.island.homeland.templates import (
     DEFAULT_HOMELAND_SEED_DIR,
     HOMELAND_ICON_VARIANTS,
     HomelandIconStore,
     normalize_homeland_item_name,
 )
-from backend.engine.modules.island._homeland_vision import (
+from backend.engine.modules.island.homeland.vision import (
     SHOP_FREE_CHEST_BTN_RECT,
     SHOP_PAID_DAILY_HAZARD_RECT,
     SHOP_PAID_HOT_HAZARD_RECT,
@@ -35,7 +35,7 @@ from backend.engine.modules.island._homeland_vision import (
     recognize_orders,
     rematch_unknown_board_cells,
 )
-from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
+from backend.engine.modules.island.homeland.web_cache import HomelandCobwebCache
 from backend.store.database import StateStore
 from backend.vision.artifacts import DEFAULT_REDACTION_COLOR_BGR
 from backend.vision.ports import OcrLine
@@ -790,8 +790,8 @@ def test_real_opencv_sanitized_live_fixture_replay_or_ci_synthetic_parity(
 
 def test_classify_piece_kind_uses_authoritative_chains_catalog_for_all_five_systems() -> None:
     """五体系全部 28 项生成器（含木工、珊瑚、鱼钩）无闪电冷却态均须归类 PRODUCER，且普通成品珊瑚手串不被误判。"""
-    from backend.engine.modules.island._homeland_chains import get_default_homeland_chains
-    from backend.engine.modules.island._homeland_vision import _classify_piece_kind
+    from backend.engine.modules.island.homeland.chains import get_default_homeland_chains
+    from backend.engine.modules.island.homeland.vision import _classify_piece_kind
 
     catalog = get_default_homeland_chains()
     assert len(catalog.producer_names) >= 28

@@ -18,7 +18,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
-DEFAULT_HOMELAND_CHAINS_PATH = Path(__file__).resolve().parents[3] / "assets" / "homeland_chains.json"
+DEFAULT_HOMELAND_CHAINS_PATH = Path(__file__).resolve().parents[4] / "assets" / "homeland_chains.json"
 SUPPORTED_SCHEMA_VERSION = 1
 
 ChainRole = Literal[

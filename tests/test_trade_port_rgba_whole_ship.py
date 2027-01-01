@@ -14,11 +14,11 @@ import pytest
 from backend.engine.core.contracts import TaskOutcomeStatus
 from backend.engine.core.executor import TaskPipelineExecutor
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.modules.island._cargo_vision import (
+from backend.engine.modules.island.cargo.vision import (
     TRADE_BERTH_SPECS,
     TRADE_CRATE_XS,
 )
-from backend.engine.modules.island._cargo_whole_ship import (
+from backend.engine.modules.island.cargo.whole_ship import (
     has_rendered_trade_crate_icons,
     read_trade_crate_quantity_from_pill,
 )
@@ -708,7 +708,7 @@ async def test_trade_port_plan_b_refreshes_checked_crates_on_settled_frame_preve
     tmp_path: Path,
 ) -> None:
     """回归：若首帧进港未落稳导致旧 before_checked 漏判绿勾，兄弟泊位刷新 port_frame 后必须实时重扫大绿勾，绝不把已勾箱误当未知箱降级。"""
-    from backend.engine.modules.island._cargo_whole_ship import evaluate_whole_ship_pre_submit
+    from backend.engine.modules.island.cargo.whole_ship import evaluate_whole_ship_pre_submit
 
     store = VisionTemplateStore()
     f_port_settled = _make_rendered_port_frame(

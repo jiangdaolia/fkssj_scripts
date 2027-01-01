@@ -1741,13 +1741,13 @@ async def test_museum_failed_claim_does_not_misclassify_as_slots_unrecognized() 
 
 def test_reset_cargo_camera_for_museum_zero_drag_and_invalidates_stage1_cache() -> None:
     """博物馆经贸易港口快捷入口复位后直点左上角进馆：全程零拖拽，且正常/异常均清零阶段 1 镜头缓存。"""
-    from backend.engine.modules.island._cargo_vision import TRADE_PORT_SHORTCUT_PT
+    from backend.engine.modules.island.cargo.vision import TRADE_PORT_SHORTCUT_PT
     from backend.engine.modules.island._museum_vision import (
         MUSEUM_FROM_CARGO_DEFAULT_PT,
         MUSEUM_FROM_CARGO_FALLBACK_PTS,
         reset_cargo_camera_for_museum,
     )
-    from backend.engine.modules.island._resident_vision import RESIDENT_SHORTCUT_PT
+    from backend.engine.modules.island.resident.vision import RESIDENT_SHORTCUT_PT
     from backend.vision.templates import VisionTemplateStore
 
     zones = VisionTemplateStore().calibration.forbidden_zones
@@ -1878,7 +1878,7 @@ def test_museum_building_anchor_uses_open_sign_offset_and_avoids_forbidden_zones
 
 def test_museum_and_homeland_use_strictly_separate_entry_shortcuts() -> None:
     """守卫契约：博物馆探宝与家园工坊必须使用各自独立的左侧快捷入口，绝不共用同一入口坐标。"""
-    from backend.engine.modules.island._homeland_nav import (
+    from backend.engine.modules.island.homeland.nav import (
         PAN_TO_COMMAND_CENTER_END,
         PAN_TO_COMMAND_CENTER_START,
     )
@@ -1886,7 +1886,7 @@ def test_museum_and_homeland_use_strictly_separate_entry_shortcuts() -> None:
         MUSEUM_PAN_END_PT,
         MUSEUM_PAN_START_PT,
     )
-    from backend.engine.modules.island._resident_vision import RESIDENT_SHORTCUT_PT
+    from backend.engine.modules.island.resident.vision import RESIDENT_SHORTCUT_PT
     from backend.engine.modules.island._supply_helpers import EQUIP_SHORTCUT_PT
 
     # 博物馆走装备厂复位 (65, 895)，家园工坊走居民需求复位 (65, 1125)，两入口纵向间距 > 200px
