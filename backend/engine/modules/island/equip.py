@@ -63,6 +63,7 @@ from backend.engine.modules.island._equip_vision import (
     EQUIP_COOLDOWN_KEY,
     EQUIP_DEFAULT_RETRY_COOLDOWN_S,
     EQUIP_FORGE_FINISH_BUFFER_MS,
+    EQUIP_FORGING_UNKNOWN_TIMER_COOLDOWN_S,
     EQUIP_QUALITY_BY_CODE,
     EQUIP_REWARD_DISMISS_PT,
     EQUIP_SHORTCUT_PT,
@@ -98,6 +99,7 @@ from backend.engine.modules.island._vision_helpers import (
     post_click_settle_s,
     raise_if_interrupted,
     safe_click,
+    sleep_interruptible,
 )
 from backend.vision.ports import CapturedFrame
 
@@ -237,16 +239,24 @@ def _finish_or_wait_draft(
     collect_summary: str | None = None,
 ) -> TaskExecutionDraft:
     if collected_count > 0:
+        summary = collect_summary or f"领取完工装备 {collected_count} 件"
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
             claimed_made_progress=True,
             action_evidences=(
                 ActionEvidence(
                     kind="equip_collect",
-                    summary=collect_summary or f"领取完工装备 {collected_count} 件",
+                    summary=summary,
                     delta=collected_count,
                     verified=True,
                 ),
+            ),
+            event=TaskEventContribution(
+                module=EQUIP_CARD_NAME,
+                title="装备厂领取完工装备",
+                desc=summary,
+                status="success",
+                meta={"collectedCount": collected_count},
             ),
         )
     return TaskExecutionDraft.waiting_schedule(
@@ -452,7 +462,19 @@ class IslandEquipForgeTask(BaseAutonomousTask):
         )
 
         prev_snap = _read_snapshot_dict(ctx.runtime_state)
-        last_forged_type = str(prev_snap.get("lastForgedType") or "").strip() or None
+        equip_daily: Mapping[str, Any] = {}
+        if hasattr(ctx, "get_module_daily_state"):
+            try:
+                raw_daily = ctx.get_module_daily_state(self._module_id)
+                if isinstance(raw_daily, Mapping):
+                    equip_daily = raw_daily
+            except Exception:
+                equip_daily = {}
+        last_forged_type = (
+            str(prev_snap.get("lastForgedType") or "").strip()
+            or str(equip_daily.get("lastForgedType") or "").strip()
+            or None
+        )
         recent_ops: list[dict[str, Any]] = (
             list(prev_snap.get("recentOps"))
             if isinstance(prev_snap.get("recentOps"), list)
@@ -558,20 +580,17 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             return TaskExecutionDraft.degraded("装备厂面板未通过验真")
 
         weekly_score_delta = 0
-        prev_active_quality = str(prev_snap.get("activeForgingQuality") or "").strip() or None
-        prev_active_scored = bool(prev_snap.get("activeForgingScored", False))
-        if prev_active_quality is None and hasattr(ctx, "get_module_daily_state"):
-            try:
-                equip_daily = ctx.get_module_daily_state(self._module_id)
-                if isinstance(equip_daily, Mapping):
-                    prev_active_quality = (
-                        str(equip_daily.get("activeForgingQuality") or "").strip() or None
-                    )
-                    prev_active_scored = bool(
-                        equip_daily.get("activeForgingScored", prev_active_scored)
-                    )
-            except Exception:
-                pass
+        prev_active_quality = (
+            str(prev_snap.get("activeForgingQuality") or "").strip()
+            or str(equip_daily.get("activeForgingQuality") or "").strip()
+            or None
+        )
+        prev_active_scored = bool(
+            prev_snap.get(
+                "activeForgingScored",
+                equip_daily.get("activeForgingScored", False),
+            )
+        )
 
         if collected_count > 0:
             collect_score_added = 0
@@ -632,12 +651,27 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             )
 
         # Case B: 当前正在锻造中 -> 读取实测剩余倒计时，直接精确排程（绝不点「加速」）
+        # 若恰好踩在 00:00:00 临界点或倒计时瞬态未读出，实机原地短等 1.5s 复拍一次；
+        # 复拍仍为锻造中且无有效倒计时时采用 15s 短冷却复检，绝不直接退避 30 分钟。
+        if obs.state == "forging" and (obs.remaining_s is None or obs.remaining_s <= 0):
+            if post_click_settle_s(ctx) > 0.0:
+                sleep_interruptible(ctx, 1.5)
+                recheck_obs = observe_equip_panel(ctx, capture_frame(ctx))
+                if recheck_obs.is_equip_panel:
+                    obs = recheck_obs
+                    update_slots_from_obs(
+                        slots,
+                        obs,
+                        tab_type=obs.active_type or "枪械",
+                        detail_verified_keys=detail_verified_keys,
+                    )
+
         if obs.state == "forging":
             rem_s = obs.remaining_s
             wait_ms = (
                 int(rem_s) * 1000 + EQUIP_FORGE_FINISH_BUFFER_MS
                 if (rem_s is not None and rem_s > 0)
-                else EQUIP_DEFAULT_RETRY_COOLDOWN_S * 1000
+                else EQUIP_FORGING_UNKNOWN_TIMER_COOLDOWN_S * 1000
             )
             next_due, aligned_due = align_due_with_weekly_window(
                 now_ms + wait_ms, weekly_decision
@@ -1217,16 +1251,39 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             ),
             weekly_aligned_due_at=aligned_due,
         )
+        forge_title = (
+            f"领取 {collected_count} 件并开始锻造 {q_label}{candidate.equip_type}{univ_tag}"
+            if collected_count > 0
+            else f"开始锻造 {q_label}{candidate.equip_type}{univ_tag}"
+        )
+        forge_desc = (
+            f"{forge_title} · 预计 {_format_op_time(next_due)} 完工"
+            f"（约 {rem_s // 60} 分 {rem_s % 60} 秒{score_tag}）"
+        )
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
             claimed_made_progress=True,
             action_evidences=(
                 ActionEvidence(
                     kind="equip_forge",
-                    summary=f"开始锻造 {q_label}{candidate.equip_type}{univ_tag}",
+                    summary=forge_title,
                     delta=collected_count + 1,
                     verified=True,
                 ),
+            ),
+            event=TaskEventContribution(
+                module=EQUIP_CARD_NAME,
+                title=forge_title,
+                desc=forge_desc,
+                status="success",
+                meta={
+                    "collectedCount": collected_count,
+                    "forgedType": candidate.equip_type,
+                    "forgedQuality": candidate.quality_code,
+                    "usedUniversal": desired_checked,
+                    "remainingSecs": rem_s,
+                    "nextDueAtMs": next_due,
+                },
             ),
         )
 

@@ -1030,3 +1030,136 @@ def test_observe_equip_panel_card_centers_apply_roi_origin_and_dedicated_roi_rea
             assert blue_pt is not None and 290.0 <= blue_pt[0] <= 325.0
             assert purple_pt is not None and 450.0 <= purple_pt[0] <= 485.0
             assert orange_pt is not None and 615.0 <= orange_pt[0] <= 650.0
+
+
+def test_equip_forging_zero_timer_uses_short_retry_and_persists_rotation_and_event(
+    tmp_path: Path,
+) -> None:
+    """回归：
+    1. 锻造态倒计时归零（00:00:00 -> remaining_s=None）仅短退避 15s，绝不退避 30 分钟；
+    2. 跨波次从 daily_state 回读 lastForgedType，正确轮换枪械 -> 防具 -> 兵刃；
+    3. 开造成功产出 TaskEventContribution 写入事件流与波次摘要。
+    """
+    from backend.engine.modules.island._equip_vision import (
+        EQUIP_FORGING_UNKNOWN_TIMER_COOLDOWN_S,
+    )
+    from backend.engine.protocol import EngineSink
+    from backend.store.database import StateStore
+
+    store = StateStore(tmp_path / "equip_timer_rot.db")
+    acc = store.create_account(
+        nickname="装备厂临界轮换号",
+        channel="微信小游戏",
+        server_name="1服",
+        server_no="1",
+        account_code="equip_rot_01",
+        sort_order=1,
+        default_desired_config={
+            "island": {"equip": {"enabled": True, "collect": True, "make": True}}
+        },
+        default_card_prefs={"version": 1, "order": [], "hidden": []},
+        engine_binding={"engineType": "wechat_vision"},
+    )
+    acc_id = int(acc["id"])
+    sink = EngineSink(store)
+    now_ms = 1_750_000_000_000
+
+    # 1. 临界 00:00:00 仍显示「加速」 -> 短退避 15s，且保留 daily_state 中已有 lastForgedType="枪械"
+    store.update_module_daily_state(
+        acc_id,
+        EQUIP_MODULE_ID,
+        {"lastForgedType": "枪械"},
+        now_ms=now_ms,
+    )
+    mod1 = IslandEquipModule()
+    reg1 = ModuleRegistry([mod1])
+    h1 = build_contract_offline_context(
+        frames=[_tagged_frame(1), _tagged_frame(2)],
+        registry=reg1,
+        desired_config={
+            "island": {"equip": {"enabled": True, "collect": True, "make": True}}
+        },
+        runtime_state={},
+        daily_ledger=store.get_real_engine_daily_ledger(acc_id, now_ms=now_ms),
+        start_wall_ms=now_ms,
+        account_id=acc_id,
+        sink=sink,
+    )
+    h1.bundle.ports.vision = _FakeVision(  # type: ignore[assignment]
+        hud_flags={1: (True, False), 2: (False, True)},
+        ocr_by_tag={
+            2: _build_panel_ocr(
+                equip_type="枪械",
+                quality_label="稀有",
+                stock=458,
+                need=40,
+                forging_timer="00:00:00",
+            )
+        },
+    )
+    h1.bundle.ports.input_driver = _FakeInputDriver()  # type: ignore[assignment]
+    task1 = IslandEquipForgeTask()
+    entry1 = asyncio.run(task1.enter(h1.ctx))
+    assert entry1.verified
+    exec_now_ms = int(h1.bundle.ports.clock.now_ms())
+    draft1 = asyncio.run(task1.execute(h1.ctx, entry=entry1))
+    assert draft1.wake_at_ms == exec_now_ms + EQUIP_FORGING_UNKNOWN_TIMER_COOLDOWN_S * 1000
+    ledger_after_1 = store.get_real_engine_daily_ledger(acc_id, now_ms=now_ms)
+    assert ledger_after_1["moduleStates"][EQUIP_MODULE_ID]["lastForgedType"] == "枪械"
+
+    # 2. 下一波（runtime_state 为空，仅依赖 daily_state.lastForgedType="枪械"）-> 轮换打造「防具」并上报事件
+    now_ms2 = now_ms + 20_000
+    mod2 = IslandEquipModule()
+    reg2 = ModuleRegistry([mod2])
+    h2 = build_contract_offline_context(
+        frames=[
+            _tagged_frame(1),  # enter hud
+            _tagged_frame(2),  # enter panel (枪械)
+            _tagged_frame(3),  # scan 防具
+            _tagged_frame(4),  # scan 兵刃
+            _tagged_frame(3),  # select 防具
+            _tagged_frame(5),  # after start forge (防具 forging)
+        ],
+        registry=reg2,
+        desired_config={
+            "island": {"equip": {"enabled": True, "collect": True, "make": True}}
+        },
+        runtime_state={},
+        daily_ledger=ledger_after_1,
+        start_wall_ms=now_ms2,
+        account_id=acc_id,
+        sink=sink,
+    )
+    h2.bundle.ports.vision = _FakeVision(  # type: ignore[assignment]
+        hud_flags={
+            1: (True, False),
+            2: (False, True),
+            3: (False, True),
+            4: (False, True),
+            5: (False, True),
+        },
+        ocr_by_tag={
+            2: _build_panel_ocr(equip_type="枪械", quality_label="稀有", stock=458, need=40),
+            3: _build_panel_ocr(equip_type="防具", quality_label="稀有", stock=823, need=40),
+            4: _build_panel_ocr(equip_type="兵刃", quality_label="稀有", stock=860, need=40),
+            5: _build_panel_ocr(
+                equip_type="防具",
+                quality_label="稀有",
+                stock=783,
+                need=40,
+                forging_timer="00:01:54",
+            ),
+        },
+    )
+    h2.bundle.ports.input_driver = _FakeInputDriver()  # type: ignore[assignment]
+    task2 = IslandEquipForgeTask()
+    entry2 = asyncio.run(task2.enter(h2.ctx))
+    assert entry2.verified
+    draft2 = asyncio.run(task2.execute(h2.ctx, entry=entry2))
+    assert draft2.event is not None
+    assert draft2.event.module == EQUIP_CARD_NAME
+    assert "稀有防具" in draft2.event.title
+    assert draft2.event.status == "success"
+    ledger_after_2 = store.get_real_engine_daily_ledger(acc_id, now_ms=now_ms2)
+    assert ledger_after_2["moduleStates"][EQUIP_MODULE_ID]["lastForgedType"] == "防具"
+
