@@ -22,7 +22,7 @@ from backend.engine.modules.activity.week_order import (
     ActivityWeekOrderModule,
     WeekOrderRunResult,
 )
-from backend.engine.modules.island._fulfillment_helpers import RED_BACK_PT
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.pipeline import _load_week_order_entry_template
 from backend.vision.ports import CapturedFrame, OcrLine

@@ -18,7 +18,7 @@ from backend.engine.core.contracts import (
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.scheduler import TaskScheduler, detect_changed_task_targets
 from backend.engine.mock_engine import SHANGHAI_TZ, format_shanghai_day
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.weekly_policy import (
     WEEKLY_LEDGER_MODULE_ID,
     read_weekly_score_record,
     record_weekly_estimated_score,

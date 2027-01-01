@@ -28,7 +28,7 @@ from backend.engine.core.time_window import (
     align_to_second_half_hour_ms,
     is_in_second_half_hour,
 )
-from backend.engine.modules._rewarded_ad_common import (
+from backend.engine.shared.rewarded_ad import (
     compute_ad_recheck_due_at_ms,
     persist_ad_recheck_due_at_ms,
     read_ad_recheck_due_at_ms,

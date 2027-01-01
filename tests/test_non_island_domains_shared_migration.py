@@ -1,10 +1,8 @@
-"""Spec #330 / #340 非基地玩法域迁移至 `backend.engine.shared` 的静态架构边界与行为契约测试。
+"""Spec #330 / #340 / #341 非基地玩法域迁移至 `backend.engine.shared` 的静态架构边界与行为契约测试。
 
 验证范围（非 `island/`、非 `world/` 的七大玩法域）：
 - `activity`、`antique`、`battle`、`city_war`、`guild`、`hero`、`welfare`
-- 排除由 #341 Contract 负责删除的遗留寄生模块本体（如 `_star_up_vision_primitives.py`、
-  `weekly_policy.py`、`_stage_afk_common.py` 等），仅断言所有活跃业务文件不再存在
-  寄生依赖、跨业务域私有导入或重复上海时区实现。
+- 断言域内所有文件均不再存在寄生依赖、跨业务域私有导入或重复上海时区实现。
 """
 
 from __future__ import annotations
@@ -14,21 +12,9 @@ from pathlib import Path
 
 MODULES_ROOT = Path("backend/engine/modules")
 
-LEGACY_FILES_RESERVED_FOR_CONTRACT_341: frozenset[Path] = frozenset(
-    {
-        MODULES_ROOT / "activity" / "_star_up_vision_primitives.py",
-        MODULES_ROOT / "activity" / "weekly_policy.py",
-        MODULES_ROOT / "battle" / "_stage_afk_common.py",
-    }
-)
-
 
 def _iter_active_domain_files(domain: str) -> list[Path]:
-    return [
-        path
-        for path in sorted((MODULES_ROOT / domain).rglob("*.py"))
-        if path not in LEGACY_FILES_RESERVED_FOR_CONTRACT_341
-    ]
+    return sorted((MODULES_ROOT / domain).rglob("*.py"))
 
 
 def _collect_import_violations(domain: str) -> list[str]:

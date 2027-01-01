@@ -414,7 +414,7 @@ def _build_daily_free_e2e_harness(
         STAMINA_FREE_BTN_RECT,
         STAMINA_MODAL_CLOSE_X_PT,
     )
-    from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+    from backend.engine.shared.vision_io import RED_BACK_PT
     from backend.engine.modules.island.homeland import IslandHomelandModule, IslandHomelandWorkshopTask
     from backend.engine.modules.island.resident import RESIDENT_SHORTCUT_PT
     from tests.helpers.homeland_fixtures import build_synthetic_workshop_frame

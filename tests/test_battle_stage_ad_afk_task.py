@@ -332,7 +332,7 @@ def test_stage_afk_descriptor_coordinates_timer_parser_and_switches() -> None:
         assert DEFAULT_CALIBRATION.check_forbidden_click(*pt) is None
 
     # 兼容实机 Apple Vision OCR 的计时器解析（任一冒号识别为空格，同时拒绝无分隔符纯数字）
-    from backend.engine.modules.battle._stage_afk_common import strip_hangup_timer_text
+    from backend.engine.shared.stage_afk import strip_hangup_timer_text
 
     assert parse_hangup_timer_seconds("挂机时间:00:10 24(最多9小时)") == 624
     assert parse_hangup_timer_seconds("挂机时间:02 28:20(最多9小时)") == 8900

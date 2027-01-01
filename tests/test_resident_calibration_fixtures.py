@@ -41,7 +41,7 @@ from backend.engine.modules.island._resident_vision import (
     orange_pixel_ratio,
     white_pixel_ratio,
 )
-from backend.engine.modules.island._supply_helpers import parse_duration_seconds_optional
+from backend.engine.shared.time_utils import parse_duration_seconds_optional
 from backend.vision.calibration import (
     DEFAULT_FORBIDDEN_CLICK_ZONES,
     LAYER_C_LOCAL_PAID_ZONES,

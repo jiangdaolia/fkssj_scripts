@@ -1854,9 +1854,7 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     import ast
 
     from backend.engine.modules.island import (
-        _fulfillment_helpers,
         _supply_helpers,
-        _vision_helpers,
         basic,
         building,
         factory,
@@ -1879,22 +1877,21 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
         salvage as gather_salvage,
         subscene as gather_subscene,
     )
+    from backend.engine.shared import fulfillment as shared_fulfillment
     from backend.engine.shared import modals as shared_modals
     from backend.engine.shared import vision_io as shared_vision_io
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
     from backend.vision.calibration import check_forbidden_click
 
     # --- 1. 架构隔离与静态付费硬黑名单全量坐标审计 ---
-    assert _supply_helpers.safe_click is shared_vision_io.safe_click
-    assert _supply_helpers.click_verified_modal_control is shared_vision_io.click_verified_modal_control
-    assert _supply_helpers.dismiss_shortage_modal_if_present is shared_modals.dismiss_shortage_modal_if_present
-    assert _fulfillment_helpers.click_point is _vision_helpers.safe_click
-    assert _fulfillment_helpers.click_verified_modal_control is _vision_helpers.click_verified_modal_control
-    assert _fulfillment_helpers.dismiss_shortage_modal_if_present is _vision_helpers.dismiss_shortage_modal_if_present
+    assert shared_modals.safe_click is shared_vision_io.safe_click
+    assert shared_modals.click_verified_modal_control is shared_vision_io.click_verified_modal_control
+    assert shared_modals.SHORTAGE_MODAL_CLOSE_X_PT == shared_vision_io.SHORTAGE_MODAL_CLOSE_X_PT
     module_files = [
-        Path(_vision_helpers.__file__),
+        Path(shared_vision_io.__file__),
+        Path(shared_modals.__file__),
+        Path(shared_fulfillment.__file__),
         Path(_supply_helpers.__file__),
-        Path(_fulfillment_helpers.__file__),
         Path(basic.__file__),
         Path(building.__file__),
         Path(farm.__file__),
@@ -1936,8 +1933,8 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
 
     # 全部直接点击/拖拽静态坐标必须 100% 零命中 10 类付费硬黑名单
     direct_points: list[tuple[str, tuple[float, float]]] = [
-        ("RED_BACK_PT", _supply_helpers.RED_BACK_PT),
-        ("SAFE_MODAL_DISMISS_PT", _supply_helpers.SAFE_MODAL_DISMISS_PT),
+        ("RED_BACK_PT", shared_vision_io.RED_BACK_PT),
+        ("SAFE_MODAL_DISMISS_PT", shared_vision_io.SAFE_MODAL_DISMISS_PT),
         ("EQUIP_SHORTCUT_PT", _supply_helpers.EQUIP_SHORTCUT_PT),
         ("COMMAND_CENTER_ENTRY_PT", basic.COMMAND_CENTER_ENTRY_PT),
         ("COMMAND_CENTER_APPOINT_TAB_PT", basic.COMMAND_CENTER_APPOINT_TAB_PT),

@@ -41,7 +41,7 @@ from backend.engine.modules.island._farm_vision import (
     FARM_TOPLEFT_CROP_BAR_ROI,
     seed_tray_slot_position,
 )
-from backend.engine.modules.island._supply_helpers import RED_BACK_PT
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.modules.island.factory import (
     FACT_FACTORY_SNAPSHOT,
     IslandFactoryModule,
