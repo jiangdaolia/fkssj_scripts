@@ -7,11 +7,34 @@ import sqlite3
 from datetime import datetime
 from typing import Any, Mapping, Sequence
 
+from backend.store.cursor_pagination import (
+    DEFAULT_DISPLAY_WINDOW_MS,
+    DEFAULT_RETENTION_MS,
+    CompositeCursorSpec,
+    prune_account_records_from_latest_in_tx,
+    prune_account_records_in_tx,
+    query_composite_cursor_page_in_tx,
+)
 from backend.store.session import SHANGHAI_TZ, DatabaseSession, verify_or_bind_epoch_in_tx
 
-WAVE_LOG_RETENTION_MS = 72 * 3600 * 1000
-WAVE_LOG_DISPLAY_WINDOW_MS = 24 * 3600 * 1000
+WAVE_LOG_RETENTION_MS = DEFAULT_RETENTION_MS
+WAVE_LOG_DISPLAY_WINDOW_MS = DEFAULT_DISPLAY_WINDOW_MS
 WAVE_LOG_MAX_RETAINED_ROWS = 2000
+
+WAVE_LOG_PAGINATION_SPEC = CompositeCursorSpec(
+    table="wave_logs",
+    ts_column="started_at",
+    cursor_prefix="w2",
+    entity_label="波次",
+    missing_anchor_message="波次游标指向的记录已被清理或不存在",
+    select_columns="*",
+    max_retained_rows=WAVE_LOG_MAX_RETAINED_ROWS,
+    max_limit=200,
+    retention_ms=WAVE_LOG_RETENTION_MS,
+    display_window_ms=WAVE_LOG_DISPLAY_WINDOW_MS,
+    include_retained_bounds=False,
+    epoch_fallback_from_retained=False,
+)
 
 
 def _shanghai_day_key(ts_ms: int) -> str:
@@ -99,30 +122,7 @@ class WaveLogRepository:
     def _prune_account_waves_in_tx(
         conn: sqlite3.Connection, account_id: int, cutoff_ts: int
     ) -> None:
-        conn.execute(
-            "DELETE FROM wave_logs WHERE account_id = ? AND started_at < ?;",
-            (account_id, cutoff_ts),
-        )
-        boundary = conn.execute(
-            """
-            SELECT started_at, seq FROM wave_logs
-            WHERE account_id = ?
-            ORDER BY started_at DESC, seq DESC
-            LIMIT 1 OFFSET ?;
-            """,
-            (account_id, WAVE_LOG_MAX_RETAINED_ROWS - 1),
-        ).fetchone()
-        if boundary is not None:
-            b_ts = int(boundary["started_at"])
-            b_seq = int(boundary["seq"])
-            conn.execute(
-                """
-                DELETE FROM wave_logs
-                WHERE account_id = ?
-                  AND (started_at < ? OR (started_at = ? AND seq < ?));
-                """,
-                (account_id, b_ts, b_ts, b_seq),
-            )
+        prune_account_records_in_tx(conn, WAVE_LOG_PAGINATION_SPEC, account_id, cutoff_ts)
 
     def next_daily_wave_no(self, account_id: int, *, started_at_ms: int) -> int:
         """按 Asia/Shanghai 自然日（锚定开始时刻）为单个角色档案分配连续波次编号；突发异常不占号。"""
@@ -245,19 +245,18 @@ class WaveLogRepository:
                 (account_id, clean_wave_id),
             ).fetchone()
             seq = int(seq_row["seq"]) if seq_row is not None else 0
-            max_ts_row = conn.execute(
-                "SELECT MAX(started_at) AS max_ts FROM wave_logs WHERE account_id = ?;",
-                (account_id,),
-            ).fetchone()
-            max_ts = (
-                int(max_ts_row["max_ts"])
-                if max_ts_row and max_ts_row["max_ts"] is not None
-                else int(started_at)
-            )
-            self._prune_account_waves_in_tx(
-                conn, account_id, max_ts - WAVE_LOG_RETENTION_MS
+            prune_account_records_from_latest_in_tx(
+                conn, WAVE_LOG_PAGINATION_SPEC, account_id, int(started_at)
             )
         return seq
+
+    @staticmethod
+    def _row_has_module(row: sqlite3.Row, module_name: str) -> bool:
+        try:
+            c_mods = json.loads(row["modules_json"] or "[]")
+        except (TypeError, ValueError):
+            return False
+        return isinstance(c_mods, list) and module_name in c_mods
 
     def query_wave_logs(
         self,
@@ -269,93 +268,28 @@ class WaveLogRepository:
         module: str | None = None,
         issues_only: bool = False,
     ) -> dict[str, Any] | None:
+        clean_mod = str(module or "").strip() or None
+        extra_where = ["(issue_count > 0 OR status = 'circuit_breaker')"] if issues_only else []
+        predicate = (
+            (lambda cand: self._row_has_module(cand, clean_mod))
+            if clean_mod is not None
+            else None
+        )
+
         with self._session.transaction() as conn:
-            acc = conn.execute(
-                "SELECT id, active_epoch FROM game_accounts WHERE id = ?;",
-                (account_id,),
-            ).fetchone()
-            if acc is None:
+            page = query_composite_cursor_page_in_tx(
+                conn,
+                WAVE_LOG_PAGINATION_SPEC,
+                account_id=account_id,
+                now_ms=self._session.now_ms(),
+                direction=direction,
+                limit=limit,
+                cursor=cursor,
+                extra_where=extra_where,
+                row_predicate=predicate,
+            )
+            if page is None:
                 return None
-
-            max_ts_row = conn.execute(
-                "SELECT MAX(started_at) AS max_ts FROM wave_logs WHERE account_id = ?;",
-                (account_id,),
-            ).fetchone()
-            max_wave_ts = (
-                int(max_ts_row["max_ts"])
-                if max_ts_row and max_ts_row["max_ts"] is not None
-                else 0
-            )
-            anchor_now_ms = max(max_wave_ts, self._session.now_ms())
-            gc_cutoff_ts = anchor_now_ms - WAVE_LOG_RETENTION_MS
-            window_cutoff_ts = anchor_now_ms - WAVE_LOG_DISPLAY_WINDOW_MS
-
-            self._prune_account_waves_in_tx(conn, account_id, gc_cutoff_ts)
-
-            snap_row = conn.execute(
-                "SELECT epoch FROM runtime_snapshots WHERE account_id = ?;",
-                (account_id,),
-            ).fetchone()
-            latest_row = conn.execute(
-                """
-                SELECT epoch, started_at, seq FROM wave_logs
-                WHERE account_id = ? AND started_at >= ?
-                ORDER BY started_at DESC, seq DESC
-                LIMIT 1;
-                """,
-                (account_id, window_cutoff_ts),
-            ).fetchone()
-            oldest_row = conn.execute(
-                """
-                SELECT started_at, seq FROM wave_logs
-                WHERE account_id = ? AND started_at >= ?
-                ORDER BY started_at ASC, seq ASC
-                LIMIT 1;
-                """,
-                (account_id, window_cutoff_ts),
-            ).fetchone()
-
-            acc_active_ep = str(acc["active_epoch"] or "ep-0")
-            active_epoch = (
-                str(snap_row["epoch"])
-                if snap_row is not None
-                else (
-                    acc_active_ep
-                    if acc_active_ep != "ep-0"
-                    else (str(latest_row["epoch"]) if latest_row is not None else "ep-0")
-                )
-            )
-
-            cursor_ts: int | None = None
-            cursor_seq: int | None = None
-            if cursor:
-                parts = cursor.split(":")
-                if len(parts) < 4 or parts[0] != "w2":
-                    raise LookupError("非法的 w2 波次游标格式")
-                try:
-                    cur_seq = int(parts[-1])
-                    cur_ts = int(parts[-2])
-                    cur_epoch = ":".join(parts[1:-2])
-                except ValueError as exc:
-                    raise LookupError("非法的 w2 波次游标数值") from exc
-
-                if cur_epoch != active_epoch:
-                    raise LookupError("波次游标所属 epoch 已失效")
-                if cur_ts < window_cutoff_ts:
-                    raise LookupError("波次游标已超出近 24 小时展示窗口")
-
-                anchor = conn.execute(
-                    """
-                    SELECT seq FROM wave_logs
-                    WHERE account_id = ? AND seq = ? AND started_at = ? AND started_at >= ?;
-                    """,
-                    (account_id, cur_seq, cur_ts, window_cutoff_ts),
-                ).fetchone()
-                if anchor is None:
-                    raise LookupError("波次游标指向的记录已被清理或不存在")
-
-                cursor_ts = cur_ts
-                cursor_seq = cur_seq
 
             # 读取近 24h 全量元信息以计算准确的 summary 与各模块波次计数
             window_meta_rows = conn.execute(
@@ -364,119 +298,44 @@ class WaveLogRepository:
                 FROM wave_logs
                 WHERE account_id = ? AND started_at >= ?;
                 """,
-                (account_id, window_cutoff_ts),
+                (account_id, page.window_cutoff_ts),
             ).fetchall()
 
-            module_counts: dict[str, int] = {}
-            total_waves_in_scope = 0
-            issue_waves_in_scope = 0
-            running_waves_in_scope = 0
-            completed_duration_sum = 0
-            completed_duration_count = 0
-            clean_mod = str(module or "").strip() or None
+        module_counts: dict[str, int] = {}
+        total_waves_in_scope = 0
+        issue_waves_in_scope = 0
+        running_waves_in_scope = 0
+        completed_duration_sum = 0
+        completed_duration_count = 0
 
-            for mr in window_meta_rows:
-                try:
-                    mods = json.loads(mr["modules_json"] or "[]")
-                    if not isinstance(mods, list):
-                        mods = []
-                except (TypeError, ValueError):
+        for mr in window_meta_rows:
+            try:
+                mods = json.loads(mr["modules_json"] or "[]")
+                if not isinstance(mods, list):
                     mods = []
-                norm_mods = [str(m) for m in mods if str(m).strip()]
-                for mname in norm_mods:
-                    module_counts[mname] = module_counts.get(mname, 0) + 1
+            except (TypeError, ValueError):
+                mods = []
+            norm_mods = [str(m) for m in mods if str(m).strip()]
+            for mname in norm_mods:
+                module_counts[mname] = module_counts.get(mname, 0) + 1
 
-                if clean_mod is not None and clean_mod not in norm_mods:
-                    continue
+            if clean_mod is not None and clean_mod not in norm_mods:
+                continue
 
-                total_waves_in_scope += 1
-                has_issue = (
-                    int(mr["issue_count"] or 0) > 0
-                    or str(mr["status"] or "") == "circuit_breaker"
-                )
-                if has_issue:
-                    issue_waves_in_scope += 1
-                if str(mr["status"] or "") == "running":
-                    running_waves_in_scope += 1
-                elif str(mr["wake_kind"] or "") != "incident":
-                    completed_duration_sum += max(0, int(mr["active_duration_ms"] or 0))
-                    completed_duration_count += 1
-
-            where_clauses = ["account_id = ?", "started_at >= ?"]
-            params: list[Any] = [account_id, window_cutoff_ts]
-            if issues_only:
-                where_clauses.append("(issue_count > 0 OR status = 'circuit_breaker')")
-            if cursor_ts is not None and cursor_seq is not None:
-                if direction == "newer":
-                    where_clauses.append(
-                        "(started_at > ? OR (started_at = ? AND seq > ?))"
-                    )
-                    params.extend([cursor_ts, cursor_ts, cursor_seq])
-                else:
-                    where_clauses.append(
-                        "(started_at < ? OR (started_at = ? AND seq < ?))"
-                    )
-                    params.extend([cursor_ts, cursor_ts, cursor_seq])
-
-            order_sql = "ASC" if direction == "newer" else "DESC"
-            fetch_limit = max(1, min(int(limit), 200))
-
-            if clean_mod is None:
-                rows = conn.execute(
-                    f"""
-                    SELECT *
-                    FROM wave_logs
-                    WHERE {' AND '.join(where_clauses)}
-                    ORDER BY started_at {order_sql}, seq {order_sql}
-                    LIMIT ?;
-                    """,
-                    [*params, fetch_limit + 1],
-                ).fetchall()
-            else:
-                # 24h 内波次上限约数百条，直接做精确 JSON 成员过滤避免 LIKE 子串误命中
-                all_candidates = conn.execute(
-                    f"""
-                    SELECT *
-                    FROM wave_logs
-                    WHERE {' AND '.join(where_clauses)}
-                    ORDER BY started_at {order_sql}, seq {order_sql};
-                    """,
-                    params,
-                ).fetchall()
-                rows = []
-                for cand in all_candidates:
-                    try:
-                        c_mods = json.loads(cand["modules_json"] or "[]")
-                    except (TypeError, ValueError):
-                        c_mods = []
-                    if isinstance(c_mods, list) and clean_mod in c_mods:
-                        rows.append(cand)
-                        if len(rows) > fetch_limit:
-                            break
-
-            has_more = len(rows) > fetch_limit
-            page_rows = rows[:fetch_limit]
-            if direction == "newer":
-                page_rows = list(reversed(page_rows))
-
-        waves = [_row_to_wave_dict(r) for r in page_rows]
-
-        next_cursor: str | None = None
-        if page_rows:
-            tail = page_rows[0] if direction == "newer" else page_rows[-1]
-            next_cursor = (
-                f"w2:{active_epoch}:{int(tail['started_at'])}:{int(tail['seq'])}"
+            total_waves_in_scope += 1
+            has_issue = (
+                int(mr["issue_count"] or 0) > 0
+                or str(mr["status"] or "") == "circuit_breaker"
             )
-        elif direction == "newer" and cursor:
-            next_cursor = cursor
+            if has_issue:
+                issue_waves_in_scope += 1
+            if str(mr["status"] or "") == "running":
+                running_waves_in_scope += 1
+            elif str(mr["wake_kind"] or "") != "incident":
+                completed_duration_sum += max(0, int(mr["active_duration_ms"] or 0))
+                completed_duration_count += 1
 
-        live_cursor: str | None = None
-        if latest_row is not None:
-            live_cursor = (
-                f"w2:{active_epoch}:{int(latest_row['started_at'])}:{int(latest_row['seq'])}"
-            )
-
-        available_from = int(oldest_row["started_at"]) if oldest_row is not None else None
+        waves = [_row_to_wave_dict(r) for r in page.rows]
         avg_active_ms = (
             int(round(completed_duration_sum / completed_duration_count))
             if completed_duration_count > 0
@@ -489,12 +348,12 @@ class WaveLogRepository:
         return {
             "success": True,
             "protocol": 2,
-            "epoch": active_epoch,
+            "epoch": page.epoch,
             "waves": waves,
-            "nextCursor": next_cursor,
-            "liveCursor": live_cursor,
-            "hasMore": has_more,
-            "availableFrom": available_from,
+            "nextCursor": page.next_cursor,
+            "liveCursor": page.live_cursor,
+            "hasMore": page.has_more,
+            "availableFrom": page.available_from,
             "summary": {
                 "totalWaves": total_waves_in_scope,
                 "issueWaves": issue_waves_in_scope,
