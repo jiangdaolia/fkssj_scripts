@@ -1,7 +1,8 @@
-"""纯领域第 2 波多厂离线规划与从短到长排序模块（ADR-0024 / Issue #181）。
+"""纯领域第 2 波多厂离线规划与从短到长排序模块（ADR-0024 / ADR-0039 / Issue #181）。
 
 职责边界：
 - 零视觉、零 IO、零 asyncio、零调度器耦合；全部对外接口为纯函数与不可变 dataclass。
+- 单向依赖 `factory_planner_common` 公共规划原语，与 `factory_production_planner` 零互相导入、零跨文件私有引用。
 - 基于 Wave 1 收敛后的全厂快照在内存中模拟第 2 波多厂分配：
   - 区分固定消耗原料（基础原料/农作物/非秒产/非空厂产物，跨厂真实扣减）与
     可原地自补的空厂已知秒产（不跨厂永久扣光，也不凭空捏造 0 库存）；
@@ -17,10 +18,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import IntEnum
-from fractions import Fraction
-from typing import TYPE_CHECKING, Collection, Mapping, Sequence
+from typing import Collection, Mapping, Sequence
 
 from backend.engine.core.demand_table import OrderedDemandRow
+from backend.engine.factory_planner_common import (
+    DEFAULT_QUEUE_CAPACITY,
+    EXCLUDED_REGULAR_FACTORY_BUILDINGS,
+    FRESH_WATER_ITEM,
+    EmptyBuildingCyclePlan,
+    compute_factory_demand_plan,
+    item_consumes_instant_via_chain,
+    normalize_building_set,
+    normalize_item_int_map,
+    normalize_item_set,
+    normalize_known_durations,
+    plan_empty_building_cycle,
+    resolve_eligible_regular_nodes,
+    resolve_regular_factory_targets,
+)
 from backend.engine.factory_progress_ledger import (
     DEFAULT_MIN_BATCH_DURATION_S,
     FactoryDailyCalibration,
@@ -32,57 +47,8 @@ from backend.engine.recipe_dag import (
     normalize_factory_to_official,
 )
 
-if TYPE_CHECKING:
-    from backend.engine.factory_production_planner import EmptyBuildingCyclePlan
-
 _DEFAULT_RING_FALLBACK_DISTANCE: int = 999_999
 _DURATION_EPSILON_S: float = 1e-9
-DEFAULT_RESTOCK_BOTTOM_TIER_WEIGHT: Fraction = Fraction(3, 1)
-DEFAULT_RESTOCK_TOP_TIER_WEIGHT: Fraction = Fraction(1, 1)
-
-
-def compute_building_restock_tier_weights(
-    building_items: Sequence[tuple[str, RecipeNode]],
-    *,
-    permanent_instant_items: Collection[str] = (),
-    bottom_weight: Fraction = DEFAULT_RESTOCK_BOTTOM_TIER_WEIGHT,
-    top_weight: Fraction = DEFAULT_RESTOCK_TOP_TIER_WEIGHT,
-) -> dict[str, Fraction]:
-    """计算单座常规厂内已解锁非秒产的底层倾斜权重（默认 3:1 线性递减）。
-
-    规则：
-    - 先剥离已知永久秒产（秒产在空厂原地补满，不参与非秒产闲时排队）；
-    - 对剩余非秒产按解锁阶位（`unlock_level` 升序 -> `slot` 升序 -> 物品名）排序；
-    - 仅剩 `<= 1` 个非秒产时权重为 `1`；否则从第 0 位 `bottom_weight`（默认 `3`）
-      线性递减至末位 `top_weight`（默认 `1`），全程使用精确 `Fraction`。
-    """
-    instant_set = frozenset(
-        str(x).strip() for x in permanent_instant_items if str(x).strip()
-    )
-    non_instants = sorted(
-        (
-            (item, node)
-            for item, node in building_items
-            if item not in instant_set
-        ),
-        key=lambda pair: (
-            pair[1].unlock_level if pair[1].unlock_level is not None else 999_999,
-            pair[1].slot if pair[1].slot is not None else 999_999,
-            pair[0],
-        ),
-    )
-    count = len(non_instants)
-    if count == 0:
-        return {}
-    if count == 1:
-        return {non_instants[0][0]: Fraction(1, 1)}
-
-    span = Fraction(bottom_weight) - Fraction(top_weight)
-    denom = count - 1
-    return {
-        item: Fraction(top_weight) + span * Fraction(denom - idx, denom)
-        for idx, (item, _) in enumerate(non_instants)
-    }
 
 
 class Wave2SortBucket(IntEnum):
@@ -233,97 +199,6 @@ def _wave2_plan_sort_key(plan: Wave2BuildingPlan) -> tuple[int, int, float, int,
     )
 
 
-def list_unfulfilled_building_instant_items(
-    building: str,
-    *,
-    recipes: Mapping[str, RecipeNode] = DEFAULT_RECIPE_CATALOG,
-    targets: Mapping[str, int],
-    raw_inventory: Mapping[str, int],
-    in_progress_by_item: Mapping[str, int] | None = None,
-    permanent_instant_items: Collection[str] = (),
-    unlocked_items_by_building: Mapping[str, Collection[str]] | None = None,
-    disabled_factories: Collection[str] = (),
-    stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
-    demand_rows: Sequence[OrderedDemandRow] | None = None,
-    demand_produce_enabled: bool = True,
-) -> tuple[str, ...]:
-    """列出常规生产建筑中当前库存+在产低于生效目标水位的全部已知秒产（不按内存原料预过滤，供详情卡校真）。"""
-    from backend.engine.factory_production_planner import (
-        EXCLUDED_REGULAR_FACTORY_BUILDINGS,
-        _item_effective_cap,
-        _normalize_building_set,
-        _normalize_item_int_map,
-        _normalize_item_set,
-        _resolve_eligible_regular_nodes,
-        _slot_sort_key,
-        compute_crafted_depths,
-        compute_factory_demand_plan,
-    )
-
-    norm_bldg = normalize_factory_to_official(building)
-    disabled_set = _normalize_building_set(disabled_factories)
-    if (
-        not norm_bldg
-        or norm_bldg in EXCLUDED_REGULAR_FACTORY_BUILDINGS
-        or norm_bldg in disabled_set
-    ):
-        return ()
-
-    eligible = _resolve_eligible_regular_nodes(
-        recipes,
-        unlocked_items_by_building=unlocked_items_by_building,
-        disabled_factories=disabled_factories,
-    )
-    instant_set = _normalize_item_set(permanent_instant_items)
-    work_raw = _normalize_item_int_map(raw_inventory)
-    in_prog = _normalize_item_int_map(in_progress_by_item)
-    demand_net_map: Mapping[str, int] = (
-        compute_factory_demand_plan(
-            demand_rows,
-            raw_inventory=work_raw,
-            in_progress_by_item=in_prog,
-            recipes=recipes,
-        ).crafted_net_demands
-        if (demand_produce_enabled and demand_rows)
-        else {}
-    )
-    depths = compute_crafted_depths(recipes)
-
-    building_instants = [
-        (item, node)
-        for item, node in eligible.items()
-        if normalize_factory_to_official(node.building_official) == norm_bldg
-        and item in instant_set
-    ]
-    if not building_instants:
-        return ()
-
-    building_instants.sort(
-        key=lambda pair: (
-            depths.get(pair[0], 0),
-            pair[1].duration_seconds if pair[1].duration_seconds is not None else 999_999,
-            _slot_sort_key(pair[1]),
-            pair[0],
-        )
-    )
-
-    unfulfilled: list[str] = []
-    for item, node in building_instants:
-        item_cap = _item_effective_cap(node, stock_cap)
-        current_total = work_raw.get(item, 0) + in_prog.get(item, 0)
-        base_target = min(max(0, int(targets.get(item, 0))), item_cap)
-        net_need = int(demand_net_map.get(item, 0))
-        order_need_target = (
-            min(current_total + net_need, item_cap)
-            if net_need > 0
-            else 0
-        )
-        eff_target = max(base_target, order_need_target)
-        if current_total < eff_target:
-            unfulfilled.append(item)
-    return tuple(unfulfilled)
-
-
 def _compute_potential_instant_consumers(
     normalized_snaps: Sequence[Wave2BuildingSnapshot],
     *,
@@ -340,17 +215,10 @@ def _compute_potential_instant_consumers(
     instant_set: frozenset[str],
 ) -> dict[str, set[str]]:
     """计算潜在依赖安全图：`directed_consumers[u]` = 未满目标水位的非秒产可能消费空厂 `u` 秒产的其余厂。"""
-    from backend.engine.factory_production_planner import (
-        FRESH_WATER_ITEM,
-        _item_consumes_instant_via_chain,
-        _resolve_eligible_regular_nodes,
-        resolve_regular_factory_targets,
-    )
-
     if not instant_set or len(normalized_snaps) <= 1:
         return {}
 
-    eligible = _resolve_eligible_regular_nodes(
+    eligible = resolve_eligible_regular_nodes(
         recipes,
         unlocked_items_by_building=unlocked_items_by_building,
         disabled_factories=disabled_factories,
@@ -403,7 +271,7 @@ def _compute_potential_instant_consumers(
             if v == u:
                 continue
             for item in potentials_by_bldg.get(v, ()):
-                if _item_consumes_instant_via_chain(
+                if item_consumes_instant_via_chain(
                     item, u_instants, recipes, instant_set, memo
                 ):
                     directed_consumers[u].add(v)
@@ -466,23 +334,11 @@ def plan_wave2_buildings(
     ring_order: Sequence[str] = (),
     current_building: str | None = None,
     max_batch_seconds: float = DEFAULT_MIN_BATCH_DURATION_S,
-    queue_capacity: int = 6,
+    queue_capacity: int = DEFAULT_QUEUE_CAPACITY,
 ) -> tuple[Wave2BuildingPlan, ...]:
     """纯内存第 2 波多厂离线规划与按预计总队列时长从短到长排序。"""
-    from backend.engine.factory_production_planner import (
-        EXCLUDED_REGULAR_FACTORY_BUILDINGS,
-        compute_factory_demand_plan,
-        plan_empty_building_cycle,
-    )
-
-    disabled_set = {
-        official
-        for name in disabled_factories
-        if (official := normalize_factory_to_official(str(name)))
-    }
-    instant_set = frozenset(
-        str(item).strip() for item in permanent_instant_items if str(item).strip()
-    )
+    disabled_set = normalize_building_set(disabled_factories)
+    instant_set = normalize_item_set(permanent_instant_items)
 
     normalized_snaps: list[Wave2BuildingSnapshot] = []
     seen_buildings: set[str] = set()
@@ -530,25 +386,15 @@ def plan_wave2_buildings(
         for snap in normalized_snaps
     }
 
-    sim_raw: dict[str, int] = {
-        str(k).strip(): max(0, int(v))
-        for k, v in (raw_inventory or {}).items()
-        if str(k).strip()
-    }
-    sim_in_prog: dict[str, int] = {
-        str(k).strip(): max(0, int(v))
-        for k, v in (in_progress_by_item or {}).items()
-        if str(k).strip()
-    }
+    sim_raw = normalize_item_int_map(raw_inventory)
+    sim_in_prog = normalize_item_int_map(in_progress_by_item)
     rows_tuple = tuple(demand_rows or ())
 
     effective_known_durations: Mapping[str, float] | None = daily_known_durations_s
     if effective_known_durations is None and daily_calibration is not None:
-        effective_known_durations = {
-            k: float(v)
-            for k, v in daily_calibration.observed_effective_durations_s.items()
-            if v is not None and float(v) > 0.0
-        }
+        effective_known_durations = normalize_known_durations(
+            daily_calibration.observed_effective_durations_s
+        )
 
     initial_demand_net_map: Mapping[str, int] = (
         compute_factory_demand_plan(
@@ -660,61 +506,3 @@ def plan_wave2_buildings(
         replace(p, dependency_rank=final_layers.get(p.building, 0))
         for p in planned_results
     )
-
-
-def resolve_cycle_overshoot_policy(
-    building: str,
-    *,
-    occupied_slots: int,
-    recipes: Mapping[str, RecipeNode],
-    targets: Mapping[str, int],
-    raw_inventory: Mapping[str, int],
-    in_progress_by_item: Mapping[str, int] | None,
-    permanent_instant_items: Collection[str],
-    unlocked_items_by_building: Mapping[str, Collection[str]] | None,
-    disabled_factories: Collection[str],
-    stock_cap: int,
-    demand_rows: Sequence[OrderedDemandRow] | None,
-    demand_produce_enabled: bool,
-) -> tuple[bool, bool]:
-    """返回 `(allow_overshoot_cycle, yield_for_same_building_instant)`。
-
-    - 单解锁品厂或当前已解锁 DAG 无下游终端厂允许排至恰好覆盖周期即停；
-    - 混有秒产的无下游多品厂在非空续排时若同厂存在秒产缺口，本轮不续杯以便跑空原地刷秒产。
-    """
-    from backend.engine.factory_progress_ledger import (
-        is_single_unlocked_item_building,
-        is_terminal_factory_building,
-    )
-
-    is_single = is_single_unlocked_item_building(
-        building,
-        unlocked_items_by_building=unlocked_items_by_building,
-        recipes=recipes,
-    )
-    is_terminal = is_terminal_factory_building(
-        building,
-        unlocked_items_by_building=unlocked_items_by_building,
-        recipes=recipes,
-    )
-    yield_for_instant = (
-        occupied_slots > 0
-        and is_terminal
-        and not is_single
-        and bool(
-            list_unfulfilled_building_instant_items(
-                building,
-                recipes=recipes,
-                targets=targets,
-                raw_inventory=raw_inventory,
-                in_progress_by_item=in_progress_by_item,
-                permanent_instant_items=permanent_instant_items,
-                unlocked_items_by_building=unlocked_items_by_building,
-                disabled_factories=disabled_factories,
-                stock_cap=stock_cap,
-                demand_rows=demand_rows,
-                demand_produce_enabled=demand_produce_enabled,
-            )
-        )
-    )
-    return (is_single or is_terminal), yield_for_instant
