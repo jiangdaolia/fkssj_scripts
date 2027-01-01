@@ -6,22 +6,18 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from backend.vision.ports import CapturedFrame, InterruptCheck
 from backend.vision.rewarded_ad.models import (
     AdExternalJumpError,
     AdFrameSignal,
     ResidualAdConvergenceResult,
+    RewardedAdPlayerHost,
     _ExternalJumpBreak,
 )
 
-if TYPE_CHECKING:
-    from backend.vision.rewarded_ad.player import RewardedAdPlayerService
-
 
 def converge_residual_ad_for_player(
-    player: RewardedAdPlayerService,
+    player: RewardedAdPlayerHost,
     initial_frame: CapturedFrame,
     *,
     initial_signal: AdFrameSignal | None = None,

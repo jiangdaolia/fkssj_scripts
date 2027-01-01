@@ -109,6 +109,70 @@ def load_macos_framework(
         raise MissingMacOSDependencyError(module_name, str(exc)) from exc
 
 
+class MacOSFrameworkLoader:
+    """macOS 平台层共享 PyObjC 框架懒加载器与 Quartz 窗口服务器单次初始化守卫。
+
+    收口 `input_driver` / `ocr` / `activity_monitor` / `overlay_bar` / `window_*` 共用的
+    注入框架查找、按需懒导入缓存与首次 `Quartz.CGMainDisplayID()` 窗口服务器初始化逻辑。
+    """
+
+    def __init__(self, frameworks: Mapping[str, Any] | None = None) -> None:
+        self._injected: dict[str, Any] = dict(frameworks) if frameworks is not None else {}
+        self._loaded: dict[str, Any] = {}
+        self._quartz_initialized: bool = False
+
+    @property
+    def injected(self) -> Mapping[str, Any]:
+        return self._injected
+
+    @property
+    def has_any_injected(self) -> bool:
+        return bool(self._injected)
+
+    def get_injected(self, name: str) -> Any | None:
+        return self._injected.get(name)
+
+    def get(self, name: str, *, init_quartz: bool = True) -> Any:
+        if name in self._injected:
+            mod = self._injected[name]
+        elif name in self._loaded:
+            mod = self._loaded[name]
+        else:
+            mod = load_macos_framework(name)
+            self._loaded[name] = mod
+        if init_quartz and name == "Quartz" and not self._quartz_initialized:
+            if hasattr(mod, "CGMainDisplayID"):
+                mod.CGMainDisplayID()
+            self._quartz_initialized = True
+        return mod
+
+    def quartz(self) -> Any:
+        return self.get("Quartz", init_quartz=True)
+
+
+def post_signed_cg_event(quartz: Any, event: Any) -> None:
+    """为合成 CGEvent 写入 `SCRIPT_EVENT_USER_DATA_TAG` 脚本签名并投递至 `kCGHIDEventTap`。"""
+    if hasattr(quartz, "CGEventSetIntegerValueField") and hasattr(
+        quartz, "kCGEventSourceUserData"
+    ):
+        quartz.CGEventSetIntegerValueField(
+            event, quartz.kCGEventSourceUserData, SCRIPT_EVENT_USER_DATA_TAG
+        )
+    quartz.CGEventPost(quartz.kCGHIDEventTap, event)
+
+
+def post_signed_mouse_event(
+    quartz: Any,
+    event_type: int,
+    x_pt: float,
+    y_pt: float,
+) -> None:
+    """统一构造并投递带 `SCRIPT_EVENT_USER_DATA_TAG` 签名的 Quartz 鼠标事件（左键坐标）。"""
+    pt = quartz.CGPointMake(float(x_pt), float(y_pt))
+    ev = quartz.CGEventCreateMouseEvent(None, event_type, pt, quartz.kCGMouseButtonLeft)
+    post_signed_cg_event(quartz, ev)
+
+
 def build_permission_guidance(missing: tuple[str, ...]) -> str:
     """构造面向用户的 macOS 系统设置中文授权引导。"""
     if not missing:

@@ -692,7 +692,7 @@ def test_hero_domain_has_zero_internal_cycles() -> None:
 
 
 def test_engine_top_level_package_has_zero_internal_cycles() -> None:
-    """包内零环守卫：`backend/engine/` 顶层模块严格无环（零 SCC、零 DFS 环；不涉及待 #363 拆解的 `backend/vision/`）。"""
+    """包内零环守卫：`backend/engine/` 顶层模块严格无环（零 SCC、零 DFS 环）。"""
     assert ENGINE_ROOT.is_dir()
     engine_top_sources = load_top_level_package_sources(ENGINE_ROOT, include_init=True)
     assert len(engine_top_sources) >= 15
@@ -703,6 +703,57 @@ def test_engine_top_level_package_has_zero_internal_cycles() -> None:
         "backend/engine/ 顶层存在包内循环依赖：\n"
         f"  SCCs: {sccs}\n"
         f"  Cycles: {[' -> '.join(c) for c in cycles]}"
+    )
+
+
+MAX_VISION_FILE_LINES = 1200
+MAX_DECOMPOSED_VISION_SUBSYSTEM_FILE_LINES = 900
+
+
+def test_vision_package_has_zero_internal_cycles_and_file_size_ceiling() -> None:
+    """#363 / ADR-0040 守卫：`backend/vision/` 全包零包内环（零 SCC、零 DFS 环）且满足单文件体积上限红线。"""
+    assert VISION_ROOT.is_dir()
+    assert not has_retired_python_source(VISION_ROOT / "hud_gate.py"), (
+        "旧单文件 backend/vision/hud_gate.py 必须由 backend/vision/hud_gate/ 子包取代，不得回潮"
+    )
+    vision_sources = load_package_sources(VISION_ROOT)
+    assert len(vision_sources) >= 30
+
+    sccs = find_module_import_sccs(vision_sources, ignore_self_edges=True)
+    cycles = find_module_import_cycles(vision_sources, ignore_self_edges=True)
+    assert sccs == [] and cycles == [], (
+        "backend/vision/ 存在包内循环依赖：\n"
+        f"  SCCs: {sccs}\n"
+        f"  Cycles: {[' -> '.join(c) for c in cycles]}"
+    )
+
+    oversized: list[str] = []
+    subsystem_oversized: list[str] = []
+    decomposed_prefixes = (
+        "backend/vision/macos/",
+        "backend/vision/hud_gate/",
+        "backend/vision/rewarded_ad/",
+    )
+    decomposed_exact = {
+        "backend/vision/calibration.py",
+        "backend/vision/context_proofs.py",
+        "backend/vision/hazard_board.py",
+    }
+    for py_path in sorted(VISION_ROOT.rglob("*.py")):
+        rel = py_path.relative_to(REPO_ROOT).as_posix()
+        line_count = len(py_path.read_text(encoding="utf-8").splitlines())
+        if line_count >= MAX_VISION_FILE_LINES:
+            oversized.append(f"{rel}: {line_count} 行 (>= {MAX_VISION_FILE_LINES})")
+        if (rel.startswith(decomposed_prefixes) or rel in decomposed_exact) and (
+            line_count >= MAX_DECOMPOSED_VISION_SUBSYSTEM_FILE_LINES
+        ):
+            subsystem_oversized.append(
+                f"{rel}: {line_count} 行 (>= {MAX_DECOMPOSED_VISION_SUBSYSTEM_FILE_LINES})"
+            )
+
+    assert oversized == [], "backend/vision/ 存在超出单文件体积红线的模块：\n" + "\n".join(oversized)
+    assert subsystem_oversized == [], (
+        "已拆解视觉子系统存在超出 900 行单文件红线的模块：\n" + "\n".join(subsystem_oversized)
     )
 
 

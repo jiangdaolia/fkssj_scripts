@@ -30,7 +30,7 @@ from backend.vision.primitives import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
-    from backend.vision.pipeline import OpenCVVisionPipeline
+    from backend.vision.ports import VisionSafetyHost
 
 # ---------------------------------------------------------------------------
 # 居民广场免费刷新、冷却禁区与浮层标定常量（单源定义，894×1674 基准）
@@ -138,7 +138,7 @@ def _submit_btn_green_or_blue_ratio(frame_bgr: np.ndarray) -> tuple[float, float
 class ResidentSafetyVerifier:
     """居民订单免费刷新强上下文验真协作者（显式组合于 `pipeline.resident_safety`）。"""
 
-    def __init__(self, pipeline: OpenCVVisionPipeline) -> None:
+    def __init__(self, pipeline: VisionSafetyHost) -> None:
         self._pipeline = pipeline
         self._last_resident_free_refresh_diag: dict[str, Any] = {}
 

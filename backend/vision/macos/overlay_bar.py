@@ -14,7 +14,7 @@ import math
 import threading
 from typing import Any, Callable, Mapping, Protocol
 
-from backend.vision.macos.runtime import load_macos_framework
+from backend.vision.macos.runtime import MacOSFrameworkLoader
 from backend.vision.ports import OverlayState, WindowGeometry
 
 STATUS_COLOR_HEX: dict[str, str] = {
@@ -208,14 +208,14 @@ class _AppKitOverlayPanelDriver:
         enforce_main_thread: bool | None = None,
     ) -> None:
         self._on_button_click = on_button_click
-        self._injected: dict[str, Any] = dict(frameworks) if frameworks is not None else {}
+        self._frameworks = MacOSFrameworkLoader(frameworks)
         self._main_thread_dispatcher = main_thread_dispatcher
         # 真实 macOS AppKit 严禁在后台线程操作 NSWindow/NSPanel（否则触发 SIGTRAP）；
         # 注入伪框架单测默认允许任意线程，也可显式传 enforce_main_thread=True 回归校验。
         self._enforce_main_thread: bool = (
             bool(enforce_main_thread)
             if enforce_main_thread is not None
-            else (not bool(self._injected))
+            else (not self._frameworks.has_any_injected)
         )
         self._panel: Any = None
         self._dot_view: Any = None
@@ -245,10 +245,10 @@ class _AppKitOverlayPanelDriver:
             return
 
     def _create_button_target(self) -> Any:
-        cocoa = self._injected.get("Cocoa")
-        if cocoa is None and not self._injected:
+        cocoa = self._frameworks.get_injected("Cocoa")
+        if cocoa is None and not self._frameworks.has_any_injected:
             try:
-                cocoa = load_macos_framework("Cocoa")
+                cocoa = self._frameworks.get("Cocoa", init_quartz=False)
             except Exception:
                 cocoa = None
         ns_object_cls = getattr(cocoa, "NSObject", None) if cocoa is not None else None
@@ -288,7 +288,7 @@ class _AppKitOverlayPanelDriver:
         if self._unavailable:
             return False
         try:
-            appkit = self._injected.get("AppKit") or load_macos_framework("AppKit")
+            appkit = self._frameworks.get("AppKit", init_quartz=False)
             self._appkit = appkit
             # 仅在 NSApplication 已存在时创建真实 NSPanel，避免后台纯测试线程崩溃
             if getattr(appkit, "NSApp", None) is None and hasattr(appkit, "NSApplication"):

@@ -8,10 +8,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Callable, Literal, Protocol, Sequence
 
-from backend.vision.hud_gate import FaultCode
-from backend.vision.ports import CapturedFrame
+from backend.vision.ports import CapturedFrame, FaultCode, InterruptCheck, PlatformPorts
 
 # ---------------------------------------------------------------------------
 # 基准 894×1674 坐标系 ROI、亚像素实证安全点与正向点击围栏
@@ -306,3 +305,73 @@ class _ExternalJumpBreak(Exception):
         self.frontmost_app = frontmost_app
         self.extra_windows = tuple(extra_windows)
         super().__init__(reason)
+
+
+class RewardedAdPlayerHost(Protocol):
+    """步进器与残留收敛协作者依赖的最小播放器宿主协议（消除 `residual/stepper -> player` 环）。"""
+
+    ports: PlatformPorts
+    config: RewardedAdConfig
+
+    def probe_frame(
+        self, frame: CapturedFrame, *, include_settlement: bool = True
+    ) -> AdFrameSignal: ...
+
+    def _snapshot_extra_windows(self) -> frozenset[str]: ...
+
+    def _guard_before_step(
+        self,
+        *,
+        interrupt_check: InterruptCheck | None,
+        baseline_extra_windows: frozenset[str],
+    ) -> None: ...
+
+    def _sleep_guarded(
+        self,
+        duration_s: float,
+        *,
+        interrupt_check: InterruptCheck | None,
+        baseline_extra_windows: frozenset[str],
+    ) -> float: ...
+
+    def _safe_ad_click(
+        self,
+        x: float,
+        y: float,
+        *,
+        zone: AdClickZone,
+        signal: AdFrameSignal,
+        label: str,
+        interrupt_check: InterruptCheck | None,
+        baseline_extra_windows: frozenset[str],
+    ) -> tuple[float, float]: ...
+
+    def _click_settlement_blank_and_settle(
+        self,
+        *,
+        signal: AdFrameSignal,
+        label: str,
+        interrupt_check: InterruptCheck | None,
+        baseline_extra_windows: frozenset[str],
+    ) -> tuple[float, float]: ...
+
+    def _click_retention_abort_and_settle(
+        self,
+        *,
+        signal: AdFrameSignal,
+        label: str,
+        interrupt_check: InterruptCheck | None,
+        baseline_extra_windows: frozenset[str],
+        settle: bool = True,
+    ) -> tuple[float, float]: ...
+
+    def _click_retention_continue_and_poll(
+        self,
+        *,
+        signal: AdFrameSignal,
+        label: str,
+        interrupt_check: InterruptCheck | None,
+        baseline_extra_windows: frozenset[str],
+    ) -> tuple[float, float]: ...
+
+    def _resolve_close_target(self, signal: AdFrameSignal) -> tuple[float, float] | None: ...
