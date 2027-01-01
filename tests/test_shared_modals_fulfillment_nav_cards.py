@@ -418,7 +418,7 @@ def test_business_domain_card_builders_reuse_shared_card_builder() -> None:
         "backend/engine/modules/world/treasure_loot/card.py",
         "backend/engine/modules/island/cargo/card.py",
         "backend/engine/modules/island/homeland/card.py",
-        "backend/engine/modules/activity/_week_order_card.py",
+        "backend/engine/modules/activity/week_order/card.py",
     )
     missing_reuse: list[str] = []
     for rel in expected_card_modules:
