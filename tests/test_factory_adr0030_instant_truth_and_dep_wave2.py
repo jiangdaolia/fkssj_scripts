@@ -11,12 +11,14 @@ from backend.engine.core.contracts import TaskOutcomeStatus
 from backend.engine.core.demand_table import OrderedDemandRow
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FactStore
 from backend.engine.factory_production_planner import (
-    Wave2BuildingSnapshot,
     list_unfulfilled_building_instant_items,
-    plan_wave2_buildings,
     select_next_item_for_empty_building,
 )
 from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+from backend.engine.factory_wave2_planner import (
+    Wave2BuildingSnapshot,
+    plan_wave2_buildings,
+)
 from backend.engine.modules.island import factory as fac
 from backend.engine.modules.island.gather import (
     LIVE_BASIC_MATERIAL_ORDER,
