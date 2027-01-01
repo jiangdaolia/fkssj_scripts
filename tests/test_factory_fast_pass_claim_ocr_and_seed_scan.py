@@ -78,7 +78,7 @@ def test_factory_pacing_settle_tightened_without_affecting_non_factory_modules(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """工厂默认切厂/选格收紧至 0.10s、离厂收气泡收紧至 0.18s、jitter_scale=0 确定性中值 0.29s，非工厂默认保持 0.20s。"""
-    from backend.engine.modules.island import _vision_helpers
+    from backend.engine.shared import vision_io
     from backend.engine.modules.island.factory_unified import collect_instant_ops
     from backend.engine.real_engine import RealSchedulerConfig
     from backend.vision.humanized_input import HumanizedInputConfig
@@ -95,7 +95,7 @@ def test_factory_pacing_settle_tightened_without_affecting_non_factory_modules(
         sink=None,
     )
     assert default_ctx.post_click_settle_s == pytest.approx(0.20)
-    assert _vision_helpers.post_click_settle_s(default_ctx) == pytest.approx(0.20)
+    assert vision_io.post_click_settle_s(default_ctx) == pytest.approx(0.20)
 
     # 工厂上下文默认 0.20s 自动收紧至 0.10s；离线 0.0 仍保持 0.0
     assert fac._post_click_settle_s_fac(default_ctx) == pytest.approx(0.10)

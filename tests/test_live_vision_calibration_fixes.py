@@ -460,7 +460,7 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
 
     from backend.engine.core import CycleContext, ModuleRegistry
     from backend.engine.mock_engine import format_shanghai_day
-    from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+    from backend.engine.shared.vision_io import RED_BACK_PT
     from backend.engine.modules.island.farm import (
         FARM_SAFE_DISMISS_PT,
         FARM_SICKLE_DRAG_START_PT,

@@ -21,10 +21,10 @@ from backend.engine.modules.antique._cultivation_vision import (
     probe_detail_next_page_arrow,
     scan_antique_list_ready_cards,
 )
-from backend.engine.modules.hero._batch_recruit_vision import (
+from backend.engine.shared.recruit import (
     is_point_clear_of_forbidden_zones,
 )
-from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.modules.island.basic import COLLECTION_BOTTOM_TAB_PT
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import CapturedFrame, OcrLine

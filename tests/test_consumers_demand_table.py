@@ -33,7 +33,7 @@ from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.scheduler import TaskScheduler
 from backend.engine.modules.guild.order import GuildOrderModule
-from backend.engine.modules.island._fulfillment_helpers import (
+from backend.engine.shared.fulfillment import (
     DEFAULT_DEMAND_RECHECK_COOLDOWN_MS,
     MAX_DEMAND_RECHECK_COOLDOWN_MS,
     MIN_DEMAND_RECHECK_COOLDOWN_MS,

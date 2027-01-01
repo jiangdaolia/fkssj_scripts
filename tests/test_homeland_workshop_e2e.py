@@ -54,7 +54,7 @@ from backend.engine.modules.island._homeland_vision import (
     STAMINA_MODAL_CLOSE_X_PT,
 )
 from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
-from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.modules.island.homeland import (
     HOMELAND_MODULE_ID,
     HOMELAND_OUTPUT_KEY,

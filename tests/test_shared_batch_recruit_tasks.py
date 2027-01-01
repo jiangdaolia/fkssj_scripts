@@ -20,7 +20,7 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.weekly_policy import (
     HERO_RECRUIT_CARD_WEEKLY_SCORE,
     read_weekly_score_record,
 )
@@ -54,7 +54,7 @@ from backend.engine.shared.recruit import (
     claim_recruit_task_chest_if_ready,
     run_shared_batch_recruit,
 )
-from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.three_module_loop import resolve_earliest_free_recruit_due_ms
 from backend.vision.calibration import (
     DEFAULT_CALIBRATION,

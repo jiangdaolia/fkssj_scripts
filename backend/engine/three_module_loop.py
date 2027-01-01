@@ -586,7 +586,7 @@ def resolve_earliest_equip_due_ms(
 
     weekly_decision = None
     if now_ms is not None and (isinstance(cfg, Mapping) or ctx is not None):
-        from backend.engine.modules.activity.weekly_policy import evaluate_weekly_gating
+        from backend.engine.shared.weekly_policy import evaluate_weekly_gating
 
         weekly_decision = evaluate_weekly_gating(
             "equipment",
@@ -671,7 +671,7 @@ def resolve_earliest_pet_breed_due_ms(
     daily_done = False
 
     if now_ms is not None and (isinstance(cfg, Mapping) or ctx is not None):
-        from backend.engine.modules.activity.weekly_policy import evaluate_weekly_gating
+        from backend.engine.shared.weekly_policy import evaluate_weekly_gating
         from backend.engine.modules.island._pet_breed_state import (
             compute_pet_post_window_wake_ms,
             compute_pet_weekly_suppressed_wake_ms,

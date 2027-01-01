@@ -23,7 +23,7 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.weekly_policy import (
     record_weekly_estimated_score,
     record_weekly_verified_score,
 )
@@ -54,7 +54,7 @@ from backend.engine.modules.hero.star_up import (
     HeroGrowthModule,
     HeroStarUpTask,
 )
-from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.protocol import EngineSink
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.three_module_loop import (

@@ -364,7 +364,7 @@ def _build_homeland_nav_simulator(
         HOMELAND_WORKSHOP_EXIT_SAFE_PT,
         SHELTER_ENTER_WORKSHOP_PT,
     )
-    from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+    from backend.engine.shared.vision_io import RED_BACK_PT
     from backend.engine.modules.island.resident import RESIDENT_SHORTCUT_PT
     from tests.helpers.task_contract_matrix import (
         build_contract_offline_context,
@@ -644,7 +644,7 @@ def test_homeland_nav_real_semantics_pan_sw_no_preclick_label_traditional_shelte
         enter_homeland_workshop,
         withdraw_from_homeland_workshop,
     )
-    from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+    from backend.engine.shared.vision_io import RED_BACK_PT
     from backend.engine.modules.island.resident import RESIDENT_SHORTCUT_PT
     from backend.vision.calibration import VisionCalibration
     from tests.helpers.homeland_fixtures import (
@@ -843,7 +843,7 @@ def test_homeland_nav_fallback_candidate_recovers_from_misclick_other_building()
         SHELTER_ENTER_WORKSHOP_PT,
         enter_homeland_workshop,
     )
-    from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+    from backend.engine.shared.vision_io import RED_BACK_PT
     from backend.engine.modules.island.resident import RESIDENT_SHORTCUT_PT
     from tests.helpers.task_contract_matrix import (
         build_contract_offline_context,
