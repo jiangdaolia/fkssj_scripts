@@ -1,11 +1,11 @@
-"""backend.vision.cli 离线端到端公开接缝测试（Ticket #37）。
+"""backend.cli 离线端到端公开接缝测试（Ticket #37 / #338）。
 
 覆盖四个子命令：
 1. doctor          — 离线/环境体检、JSON 与人类可读输出、缺失权限/依赖/窗口中文诊断与非零退出码
 2. verify-anchors  — 零点击只读体检窗口尺寸/侧栏形态/Retina 缩放、干净 HUD 四锚点+红返回、双层模板与 9 类硬黑名单
 3. scan-factory    — 生产建筑面板产品中心核 114×114 裁剪、官方中文配方名识别/归一与写入本机热覆盖目录（可立即重载）
 4. capture-fixture — 脱敏测试帧序列与坐标/锚点元数据导出，并可直接回放喂给 FrameSequenceWindowSession
-5. 子进程 `python -m backend.vision.cli` 在零 PyObjC 环境下正常执行。
+5. 子进程 `python -m backend.cli` 在零 PyObjC 环境下正常执行。
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from backend.vision.calibration import (
     REF_WIN_W,
     REQUIRED_FORBIDDEN_ZONE_NAMES,
 )
-from backend.vision.cli import load_captured_fixture, main as cli_main
+from backend.cli import load_captured_fixture, main as cli_main
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import (
     FrameSequenceWindowSession,
@@ -216,9 +216,9 @@ def test_cli_capture_fixture_redacts_privacy_and_replays_in_offline_harness(
 
 
 def test_cli_doctor_and_subprocess_module_execution_zero_pyobjc(tmp_path: Path) -> None:
-    """python -m backend.vision.cli doctor --offline 在零 PyObjC 子进程中正常执行并返回 JSON 体检结果。"""
+    """python -m backend.cli doctor --offline 在零 PyObjC 子进程中正常执行并返回 JSON 体检结果。"""
     proc = subprocess.run(
-        [sys.executable, "-m", "backend.vision.cli", "doctor", "--offline", "--json"],
+        [sys.executable, "-m", "backend.cli", "doctor", "--offline", "--json"],
         check=False,
         capture_output=True,
         text=True,
@@ -238,7 +238,7 @@ def test_cli_doctor_and_subprocess_module_execution_zero_pyobjc(tmp_path: Path) 
         [
             sys.executable,
             "-m",
-            "backend.vision.cli",
+            "backend.cli",
             "verify-anchors",
             "--frame",
             str(frame_path),
@@ -695,7 +695,7 @@ def test_cli_run_task_circuit_breaker_snapshot_and_subprocess_help(
 
     # 子进程零 PyObjC 校验 run-task 子命令帮助信息
     proc = subprocess.run(
-        [sys.executable, "-m", "backend.vision.cli", "run-task", "--help"],
+        [sys.executable, "-m", "backend.cli", "run-task", "--help"],
         check=False,
         capture_output=True,
         text=True,

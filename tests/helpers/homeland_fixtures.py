@@ -65,7 +65,7 @@ def resolve_homeland_live_fixture_dir() -> Path | None:
 @lru_cache(maxsize=1)
 def load_homeland_live_fixtures() -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """加载全部实机脱敏帧与元数据。"""
-    from backend.vision.cli import load_captured_fixture
+    from backend.cli import load_captured_fixture
 
     fixture_dir = resolve_homeland_live_fixture_dir()
     if fixture_dir is None:

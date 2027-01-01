@@ -19,24 +19,26 @@ from backend.engine.factory_production_planner import (
     EXCLUDED_REGULAR_FACTORY_BUILDINGS,
     FRESH_WATER_ITEM,
     EntryQueueClassification,
-    Wave2BuildingPlan,
-    Wave2BuildingSnapshot,
     classify_entry_queue_snapshot,
     collect_consumed_instant_refills,
     compute_building_restock_tier_weights,
     compute_crafted_depths,
     compute_factory_demand_plan,
     compute_restock_forbidden_items,
-    compute_ring_shortest_distance,
     order_empty_buildings_for_production,
     plan_empty_building_cycle,
     plan_empty_building_instant_topups,
     plan_non_empty_building_instant_slot_fill,
-    plan_wave2_buildings,
     resolve_regular_factory_targets,
     select_next_item_for_empty_building,
 )
 from backend.engine.factory_progress_ledger import FactoryDailyCalibration
+from backend.engine.factory_wave2_planner import (
+    Wave2BuildingPlan,
+    Wave2BuildingSnapshot,
+    compute_ring_shortest_distance,
+    plan_wave2_buildings,
+)
 from backend.engine.recipe_dag import (
     CANONICAL_ARSENAL_ITEMS,
     CANONICAL_CROP_ORDER,
@@ -98,6 +100,7 @@ def test_constants_and_pure_domain_import_boundaries() -> None:
         "backend.vision",
     )
     for rel_path in (
+        "backend/engine/factory_planner_common.py",
         "backend/engine/factory_production_planner.py",
         "backend/engine/factory_wave2_planner.py",
     ):
@@ -1678,7 +1681,7 @@ def test_wave2_sort_bucket_enum_and_no_noop_cap_param() -> None:
     import inspect
     from enum import IntEnum
 
-    from backend.engine.factory_production_planner import Wave2SortBucket
+    from backend.engine.factory_wave2_planner import Wave2SortBucket
 
     assert issubclass(Wave2SortBucket, IntEnum)
     assert Wave2SortBucket.KNOWN_WITHIN_CAP == 0
