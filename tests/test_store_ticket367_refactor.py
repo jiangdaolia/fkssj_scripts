@@ -733,11 +733,14 @@ def test_standalone_task_session_builder_programmatic_lifecycle_and_thin_cli_ada
             return EntryVerificationResult.ok(target_name="builder_panel")
 
         async def execute(self, ctx, *, entry, session=None) -> TaskExecutionDraft:
+            from backend.engine.rewarded_ad_ledger import get_rewarded_ad_ledger
+
             _ = (entry, session)
             observed["stock"] = dict(ctx.ledger.stock) if ctx.ledger is not None else {}
+            ad_ledger = get_rewarded_ad_ledger(ctx)
             observed["max_ads"] = (
-                ctx.rewarded_ad_ledger.override_max_ads
-                if ctx.rewarded_ad_ledger is not None
+                ad_ledger.override_max_ads
+                if ad_ledger is not None
                 else None
             )
             return TaskExecutionDraft.completed(
