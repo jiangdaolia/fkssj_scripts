@@ -268,6 +268,7 @@ ContextKind = Literal[
     "museum_form_team_duration",
     "world_treasure_loot_entry",
     "activity_week_order_entry",
+    "resident_free_refresh",
 ]
 STRONG_CONTEXT_KINDS: frozenset[str] = frozenset(
     {
@@ -278,6 +279,7 @@ STRONG_CONTEXT_KINDS: frozenset[str] = frozenset(
         "museum_form_team_duration",
         "world_treasure_loot_entry",
         "activity_week_order_entry",
+        "resident_free_refresh",
     }
 )
 CONTEXT_PROOF_MAX_OFFSET_PX: float = 16.0

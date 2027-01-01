@@ -848,13 +848,8 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
     bundle_g.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # ------------------------------------------------------------------
-    # Part B: 居民订单 —— 严守高优预留与 stockThreshold、连续 2 轮秒产交单（不限于 1 轮）、意外缺料弹窗 no_progress 收敛
+    # Part B: 居民订单 —— 严守高优按表礼让与 stockThreshold（ADR-0038 绝不写需求表，意外缺料弹窗安全关闭并持久化冷却）
     # ------------------------------------------------------------------
-    # 贸易 1 号泊位先在港锁定 小麦种子×4 预留（需要 4/6）；2/3 号泊位返航 01:00:00；
-    # Tab 0: 索要 小麦种子×2（实机总库存 4/2 绿按钮，但贸易船已预留 4 -> 自由可用 0，严禁侵占！）
-    # Tab 1 & Tab 3: 索要 酒精×2（记入 blockedMaterials -> 过滤跳过不拆解）
-    # Tab 2: 初始索要 海藻酒×2(缺，保留线 stockThreshold=1 故补至 3) -> 第 1 轮秒产补齐后交付#1 -> 原地刷新出 衣服×2(缺) ->
-    #        第 2 轮秒产补齐后交付#2 -> 原地刷新出 海藻酒×3(缺) -> 第 3 轮秒产补齐后点击交付意外弹出缺料弹窗 -> 安全关闭并以 no_progress 静默收敛！
     f_port_r_setup = _make_trade_port_frame(
         tpl_store,
         berth_crates={1: ["loaded", "loaded", "loaded", "shortage"]},
@@ -866,16 +861,14 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
     )
     f_res_seed_reserved = _make_resident_order_frame(tpl_store, [("小麦种子", False)], green_submit=True)
     f_res_blocked_skip = _make_resident_order_frame(tpl_store, [("酒精", True)], green_submit=False)
-    f_res_wine_short = _make_resident_order_frame(tpl_store, [("海藻酒", True)], green_submit=False)
     f_res_wine_ok = _make_resident_order_frame(tpl_store, [("海藻酒", False)], green_submit=True)
-    f_res_coat_short = _make_resident_order_frame(tpl_store, [("衣服", True)], green_submit=False)
     f_res_coat_ok = _make_resident_order_frame(tpl_store, [("衣服", False)], green_submit=True)
     f_shortage_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (40, 35, 45), dtype=np.uint8)
     _paste_anchor(f_shortage_modal, tpl_store, "shortage_modal_close_x")
 
     bundle_r = build_offline_platform_ports(
         frames=[
-            # Trade Visit: berth_1 点全部交货弹所需产品不足(还需 2) + 已有 4 -> 锁定 小麦种子×4 预留，berth_2/3 返航定时等待
+            # Trade Visit: berth_1 点全部交货弹所需产品不足(还需 2) + 已有 4 -> 登记 小麦种子×6 需求，berth_2/3 返航定时等待
             ("r_port_hud_in", f_hud_s3),
             ("r_port_setup", f_port_r_setup),
             ("r_port_b1_short", f_port_r_shortage),
@@ -883,60 +876,23 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             ("r_port_wd0", f_port_r_setup),
             ("r_port_hud_wd", f_hud_s3),
             ("r_port_hud_exit", f_hud_s3),
-            # Resident Visit 1: Tab0(小麦种子保护高优预留) -> Tab1(过滤酒精) -> Tab2(海藻酒缺货) -> Tab3(过滤酒精)
+            # Resident Visit: Tab0(小麦种子礼让高优贸易) -> Tab1(过滤酒精) -> Tab2(交付海藻酒#1、衣服#2，第3单弹意外缺料安全关闭)
+            # -> Tab3(过滤酒精) -> 退出前扫冷却 3 切签 -> withdraw 回干净 HUD
             ("r_v1_hud_in", f_hud_s3),
             ("r_v1_t0", f_res_seed_reserved),
             ("r_v1_t1", f_res_blocked_skip),
-            ("r_v1_t2", f_res_wine_short),
+            ("r_v1_t2_wine", f_res_wine_ok),
+            ("r_v1_t2_coat", f_res_coat_ok),
+            ("r_v1_t2_wine2", f_res_wine_ok),
+            ("r_v1_t2_modal", f_shortage_modal),
+            ("r_v1_t2_after_modal", f_res_blocked_skip),
             ("r_v1_t3", f_res_blocked_skip),
+            ("r_v1_scan_0", f_res_blocked_skip),
+            ("r_v1_scan_1", f_res_blocked_skip),
+            ("r_v1_scan_2", f_res_blocked_skip),
             ("r_v1_wd0", f_res_blocked_skip),
             ("r_v1_hud_wd", f_hud_s3),
             ("r_v1_hud_exit", f_hud_s3),
-            ("r_f1_hud_in", f_hud_s3),
-            ("r_f1_hud_exit", f_hud_s3),
-            # Resident Visit 2 (第 1 轮秒产补出海藻酒后): berth_1 0 点击短路(3 hud 帧) + 居民 Tab0..Tab3
-            ("r_sc2_hud_0", f_hud_s3),
-            ("r_sc2_hud_1", f_hud_s3),
-            ("r_sc2_hud_2", f_hud_s3),
-            ("r_v2_hud_in", f_hud_s3),
-            ("r_v2_t0", f_res_seed_reserved),
-            ("r_v2_t1", f_res_blocked_skip),
-            ("r_v2_t2_ok", f_res_wine_ok),
-            ("r_v2_t2_next", f_res_coat_short),
-            ("r_v2_t3", f_res_blocked_skip),
-            ("r_v2_wd0", f_res_blocked_skip),
-            ("r_v2_hud_wd", f_hud_s3),
-            ("r_v2_hud_exit", f_hud_s3),
-            ("r_f2_hud_in", f_hud_s3),
-            ("r_f2_hud_exit", f_hud_s3),
-            # Resident Visit 3 (第 2 轮秒产补出衣服后): berth_1 0 点击短路(3 hud 帧) + 居民 Tab0..Tab3
-            ("r_sc3_hud_0", f_hud_s3),
-            ("r_sc3_hud_1", f_hud_s3),
-            ("r_sc3_hud_2", f_hud_s3),
-            ("r_v3_hud_in", f_hud_s3),
-            ("r_v3_t0", f_res_seed_reserved),
-            ("r_v3_t1", f_res_blocked_skip),
-            ("r_v3_t2_ok", f_res_coat_ok),
-            ("r_v3_t2_next", f_res_wine_short),
-            ("r_v3_t3", f_res_blocked_skip),
-            ("r_v3_wd0", f_res_blocked_skip),
-            ("r_v3_hud_wd", f_hud_s3),
-            ("r_v3_hud_exit", f_hud_s3),
-            ("r_f3_hud_in", f_hud_s3),
-            ("r_f3_hud_exit", f_hud_s3),
-            # Resident Visit 4 (第 3 轮秒产补出海藻酒后): berth_1 0 点击短路(3 hud 帧) + 居民 Tab0..Tab3
-            ("r_sc4_hud_0", f_hud_s3),
-            ("r_sc4_hud_1", f_hud_s3),
-            ("r_sc4_hud_2", f_hud_s3),
-            ("r_v4_hud_in", f_hud_s3),
-            ("r_v4_t0", f_res_seed_reserved),
-            ("r_v4_t1", f_res_blocked_skip),
-            ("r_v4_t2_ok", f_res_wine_ok),
-            ("r_v4_t2_modal", f_shortage_modal),
-            ("r_v4_t3", f_res_blocked_skip),
-            ("r_v4_wd0", f_res_blocked_skip),
-            ("r_v4_hud_wd", f_hud_s3),
-            ("r_v4_hud_exit", f_hud_s3),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -948,17 +904,13 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
     bundle_r.ocr.register("r_port_b1_short", "shortage_modal_title", [OcrLine("所需产品不足", 0.99)])
     bundle_r.ocr.register("r_port_b1_short", "trade_shortage_list_b1_p1", [OcrLine("小麦种子还需: 2", 0.99)])
     bundle_r.ocr.register(None, "resident_slot_count", [OcrLine("1", 0.99)])
-    for fid in ("r_v1_t0", "r_v2_t0", "r_v3_t0", "r_v4_t0"):
-        bundle_r.ocr.register(fid, "resident_slot_0", [OcrLine("4/2", 0.99)])
-    for fid in ("r_v1_t1", "r_v1_t3", "r_v2_t1", "r_v2_t3", "r_v3_t1", "r_v3_t3", "r_v4_t1", "r_v4_t3"):
+    bundle_r.ocr.register("r_v1_t0", "resident_slot_0", [OcrLine("4/2", 0.99)])
+    for fid in ("r_v1_t1", "r_v1_t3", "r_v1_t2_after_modal", "r_v1_scan_0", "r_v1_scan_1", "r_v1_scan_2"):
         bundle_r.ocr.register(fid, "resident_slot_0", [OcrLine("0/2", 0.99)])
-    bundle_r.ocr.register("r_v1_t2", "resident_slot_0", [OcrLine("0/2", 0.99)])
-    bundle_r.ocr.register("r_v2_t2_ok", "resident_slot_0", [OcrLine("4/2", 0.99)])
-    bundle_r.ocr.register("r_v2_t2_next", "resident_slot_0", [OcrLine("0/2", 0.99)])
-    bundle_r.ocr.register("r_v3_t2_ok", "resident_slot_0", [OcrLine("4/2", 0.99)])
-    bundle_r.ocr.register("r_v3_t2_next", "resident_slot_0", [OcrLine("1/3", 0.99)])
-    bundle_r.ocr.register("r_v4_t2_ok", "resident_slot_0", [OcrLine("5/3", 0.99)])
-    bundle_r.ocr.register("r_v4_t2_modal", "shortage_modal_title", [OcrLine("所需产品不足", 0.99)])
+    bundle_r.ocr.register("r_v1_t2_wine", "resident_slot_0", [OcrLine("4/2", 0.99)])
+    bundle_r.ocr.register("r_v1_t2_coat", "resident_slot_0", [OcrLine("4/2", 0.99)])
+    bundle_r.ocr.register("r_v1_t2_wine2", "resident_slot_0", [OcrLine("5/3", 0.99)])
+    bundle_r.ocr.register("r_v1_t2_modal", "shortage_modal_title", [OcrLine("所需产品不足", 0.99)])
 
     stub_fac_r = _InstantCraftStubFactoryModule(extra_per_item=2)
     reg_r = ModuleRegistry([IslandCargoModule(), IslandResidentModule(), stub_fac_r])
@@ -985,47 +937,34 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
     )
     ctx_r.post_click_settle_s = 0.0
     ledger_r = SharedResourceLedger()
-    # 将小麦种子标为 stock_cap，使贸易船锁住现有小麦种子×4 预留而不触发补产，聚焦居民订单保护高优预留与多轮秒产循环
     ledger_r.set_inventory_snapshot(
-        stock={"小麦种子": 4, "酒精": 10, **raw_abundant},
+        stock={"小麦种子": 4, "酒精": 10, "海藻酒": 4, "衣服": 4, **raw_abundant},
         stock_capped_items={"小麦种子"},
     )
     sched_r = TaskScheduler(registry=reg_r, ledger=ledger_r, clock_fn=bundle_r.clock.now_ms)
     await sched_r.hydrate(ctx_r)
     sched_r.fact_store.set_fact(
         "island.factory:snapshot",
-        {"stock": {"小麦种子": 4, "酒精": 10, **raw_abundant}},
+        {"stock": {"小麦种子": 4, "酒精": 10, "海藻酒": 4, "衣服": 4, **raw_abundant}},
         scope=FactScope.WAVE,
         producer_task_id="island.factory:produce",
         observed_at_ms=bundle_r.clock.now_ms(),
     )
 
     steps_r = await sched_r.drain_until_quiescent(ctx_r, max_steps=30)
-    for _ in range(3):
-        bundle_r.clock.advance(300.0)
-        sched_r.on_wake_tick(now_ms=bundle_r.clock.now_ms(), is_regular_wake=True, ctx=ctx_r)
-        sched_r.fact_store.set_fact(
-            "island.factory:snapshot",
-            {"stock": dict(ledger_r.stock)},
-            scope=FactScope.WAVE,
-            producer_task_id="island.factory:produce",
-            observed_at_ms=bundle_r.clock.now_ms(),
-        )
-        steps_r.extend(await sched_r.drain_until_quiescent(ctx_r, max_steps=30))
     assert len(steps_r) < 30
     assert sched_r.is_quiescent is True
-    assert stub_fac_r.rounds_executed == 3
 
     # 1. 贸易需求表已登记小麦种子×6（高优），居民按表礼让不消耗，小麦种子库存 4 毫发无损！
     assert ledger_r.stock["小麦种子"] == 4
     assert ctx_r.demand_table is not None
     assert ctx_r.demand_table.get_demands("island.cargo:berth_1") == {"小麦种子": 6}
-    # 2. 连续 2 轮独立循环补货交单成功落账（2 单，且衣服扣除后仍保留 stockThreshold=1！），第 3 轮遇意外缺料框安全关闭并写表挂冷却
+    # 2. 居民连交 2 单（衣服 4-2=2 >= stockThreshold=1），第 3 单遇意外缺料框安全关闭、绝不写模块需求表并挂持久化冷却
     assert ledger_r.stock["衣服"] == 2
     assert store.get_real_engine_daily_ledger(account_id, now_ms=bundle_r.clock.now_ms())["residentOrdersCompleted"] == 2
     res_view_r = sched_r.get_task_view("island.resident:deliver", now_ms=bundle_r.clock.now_ms())
     assert res_view_r.state is TaskState.WAITING and res_view_r.reason == "waiting_schedule"
-    assert ctx_r.demand_table.get_demands("island.resident:deliver").get("海藻酒") == 3
+    assert not ctx_r.demand_table.has_source("island.resident:deliver")
     bundle_r.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 

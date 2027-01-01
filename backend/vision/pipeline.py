@@ -40,6 +40,7 @@ from backend.vision.activity_entry import (
     _load_week_order_entry_template as _load_week_order_entry_template,
 )
 from backend.vision.homeland_safety import HomelandSafetyContextMixin
+from backend.vision.resident_safety import ResidentSafetyContextMixin
 from backend.vision.floater_vision import (
     detect_full_sea_floaters,
     has_green_checkmark_near,
@@ -521,6 +522,7 @@ class OpenCVVisionPipeline(
     WorldSafetyContextMixin,
     HomelandSafetyContextMixin,
     ActivityEntryContextMixin,
+    ResidentSafetyContextMixin,
 ):
     """实现 VisionPipeline Protocol 的零 PyObjC 混合 OpenCV 视觉识别管线（含世界/海图与家园工坊强上下文证明签发）。"""
 

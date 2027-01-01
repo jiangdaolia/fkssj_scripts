@@ -846,7 +846,7 @@ def project_scheduling_config(
         enabled=resident_connected and bool(resident_cfg.get("enabled", False)),
         order_reward=bool(resident_cfg.get("orderReward", False)),
         daily_cap=max(0, _safe_int(resident_cfg.get("dailyCap", 0), 0)),
-        stock_threshold=max(0, _safe_int(resident_cfg.get("stockThreshold", 0), 0)),
+        stock_threshold=max(0, _safe_int(resident_cfg.get("stockThreshold", 10), 10)),
         skip_crop_orders=bool(resident_cfg.get("skipCropOrders", False)),
         skip_metal_orders=bool(resident_cfg.get("skipMetalOrders", False)),
         skip_production_required_orders=bool(

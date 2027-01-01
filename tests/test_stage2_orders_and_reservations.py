@@ -529,7 +529,7 @@ async def test_stage2_trade_guild_resident_priority_reserves_stock_and_zero_item
     assert resident_res.consumed_inventory == {"烤鱼": 2}
     assert "海藻酒" not in resident_res.consumed_inventory
     assert any(r.skipped_reason == "priority_yield" for r in resident_res.records)
-    assert ctx.demand_table.get_demands("island.resident:deliver") == {"海藻酒": 2, "酒精": 6}
+    assert not ctx.demand_table.has_source("island.resident:deliver")
 
     # 5. 严格零点击居民与募兵需求物品图标 + 100% 零命中 9 类付费硬黑名单
     for act in bundle.raw_input.clicks:

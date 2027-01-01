@@ -1261,11 +1261,12 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
     f_res_need_craft = _make_resident_panel_frame(
         tpl_store, [("长绳", True)], green_submit_btn=False
     )
+    # 推进虚拟时钟越过上一子场景落盘的居民冷却，验证屏蔽材料与零需求写表（ADR-0038）
     bundle_b = build_offline_platform_ports(
         frames=[("hud", f_hud)],
         template_store=tpl_store,
         jitter_scale=0.0,
-        start_wall_ms=bundle.clock.now_ms(),
+        start_wall_ms=bundle.clock.now_ms() + 310_000,
         repeat_last=True,
     )
     _install_panel_queue_driver(
@@ -1315,14 +1316,11 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
     )
     ctx_b, _ = out_b.result
     res_b = ctx_b.get_module_output("island.resident")
+    assert res_b is not None
     assert res_b.records[0].skipped_reason == "blocked_material"
     assert ctx_b.demand_table is not None
-    assert ctx_b.demand_table.get_demands("island.resident:deliver") == {"长绳": 3}
-    plan_b = compute_priority_deducted_demands(
-        ctx_b.demand_table.active_rows(projection=ctx_b.projection),
-        stock=ledger_b_s3.stock,
-    )
-    assert plan_b.crafted_net_demands["长绳"] == 3
+    assert not ctx_b.demand_table.has_source("island.resident:deliver")
+    assert ledger_b_s3.stock["布匹"] == 5
 
     # 6. 零点击居民/募兵物品图标 + 100% 零命中 9 类付费硬黑名单
     for act in (*bundle.raw_input.clicks, *bundle_b.raw_input.clicks):

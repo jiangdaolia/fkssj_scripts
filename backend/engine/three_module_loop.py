@@ -490,6 +490,43 @@ def _resolve_module_cooldown_due_ms(
     return min(candidates)
 
 
+def resolve_earliest_resident_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取居民订单（`island.resident:deliver`，4 槽最小冷却 + 10s）下一次计划唤醒时间戳；仅在开关开启且未达上限时生效。"""
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    daily_cap = 0
+    if isinstance(cfg, Mapping):
+        island_cfg = cfg.get("island")
+        res_cfg = island_cfg.get("resident") if isinstance(island_cfg, Mapping) else None
+        if not (isinstance(res_cfg, Mapping) and bool(res_cfg.get("enabled", False))):
+            return None
+        try:
+            daily_cap = max(0, int(res_cfg.get("dailyCap", 0) or 0))
+        except (TypeError, ValueError):
+            daily_cap = 0
+
+    if ctx is not None and daily_cap > 0:
+        completed = int(ctx.daily_ledger.get("residentOrdersCompleted", 0) or 0)
+        if completed >= daily_cap:
+            return None
+
+    return _resolve_module_cooldown_due_ms(
+        ctx,
+        module_id="island.resident",
+        output_key="island.resident",
+        cooldown_key="refresh_next_due_at",
+        runtime_state=runtime_state,
+        now_ms=now_ms,
+    )
+
+
 def resolve_earliest_museum_due_ms(
     ctx: CycleContext | None,
     *,
@@ -1199,6 +1236,7 @@ def compute_shortest_production_wake_at_ms(
     earliest_homeland_workshop_ms: int | None = None,
     earliest_radar_ms: int | None = None,
     earliest_floater_ms: int | None = None,
+    earliest_resident_ms: int | None = None,
 ) -> tuple[int, str]:
     """根据工厂最短剩余生成时间（含最低 5 分钟循环底线）、农田独立成熟唤醒（第 1 波成熟 + 2 分钟）与保底时长计算下次循环唤醒时刻。
 
@@ -1333,6 +1371,11 @@ def compute_shortest_production_wake_at_ms(
         floater_target_ms = int(earliest_floater_ms)
         if floater_target_ms > now_i:
             candidates.append((floater_target_ms, "floater_due"))
+
+    if earliest_resident_ms is not None and not isinstance(earliest_resident_ms, bool):
+        resident_target_ms = int(earliest_resident_ms)
+        if resident_target_ms > now_i:
+            candidates.append((resident_target_ms, "resident_due"))
 
     if not candidates:
         return fallback_ms, "fallback_5m"
@@ -1491,4 +1534,5 @@ __all__ = [
     "resolve_earliest_league_hangup_due_ms",
     "resolve_earliest_museum_due_ms",
     "resolve_earliest_radar_due_ms",
+    "resolve_earliest_resident_due_ms",
 ]

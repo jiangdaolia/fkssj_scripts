@@ -1105,6 +1105,14 @@ class TaskScheduler:
             for t in self._registry.tasks_for_module(key):
                 expanded_ids.add(t.task_id)
 
+        for tid in sorted(expanded_ids):
+            unit = self._registry.get_task_unit(tid)
+            hook = getattr(unit, "on_config_changed", None) if unit is not None else None
+            if callable(hook):
+                res = hook(ctx)
+                if inspect.isawaitable(res):
+                    await res
+
         await self.refresh_eligibility(ctx, reactivate_cycle_ids=expanded_ids)
 
     def _apply_cross_day_reset(

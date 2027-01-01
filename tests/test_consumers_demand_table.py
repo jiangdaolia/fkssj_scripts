@@ -176,20 +176,21 @@ async def test_resident_yields_to_higher_priority_writes_gross_total_and_deliver
     executor = TaskPipelineExecutor()
     rep1 = await executor.run_task_unit(res_mod.task_units()[0], harness.ctx)
 
-    # 1. 高优写表木板×5 时，居民虽实有 3/3 且亮绿按钮仍主动礼让，不提交、库存不动，写完整总需量 3，挂 3 分钟非持久化定时冷却
+    # 1. 高优写表木板×5 时，居民虽实有 3/3 且亮绿按钮仍主动礼让，不提交、库存不动，绝不写需求表，进入持久化定时冷却（ADR-0038）
     assert rep1.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
-    assert rep1.outcome.persistent_schedule is False
+    assert rep1.outcome.persistent_schedule is True
     assert rep1.outcome.wake_at_ms is not None
     assert start_ms + 180_000 <= rep1.outcome.wake_at_ms <= harness.bundle.clock.now_ms() + 180_000
     assert not any("submit_tab" in c.label for c in harness.bundle.raw_input.clicks)
     assert harness.ledger.stock["木板"] == 3
-    assert harness.ctx.demand_table.get_demands("island.resident:deliver") == {"木板": 3}
+    assert not harness.ctx.demand_table.has_source("island.resident:deliver")
     res_out1 = harness.ctx.get_module_output("island.resident")
     assert res_out1 is not None and res_out1.submitted_count == 0
     assert res_out1.records[0].skipped_reason == "priority_yield"
 
-    # 2. 高优 guild 清空需求行后，下轮居民订单顺利交付木板×3 并清空自身需求行
+    # 2. 高优 guild 清空需求行且冷却到期后，下轮居民订单顺利交付木板×3 并保持需求表为空
     harness.ctx.demand_table.clear_source("guild.order:recruit")
+    harness.bundle.clock.advance(181.0)
     _install_panel_queue_driver(
         harness.bundle,
         f_hud,
@@ -208,7 +209,8 @@ async def test_resident_yields_to_higher_priority_writes_gross_total_and_deliver
         harness.bundle.ocr.register(fid, "resident_slot_0", [])
 
     rep2 = await executor.run_task_unit(res_mod.task_units()[0], harness.ctx)
-    assert rep2.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep2.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep2.outcome.made_progress is True
     assert harness.ledger.stock["木板"] == 0
     assert not harness.ctx.demand_table.has_source("island.resident:deliver")
     res_out2 = harness.ctx.get_module_output("island.resident")
@@ -332,7 +334,8 @@ async def test_guild_yields_to_higher_priority_multilevel_recipe_and_raw_materia
         harness.bundle.ocr.register(fid, "resident_slot_0", [])
 
     rep_r = await executor.run_task_unit(res_mod.task_units()[0], harness.ctx)
-    assert rep_r.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep_r.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep_r.outcome.made_progress is True
     assert harness.ledger.stock["木材"] == 90
     res_out = harness.ctx.get_module_output("island.resident")
     assert res_out is not None and res_out.submitted_count == 1
