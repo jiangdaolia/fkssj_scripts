@@ -20,13 +20,13 @@ from backend.engine.factory_progress_ledger import (
     FactoryDynamicProgress,
     FactoryPermanentCalibration,
 )
-from backend.engine.modules.island._farm_grid import (
+from backend.engine.modules.island.farm.grid import (
     FARM_NEIGHBOR_NW_PT,
     FARM_NEIGHBOR_SW_PT,
     FARM_PLOT1_ANCHOR_PT,
     FARM_PLOTS_PER_COLUMN,
 )
-from backend.engine.modules.island._farm_vision import (
+from backend.engine.modules.island.farm.vision import (
     FARM_HEADER_ROI,
     FARM_SELECTED_PLOT_CENTER_PT,
     FARM_TOPLEFT_CROP_BAR_ROI,
@@ -1013,7 +1013,7 @@ def test_seed_tray_composite_strip_separates_colored_and_grayscale_bags_and_cust
     import cv2
 
     from backend.engine.farm_replant_planner import plan_farm_replant
-    from backend.engine.modules.island._farm_vision import (
+    from backend.engine.modules.island.farm.vision import (
         FARM_SEED_TRAY_LAYOUT,
         build_seed_tray_composite_ocr_strip,
         parse_seed_tray_composite_ocr_lines,

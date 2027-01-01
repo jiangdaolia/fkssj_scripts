@@ -50,7 +50,7 @@ from backend.engine.core import (
 )
 from backend.engine.core.context import CycleContext
 from backend.engine.core.runner import StandaloneTaskRunner
-from backend.engine.modules.island._farm_vision import (
+from backend.engine.modules.island.farm.vision import (
     FARM_SEED_TRAY_LAYOUT,
     FARM_SELECTED_PLOT_CENTER_PT,
     FARM_SICKLE_DRAG_START_PT,

@@ -25,7 +25,7 @@ from backend.engine.factory_progress_ledger import (
     FactoryDailyCalibration,
     FactoryDynamicProgress,
 )
-from backend.engine.modules.island._farm_grid import FarmLatticeState
+from backend.engine.modules.island.farm.grid import FarmLatticeState
 from backend.engine.modules.island._supply_helpers import FARM_WAVE_STATE_KEY
 from backend.engine.modules.island.factory import IslandFactoryModule
 from backend.engine.modules.island.farm import (

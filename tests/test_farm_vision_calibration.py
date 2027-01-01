@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from backend.engine.modules.island import _farm_vision
-from backend.engine.modules.island._farm_vision import (
+from backend.engine.modules.island.farm import vision as _farm_vision
+from backend.engine.modules.island.farm.vision import (
     CROP_BAR_ROW0_BY2,
     CROP_BAR_ROW_STEP_Y,
     FARM_CAMERA_PAN_END_PT,
