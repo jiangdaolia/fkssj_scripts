@@ -13,3 +13,4 @@
 - 本次改造严格定位为纯等价重构（零外部契约与行为变更），代码实施安排在 `#31` 实机视觉主线合入 `main` 后的独立集成分支上渐进落地；过渡期可短暂兼容以保证每工单全绿，收尾工单彻底删除 `stage0_2_pipeline.py`、`stage3_6_pipeline.py` 与 `real_projection.py` 并将对应单元测试迁至新编排器与模块契约。
 - 后续接入任何新玩法模块（消费型或独立型）均无需修改主循环、SQLite 表结构、`EngineSink` 协议或前端能力映射表：新增单模块文件并在 `ModuleRegistry` 显式注册后，前端**托管控制台**对应配置分组徽标与日志卡片状态自动联动更新（复合卡片自动聚合 `partial` / `connected`）。
 - 本次决策聚焦工程模块化边界，未新增或修改业务领域词汇，`GLOSSARY.md` 保持纯净不变。
+- **后续演进修订（单向分层护栏、组合优先共享层与 `FactStore` 反转注入，Spec #330 / [ADR-0039](./0039-layered-engine-seams-shared-primitives-and-module-owned-wakeups.md)）**：在既有 `ModuleRegistry` 与九大玩法域目录之上，正式确立 `backend/engine/shared/` 作为跨模块唯一公开共享基础层，将原寄生于 `island/_*` 与跨包私有基类的通用视觉交互、弹窗、需求履约、时间解析及同族招募能力统一收口；`FactStore` 改为 `register_provider(...)` 注入以斩断 `core/` 对业务模块的反向导入，`backend/vision/cli.py` 提升至顶层 `backend/cli/`，并以 AST 静态架构守护测试持续固化单向分层边界。
