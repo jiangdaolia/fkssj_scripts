@@ -51,6 +51,8 @@ from backend.engine.core.contracts import (
     TaskExecutionDraft,
     TaskOutcomeStatus,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.modules.battle._trial_layout import (
@@ -498,6 +500,32 @@ class BattleArenaSweepTask(BaseAutonomousTask):
                 persistent=True,
             )
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报竞技场定时扫荡下次最早唤醒时刻（合并内存输出与双源持久化冷却）。"""
+        if not _is_arena_sweep_enabled(view):
+            return None
+
+        candidates: list[int] = []
+        raw_out = view.get_module_output(self._module_id)
+        due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
+        if due_out is not None:
+            candidates.append(due_out)
+
+        rt_due = read_arena_sweep_next_due_ms(view.runtime_state, module_id=self._module_id)
+        if rt_due is not None:
+            candidates.append(rt_due)
+
+        future = [ts for ts in candidates if ts > view.now_ms]
+        if not future:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=min(future),
+            source="arena_sweep_due",
+            reason="竞技场定时扫荡冷却到期",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     def _inspect_arena_panel(
         self,

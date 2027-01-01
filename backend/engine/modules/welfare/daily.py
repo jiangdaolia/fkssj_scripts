@@ -39,6 +39,8 @@ from backend.engine.core.contracts import (
     TaskExecutionDraft,
     TaskOutcomeStatus,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.pipeline_types import (
@@ -813,6 +815,45 @@ class WelfareIdleChestTask(BaseAutonomousTask):
                 persistent=True,
             )
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报主线闯关挂机宝箱下次最早唤醒时刻（合并模块输出与 `idleChestNextDueAt`）。"""
+        if not _idle_chest_enabled(view):
+            return None
+
+        candidates: list[int] = []
+        raw_out = view.get_module_output(self._module_id)
+        idle_out = getattr(raw_out, "idle_chest", None)
+        raw_due_out = getattr(idle_out, "next_due_at_ms", None)
+        if raw_due_out is not None and not isinstance(raw_due_out, bool):
+            try:
+                due_out = int(raw_due_out)
+            except (TypeError, ValueError):
+                due_out = 0
+            if due_out > 0:
+                candidates.append(due_out)
+
+        raw_rt_due = view.runtime_state.get("idleChestNextDueAt")
+        if raw_rt_due is not None and not isinstance(raw_rt_due, bool):
+            try:
+                rt_due = int(raw_rt_due)
+            except (TypeError, ValueError):
+                rt_due = 0
+            if rt_due > 0:
+                candidates.append(rt_due)
+
+        future = [ts for ts in candidates if ts > view.now_ms]
+        if not future:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=min(future),
+            source="idle_chest_due",
+            reason="主线闯关挂机宝箱冷却到期",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+            # 与旧分支行为等价：5h 挂机宝箱仅参与单模块独立循环与最短生产唤醒，不覆盖无策略默认 5~10m 轮间冷却
+            participates_in_default_quiescent=False,
+        )
 
     def _inspect_idle_modal(
         self, ctx: TaskExecutionContext, frame: CapturedFrame

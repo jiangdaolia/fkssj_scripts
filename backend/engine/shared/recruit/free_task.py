@@ -21,6 +21,8 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskEventContribution,
     TaskExecutionDraft,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.shared.card_builder import CardBuilder
@@ -457,6 +459,37 @@ class BaseFreeRecruitTask(BaseAutonomousTask):
                 persistent=True,
             )
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报纯免费倒计时招募下次最早唤醒时刻（合并内存输出与持久化冷却）。"""
+        if not self._is_enabled(view.desired_config):
+            return None
+
+        candidates: list[int] = []
+        raw_out = view.get_module_output(self.descriptor.task_id)
+        raw_due = getattr(raw_out, "next_due_at_ms", None)
+        if raw_due is not None and not isinstance(raw_due, bool):
+            try:
+                due_out = int(raw_due)
+            except (TypeError, ValueError):
+                due_out = 0
+            if due_out > 0:
+                candidates.append(due_out)
+
+        stored_due = read_free_recruit_next_due_ms(view.runtime_state, self._module_id)
+        if stored_due is not None:
+            candidates.append(stored_due)
+
+        future = [ts for ts in candidates if ts > view.now_ms]
+        if not future:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=min(future),
+            source="free_recruit_due",
+            reason=f"{self.target_label}倒计时到期",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     async def enter(
         self,
