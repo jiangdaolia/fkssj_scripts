@@ -354,7 +354,7 @@ async def test_quiescent_cooldown_aligns_to_factory_due_without_upper_cap(tmp_pa
     now_ms = _shanghai_ms(2026, 12, 18, 10, 0)
     factory_due = now_ms + 45 * 60_000
     engine, aid, session = await _build_real_engine_session(tmp_path, now_ms=now_ms)
-    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+    session.modular_ctx.set_module_service("island.factory.progress_state", _make_factory_progress_state(
         account_id=aid,
         now_ms=now_ms,
         buildings={
@@ -366,7 +366,7 @@ async def test_quiescent_cooldown_aligns_to_factory_due_without_upper_cap(tmp_pa
                 next_claim_at_ms=factory_due,
             )
         },
-    )
+    ))
 
     tier, wake_min, wake_max, t_reg, next_wake, wake_kind = (
         engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
@@ -396,7 +396,7 @@ async def test_quiescent_cooldown_takes_min_of_enabled_factories_ignoring_disabl
     enabled_earliest = now_ms + 30 * 60_000
     enabled_later = now_ms + 50 * 60_000
 
-    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+    session.modular_ctx.set_module_service("island.factory.progress_state", _make_factory_progress_state(
         account_id=aid,
         now_ms=now_ms,
         buildings={
@@ -419,7 +419,7 @@ async def test_quiescent_cooldown_takes_min_of_enabled_factories_ignoring_disabl
                 next_claim_at_ms=enabled_earliest,
             ),
         },
-    )
+    ))
 
     _, wake_min, wake_max, t_reg, next_wake, wake_kind = (
         engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
@@ -430,7 +430,7 @@ async def test_quiescent_cooldown_takes_min_of_enabled_factories_ignoring_disabl
     # 若所有未禁用建筑均未记录未来 next_claim_at_ms，即使 island.factory:produce 自身持有 WAITING_SCHEDULE
     # 也绝不混入未经过禁用/降级过滤的 produce_view.wake_at_ms，而是安全回退默认 5~10 分钟窗口
     sched_wake = now_ms + 22 * 60_000
-    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+    session.modular_ctx.set_module_service("island.factory.progress_state", _make_factory_progress_state(
         account_id=aid,
         now_ms=now_ms,
         buildings={
@@ -441,7 +441,7 @@ async def test_quiescent_cooldown_takes_min_of_enabled_factories_ignoring_disabl
                 next_claim_at_ms=None,
             )
         },
-    )
+    ))
     session.scheduler._slots["island.factory:produce"].wake_at_ms = sched_wake
     assert [
         c
@@ -471,7 +471,7 @@ async def test_quiescent_cooldown_skips_expired_and_enforces_debounce_floor(
     engine, aid, session = await _build_real_engine_session(tmp_path, now_ms=now_ms)
 
     # 仅存在过期时间戳（<= now_ms）-> 返回 None，回退 5~10 分钟
-    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+    session.modular_ctx.set_module_service("island.factory.progress_state", _make_factory_progress_state(
         account_id=aid,
         now_ms=now_ms,
         buildings={
@@ -488,7 +488,7 @@ async def test_quiescent_cooldown_skips_expired_and_enforces_debounce_floor(
                 next_claim_at_ms=now_ms,
             ),
         },
-    )
+    ))
     _, wake_min, wake_max, t_reg, next_wake, wake_kind = (
         engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
     )
@@ -499,7 +499,7 @@ async def test_quiescent_cooldown_skips_expired_and_enforces_debounce_floor(
     assert wake_kind == "regular"
 
     # 极近未来（3s 后）-> 受默认 10s 防抖底线保护，不 0~3s 死循环
-    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+    session.modular_ctx.set_module_service("island.factory.progress_state", _make_factory_progress_state(
         account_id=aid,
         now_ms=now_ms,
         buildings={
@@ -510,7 +510,7 @@ async def test_quiescent_cooldown_skips_expired_and_enforces_debounce_floor(
                 next_claim_at_ms=now_ms + 3_000,
             )
         },
-    )
+    ))
     _, wake_min2, wake_max2, t_reg2, next_wake2, wake_kind2 = (
         engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
     )
@@ -534,7 +534,7 @@ async def test_quiescent_cooldown_p0_lightweight_truncation_preserves_factory_re
         now_ms=now_ms,
         task_priorities={"P0": ["world.radar"]},
     )
-    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+    session.modular_ctx.set_module_service("island.factory.progress_state", _make_factory_progress_state(
         account_id=aid,
         now_ms=now_ms,
         buildings={
@@ -545,7 +545,7 @@ async def test_quiescent_cooldown_p0_lightweight_truncation_preserves_factory_re
                 next_claim_at_ms=factory_due,
             )
         },
-    )
+    ))
     session.scheduler._slots["world.radar"].wake_at_ms = p0_due
 
     await engine._enter_quiescent_cooling(session, now_ms=now_ms, increment_cycle=True)
@@ -571,7 +571,7 @@ async def test_quiescent_cooldown_higher_priority_p1_wakes_early_while_p2_p3_do_
     p1_cargo_due = now_ms + 12 * 60_000
 
     engine, aid, session = await _build_real_engine_session(tmp_path, now_ms=now_ms)
-    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+    session.modular_ctx.set_module_service("island.factory.progress_state", _make_factory_progress_state(
         account_id=aid,
         now_ms=now_ms,
         buildings={
@@ -582,7 +582,7 @@ async def test_quiescent_cooldown_higher_priority_p1_wakes_early_while_p2_p3_do_
                 next_claim_at_ms=factory_due,
             )
         },
-    )
+    ))
 
     # 先仅设置 P3 漂浮物（6m）与默认 P2 联盟情报（9m）-> 均不高于工厂（P2），不打断 45m 睡眠
     session.scheduler._slots["island.floater:scan"].wake_at_ms = p3_floater_due
@@ -648,9 +648,9 @@ async def test_quiescent_cooldown_falls_back_to_default_window_when_factory_inel
     )
 
     if case_name == "state_missing":
-        session.modular_ctx.factory_progress_state = None
+        session.modular_ctx.set_module_service("island.factory.progress_state", None)
     elif case_name == "empty_queues":
-        session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+        session.modular_ctx.set_module_service("island.factory.progress_state", _make_factory_progress_state(
             account_id=aid,
             now_ms=now_ms,
             buildings={
@@ -661,9 +661,9 @@ async def test_quiescent_cooldown_falls_back_to_default_window_when_factory_inel
                     next_claim_at_ms=factory_due,
                 )
             },
-        )
+        ))
     else:
-        session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+        session.modular_ctx.set_module_service("island.factory.progress_state", _make_factory_progress_state(
             account_id=aid,
             now_ms=now_ms,
             calibrated=(case_name != "not_calibrated"),
@@ -676,7 +676,7 @@ async def test_quiescent_cooldown_falls_back_to_default_window_when_factory_inel
                     next_claim_at_ms=factory_due,
                 )
             },
-        )
+        ))
 
     if case_name == "produce_paused":
         session.scheduler.set_task_paused("island.factory:produce", True, now_ms=now_ms)
@@ -734,7 +734,7 @@ async def test_quiescent_cooldown_p1_wakes_early_when_factory_enabled_but_produc
     session.scheduler._slots.pop("island.factory:produce")
     assert "island.factory:produce" not in session.scheduler._slots
 
-    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+    session.modular_ctx.set_module_service("island.factory.progress_state", _make_factory_progress_state(
         account_id=aid,
         now_ms=now_ms,
         buildings={
@@ -745,7 +745,7 @@ async def test_quiescent_cooldown_p1_wakes_early_when_factory_enabled_but_produc
                 next_claim_at_ms=factory_due,
             )
         },
-    )
+    ))
     # P2 同档定时不截断，P1 贸易订单货轮返航应截断 45m 睡眠
     session.scheduler._slots["world.radar"].wake_at_ms = p2_radar_due
     _, wake_min0, wake_max0, t_reg0, next_wake0, wake_kind0 = (
@@ -793,7 +793,7 @@ async def test_quiescent_cooldown_p1_wakes_early_over_p2_factory_with_active_dem
     assert produce_view.configured_tier is PriorityTier.P2
     assert produce_view.effective_tier is PriorityTier.P2
 
-    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+    session.modular_ctx.set_module_service("island.factory.progress_state", _make_factory_progress_state(
         account_id=aid,
         now_ms=now_ms,
         buildings={
@@ -804,7 +804,7 @@ async def test_quiescent_cooldown_p1_wakes_early_over_p2_factory_with_active_dem
                 next_claim_at_ms=factory_due,
             )
         },
-    )
+    ))
     # 2 号泊位贸易订单货轮在 12m 后返航（P1）
     session.scheduler._slots["island.cargo:berth_2"].wake_at_ms = p1_berth2_due
 
@@ -853,7 +853,7 @@ async def test_quiescent_cooldown_excludes_degraded_building_and_unfiltered_prod
         )
     )
     session.scheduler._slots["island.factory:produce"].wake_at_ms = produce_slot_earlier
-    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+    session.modular_ctx.set_module_service("island.factory.progress_state", _make_factory_progress_state(
         account_id=aid,
         now_ms=now_ms,
         buildings={
@@ -882,7 +882,7 @@ async def test_quiescent_cooldown_excludes_degraded_building_and_unfiltered_prod
                 next_claim_at_ms=healthy_later,
             ),
         },
-    )
+    ))
 
     fac_cands = [
         c

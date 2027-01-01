@@ -1084,6 +1084,15 @@ class GuildOrderModule(BaseGameplayModule):
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return (self._recruit_unit,)
 
+    def build_role_card_contribution(self, ctx: CycleContext) -> dict[str, Any]:
+        guild_orders_today = int(ctx.daily_ledger.get("guildOrdersCompleted", 0) or 0)
+        guild_out = ctx.get_module_output(self.descriptor.module_id)
+        if guild_out is not None and hasattr(guild_out, "orders_completed_today"):
+            guild_orders_today = max(
+                guild_orders_today, int(getattr(guild_out, "orders_completed_today") or 0)
+            )
+        return {"guildOrderTimes": guild_orders_today}
+
     def build_card(self, ctx: CycleContext) -> CardContribution:
         """向「联盟」复合卡片仅贡献「联盟募兵」独立 section（经 CardAssembler 自动聚合 partial / connected）。"""
         now_ms = ctx.now_ms()

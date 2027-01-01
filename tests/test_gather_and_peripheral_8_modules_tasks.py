@@ -780,8 +780,8 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
         ports=bundle.ports,
         safety=safety,
         post_click_settle_s=0.05,  # 每次点击推进 50ms，第 1 次扫荡关恭喜后已越过 t0 + 100ms
-        floater_scan_frames=3,
         registered_module_ids=frozenset(registry.module_ids),
+        module_params={"island.floater.scan_frames": 3},
     )
     await ctx.hydrate_persisted_state()
 
@@ -1098,9 +1098,8 @@ async def test_slice3_gather_dual_tier_inheritance_no_80pct_jump_and_p3_tail_ful
         ports=bundle.ports,
         safety=safety,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=1.0,
-        gather_max_dwell_s=30.0,
         registered_module_ids=frozenset(registry.module_ids),
+        module_params={"island.gather.poll_interval_s": 1.0, "island.gather.max_dwell_s": 30.0},
     )
     await ctx.hydrate_persisted_state()
 
@@ -1260,9 +1259,8 @@ async def test_slice3_gather_50ms_slice_soft_preempt_p0_bypasses_15s_dwell_and_n
         ports=bundle_p0.ports,
         safety=safety_p0,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=60.0,
-        gather_max_dwell_s=300.0,
         registered_module_ids=frozenset(reg_p0.module_ids),
+        module_params={"island.gather.poll_interval_s": 60.0, "island.gather.max_dwell_s": 300.0},
     )
     await ctx_p0.hydrate_persisted_state()
     ledger_p0 = SharedResourceLedger()
@@ -1374,9 +1372,8 @@ async def test_slice3_gather_50ms_slice_soft_preempt_p0_bypasses_15s_dwell_and_n
         ports=bundle_p2.ports,
         safety=safety_p2,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=60.0,
-        gather_max_dwell_s=300.0,
         registered_module_ids=frozenset(reg_p2.module_ids),
+        module_params={"island.gather.poll_interval_s": 60.0, "island.gather.max_dwell_s": 300.0},
     )
     await ctx_p2.hydrate_persisted_state()
     ledger_p2 = SharedResourceLedger()
@@ -1560,9 +1557,8 @@ async def test_slice3_diving_atomic_2_5s_curtain_shielded_from_soft_preempt_and_
         ports=bundle.ports,
         safety=safety,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=1.0,
-        gather_max_dwell_s=60.0,
         registered_module_ids=frozenset(reg.module_ids),
+        module_params={"island.gather.poll_interval_s": 1.0, "island.gather.max_dwell_s": 60.0},
     )
     await ctx.hydrate_persisted_state()
     ledger = SharedResourceLedger()

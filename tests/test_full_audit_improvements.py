@@ -143,7 +143,7 @@ def test_rewarded_ad_loading_timeout_backs_off_first_and_wave_budget_short_circu
             day_key="2026-12-26",
             now_ms=now_ms + 2000,
             desired_config=cfg,
-            rewarded_ad_ledger=ledger,
+            module_services={"welfare.rewarded_ad.ledger": ledger},
         ),
         task_id="hero.adRecruit:claim",
         module_id="hero.adRecruit",

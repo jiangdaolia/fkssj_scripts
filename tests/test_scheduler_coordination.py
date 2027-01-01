@@ -276,7 +276,10 @@ def test_clean_hud_early_wakeup_probe_and_schedule_wake_queries() -> None:
         default_tier=PriorityTier.P0,
         default_order=5,
     )
+    from backend.engine.modules.city_war.task import CityWarModule
+
     reg = _make_registry_from_units(_CleanHudWakeTask(t_wake, wake_on_token="CLEAN_HIT"), _DummyTask(t_p0))
+    reg.register(CityWarModule())
     slots = _make_slots(reg)
     fact_store = FactStore()
     policy = PriorityPreemptionPolicy(registry=reg)

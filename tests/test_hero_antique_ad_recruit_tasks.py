@@ -178,7 +178,7 @@ def test_hero_and_antique_modules_independent_no_cross_panel_group_and_no_card_p
         projection=None,  # type: ignore[arg-type]
         sink=None,  # type: ignore[arg-type]
         now_ms_override=1_770_000_000_000,
-        rewarded_ad_ledger=ledger,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
     cards = CardAssembler(reg).assemble_cards(ctx)
     assert "福利" in cards
@@ -218,14 +218,14 @@ def test_recruit_evaluate_eligibility_switches_cooldowns_and_budget() -> None:
     ledger = RewardedAdSessionLedger(epoch="ep-r")
     ledger.record_outcome("hero.adRecruit:claim", "AD_UNAVAILABLE", now_ms=t0)
     elig_h = hero_task.evaluate_eligibility(
-        EligibilityView(account_id=1, day_key="2026-12-19", now_ms=t0 + 1_000, desired_config=_make_ad_config(), rewarded_ad_ledger=ledger)
+        EligibilityView(account_id=1, day_key="2026-12-19", now_ms=t0 + 1_000, desired_config=_make_ad_config(), module_services={"welfare.rewarded_ad.ledger": ledger})
     )
     assert elig_h.status is TaskEligibilityStatus.WAITING_SCHEDULE
     assert elig_h.persistent_schedule is False
     assert elig_h.wake_at_ms == t0 + AD_UNAVAILABLE_TASK_COOLDOWN_MS
     # 藏品此刻尚未被阻断
     assert antique_task.evaluate_eligibility(
-        EligibilityView(account_id=1, day_key="2026-12-19", now_ms=t0 + 1_000, desired_config=_make_ad_config(), rewarded_ad_ledger=ledger)
+        EligibilityView(account_id=1, day_key="2026-12-19", now_ms=t0 + 1_000, desired_config=_make_ad_config(), module_services={"welfare.rewarded_ad.ledger": ledger})
     ).status is TaskEligibilityStatus.RUNNABLE
 
     # 跨任务 3 连败 -> 池冷却阻断全部（对齐至后半小时）
@@ -234,7 +234,7 @@ def test_recruit_evaluate_eligibility_switches_cooldowns_and_budget() -> None:
     ledger.record_outcome("antique.adRecruit:claim", "AD_UNAVAILABLE", now_ms=t0 + 2_000)
     ledger.record_outcome("welfare.adShop:claim", "AD_UNAVAILABLE", now_ms=t0 + 3_000)
     elig_a = antique_task.evaluate_eligibility(
-        EligibilityView(account_id=1, day_key="2026-12-19", now_ms=t0 + 5_000, desired_config=_make_ad_config(), rewarded_ad_ledger=ledger)
+        EligibilityView(account_id=1, day_key="2026-12-19", now_ms=t0 + 5_000, desired_config=_make_ad_config(), module_services={"welfare.rewarded_ad.ledger": ledger})
     )
     assert elig_a.status is TaskEligibilityStatus.WAITING_SCHEDULE
     assert elig_a.wake_at_ms == align_to_second_half_hour_ms(t0 + 3_000 + AD_POOL_COOLDOWN_MS)
@@ -244,7 +244,7 @@ def test_recruit_evaluate_eligibility_switches_cooldowns_and_budget() -> None:
     cfg_lim = _make_ad_config(max_per_wake=1)
     ledger_b.record_outcome("welfare.adShop:claim", "REWARDED_COMPLETED", now_ms=t0, desired_config=cfg_lim)
     elig_b = hero_task.evaluate_eligibility(
-        EligibilityView(account_id=1, day_key="2026-12-19", now_ms=t0 + 1_000, desired_config=cfg_lim, rewarded_ad_ledger=ledger_b)
+        EligibilityView(account_id=1, day_key="2026-12-19", now_ms=t0 + 1_000, desired_config=cfg_lim, module_services={"welfare.rewarded_ad.ledger": ledger_b})
     )
     assert elig_b.status is TaskEligibilityStatus.FINISHED_CYCLE
     assert elig_b.reason == WAVE_AD_BUDGET_EXHAUSTED_REASON
@@ -338,8 +338,8 @@ def test_hero_ad_recruit_full_3of3_flow_and_orthogonal_evidence() -> None:
     ctx = TaskExecutionContext.standalone(
         ports=bundle.ports,
         desired_config=_make_ad_config(max_per_wake=5),
-        rewarded_ad_ledger=ledger,
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
 
     rep = asyncio.run(
@@ -390,8 +390,8 @@ def test_antique_ad_recruit_switches_to_right_tab_and_respects_budget_preempt_an
     ctx = TaskExecutionContext.standalone(
         ports=bundle.ports,
         desired_config=_make_ad_config(max_per_wake=1),
-        rewarded_ad_ledger=ledger,
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
     rep = asyncio.run(
         TaskPipelineExecutor().run_task_unit(AntiqueAdRecruitClaimTask(player_factory=lambda _c: player), ctx)
@@ -414,8 +414,8 @@ def test_antique_ad_recruit_switches_to_right_tab_and_respects_budget_preempt_an
     ctx_j = TaskExecutionContext.standalone(
         ports=bundle_j.ports,
         desired_config=_make_ad_config(),
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-j"),
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-j")},
     )
     with pytest.raises(CircuitBreakerTrippedError) as exc_j:
         asyncio.run(
@@ -435,8 +435,8 @@ def test_antique_ad_recruit_switches_to_right_tab_and_respects_budget_preempt_an
     ctx_i = TaskExecutionContext.standalone(
         ports=bundle_i.ports,
         desired_config=_make_ad_config(),
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-i"),
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-i")},
     )
     with pytest.raises(OperationInterruptedError):
         asyncio.run(
@@ -454,9 +454,9 @@ def test_antique_ad_recruit_switches_to_right_tab_and_respects_budget_preempt_an
     ctx_d = TaskExecutionContext.standalone(
         ports=bundle_d.ports,
         desired_config=_make_ad_config(),
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-d"),
         now_ms=1_770_000_000_000,
         dry_run=True,
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-d")},
     )
     rep_d = asyncio.run(
         TaskPipelineExecutor().run_task_unit(
@@ -542,8 +542,8 @@ def test_antique_ad_recruit_post_ad_steady_recapture_and_residual_settlement_dis
     ctx = TaskExecutionContext.standalone(
         ports=bundle.ports,
         desired_config=_make_ad_config(max_per_wake=1),
-        rewarded_ad_ledger=ledger,
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
     rep = asyncio.run(
         TaskPipelineExecutor().run_task_unit(AntiqueAdRecruitClaimTask(player_factory=lambda _c: player), ctx)
@@ -596,8 +596,8 @@ def test_antique_ad_recruit_budget_exhausted_with_unverified_no_change_returns_d
     ctx = TaskExecutionContext.standalone(
         ports=bundle.ports,
         desired_config=_make_ad_config(max_per_wake=1),
-        rewarded_ad_ledger=ledger,
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
     rep = asyncio.run(
         TaskPipelineExecutor().run_task_unit(AntiqueAdRecruitClaimTask(player_factory=lambda _c: player), ctx)
@@ -685,8 +685,8 @@ def test_hero_ad_recruit_verifies_progress_when_post_ad_ocr_drops_slash() -> Non
     ctx = TaskExecutionContext.standalone(
         ports=bundle.ports,
         desired_config=_make_ad_config(max_per_wake=1),
-        rewarded_ad_ledger=ledger,
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
     rep = asyncio.run(
         TaskPipelineExecutor().run_task_unit(HeroAdRecruitClaimTask(player_factory=lambda _c: player), ctx)
@@ -744,8 +744,8 @@ def test_hero_ad_recruit_debounces_transient_absent_and_uses_12h_recheck_cycle()
     ctx1 = TaskExecutionContext.standalone(
         ports=bundle1.ports,
         desired_config=_make_ad_config(max_per_wake=1),
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-hero-debounce"),
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-hero-debounce")},
     )
     rep1 = asyncio.run(
         TaskPipelineExecutor().run_task_unit(HeroAdRecruitClaimTask(player_factory=lambda _c: player1), ctx1)
@@ -782,8 +782,8 @@ def test_hero_ad_recruit_debounces_transient_absent_and_uses_12h_recheck_cycle()
     ctx2 = TaskExecutionContext.standalone(
         ports=bundle2.ports,
         desired_config=_make_ad_config(),
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-hero-12h"),
         now_ms=t0,
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-hero-12h")},
     )
     task = HeroAdRecruitClaimTask(player_factory=lambda _c: _ScriptedPlayer([]))
     rep2 = asyncio.run(TaskPipelineExecutor().run_task_unit(task, ctx2))
@@ -1012,8 +1012,8 @@ def test_ad_recruit_e2e_recovers_from_vm_zhaodu_ocr_via_2x_upscale(target: str) 
     ctx = TaskExecutionContext.standalone(
         ports=bundle.ports,
         desired_config=_make_ad_config(max_per_wake=1),
-        rewarded_ad_ledger=ledger,
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
     task = (
         HeroAdRecruitClaimTask(player_factory=lambda _c: player)

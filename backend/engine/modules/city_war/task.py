@@ -32,6 +32,7 @@ from backend.engine.core.contracts import (
     CardContribution,
     EligibilityView,
     EntryVerificationResult,
+    ExclusiveWindowSpec,
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
@@ -63,6 +64,8 @@ from backend.engine.modules.city_war.loop_logic import (
     build_garrison_suppression,
     compute_fleet_wait_s,
     compute_next_step_wait_s,
+    current_city_war_window_end_ms,
+    is_city_war_exclusive_active,
     is_city_war_pre_open_grace,
     is_within_city_war_window,
     next_city_war_window_start_ms,
@@ -998,6 +1001,21 @@ class CityWarModule(BaseGameplayModule):
                 max_iterations=max_iterations,
             ),
             CityWarPrewarRepairTask(navigator=self._nav),
+        )
+
+    def resolve_exclusive_window(
+        self,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+    ) -> ExclusiveWindowSpec | None:
+        """在联盟城战活跃窗口（19:58–21:00）且已开启城战时声明独占执行权。"""
+        if not is_city_war_exclusive_active(desired_config, now_ms):
+            return None
+        return ExclusiveWindowSpec(
+            owner_module_id=CITY_WAR_MODULE_ID,
+            window_end_ms=current_city_war_window_end_ms(now_ms),
+            block_periodic_reload=True,
+            reason="联盟城战独占时间窗（19:58–21:00）",
         )
 
     def build_card(self, ctx: CycleContext) -> CardContribution | None:

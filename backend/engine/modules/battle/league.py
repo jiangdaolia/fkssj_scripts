@@ -844,6 +844,23 @@ class BattleLeagueModule(BaseGameplayModule):
             self._challenge_task,
         )
 
+    def build_role_card_contribution(self, ctx: CycleContext) -> dict[str, Any]:
+        league_challenge_out = ctx.get_module_output(LEAGUE_CHALLENGE_TASK_ID)
+        league_out = ctx.get_module_output(LEAGUE_MODULE_ID)
+
+        def _pick(attr: str) -> str:
+            for obj in (league_challenge_out, league_out):
+                val = str(getattr(obj, attr, "") or "").strip() if obj is not None else ""
+                if val:
+                    return val
+            return "--"
+
+        return {
+            "leagueRankText": _pick("rank_text"),
+            "leagueScoreText": _pick("score_text"),
+            "leagueDanText": _pick("dan_text"),
+        }
+
     def build_card(self, ctx: CycleContext) -> CardContribution | None:
         raw_hangup = ctx.get_module_output(LEAGUE_MODULE_ID)
         hangup_res = raw_hangup if isinstance(raw_hangup, LeagueHangupResult) else None

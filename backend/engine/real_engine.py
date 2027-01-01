@@ -21,7 +21,10 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Literal, Mapping
 
-from backend.engine.assembly import build_default_module_registry
+from backend.engine.assembly import (
+    build_default_module_registry,
+    get_default_module_registry,
+)
 from backend.engine.capabilities import CapabilityStatus
 from backend.engine.core import (
     CardAssembler,
@@ -47,11 +50,10 @@ from backend.engine.core.time_window import is_within_hosting_window
 from backend.engine.display_sleep_guard import DisplaySleepGuard
 from backend.engine.factory_progress_bridge import (
     build_factory_progress_consumer,
-    invalidate_factory_progress_on_human_yield,
-    invalidate_factory_progress_on_restart,
+    get_factory_progress_store,
+    set_factory_progress_store,
 )
 from backend.engine.factory_progress_ledger import FactoryProgressStore
-from backend.engine.modules.island.farm import invalidate_farm_progress_on_human_yield
 from backend.engine.protocol import EngineSink
 from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
 from backend.engine.runtime import (
@@ -628,12 +630,14 @@ class RealExecutionEngine:
         wake_kind: str,
         desired_config: Mapping[str, Any] | None,
         now_ms: int,
+        registry: ModuleRegistry | None = None,
     ) -> bool:
         return DutyCycleDriver.should_allow_periodic_reload_for_wave(
             initial_drain_mode=initial_drain_mode,
             wake_kind=wake_kind,
             desired_config=desired_config,
             now_ms=now_ms,
+            registry=registry if registry is not None else get_default_module_registry(),
         )
 
     async def step_duty_cycle(self, account_id: int) -> str:
@@ -691,17 +695,17 @@ class RealExecutionEngine:
     ) -> None:
         cfg = self._scheduler_config
         ctx.post_click_settle_s = float(cfg.post_click_settle_s)
-        ctx.ship_depart_settle_s = float(cfg.ship_depart_settle_s)
-        ctx.floater_scan_frames = int(cfg.floater_scan_frames)
-        ctx.verify_hud_on_gather_return = bool(cfg.verify_hud_on_gather_return)
-        ctx.gather_poll_interval_s = max(0.0, float(cfg.gather_poll_interval_s))
-        ctx.gather_max_dwell_s = max(0.0, float(cfg.gather_max_dwell_s))
+        if cfg.module_params:
+            ctx.update_module_params(cfg.module_params)
         ctx.rng = self._rng
         ctx.clock_fn = self._now_ms
         ctx.ports = self._platform_bridge.platform_ports
         ctx.safety = session.safety
-        if session.factory_progress_store is not None and ctx.factory_progress_store is None:
-            ctx.factory_progress_store = session.factory_progress_store
+        if (
+            session.factory_progress_store is not None
+            and get_factory_progress_store(ctx) is None
+        ):
+            set_factory_progress_store(ctx, session.factory_progress_store)
         if session.ledger is not None:
             ctx.ledger = session.ledger
         if session.demand_table is not None:
@@ -726,11 +730,10 @@ class RealExecutionEngine:
         """为会话挂载工厂进度账本、首启清动态层并绑定同引擎消耗同步回调（ADR-0016 / ADR-0020）。"""
         if session.factory_progress_store is None:
             session.factory_progress_store = self._build_factory_progress_store()
-        ctx.factory_progress_store = session.factory_progress_store
+        set_factory_progress_store(ctx, session.factory_progress_store)
         if not session.factory_progress_restart_invalidated:
             session.factory_progress_restart_invalidated = True
-            invalidate_factory_progress_on_restart(ctx, reason="engine_restart")
-            invalidate_farm_progress_on_human_yield(ctx, reason="engine_restart")
+            self._module_registry.notify_human_yield(ctx, reason="engine_restart")
         if session.ledger is not None:
             session.ledger.bind_factory_progress_consumer(
                 build_factory_progress_consumer(ctx)
@@ -784,16 +787,13 @@ class RealExecutionEngine:
                     sess.demand_table.clear_all()
                 if sess.modular_ctx is not None:
                     if (
-                        sess.modular_ctx.factory_progress_store is None
+                        get_factory_progress_store(sess.modular_ctx) is None
                         and sess.factory_progress_store is not None
                     ):
-                        sess.modular_ctx.factory_progress_store = (
-                            sess.factory_progress_store
+                        set_factory_progress_store(
+                            sess.modular_ctx, sess.factory_progress_store
                         )
-                    invalidate_factory_progress_on_human_yield(
-                        sess.modular_ctx, reason="human_yield"
-                    )
-                    invalidate_farm_progress_on_human_yield(
+                    self._module_registry.notify_human_yield(
                         sess.modular_ctx, reason="human_yield"
                     )
             overlay_label = (
@@ -1677,25 +1677,14 @@ class RealExecutionEngine:
             "revision": int(new_rev or 0),
         }
 
-    @staticmethod
-    def _reset_gather_failure_counters(
-        session: RealAccountSession, task_ids: Iterable[str]
+    def _notify_task_degradation_cleared(
+        self, session: RealAccountSession, task_ids: Iterable[str]
     ) -> None:
         if session.modular_ctx is None:
             return
-        from backend.engine.modules.island.gather import (
-            GATHER_AUTO_CONSECUTIVE_FAILURES_KEY,
+        self._module_registry.notify_task_degradation_cleared(
+            session.modular_ctx, task_ids
         )
-
-        gather_failures = session.modular_ctx.get_output(
-            GATHER_AUTO_CONSECUTIVE_FAILURES_KEY
-        )
-        if isinstance(gather_failures, dict):
-            for cleared_tid in task_ids:
-                if cleared_tid.startswith("island.gather.") and ":" in cleared_tid:
-                    scene_key = cleared_tid.split(":", 1)[0].rsplit(".", 1)[-1].strip()
-                    if scene_key in gather_failures:
-                        gather_failures[scene_key] = 0
 
     async def clear_task_degradation(
         self, account_id: int, task_id: str
@@ -1760,7 +1749,7 @@ class RealExecutionEngine:
                 "revision": int(snap["revision"]) if snap is not None else 0,
             }
 
-        self._reset_gather_failure_counters(session, cleared_list)
+        self._notify_task_degradation_cleared(session, cleared_list)
         await self._push_session_snapshot(session, now_ms=now_ms)
         snap_after = self._sink.store.get_runtime_snapshot(account_id)
         return {
@@ -1805,7 +1794,7 @@ class RealExecutionEngine:
                 session.safety.degradation.clear_task_degraded(tdesc.task_id)
             if session.modular_ctx is not None:
                 session.modular_ctx.degradation.clear_task_degraded(tdesc.task_id)
-            self._reset_gather_failure_counters(session, (tdesc.task_id,))
+            self._notify_task_degradation_cleared(session, (tdesc.task_id,))
 
         was_quiescent = session.run_status in ("cooling", "resting")
         was_yielding = session.run_status == "yielding"

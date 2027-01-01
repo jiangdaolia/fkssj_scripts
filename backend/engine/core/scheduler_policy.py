@@ -25,10 +25,7 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.fact_store import FactStore
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.core.time_window import (
-    format_shanghai_day,
-    is_city_war_exclusive_active,
-)
+from backend.engine.core.time_window import format_shanghai_day
 from backend.engine.scheduling_projector import SchedulingProjection
 
 _TIER_KEYS: tuple[str, ...] = ("P0", "P1", "P2", "P3")
@@ -299,15 +296,21 @@ class PriorityPreemptionPolicy:
                 best_rank = cfg_tier.rank
         return best_rank
 
-    def is_city_war_exclusive_active(self, now_ms: int) -> bool:
-        """判定当前是否处于联盟城战独占时间窗（19:58–21:00）且已开启城战。"""
-        return is_city_war_exclusive_active(self._desired_config, now_ms)
+    def is_exclusive_window_active(self, now_ms: int) -> bool:
+        """判定当前是否存在任意已注册玩法模块声明的活跃独占时间窗。"""
+        return self._registry.is_exclusive_window_active(self._desired_config, now_ms)
 
-    def is_suppressed_by_city_war(self, task_id: str, now_ms: int) -> bool:
-        """城战独占时间窗（19:58–21:00）且已开启城战时，暂停所有非城战任务。"""
-        if str(task_id or "").startswith("cityWar."):
-            return False
-        return is_city_war_exclusive_active(self._desired_config, now_ms)
+    def is_suppressed_by_exclusive_window(self, task_id: str, now_ms: int) -> bool:
+        """存在活跃独占时间窗时，压制所有未被该独占窗允许的任务。"""
+        return self._registry.is_task_suppressed_by_exclusive_window(
+            task_id, self._desired_config, now_ms
+        )
+
+    def earliest_exclusive_window_end_ms(self, now_ms: int) -> int | None:
+        """返回当前活跃独占时间窗的最早结束恢复时刻（毫秒）。"""
+        return self._registry.earliest_exclusive_window_end_ms(
+            self._desired_config, now_ms
+        )
 
     def _is_rewarded_ad_rotation_active(self, task_id: str) -> bool:
         ad_ledger = self._rewarded_ad_ledger
@@ -455,7 +458,9 @@ class PriorityPreemptionPolicy:
             slot
             for slot in all_slots.values()
             if slot.descriptor.role is not TaskRole.BOOTSTRAP
-            and not self.is_suppressed_by_city_war(slot.descriptor.task_id, now_ms)
+            and not self.is_suppressed_by_exclusive_window(
+                slot.descriptor.task_id, now_ms
+            )
             and state_fn(slot, now_ms)[0] is TaskState.READY
         ]
         ready.sort(key=lambda s: self.dispatch_sort_key(s, all_slots))
@@ -471,12 +476,11 @@ class PriorityPreemptionPolicy:
     ) -> int | None:
         """遍历活跃非 BOOTSTRAP `waiting_schedule` 槽位，返回满足谓词的严格未来最早唤醒时间戳。"""
         state_fn = derive_state_fn or derive_slot_state
-        cw_exclusive = self.is_city_war_exclusive_active(now_ms)
         earliest: int | None = None
         for slot in slots.values():
             if slot.descriptor.role is TaskRole.BOOTSTRAP:
                 continue
-            if cw_exclusive and not slot.descriptor.task_id.startswith("cityWar."):
+            if self.is_suppressed_by_exclusive_window(slot.descriptor.task_id, now_ms):
                 continue
             st, reason = state_fn(slot, now_ms)
             if st is not TaskState.WAITING or reason != WaitingReason.WAITING_SCHEDULE.value:
@@ -539,8 +543,8 @@ class PriorityPreemptionPolicy:
         if not tdesc.preemptible:
             return False
 
-        # 城战独占期（19:58–21:00）开启瞬间强制让权：即使当前正在运行同为 P0 的非城战任务（如货轮抢船）也须立即退出
-        if self.is_suppressed_by_city_war(tdesc.task_id, ts):
+        # 活跃独占时间窗开启瞬间强制让权：即使当前正在运行同为 P0 的非归属任务也须立即退出
+        if self.is_suppressed_by_exclusive_window(tdesc.task_id, ts):
             return True
 
         candidates = ready_candidates(ts) if callable(ready_candidates) else ready_candidates

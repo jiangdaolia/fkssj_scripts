@@ -545,9 +545,7 @@ async def test_slice1_quiescence_idle_fill_recheck_wake_downstream_and_unified_5
         scheduler_config=RealSchedulerConfig(
             startup_delay_s=0.0,
             post_click_settle_s=0.0,
-            floater_scan_frames=2,
-            gather_poll_interval_s=1.0,
-            gather_max_dwell_s=30.0,
+            module_params={"island.floater.scan_frames": 2, "island.gather.poll_interval_s": 1.0, "island.gather.max_dwell_s": 30.0},
         ),
     )
 

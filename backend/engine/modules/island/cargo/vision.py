@@ -151,11 +151,22 @@ def has_trade_port_go_badge(hud_frame_bgr: np.ndarray) -> bool:
     return green_pixel_ratio(roi) >= TRADE_PORT_GO_BADGE_GREEN_THRESHOLD
 
 
+CARGO_SHIP_DEPART_SETTLE_S_PARAM: str = "island.cargo.ship_depart_settle_s"
+DEFAULT_SHIP_DEPART_SETTLE_S: float = 2.0
+
+
 def _ship_depart_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
+    getter = getattr(ctx, "get_module_param", None)
+    if callable(getter):
+        val = getter(CARGO_SHIP_DEPART_SETTLE_S_PARAM)
+        if val is not None:
+            return max(0.0, float(val))
     tuning = getattr(ctx, "tuning", None)
-    if tuning is not None:
-        return max(0.0, float(tuning.ship_depart_settle_s))
-    return max(0.0, float(getattr(ctx, "ship_depart_settle_s", 0.0)))
+    if tuning is not None and hasattr(tuning, "ship_depart_settle_s"):
+        return max(0.0, float(getattr(tuning, "ship_depart_settle_s")))
+    if hasattr(ctx, "ship_depart_settle_s"):
+        return max(0.0, float(getattr(ctx, "ship_depart_settle_s")))
+    return DEFAULT_SHIP_DEPART_SETTLE_S
 
 
 def _load_all_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
@@ -335,6 +346,8 @@ __all__ = [
     "_parse_trade_crate_card",
     "_resolve_daily_load_limit",
     "_save_unknown_item_crop_best_effort",
+    "CARGO_SHIP_DEPART_SETTLE_S_PARAM",
+    "DEFAULT_SHIP_DEPART_SETTLE_S",
     "_ship_depart_settle_s",
     "count_checked_crates",
     "has_trade_port_go_badge",

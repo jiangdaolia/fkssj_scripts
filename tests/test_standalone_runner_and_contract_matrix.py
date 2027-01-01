@@ -1076,7 +1076,7 @@ def _build_battle_trial_ad_sweep_scenario():
             start_wall_ms=1_770_000_000_000,
             preempt_check_fn=lambda: bool(st["preempt_armed"]),
         )
-        harness.ctx.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=f"ep-cm-trial-{mode}")
+        harness.ctx.set_module_service("welfare.rewarded_ad.ledger", RewardedAdSessionLedger(epoch=f"ep-cm-trial-{mode}"))
 
         orig_cap = harness.bundle.window.capture_frame
         orig_clk = harness.bundle.ports.input_driver.click
@@ -1292,7 +1292,7 @@ def _build_battle_stage_ad_afk_scenario():
             start_wall_ms=1_770_000_000_000,
             preempt_check_fn=lambda: (mode == "preempt"),
         )
-        harness.ctx.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=f"ep-cm-stage-{mode}")
+        harness.ctx.set_module_service("welfare.rewarded_ad.ledger", RewardedAdSessionLedger(epoch=f"ep-cm-stage-{mode}"))
 
         orig_cap = harness.bundle.window.capture_frame
         orig_clk = harness.bundle.ports.input_driver.click
@@ -1605,7 +1605,7 @@ def _build_welfare_ad_shop_scenario():
             start_wall_ms=1_770_000_000_000,
             preempt_check_fn=lambda: bool(st["preempt_armed"]),
         )
-        harness.ctx.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=f"ep-cm-shop-{mode}")
+        harness.ctx.set_module_service("welfare.rewarded_ad.ledger", RewardedAdSessionLedger(epoch=f"ep-cm-shop-{mode}"))
 
         orig_cap = harness.bundle.window.capture_frame
         orig_clk = harness.bundle.ports.input_driver.click
@@ -1889,7 +1889,7 @@ def _build_ad_recruit_scenario(target: str):
             start_wall_ms=1_770_000_000_000,
             preempt_check_fn=lambda: bool(st["preempt_armed"]),
         )
-        harness.ctx.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=f"ep-cm-{target}-{mode}")
+        harness.ctx.set_module_service("welfare.rewarded_ad.ledger", RewardedAdSessionLedger(epoch=f"ep-cm-{target}-{mode}"))
 
         orig_cap = harness.bundle.window.capture_frame
         orig_clk = harness.bundle.ports.input_driver.click

@@ -320,7 +320,9 @@ async def test_three_module_policy_runs_only_three_modules_in_strict_stage_order
     """三模块策略下仅运行农作物、工厂、主动补采三件套，且严格按 农作物 -> 工厂 -> 采补 顺序执行。"""
     log: list[str] = []
     reg, gather_units = _build_stub_registry(log)
-    policy = build_single_module_loop_policy()
+    policy = build_single_module_loop_policy(
+        allowed_module_ids=CORE_ECONOMY_ALLOWED_MODULE_IDS
+    )
 
     now_ms = 1_766_000_000_000
     scheduler = TaskScheduler(
@@ -393,7 +395,7 @@ def test_factory_shortest_wakeup_covers_all_boundaries() -> None:
             runtime_state={},
         )
         if earliest_production_ms is not None:
-            ctx.factory_progress_state = AccountFactoryProgressState(
+            ctx.set_module_service("island.factory.progress_state", AccountFactoryProgressState(
                 account_id=1,
                 daily=FactoryDailyCalibration(day_key="2026-12-22"),
                 dynamic=FactoryDynamicProgress(
@@ -408,7 +410,7 @@ def test_factory_shortest_wakeup_covers_all_boundaries() -> None:
                         )
                     },
                 ),
-            )
+            ))
         cand = factory_mod.resolve_next_wakeup(
             WakeupQueryView.from_context(
                 ctx,
@@ -538,6 +540,7 @@ async def test_real_engine_three_module_loop_tracks_factory_shortest_and_fallbac
         clock=bundle.clock.now_ms,
         enable_background_loop=False,
         scheduler_config=RealSchedulerConfig.for_single_module_loop(
+            allowed_module_ids=CORE_ECONOMY_ALLOWED_MODULE_IDS,
             startup_delay_s=0.0,
             resume_delay_s=0.0,
         ),
@@ -665,6 +668,7 @@ async def test_real_engine_three_module_loop_wakes_immediately_when_factory_matu
         clock=bundle.clock.now_ms,
         enable_background_loop=False,
         scheduler_config=RealSchedulerConfig.for_single_module_loop(
+            allowed_module_ids=CORE_ECONOMY_ALLOWED_MODULE_IDS,
             startup_delay_s=0.0,
             resume_delay_s=0.0,
         ),
@@ -800,7 +804,8 @@ def test_create_app_defaults_to_three_module_loop_while_preserving_full_capabili
     assert isinstance(real_eng, RealExecutionEngine)
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
-    assert policy.allowed_module_ids == (
+    assert policy.allowed_module_ids == ()
+    for mod_id in (
         *CORE_ECONOMY_WITH_REWARDED_AD_ALLOWED_MODULE_IDS,
         "island.museum",
         "island.equip",
@@ -821,18 +826,19 @@ def test_create_app_defaults_to_three_module_loop_while_preserving_full_capabili
         "island.resident",
         "guild.order",
         "activity.weekOrder",
-    )
-    assert set(REWARDED_AD_ALLOWED_MODULE_IDS).issubset(set(policy.allowed_module_ids))
-    assert set(CORE_ECONOMY_ALLOWED_MODULE_IDS).issubset(set(policy.allowed_module_ids))
+    ):
+        assert policy.is_module_allowed(mod_id) is True
     assert policy.ordered_task_stages == CORE_ECONOMY_ORDERED_STAGES
     assert policy.fallback_cooldown_s == DEFAULT_LOOP_FALLBACK_COOLDOWN_S
     assert policy.use_shortest_production_wakeup is True
     assert policy.independent_module_loops is True
-    assert policy.gather_trigger_ratio_threshold == 0.80
+    assert policy.module_params.get("island.gather.trigger_ratio_threshold") == 0.80
     assert real_eng._scheduler_config.prevent_display_sleep is True
 
-    # 纯净单模块循环工厂默认仍严格保持 5 个基地经济模块不变
-    pure_policy = RealSchedulerConfig.for_single_module_loop().cycle_loop_policy
+    # 显式子集白名单仍可严格限制在 5 个基地经济模块
+    pure_policy = RealSchedulerConfig.for_single_module_loop(
+        allowed_module_ids=CORE_ECONOMY_ALLOWED_MODULE_IDS
+    ).cycle_loop_policy
     assert pure_policy is not None
     assert pure_policy.allowed_module_ids == CORE_ECONOMY_ALLOWED_MODULE_IDS
 
@@ -871,7 +877,9 @@ class _StubRewardedAdTaskUnit(BaseAutonomousTask):
         rad = welfare.get("rewardedAd") or {}
         if not bool(rad.get("enabled", False)):
             return TaskEligibility.disabled("rewarded_ad_disabled")
-        ledger = getattr(view, "rewarded_ad_ledger", None)
+        from backend.engine.rewarded_ad_ledger import get_rewarded_ad_ledger
+
+        ledger = get_rewarded_ad_ledger(view)
         if ledger is not None:
             elig = ledger.check_task_eligibility(
                 self.descriptor.task_id,
@@ -890,7 +898,9 @@ class _StubRewardedAdTaskUnit(BaseAutonomousTask):
         session: Any = None,
     ) -> TaskExecutionDraft:
         _ = (entry, session)
-        ledger = getattr(ctx, "rewarded_ad_ledger", None)
+        from backend.engine.rewarded_ad_ledger import get_rewarded_ad_ledger
+
+        ledger = get_rewarded_ad_ledger(ctx)
         if ledger is not None and ledger.is_wave_budget_exhausted(ctx.desired_config):
             ledger.mark_yielded_for_budget(self.descriptor.task_id)
             return TaskExecutionDraft.completed(
@@ -963,7 +973,7 @@ async def test_three_module_with_rewarded_ad_runs_after_three_modules_and_skips_
         daily_ledger={},
         runtime_state={},
         clock_fn=lambda: now_box[0],
-        rewarded_ad_ledger=ad_ledger,
+        module_services={"welfare.rewarded_ad.ledger": ad_ledger},
     )
     await scheduler.hydrate(ctx_off)
     await scheduler.drain_until_quiescent(ctx_off)
@@ -990,7 +1000,7 @@ async def test_three_module_with_rewarded_ad_runs_after_three_modules_and_skips_
         daily_ledger={},
         runtime_state={},
         clock_fn=lambda: now_box[0],
-        rewarded_ad_ledger=ad_ledger,
+        module_services={"welfare.rewarded_ad.ledger": ad_ledger},
     )
     scheduler.on_wake_tick(now_ms=now_box[0], is_regular_wake=True, ctx=ctx_on)
     await scheduler.refresh_eligibility(ctx_on)
@@ -1053,7 +1063,7 @@ async def test_three_module_with_rewarded_ad_supports_max_per_wake_fair_rotation
         daily_ledger={},
         runtime_state={},
         clock_fn=lambda: now_box[0],
-        rewarded_ad_ledger=ad_ledger,
+        module_services={"welfare.rewarded_ad.ledger": ad_ledger},
     )
     await scheduler.hydrate(ctx)
 

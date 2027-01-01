@@ -38,7 +38,11 @@ from backend.engine.core.executor import (
 from backend.engine.core.fact_store import FactProvider, FactStore
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
+from backend.engine.rewarded_ad_ledger import (
+    RewardedAdSessionLedger,
+    get_rewarded_ad_ledger,
+    set_rewarded_ad_ledger,
+)
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.vision.hud_gate import FaultCode
 from backend.vision.humanized_input import HumanizedInputDriver
@@ -328,9 +332,6 @@ class StandaloneTaskRunner:
                 providers=(*self._registry.fact_providers(), *self._fact_providers),
             )
             task_ctx.fact_store = fs
-            legacy = task_ctx.as_legacy_cycle_context()
-            if legacy is not None:
-                legacy.fact_store = fs
 
         if task_ctx.projection is None:
             proj = project_scheduling_config(
@@ -338,9 +339,6 @@ class StandaloneTaskRunner:
                 module_registry=self._registry,
             )
             task_ctx.projection = proj
-            legacy = task_ctx.as_legacy_cycle_context()
-            if legacy is not None:
-                legacy.projection = proj
 
         if task_ctx.demand_table is None:
             dt = ModuleDemandTable(
@@ -349,26 +347,16 @@ class StandaloneTaskRunner:
                 day_key=task_ctx.day_key,
             )
             task_ctx.demand_table = dt
-            legacy = task_ctx.as_legacy_cycle_context()
-            if legacy is not None:
-                legacy.demand_table = dt
 
         if task_ctx.ledger is None:
-            ledger = SharedResourceLedger()
-            task_ctx.ledger = ledger
-            legacy = task_ctx.as_legacy_cycle_context()
-            if legacy is not None:
-                legacy.ledger = ledger
+            task_ctx.ledger = SharedResourceLedger()
 
-        if task_ctx.rewarded_ad_ledger is None:
+        if get_rewarded_ad_ledger(task_ctx) is None:
             ad_ledger = RewardedAdSessionLedger(
                 epoch=task_ctx.epoch,
                 exempt_wave_budget=True,
             )
-            task_ctx.rewarded_ad_ledger = ad_ledger
-            legacy = task_ctx.as_legacy_cycle_context()
-            if legacy is not None:
-                legacy.rewarded_ad_ledger = ad_ledger
+            set_rewarded_ad_ledger(task_ctx, ad_ledger)
 
         _ = target_unit
 

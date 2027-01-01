@@ -1263,14 +1263,14 @@ def test_homeland_registry_capability_projection_app_whitelist_and_wakeup_min(
     assert len(resolved["logCards"]) == 25
 
     # 单模块独立循环策略与 create_app 默认装配放行 island.homeland
-    sched_cfg = RealSchedulerConfig.for_single_module_loop(include_homeland=True)
+    sched_cfg = RealSchedulerConfig.for_single_module_loop()
     assert sched_cfg.cycle_loop_policy is not None
-    assert "island.homeland" in sched_cfg.cycle_loop_policy.allowed_module_ids
+    assert sched_cfg.cycle_loop_policy.is_module_allowed("island.homeland") is True
     assert HOMELAND_ALLOWED_MODULE_IDS == ("island.homeland",)
 
     app = create_app(db_path=tmp_path / "app.db", enable_mock_background_loop=False)
     real_engine = app.state.engines["wechat_vision"]
-    assert "island.homeland" in real_engine._scheduler_config.cycle_loop_policy.allowed_module_ids
+    assert real_engine._scheduler_config.cycle_loop_policy.is_module_allowed("island.homeland") is True
 
     # 唤醒汇聚 min(...)：若工坊冷却到期早于工厂/博物馆，必须取更早的 homeland_workshop_due
     now_ms = 1_766_200_000_000

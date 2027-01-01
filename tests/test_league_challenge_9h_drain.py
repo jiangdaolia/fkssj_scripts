@@ -958,11 +958,13 @@ def test_real_engine_league_challenge_wakeup_respects_policy_pause_and_degraded(
     sink = EngineSink(store_db)
     eng_allowed = RealExecutionEngine(
         sink=sink,
-        scheduler_config=RealSchedulerConfig.for_single_module_loop(include_league=True),
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(),
     )
     eng_pure = RealExecutionEngine(
         sink=sink,
-        scheduler_config=RealSchedulerConfig.for_single_module_loop(include_league=False),
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(
+            excluded_module_ids=(LEAGUE_MODULE_ID,)
+        ),
     )
     rt_on = {"cooldowns": {f"{LEAGUE_MODULE_ID}:{LEAGUE_CHALLENGE_COOLDOWN_KEY}": next_morning}}
     ctx_on = CycleContext(

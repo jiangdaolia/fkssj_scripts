@@ -631,9 +631,8 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
             quiescent_cooldown_min_s=300.0,
             quiescent_cooldown_max_s=600.0,
             startup_delay_s=0.0,
-            ship_depart_settle_s=0.0,
             post_click_settle_s=0.0,
-            floater_scan_frames=3,
+            module_params={"island.cargo.ship_depart_settle_s": 0.0, "island.floater.scan_frames": 3},
         ),
     )
     app.state.engines["wechat_vision"] = real_engine
@@ -1456,8 +1455,8 @@ async def test_e2e_scenario3_gather_soft_preempt_50ms_slice_clean_hud_delta_and_
         registered_module_ids=reg.module_ids,
     )
     ctx.post_click_settle_s = 0.0
-    ctx.gather_poll_interval_s = 60.0
-    ctx.gather_max_dwell_s = 180.0
+    ctx.set_module_param("island.gather.poll_interval_s", 60.0)
+    ctx.set_module_param("island.gather.max_dwell_s", 180.0)
     ctx.ledger = ledger
     await sched.hydrate(ctx)
 
@@ -1804,11 +1803,11 @@ async def test_e2e_scenario5_hosting_rest_50ms_interrupt_p0_window_open_human_yi
         enable_background_loop=False,
         scheduler_config=RealSchedulerConfig(
             startup_delay_s=0.0,
-            floater_scan_frames=3,
             safety_config=SafetyRuntimeConfig(
                 foreground_idle_resume_s=1.0,
                 wait_poll_step_s=0.25,
             ),
+            module_params={"island.floater.scan_frames": 3},
         ),
     )
     store_b.begin_account_start(acc_b)

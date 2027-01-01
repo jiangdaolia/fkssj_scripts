@@ -328,7 +328,7 @@ def test_pet_breed_claim_and_daily_breed_and_cooldown_persistence(monkeypatch: A
     assert ev.module == PET_CARD_NAME
     assert "领取 1 次" in ev.title and "声波海豚" in ev.title and "每日养一只" in ev.title
 
-    card = mod.build_card(ctx.as_legacy_cycle_context())
+    card = mod.build_card(ctx)
     assert card is not None
     assert card.card_name == PET_CARD_NAME
     assert card.latest is not None and card.latest["status"] == "ok"
@@ -341,7 +341,7 @@ def test_pet_breed_claim_and_daily_breed_and_cooldown_persistence(monkeypatch: A
 def test_pet_breed_card_disabled_fallback() -> None:
     ctx, _, _ = _make_ctx(pet_cfg={"enabled": False})
     card = build_pet_breed_card(
-        ctx.as_legacy_cycle_context(),
+        ctx,
         module_id=PET_BREED_MODULE_ID,
         result=None,
         enabled=False,
@@ -758,7 +758,7 @@ def test_pet_breed_card_resets_cached_daily_breed_across_shanghai_midnight() -> 
         now_ms=1_798_243_200_000,  # 2026-12-26 08:00:00+08:00
     )
     card = build_pet_breed_card(
-        ctx.as_legacy_cycle_context(),
+        ctx,
         module_id=PET_BREED_MODULE_ID,
         result=None,
         enabled=True,

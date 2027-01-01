@@ -167,10 +167,8 @@ async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
 ) -> None:
     """RealSchedulerConfig / ExecutionTuningConfig / CycleContext 默认 10s 轮询 / 300s 驻留，并经 RealExecutionEngine -> TaskScheduler 透传至上下文。"""
     from backend.engine.core import (
-        DEFAULT_GATHER_POLL_INTERVAL_S,
         BaseGameplayModule,
         CycleContext,
-        ExecutionTuningConfig,
         FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
@@ -179,25 +177,26 @@ async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
         TaskExecutionOutcome,
         TaskRole,
     )
+    from backend.engine.modules.island.gather import (
+        DEFAULT_GATHER_MAX_DWELL_S,
+        DEFAULT_GATHER_POLL_INTERVAL_S,
+        GATHER_MAX_DWELL_S_PARAM,
+        GATHER_POLL_INTERVAL_S_PARAM,
+        resolve_gather_max_dwell_s,
+        resolve_gather_poll_interval_s,
+    )
     from tests.helpers.autonomous_stubs import FunctionTaskUnit
     from backend.engine.protocol import EngineSink
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
     from backend.store.database import StateStore
 
     assert DEFAULT_GATHER_POLL_INTERVAL_S == pytest.approx(10.0)
-
-    default_cfg = RealSchedulerConfig()
-    assert default_cfg.gather_poll_interval_s == pytest.approx(DEFAULT_GATHER_POLL_INTERVAL_S)
-    assert default_cfg.gather_max_dwell_s == pytest.approx(300.0)
-
-    default_tuning = ExecutionTuningConfig()
-    assert default_tuning.gather_poll_interval_s == pytest.approx(DEFAULT_GATHER_POLL_INTERVAL_S)
-    assert default_tuning.gather_max_dwell_s == pytest.approx(300.0)
+    assert DEFAULT_GATHER_MAX_DWELL_S == pytest.approx(300.0)
 
     observed: list[tuple[float, float]] = []
 
     async def _probe_exec(ctx: Any) -> TaskExecutionOutcome:
-        observed.append((ctx.tuning.gather_poll_interval_s, ctx.tuning.gather_max_dwell_s))
+        observed.append((resolve_gather_poll_interval_s(ctx), resolve_gather_max_dwell_s(ctx)))
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     class _ProbeGatherModule(BaseGameplayModule):
@@ -234,8 +233,8 @@ async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
         projection=project_scheduling_config({}),
         sink=EngineSink(store_db),
     )
-    assert default_ctx.gather_poll_interval_s == pytest.approx(10.0)
-    assert default_ctx.gather_max_dwell_s == pytest.approx(300.0)
+    assert resolve_gather_poll_interval_s(default_ctx) == pytest.approx(10.0)
+    assert resolve_gather_max_dwell_s(default_ctx) == pytest.approx(300.0)
     acc = store_db.create_account(
         nickname="调度配置测试号",
         channel="wechat",
@@ -261,8 +260,10 @@ async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
         platform_ports=bundle.ports,
         enable_background_loop=False,
         scheduler_config=RealSchedulerConfig(
-            gather_poll_interval_s=45.0,
-            gather_max_dwell_s=180.0,
+            module_params={
+                GATHER_POLL_INTERVAL_S_PARAM: 45.0,
+                GATHER_MAX_DWELL_S_PARAM: 180.0,
+            },
             startup_delay_s=0.0,
             resume_delay_s=0.0,
         ),
@@ -724,8 +725,7 @@ async def test_subscene_4step_nav_white_hand_exempt_memory_mad_and_real_delta_re
         ports=bundle.ports,
         safety=safety,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=60.0,
-        gather_max_dwell_s=300.0,
+        module_params={"island.gather.poll_interval_s": 60.0, "island.gather.max_dwell_s": 300.0},
     )
     ledger = SharedResourceLedger()
     ctx.ledger = ledger
@@ -870,8 +870,7 @@ async def test_subscene_static_gear_single_click_enable_max_dwell_300s_and_50ms_
         ports=bundle.ports,
         safety=safety,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=60.0,
-        gather_max_dwell_s=300.0,
+        module_params={"island.gather.poll_interval_s": 60.0, "island.gather.max_dwell_s": 300.0},
     )
     ensure_basic_material_statuses(ctx)
 
@@ -929,8 +928,7 @@ async def test_subscene_static_gear_single_click_enable_max_dwell_300s_and_50ms_
         ports=bundle_int.ports,
         safety=safety_int,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=60.0,
-        gather_max_dwell_s=300.0,
+        module_params={"island.gather.poll_interval_s": 60.0, "island.gather.max_dwell_s": 300.0},
     )
     ensure_basic_material_statuses(ctx_int)
 
@@ -1316,8 +1314,7 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
         ports=bundle6.ports,
         safety=safety6,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=60.0,
-        gather_max_dwell_s=300.0,
+        module_params={"island.gather.poll_interval_s": 60.0, "island.gather.max_dwell_s": 300.0},
     )
     t_before = bundle6.clock.monotonic()
     with pytest.raises(CircuitBreakerTrippedError):

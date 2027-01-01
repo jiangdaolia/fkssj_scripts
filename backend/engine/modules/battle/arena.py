@@ -436,9 +436,6 @@ async def _persist_arena_sweep_cooldown(
     updated_rt["cooldowns"] = cooldowns
     updated_rt["moduleCooldowns"] = mod_cds
     ctx.runtime_state = updated_rt
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
 
     if hasattr(ctx, "update_module_cooldowns"):
         if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
@@ -452,8 +449,6 @@ async def _persist_arena_sweep_cooldown(
                 flat_after[namespaced_key] = int(next_due_at_ms)
                 rt_after["cooldowns"] = flat_after
                 ctx.runtime_state = rt_after
-                if legacy is not None:
-                    legacy.runtime_state = dict(rt_after)
 
 
 # ---------------------------------------------------------------------------
@@ -1232,6 +1227,16 @@ class BattleArenaModule(BaseGameplayModule):
     def __init__(self) -> None:
         self._sweep_task = BattleArenaSweepTask(module_id=ARENA_MODULE_ID)
         self.units: tuple[AutonomousTaskUnit, ...] = (self._sweep_task,)
+
+    def build_role_card_contribution(self, ctx: CycleContext) -> dict[str, Any]:
+        arena_out = ctx.get_module_output(ARENA_MODULE_ID)
+        arena_rank_raw = (
+            str(getattr(arena_out, "rank_text", "") or "").strip()
+            if arena_out is not None
+            else ""
+        )
+        arena_rank: int | str = int(arena_rank_raw) if arena_rank_raw.isdigit() else "--"
+        return {"arenaRank": arena_rank}
 
     def build_card(self, ctx: CycleContext) -> CardContribution | None:
         raw_out = ctx.get_module_output(ARENA_MODULE_ID)

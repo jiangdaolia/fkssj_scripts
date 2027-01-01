@@ -98,7 +98,15 @@ def _post_click_settle_s_fac(ctx: TaskExecutionContext | CycleContext) -> float:
     return min(raw, DEFAULT_FACTORY_POST_CLICK_SETTLE_S)
 
 
+FACTORY_LOOP_DIRECTION_PARAM: str = "island.factory.loop_direction"
+
+
 def _factory_loop_direction(ctx: TaskExecutionContext | CycleContext) -> str:
+    getter = getattr(ctx, "get_module_param", None)
+    if callable(getter):
+        val = getter(FACTORY_LOOP_DIRECTION_PARAM)
+        if val is not None:
+            return str(val or "prev")
     if hasattr(ctx, "factory_loop_direction"):
         return str(getattr(ctx, "factory_loop_direction") or "prev")
     tuning = getattr(ctx, "tuning", None)

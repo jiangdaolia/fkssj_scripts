@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, Iterator
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping
 
 if TYPE_CHECKING:
     from backend.engine.core.fact_store import FactProvider
@@ -22,6 +22,7 @@ from backend.engine.core.contracts import (
     BaseAutonomousTask,
     BaseGameplayModule,
     DemandSwitchResolver,
+    ExclusiveWindowSpec,
     GameplayModule,
     ModuleDescriptor,
     TaskDescriptor,
@@ -537,6 +538,99 @@ class ModuleRegistry:
             if tdesc.demand_source and not tdesc.establishes_reservation:
                 sources.add(tdesc.demand_source)
         return frozenset(sources)
+
+    def notify_human_yield(
+        self,
+        ctx: object,
+        *,
+        reason: str = "human_yield",
+    ) -> None:
+        """通过标准 `on_human_yield` 钩子通知全部已注册玩法模块执行人工退让/重启清理。"""
+        for mod in self._modules.values():
+            hook = getattr(mod, "on_human_yield", None)
+            if callable(hook):
+                hook(ctx, reason=reason)
+
+    def notify_task_degradation_cleared(
+        self,
+        ctx: object,
+        task_ids: Iterable[str],
+    ) -> None:
+        """通过标准 `on_task_degradation_cleared` / `on_degradation_cleared` 钩子通知已解除降级的任务与模块。"""
+        seen: set[str] = set()
+        for raw_tid in task_ids:
+            clean_tid = str(raw_tid or "").strip()
+            if not clean_tid or clean_tid in seen:
+                continue
+            seen.add(clean_tid)
+            mod = self.module_for_task(clean_tid)
+            if mod is not None:
+                mod_hook = getattr(mod, "on_task_degradation_cleared", None)
+                if callable(mod_hook):
+                    mod_hook(ctx, task_id=clean_tid)
+                    continue
+            unit = self.get_task_unit(clean_tid)
+            if unit is not None:
+                unit_hook = getattr(unit, "on_degradation_cleared", None)
+                if callable(unit_hook):
+                    unit_hook(ctx)
+
+    def active_exclusive_windows(
+        self,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+    ) -> tuple[ExclusiveWindowSpec, ...]:
+        """收集当前 `now_ms` 时刻由已注册玩法模块声明的全部活跃独占时间窗。"""
+        ts = int(now_ms)
+        windows: list[ExclusiveWindowSpec] = []
+        for mod in self._modules.values():
+            resolver = getattr(mod, "resolve_exclusive_window", None)
+            if not callable(resolver):
+                continue
+            spec = resolver(desired_config, ts)
+            if isinstance(spec, ExclusiveWindowSpec) and spec.window_end_ms > ts:
+                windows.append(spec)
+        return tuple(windows)
+
+    def is_exclusive_window_active(
+        self,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+        *,
+        blocking_periodic_reload_only: bool = False,
+    ) -> bool:
+        """判定当前时刻是否存在已注册模块声明的活跃独占时间窗。"""
+        windows = self.active_exclusive_windows(desired_config, now_ms)
+        if blocking_periodic_reload_only:
+            return any(w.block_periodic_reload for w in windows)
+        return bool(windows)
+
+    def is_task_suppressed_by_exclusive_window(
+        self,
+        task_id: str,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+    ) -> bool:
+        """当存在活跃独占时间窗时，压制所有未被任一活跃独占窗显式允许的任务。"""
+        windows = self.active_exclusive_windows(desired_config, now_ms)
+        if not windows:
+            return False
+        clean_tid = str(task_id or "").strip()
+        mod_id = self.module_id_for_task(clean_tid) or (
+            clean_tid.split(":", 1)[0] if ":" in clean_tid else ""
+        )
+        return not any(w.allows_task(mod_id, clean_tid) for w in windows)
+
+    def earliest_exclusive_window_end_ms(
+        self,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+    ) -> int | None:
+        """返回当前全部活跃独占时间窗的最早结束恢复时刻（毫秒）。"""
+        windows = self.active_exclusive_windows(desired_config, now_ms)
+        if not windows:
+            return None
+        return min(w.window_end_ms for w in windows)
 
 
 __all__ = [

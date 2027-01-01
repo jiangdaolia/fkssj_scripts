@@ -44,7 +44,55 @@ from backend.vision.ports import CapturedFrame
 GATHER_AUTO_GEAR_ROI: tuple[int, int, int, int] = (730, 1455, 850, 1545)
 GATHER_AUTO_TOGGLE_PT: tuple[float, float] = (792.0, 1495.0)
 DEFAULT_GATHER_ENTRY_STABILIZE_S: float = 0.4
+DEFAULT_GATHER_POLL_INTERVAL_S: float = 10.0
+DEFAULT_GATHER_MAX_DWELL_S: float = 300.0
+GATHER_VERIFY_HUD_ON_RETURN_PARAM: str = "island.gather.verify_hud_on_return"
+GATHER_POLL_INTERVAL_S_PARAM: str = "island.gather.poll_interval_s"
+GATHER_MAX_DWELL_S_PARAM: str = "island.gather.max_dwell_s"
+GATHER_TRIGGER_RATIO_THRESHOLD_PARAM: str = "island.gather.trigger_ratio_threshold"
 GATHER_GEAR_SAMPLE_INTERVAL_S: float = 0.25
+
+
+def resolve_gather_poll_interval_s(ctx: Any) -> float:
+    getter = getattr(ctx, "get_module_param", None)
+    if callable(getter):
+        val = getter(GATHER_POLL_INTERVAL_S_PARAM)
+        if val is not None:
+            return max(0.0, float(val))
+    tuning = getattr(ctx, "tuning", None)
+    if tuning is not None and hasattr(tuning, "gather_poll_interval_s"):
+        return max(0.0, float(getattr(tuning, "gather_poll_interval_s")))
+    if hasattr(ctx, "gather_poll_interval_s"):
+        return max(0.0, float(getattr(ctx, "gather_poll_interval_s")))
+    return DEFAULT_GATHER_POLL_INTERVAL_S
+
+
+def resolve_gather_max_dwell_s(ctx: Any) -> float:
+    getter = getattr(ctx, "get_module_param", None)
+    if callable(getter):
+        val = getter(GATHER_MAX_DWELL_S_PARAM)
+        if val is not None:
+            return max(0.0, float(val))
+    tuning = getattr(ctx, "tuning", None)
+    if tuning is not None and hasattr(tuning, "gather_max_dwell_s"):
+        return max(0.0, float(getattr(tuning, "gather_max_dwell_s")))
+    if hasattr(ctx, "gather_max_dwell_s"):
+        return max(0.0, float(getattr(ctx, "gather_max_dwell_s")))
+    return DEFAULT_GATHER_MAX_DWELL_S
+
+
+def resolve_verify_hud_on_gather_return(ctx: Any) -> bool:
+    getter = getattr(ctx, "get_module_param", None)
+    if callable(getter):
+        val = getter(GATHER_VERIFY_HUD_ON_RETURN_PARAM)
+        if val is not None:
+            return bool(val)
+    tuning = getattr(ctx, "tuning", None)
+    if tuning is not None and hasattr(tuning, "verify_hud_on_gather_return"):
+        return bool(getattr(tuning, "verify_hud_on_gather_return"))
+    if hasattr(ctx, "verify_hud_on_gather_return"):
+        return bool(getattr(ctx, "verify_hud_on_gather_return"))
+    return True
 GATHER_GEAR_SPIN_MAD_THRESHOLD: float = 3.0
 GATHER_VERIFIED_AUTO_MAX_CONSECUTIVE_FAILURES: int = 3
 GATHER_AUTO_CONSECUTIVE_FAILURES_KEY: str = "island.gather:_auto_consecutive_failures"
@@ -502,8 +550,8 @@ async def run_gather_subscene(
             ctx,
             entry_frame=entry_frame,
             poll_evaluator=poll_evaluator,
-            poll_interval_s=float(ctx.gather_poll_interval_s),
-            max_dwell_s=float(ctx.gather_max_dwell_s),
+            poll_interval_s=resolve_gather_poll_interval_s(ctx),
+            max_dwell_s=resolve_gather_max_dwell_s(ctx),
             enable_soft_preempt=enable_soft_preempt,
         )
         stop_reason = poll_outcome.stop_reason

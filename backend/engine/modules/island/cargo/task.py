@@ -1086,6 +1086,20 @@ class IslandCargoModule(BaseGameplayModule):
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return self._units
 
+    def build_role_card_contribution(self, ctx: CycleContext) -> dict[str, Any]:
+        cargo_loads_today = int(ctx.daily_ledger.get("cargoLoadsCompleted", 0) or 0)
+        trade_proj = getattr(ctx.projection, "trade", None) if ctx.projection is not None else None
+        if cargo_loads_today > 0 or (trade_proj is not None and trade_proj.enabled):
+            limit = int(trade_proj.daily_load_limit) if trade_proj is not None else 0
+            cargo_text = (
+                f"今日装货 {cargo_loads_today}/{limit}"
+                if limit > 0
+                else f"今日装货 {cargo_loads_today} 次"
+            )
+        else:
+            cargo_text = "--"
+        return {"cargoRemainingText": cargo_text}
+
     def on_guard_recovered(
         self,
         ctx: CycleContext,

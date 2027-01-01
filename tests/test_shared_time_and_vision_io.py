@@ -308,15 +308,9 @@ def test_is_point_clear_of_forbidden_zones_and_persist_template_gate(tmp_path: P
     assert vision_io.should_persist_learned_item_template(ctx, isolated_store) is False  # type: ignore[arg-type]
 
 
-def test_sync_runtime_state_to_ctx_mirrors_wrapped_legacy_context() -> None:
-    legacy = SimpleNamespace(runtime_state={"old": 1})
-    ctx = SimpleNamespace(
-        runtime_state={"old": 1},
-        as_legacy_cycle_context=lambda: legacy,
-    )
+def test_sync_runtime_state_to_ctx_copies_payload_into_single_context() -> None:
+    ctx = SimpleNamespace(runtime_state={"old": 1})
     payload = {"cooldowns": {"island.farm:nextWakeAt": 12345}}
     vision_io.sync_runtime_state_to_ctx(ctx, payload)  # type: ignore[arg-type]
     assert ctx.runtime_state == payload
-    assert legacy.runtime_state == payload
     assert ctx.runtime_state is not payload
-    assert legacy.runtime_state is not ctx.runtime_state

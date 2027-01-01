@@ -47,26 +47,8 @@ from backend.engine.core.contracts import (
     select_earliest_wakeup,
 )
 from backend.engine.core.loop_policy import (
-    ANTIQUE_CORE_ALLOWED_MODULE_IDS,
-    ARENA_ALLOWED_MODULE_IDS,
-    BUILDING_BUBBLES_ALLOWED_TASK_IDS,
-    CITY_WAR_ALLOWED_MODULE_IDS,
     CORE_ECONOMY_ALLOWED_MODULE_IDS,
-    DAILY_TASKS_ALLOWED_TASK_IDS,
-    EQUIP_ALLOWED_MODULE_IDS,
-    FLOATER_ALLOWED_MODULE_IDS,
-    FREE_RECRUIT_ALLOWED_MODULE_IDS,
-    HERO_GROWTH_ALLOWED_MODULE_IDS,
-    HOMELAND_ALLOWED_MODULE_IDS,
-    LEAGUE_ALLOWED_MODULE_IDS,
-    MUSEUM_ALLOWED_MODULE_IDS,
-    ORDER_MODULES_ALLOWED_MODULE_IDS,
-    PET_BREED_ALLOWED_MODULE_IDS,
-    RADAR_ALLOWED_MODULE_IDS,
-    REWARDED_AD_ALLOWED_MODULE_IDS,
     STAGE_AFK_ALLOWED_TASK_IDS,
-    TREASURE_LOOT_ALLOWED_MODULE_IDS,
-    TRIAL_ALLOWED_MODULE_IDS,
     build_single_module_loop_policy,
 )
 from backend.store.database import StateStore
@@ -122,40 +104,22 @@ def test_app_default_single_module_policy_allows_only_idle_chest_task_from_welfa
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
 
-    assert policy.allowed_module_ids == (
-        *CORE_ECONOMY_ALLOWED_MODULE_IDS,
-        *REWARDED_AD_ALLOWED_MODULE_IDS,
-        *MUSEUM_ALLOWED_MODULE_IDS,
-        *EQUIP_ALLOWED_MODULE_IDS,
-        *PET_BREED_ALLOWED_MODULE_IDS,
-        *TREASURE_LOOT_ALLOWED_MODULE_IDS,
-        *FREE_RECRUIT_ALLOWED_MODULE_IDS,
-        *ANTIQUE_CORE_ALLOWED_MODULE_IDS,
-        *HERO_GROWTH_ALLOWED_MODULE_IDS,
-        *LEAGUE_ALLOWED_MODULE_IDS,
-        *ARENA_ALLOWED_MODULE_IDS,
-        *HOMELAND_ALLOWED_MODULE_IDS,
-        *RADAR_ALLOWED_MODULE_IDS,
-        *FLOATER_ALLOWED_MODULE_IDS,
-        *CITY_WAR_ALLOWED_MODULE_IDS,
-        *TRIAL_ALLOWED_MODULE_IDS,
-        *ORDER_MODULES_ALLOWED_MODULE_IDS,
-    )
-    assert "welfare.daily" not in policy.allowed_module_ids
-    assert policy.allowed_task_ids == (
-        *STAGE_AFK_ALLOWED_TASK_IDS,
-        *DAILY_TASKS_ALLOWED_TASK_IDS,
-        *BUILDING_BUBBLES_ALLOWED_TASK_IDS,
-    )
-
+    assert policy.allowed_module_ids == ()
+    assert policy.allowed_task_ids == ()
     assert policy.is_task_allowed("welfare.daily", "welfare.daily:idle_chest") is True
     assert policy.is_task_allowed("welfare.daily", "welfare.daily:evening_tasks") is True
     assert policy.is_task_allowed("welfare.daily", "welfare.daily:redeem_codes") is True
     assert policy.is_task_allowed("island.building", "island.building:facility_bubbles") is True
     assert policy.is_task_allowed("island.building", "island.building:collector") is False
 
-    # 未显式传入 include_stage_afk 时严格保持纯净基础经济白名单
-    pure_cfg = RealSchedulerConfig.for_single_module_loop()
+    # 声明式默认策略自动放行新模块并排除 collector；显式白名单子集仍可隔离基础经济模块
+    default_cfg = RealSchedulerConfig.for_single_module_loop()
+    assert default_cfg.cycle_loop_policy is not None
+    assert default_cfg.cycle_loop_policy.allowed_module_ids == ()
+    assert default_cfg.cycle_loop_policy.is_task_allowed("island.building", "island.building:collector") is False
+    pure_cfg = RealSchedulerConfig.for_single_module_loop(
+        allowed_module_ids=CORE_ECONOMY_ALLOWED_MODULE_IDS
+    )
     assert pure_cfg.cycle_loop_policy is not None
     assert pure_cfg.cycle_loop_policy.allowed_module_ids == CORE_ECONOMY_ALLOWED_MODULE_IDS
     assert pure_cfg.cycle_loop_policy.allowed_task_ids == ()
@@ -418,11 +382,7 @@ def test_idle_chest_due_resolution_and_quiescent_wakeup_min_and_pause_guard(
     engine = RealExecutionEngine(
         sink,
         clock=lambda: now_ms,
-        scheduler_config=RealSchedulerConfig.for_single_module_loop(
-            include_rewarded_ad=True,
-            include_museum=True,
-            include_stage_afk=True,
-        ),
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(),
         enable_background_loop=False,
     )
 

@@ -202,7 +202,7 @@ def test_ad_shop_evaluate_eligibility_switches_cooldowns_budget_and_daily_state(
         day_key="2026-12-19",
         now_ms=t0 + 1_000,
         desired_config=_make_ad_config(),
-        rewarded_ad_ledger=ledger,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
     elig_cd = task.evaluate_eligibility(view_task_cd)
     assert elig_cd.status is TaskEligibilityStatus.WAITING_SCHEDULE
@@ -219,7 +219,7 @@ def test_ad_shop_evaluate_eligibility_switches_cooldowns_budget_and_daily_state(
         day_key="2026-12-19",
         now_ms=t0 + 5_000,
         desired_config=_make_ad_config(),
-        rewarded_ad_ledger=ledger,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
     elig_pool = task.evaluate_eligibility(view_pool_cd)
     assert elig_pool.status is TaskEligibilityStatus.WAITING_SCHEDULE
@@ -236,7 +236,7 @@ def test_ad_shop_evaluate_eligibility_switches_cooldowns_budget_and_daily_state(
             day_key="2026-12-19",
             now_ms=t0 + 1_000,
             desired_config=cfg_lim,
-            rewarded_ad_ledger=ledger_budget,
+            module_services={"welfare.rewarded_ad.ledger": ledger_budget},
         )
     )
     assert elig_budget.status is TaskEligibilityStatus.FINISHED_CYCLE
@@ -397,8 +397,8 @@ def test_ad_shop_primary_nav_claim_shortcut_and_daily_completion() -> None:
     ctx = TaskExecutionContext.standalone(
         ports=bundle.ports,
         desired_config=cfg,
-        rewarded_ad_ledger=ledger,
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
 
     executor = TaskPipelineExecutor(config=TaskPipelineConfig(enforce_hud_gates=True))
@@ -519,8 +519,8 @@ def test_ad_shop_preempt_and_wave_budget_yield_never_mark_daily() -> None:
     ctx_a = TaskExecutionContext.standalone(
         ports=bundle_a.ports,
         desired_config=_make_ad_config(items=["legendHeroShard", "legendSkillBook"]),
-        rewarded_ad_ledger=ledger_a,
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": ledger_a},
     )
     ctx_a._preempt_check_fn = lambda: preempt_flag["hit"]
     rep_a = asyncio.run(TaskPipelineExecutor().run_task_unit(WelfareAdShopClaimTask(player_factory=lambda _c: player_a), ctx_a))
@@ -539,8 +539,8 @@ def test_ad_shop_preempt_and_wave_budget_yield_never_mark_daily() -> None:
     ctx_b = TaskExecutionContext.standalone(
         ports=bundle_b.ports,
         desired_config=_make_ad_config(items=["legendHeroShard", "legendSkillBook"], max_per_wake=1),
-        rewarded_ad_ledger=ledger_b,
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": ledger_b},
     )
     rep_b = asyncio.run(TaskPipelineExecutor().run_task_unit(WelfareAdShopClaimTask(player_factory=lambda _c: player_b), ctx_b))
     assert rep_b.outcome.status is TaskOutcomeStatus.COMPLETED
@@ -584,9 +584,9 @@ def test_ad_shop_three_tier_error_governance_and_dry_run() -> None:
             ports=bundle.ports,
             safety=safety,
             desired_config=_make_ad_config(items=["legendHeroShard"]),
-            rewarded_ad_ledger=ledger or RewardedAdSessionLedger(epoch="ep-err"),
             now_ms=1_770_000_000_000,
             dry_run=dry_run,
+            module_services={"welfare.rewarded_ad.ledger": ledger or RewardedAdSessionLedger(epoch="ep-err")},
         )
         rep = asyncio.run(
             TaskPipelineExecutor().run_task_unit(
@@ -658,7 +658,7 @@ def test_ad_shop_card_contribution_projects_to_welfare_card_only() -> None:
         projection=None,  # type: ignore[arg-type]
         sink=None,  # type: ignore[arg-type]
         now_ms_override=1_770_000_000_000,
-        rewarded_ad_ledger=ledger,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
     cards = assembler.assemble_cards(ctx)
     assert "福利" in cards

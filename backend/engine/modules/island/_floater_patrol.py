@@ -29,6 +29,7 @@ from backend.engine.modules.island._supply_helpers import (
     invalidate_stage1_camera_reset,
     reset_stage1_equip_camera,
 )
+from backend.engine.rewarded_ad_ledger import get_rewarded_ad_ledger
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     SAFE_MODAL_DISMISS_PT,
@@ -665,7 +666,7 @@ def _handle_non_hud_overlay_after_click(
     ad_btn = _find_safe_ocr_button(lines, _MODAL_BODY_OCR_ROI, _AD_TRIGGER_KEYWORDS)
     if ad_btn is not None:
         ax, ay, akw = ad_btn
-        ledger = getattr(ctx, "rewarded_ad_ledger", None)
+        ledger = get_rewarded_ad_ledger(ctx)
         if ledger is not None and ledger.is_wave_budget_exhausted(ctx.desired_config):
             _ok, final_frame = _safe_retreat_to_clean_hud(ctx, overlay_frame, settle_s=settle_s)
             return ("dismissed_unknown", None, final_frame)
@@ -712,6 +713,24 @@ def _handle_non_hud_overlay_after_click(
     return ("dismissed_red_back_panel" if overlay_has_red_back else "dismissed_unknown", None, final_frame)
 
 
+FLOATER_SCAN_FRAMES_PARAM: str = "island.floater.scan_frames"
+DEFAULT_FLOATER_SCAN_FRAMES: int = 12
+
+
+def _floater_scan_frames(ctx: Any) -> int:
+    getter = getattr(ctx, "get_module_param", None)
+    if callable(getter):
+        val = getter(FLOATER_SCAN_FRAMES_PARAM)
+        if val is not None:
+            return max(1, int(val))
+    tuning = getattr(ctx, "tuning", None)
+    if tuning is not None and hasattr(tuning, "floater_scan_frames"):
+        return max(1, int(getattr(tuning, "floater_scan_frames")))
+    if hasattr(ctx, "floater_scan_frames"):
+        return max(1, int(getattr(ctx, "floater_scan_frames")))
+    return DEFAULT_FLOATER_SCAN_FRAMES
+
+
 def _play_rewarded_ad_for_floater(
     ctx: TaskExecutionContext,
     ad_player: RewardedAdPlayerService,
@@ -723,7 +742,7 @@ def _play_rewarded_ad_for_floater(
     retry_trigger: Callable[[CapturedFrame], bool] | None = None,
 ) -> tuple[str, ActionEvidence | None, CapturedFrame]:
     """交由共享 `RewardedAdPlayerService` 播完激励广告并收敛回干净 HUD。"""
-    ledger = getattr(ctx, "rewarded_ad_ledger", None)
+    ledger = get_rewarded_ad_ledger(ctx)
     if ledger is not None and ledger.is_wave_budget_exhausted(ctx.desired_config):
         _ok, final_frame = _safe_retreat_to_clean_hud(ctx, entry_frame, settle_s=settle_s)
         return ("dismissed_unknown", None, final_frame)
@@ -1420,7 +1439,7 @@ def run_sea_patrol_salvage(
                 stream_timeout_s=stream_timeout_s,
                 click_settle_s=effective_click_settle,
             )
-            max_frames = max(1, int(ctx.tuning.floater_scan_frames))
+            max_frames = _floater_scan_frames(ctx)
             for frame_idx in range(max_frames):
                 raise_if_interrupted(ctx)
                 if frame_idx > 0 and ctx.should_preempt():

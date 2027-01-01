@@ -52,12 +52,15 @@ from backend.engine.modules.island.gather.subscene_nav import (
 from backend.engine.modules.island.gather.subscene_polling import (
     DEFAULT_GATHER_ENTRY_STABILIZE_S,
     GATHER_GEAR_SPIN_MAD_THRESHOLD,
+    GATHER_TRIGGER_RATIO_THRESHOLD_PARAM,
     GATHER_VERIFIED_AUTO_MAX_CONSECUTIVE_FAILURES,
     ensure_subscene_auto_enabled,
     get_verified_auto_gather_scenes,
     increment_scene_auto_failures,
     mark_scene_auto_verified,
     reset_scene_auto_failures,
+    resolve_gather_max_dwell_s,
+    resolve_gather_poll_interval_s,
     run_gather_poll_loop,
 )
 from backend.engine.pipeline_types import BasicMaterialStatus, GatherSceneRun
@@ -93,10 +96,19 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         self._run_state: dict[str, Any] = {}
 
     def _resolve_trigger_ratio_threshold(self, source: Any) -> float | None:
+        getter = getattr(source, "get_module_param", None)
+        if callable(getter):
+            val = getter(GATHER_TRIGGER_RATIO_THRESHOLD_PARAM)
+            if val is not None:
+                return float(val)
         ctx_val = getattr(source, "gather_trigger_ratio_threshold", None)
         if ctx_val is not None:
             return float(ctx_val)
         return self._trigger_ratio_threshold
+
+    def on_degradation_cleared(self, ctx: TaskExecutionContext) -> None:
+        """解除主动补采任务局部降级时重置对应子场景的连续偶发失败计数器。"""
+        reset_scene_auto_failures(ctx, self.nav_spec.config_key)
 
     @staticmethod
     def _is_enabled_in_config(
@@ -479,8 +491,8 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
                 ctx,
                 entry_frame=entry_frame,
                 poll_evaluator=callbacks.poll_evaluator,
-                poll_interval_s=float(ctx.tuning.gather_poll_interval_s),
-                max_dwell_s=float(ctx.tuning.gather_max_dwell_s),
+                poll_interval_s=resolve_gather_poll_interval_s(ctx),
+                max_dwell_s=resolve_gather_max_dwell_s(ctx),
                 enable_soft_preempt=True,
             )
             stop_reason = poll_outcome.stop_reason

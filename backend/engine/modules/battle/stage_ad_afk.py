@@ -49,6 +49,7 @@ from backend.engine.rewarded_ad_ledger import (
     WAVE_AD_BUDGET_EXHAUSTED_REASON,
     RewardedAdSessionLedger,
     extract_rewarded_ad_config,
+    get_rewarded_ad_ledger,
 )
 from backend.engine.shared.rewarded_ad import (
     build_guarded_rewarded_ad_card,
@@ -323,10 +324,9 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
         raise_if_interrupted(ctx)
         ports = require_ports(ctx)
         wait_s = post_click_settle_s(ctx)
+        raw_ledger = get_rewarded_ad_ledger(ctx)
         ad_ledger = (
-            ctx.rewarded_ad_ledger
-            if isinstance(ctx.rewarded_ad_ledger, RewardedAdSessionLedger)
-            else None
+            raw_ledger if isinstance(raw_ledger, RewardedAdSessionLedger) else None
         )
         player = RewardedAdPlayerService(ports)
         interrupt_fn = ctx.safety.check_interrupt if ctx.safety is not None else None
@@ -409,9 +409,6 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
                     rt_copy["idleChestLastClaimedAt"] = reset_now_ms
                     rt_copy["idleChestNextDueAt"] = next_idle_due_ms
                     ctx.runtime_state = rt_copy
-                legacy_ctx = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-                if legacy_ctx is not None:
-                    legacy_ctx.runtime_state = dict(ctx.runtime_state)
             except Exception:
                 pass
 

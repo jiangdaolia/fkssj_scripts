@@ -124,14 +124,17 @@ def test_task_execution_context_standalone_and_zero_copy_cycle_projection() -> N
         epoch="ep-standalone",
         desired_config={"island": {"floater": {"enabled": True}}},
         ports=bundle.ports,
-        tuning=ExecutionTuningConfig(floater_scan_frames=6, post_click_settle_s=0.1),
+        tuning=ExecutionTuningConfig(
+            post_click_settle_s=0.1,
+            module_params={"island.floater.scan_frames": 6},
+        ),
         now_ms=1_765_598_400_000,
     )
     assert standalone_ctx.account_id == 7
     assert standalone_ctx.day_key == "2025-12-13"
-    assert standalone_ctx.tuning.floater_scan_frames == 6
+    assert standalone_ctx.get_module_param("island.floater.scan_frames") == 6
     assert standalone_ctx.get_config_slice("island", "floater", "enabled") is True
-    assert standalone_ctx.as_legacy_cycle_context() is None
+    assert not hasattr(standalone_ctx, "as_legacy_cycle_context")
 
     # 独立上下文中无 EngineSink 仍可使用隔离 state_proxy 读写内存日态与冷却
     proxy = standalone_ctx.for_module("island.floater")
@@ -143,7 +146,7 @@ def test_task_execution_context_standalone_and_zero_copy_cycle_projection() -> N
     assert view.get_config_slice("island", "floater", "enabled") is True
     assert view.account_id == 7
 
-    # 零拷贝从 CycleContext 投影：共享 outputs、daily_ledger、runtime_state、ports、ledger 等核心对象
+    # 单上下文收敛直通：from_cycle_context 直接返回同一核心运行上下文，零拷贝共享全部状态
     class _DummySink:
         store = None
 
@@ -157,15 +160,15 @@ def test_task_execution_context_standalone_and_zero_copy_cycle_projection() -> N
         projection=proj,
         sink=_DummySink(),  # type: ignore[arg-type]
         ports=bundle.ports,
-        floater_scan_frames=8,
         post_click_settle_s=0.15,
+        module_params={"island.floater.scan_frames": 8},
     )
     projected = TaskExecutionContext.from_cycle_context(cycle_ctx, module_id="island.farm")
-    assert projected.as_legacy_cycle_context() is cycle_ctx
+    assert projected is cycle_ctx
     assert projected.outputs is cycle_ctx.module_outputs
     assert projected.daily_ledger is cycle_ctx.daily_ledger
     assert projected.runtime_state is cycle_ctx.runtime_state
-    assert projected.tuning.floater_scan_frames == 8
+    assert projected.get_module_param("island.floater.scan_frames") == 8
     assert projected.tuning.post_click_settle_s == 0.15
 
     projected.set_output("island.farm:harvest", {"harvested": 4})

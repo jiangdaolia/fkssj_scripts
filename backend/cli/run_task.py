@@ -265,9 +265,13 @@ def run_task_command(
     from backend.engine.factory_progress_bridge import (
         build_factory_progress_consumer,
         init_factory_progress_store,
+        set_factory_progress_store,
     )
     from backend.engine.protocol import EngineSink
-    from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
+    from backend.engine.rewarded_ad_ledger import (
+        RewardedAdSessionLedger,
+        set_rewarded_ad_ledger,
+    )
     from backend.engine.safety_runtime import (
         CircuitBreakerTrippedError,
         SafetyRuntime,
@@ -655,8 +659,8 @@ def run_task_command(
             pending_redeem_codes=pending_codes,
             clock_fn=lambda: int(active_ports.clock.now_ms()),
             window_title=window_title,
-            rewarded_ad_ledger=rewarded_ad_ledger,
         )
+        set_rewarded_ad_ledger(task_ctx, rewarded_ad_ledger)
 
         # ADR-0016：按持久化隔离边界初始化工厂进度账本并绑定同引擎消耗同步回调
         factory_progress_store = init_factory_progress_store(
@@ -669,7 +673,7 @@ def run_task_command(
                 and not getattr(args, "dry_run", False)
             ),
         )
-        task_ctx.factory_progress_store = factory_progress_store
+        set_factory_progress_store(task_ctx, factory_progress_store)
         ledger.bind_factory_progress_consumer(
             build_factory_progress_consumer(task_ctx)
         )

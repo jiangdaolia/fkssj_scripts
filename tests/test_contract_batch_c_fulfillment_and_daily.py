@@ -1382,7 +1382,7 @@ async def test_island_cargo_panel_batch_vs_standalone_single_berth_isolation(
         clock_fn=harness.bundle.clock.now_ms,
     )
     ctx.post_click_settle_s = 0.0
-    ctx.ship_depart_settle_s = 0.0
+    ctx.set_module_param("island.cargo.ship_depart_settle_s", 0.0)
     ledger = SharedResourceLedger()
     sched = TaskScheduler(registry=reg, ledger=ledger, clock_fn=harness.bundle.clock.now_ms)
     await sched.hydrate(ctx)
@@ -2077,7 +2077,7 @@ async def test_panel_group_batch_emits_peer_berth_progress_event_when_primary_be
         fact_store=harness.fact_store,
         projection=harness.ctx.projection,
         post_click_settle_s=0.0,
-        ship_depart_settle_s=0.0,
+        module_params={"island.cargo.ship_depart_settle_s": 0.0},
     )
     scheduler = TaskScheduler(
         registry=reg,

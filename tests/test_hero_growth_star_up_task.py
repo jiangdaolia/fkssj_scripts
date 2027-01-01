@@ -742,7 +742,7 @@ def test_real_engine_non_quiescent_branch_includes_hero_growth_earliest_due_ms(
         runtime_state=rt_state,
         daily_ledger={},
         anchor_stage_completed_at_ms=None,
-        farm_stage_completed_at_ms=None,
+        task_completed_at_ms={},
     )
 
     _kind, _wmin, _wmax, t_regular, next_wake_at, wake_kind = (

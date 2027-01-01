@@ -428,7 +428,7 @@ def test_active_gather_ignores_high_priority_demand_table_and_follows_80pct_thre
                 producer_task_id="test",
             )
         },
-        gather_trigger_ratio_threshold=0.80,
+        module_params={"island.gather.trigger_ratio_threshold": 0.80},
     )
     elig_above = unit.evaluate_eligibility(view_above)
     assert elig_above.status is TaskEligibilityStatus.FINISHED_CYCLE
@@ -440,7 +440,7 @@ def test_active_gather_ignores_high_priority_demand_table_and_follows_80pct_thre
         fact_store=fs_above,
         demand_table=harness.demand_table,
     )
-    ctx_above.gather_trigger_ratio_threshold = 0.80
+    ctx_above.set_module_param("island.gather.trigger_ratio_threshold", 0.80)
     assert unit.has_idle_work(ctx_above) is False
 
     # Case B: 任一负责原料 < 80%（399/500），正常触发低水位补采
@@ -472,7 +472,7 @@ def test_active_gather_ignores_high_priority_demand_table_and_follows_80pct_thre
                 producer_task_id="test",
             )
         },
-        gather_trigger_ratio_threshold=0.80,
+        module_params={"island.gather.trigger_ratio_threshold": 0.80},
     )
     elig_below = unit.evaluate_eligibility(view_below)
     assert elig_below.status is TaskEligibilityStatus.RUNNABLE
@@ -490,7 +490,7 @@ def test_active_gather_ignores_high_priority_demand_table_and_follows_80pct_thre
         fact_store=fs_below,
         demand_table=harness.demand_table,
     )
-    ctx_below.gather_trigger_ratio_threshold = 0.80
+    ctx_below.set_module_param("island.gather.trigger_ratio_threshold", 0.80)
     assert unit.has_idle_work(ctx_below) is True
 
 

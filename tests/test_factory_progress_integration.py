@@ -229,7 +229,7 @@ def _seed_calibrated_full_state(
                     building, (), recorded_at_ms=now_ms - 1_000_000
                 )
     state = AccountFactoryProgressState(harness.ctx.account_id, daily, dyn)
-    harness.ctx.factory_progress_state = state
+    harness.ctx.set_module_service("island.factory.progress_state", state)
     return state
 
 
@@ -287,12 +287,12 @@ def test_produce_second_round_reconciles_queue_without_inspect_clicks() -> None:
             )
         },
     )
-    harness.ctx.factory_progress_state = AccountFactoryProgressState(
+    harness.ctx.set_module_service("island.factory.progress_state", AccountFactoryProgressState(
         harness.ctx.account_id,
         daily,
         dyn,
         permanent=FactoryPermanentCalibration(permanent_instant_items={"布匹"}),
-    )
+    ))
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
     rep = asyncio.run(
@@ -311,7 +311,7 @@ def test_produce_second_round_reconciles_queue_without_inspect_clicks() -> None:
     ]
     assert inspect_clicks == []
 
-    state = harness.ctx.factory_progress_state
+    state = harness.ctx.get_module_service("island.factory.progress_state")
     assert state.dynamic.buildings["材料厂"].queue_slots == ()
     assert state.dynamic.stock.get("布匹", 0) >= 1
 
@@ -499,7 +499,7 @@ def test_produce_first_pass_calibrates_then_second_pass_zero_click_reconciles() 
     assert rep1.ok is True
     assert click_stats["inspect"] > 0
 
-    state = harness.ctx.factory_progress_state
+    state = harness.ctx.get_module_service("island.factory.progress_state")
     assert state.dynamic.calibrated is True
     assert state.dynamic.dirty_reason is None
     assert state.dynamic.stock["布匹"] == 5
@@ -561,7 +561,7 @@ def test_factory_produce_second_pass_zero_click_shares_progress_ledger() -> None
     )
     assert rep1.ok is True
     assert click_stats["inspect"] > 0
-    state = harness.ctx.factory_progress_state
+    state = harness.ctx.get_module_service("island.factory.progress_state")
     assert state.dynamic.calibrated is True
     assert state.dynamic.stock["布匹"] == 5
 
@@ -754,7 +754,7 @@ async def test_real_engine_mounts_factory_progress_store_and_binds_consumer(
     assert isinstance(session.factory_progress_store, FactoryProgressStore)
     assert session.factory_progress_store.state_dir == state_dir
     assert session.modular_ctx is not None
-    assert session.modular_ctx.factory_progress_store is session.factory_progress_store
+    assert session.modular_ctx.get_module_service("island.factory.progress_store") is session.factory_progress_store
     assert session.ledger is not None
     assert session.ledger._factory_progress_consumer is not None
 

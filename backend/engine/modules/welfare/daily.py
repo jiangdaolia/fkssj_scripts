@@ -206,18 +206,12 @@ def _redeem_codes_enabled(cfg_source: Any) -> bool:
 
 def _sync_runtime_state(ctx: TaskExecutionContext | CycleContext, updated: Mapping[str, Any]) -> None:
     ctx.runtime_state = dict(updated)
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.runtime_state = dict(updated)
 
 
 def _sync_pending_codes(
     ctx: TaskExecutionContext | CycleContext, pending: tuple[dict[str, Any], ...]
 ) -> None:
     ctx.pending_redeem_codes = pending
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.pending_redeem_codes = pending
 
 
 @dataclass(frozen=True)
