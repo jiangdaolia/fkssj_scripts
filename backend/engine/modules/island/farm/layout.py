@@ -20,8 +20,8 @@ FACT_FARM_PLOTS: str = "island.farm:plots"
 FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
 SEED_FACTORY_OFFICIAL_NAME: str = "选种厂"
 
-_STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
-_FARM_CAMERA_PAN_DONE_KEY = "_island_farm_camera_pan_done"
+STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
+FARM_CAMERA_PAN_DONE_KEY = "_island_farm_camera_pan_done"
 
 # 农田单块镰刀收割与种子播种快拖节拍（贴近人工快划速度：镰刀 25ms / 3 步，种子 35ms / 3 步）
 FARM_SICKLE_DRAG_DURATION_S: float = 0.025
@@ -29,9 +29,9 @@ FARM_PLANT_DRAG_DURATION_S: float = 0.035
 FARM_DRAG_STEPS: int = 3
 FARM_POST_DRAG_SETTLE_CAP_S: float = 0.06
 
-_FARM_LAST_FRAME_KEY = "island.farm:_last_frame"
-_FARM_SKIP_GATE_KEY = "island.farm:_skip_gate_state"
-_FARM_FRESH_PLANTED_META_KEY = "island.farm:_fresh_planted_meta"
+FARM_LAST_FRAME_KEY = "island.farm:_last_frame"
+FARM_SKIP_GATE_KEY = "island.farm:_skip_gate_state"
+FARM_FRESH_PLANTED_META_KEY = "island.farm:_fresh_planted_meta"
 
 FARM_COOLDOWN_NEXT_MATURE_AT_KEY = "nextMatureAt"
 # 单茬作物成熟倒计时合理上限（12 小时）：防止 OCR 粘连数字（如 500 小时）污染成熟时刻
@@ -41,7 +41,7 @@ FARM_MAX_SINGLE_CHECK_WAIT_S: int = 30 * 60
 FARM_COOLDOWN_NEXT_WAKE_AT_KEY = "nextWakeAt"
 FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY = "nextWakeCfgSig"
 
-_WRONG_BUILDING_TITLE_KEYWORDS: tuple[str, ...] = (
+WRONG_BUILDING_TITLE_KEYWORDS: tuple[str, ...] = (
     "装备",
     "仓库",
     "大厅",
@@ -56,20 +56,20 @@ _WRONG_BUILDING_TITLE_KEYWORDS: tuple[str, ...] = (
     "指挥",
 )
 
-_STRATEGY_LABELS: dict[str, str] = {
+STRATEGY_LABELS: dict[str, str] = {
     "single_pass_in_place": "单趟随收随种",
     "mixed_per_plot": "逐块精准混种",
     "single_crop_z_sweep": "同种 Z 字全扫",
     "short_circuit": "零点击短路",
 }
 
-_SEED_MODE_LABELS: dict[str, str] = {
+SEED_MODE_LABELS: dict[str, str] = {
     "reuse_fresh_fact": "复用波次工厂前置事实",
     "disabled": "独立耕种（选种厂归口工厂）",
 }
 
 # 内部收割阶段描述符（不再作为独立 BOOTSTRAP 任务注册至调度器，由原子任务 `island.farm:replant` 统一托管）
-_FARM_HARVEST_DESCRIPTOR = TaskDescriptor(
+FARM_HARVEST_DESCRIPTOR = TaskDescriptor(
     task_id="island.farm:harvest",
     display_name="农田收割",
     role=TaskRole.BOOTSTRAP,
@@ -96,7 +96,7 @@ _FARM_HARVEST_DESCRIPTOR = TaskDescriptor(
 
 # 农田唯一一等原子独立循环任务描述符：单次进出连续完成「收割建账 + 三模式精准补种」，
 # 控制台「自动收割（island.farm.harvest）」与「开启种植（island.farm.plantingEnabled）」双开关保持联动。
-_FARM_REPLANT_DESCRIPTOR = TaskDescriptor(
+FARM_REPLANT_DESCRIPTOR = TaskDescriptor(
     task_id="island.farm:replant",
     display_name="农田收割与补种",
     role=TaskRole.PRODUCER,
@@ -141,7 +141,7 @@ _FARM_REPLANT_DESCRIPTOR = TaskDescriptor(
 )
 
 
-def _post_click_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
+def post_click_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
     if hasattr(ctx, "post_click_settle_s"):
         return max(0.0, float(getattr(ctx, "post_click_settle_s")))
     tuning = getattr(ctx, "tuning", None)
@@ -150,17 +150,17 @@ def _post_click_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
     return 0.0
 
 
-def _is_live_rhythm_farm(ctx: TaskExecutionContext | CycleContext) -> bool:
+def is_live_rhythm_farm(ctx: TaskExecutionContext | CycleContext) -> bool:
     """真机节奏判定：存在真实点击后 settle 且非离线 `_frames` 帧序列窗口。"""
     ports = getattr(ctx, "ports", None)
     return (
-        _post_click_settle_s(ctx) > 0.0
+        post_click_settle_s(ctx) > 0.0
         and ports is not None
         and not hasattr(ports.window, "_frames")
     )
 
 
-def _resolve_projection_farm(ctx_or_view: Any) -> Any:
+def resolve_projection_farm(ctx_or_view: Any) -> Any:
     proj = getattr(ctx_or_view, "projection", None)
     if proj is not None:
         return proj
@@ -168,35 +168,35 @@ def _resolve_projection_farm(ctx_or_view: Any) -> Any:
     return project_scheduling_config(cfg or {})
 
 
-def _resolve_farm_cfg(ctx_or_view: Any) -> Any:
-    return _resolve_projection_farm(ctx_or_view).farm
+def resolve_farm_cfg(ctx_or_view: Any) -> Any:
+    return resolve_projection_farm(ctx_or_view).farm
 
 
 __all__ = [
     "FACT_FACTORY_SNAPSHOT",
     "FACT_FARM_PLOTS",
+    "FARM_CAMERA_PAN_DONE_KEY",
     "FARM_COOLDOWN_NEXT_MATURE_AT_KEY",
     "FARM_COOLDOWN_NEXT_WAKE_AT_KEY",
     "FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY",
     "FARM_DRAG_STEPS",
+    "FARM_FRESH_PLANTED_META_KEY",
+    "FARM_HARVEST_DESCRIPTOR",
+    "FARM_LAST_FRAME_KEY",
     "FARM_MAX_SINGLE_CHECK_WAIT_S",
     "FARM_MAX_VALID_MATURE_REMAINING_S",
     "FARM_PLANT_DRAG_DURATION_S",
     "FARM_POST_DRAG_SETTLE_CAP_S",
+    "FARM_REPLANT_DESCRIPTOR",
     "FARM_SICKLE_DRAG_DURATION_S",
+    "FARM_SKIP_GATE_KEY",
     "SEED_FACTORY_OFFICIAL_NAME",
-    "_FARM_CAMERA_PAN_DONE_KEY",
-    "_FARM_FRESH_PLANTED_META_KEY",
-    "_FARM_HARVEST_DESCRIPTOR",
-    "_FARM_LAST_FRAME_KEY",
-    "_FARM_REPLANT_DESCRIPTOR",
-    "_FARM_SKIP_GATE_KEY",
-    "_SEED_MODE_LABELS",
-    "_STAGE1_CAMERA_RESET_KEY",
-    "_STRATEGY_LABELS",
-    "_WRONG_BUILDING_TITLE_KEYWORDS",
-    "_is_live_rhythm_farm",
-    "_post_click_settle_s",
-    "_resolve_farm_cfg",
-    "_resolve_projection_farm",
+    "SEED_MODE_LABELS",
+    "STAGE1_CAMERA_RESET_KEY",
+    "STRATEGY_LABELS",
+    "WRONG_BUILDING_TITLE_KEYWORDS",
+    "is_live_rhythm_farm",
+    "post_click_settle_s",
+    "resolve_farm_cfg",
+    "resolve_projection_farm",
 ]

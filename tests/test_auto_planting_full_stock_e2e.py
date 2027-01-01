@@ -1756,7 +1756,7 @@ def test_e2e_integration_regression_guards() -> None:
         FACT_FACTORY_SNAPSHOT,
         parse_recipe_ingredient_stocks,
     )
-    from backend.engine.modules.island.farm import _resolve_fresh_factory_seed_fact
+    from backend.engine.modules.island.farm import resolve_fresh_factory_seed_fact
     from backend.engine.recipe_dag import CropNetGap
     from backend.engine.seed_factory_planner import plan_seed_factory_three_tier
 
@@ -1794,7 +1794,7 @@ def test_e2e_integration_regression_guards() -> None:
         now_ms=1_000_000,
     )
     ctx_snap.fact_store = fs
-    fresh_fact = _resolve_fresh_factory_seed_fact(ctx_snap)
+    fresh_fact = resolve_fresh_factory_seed_fact(ctx_snap)
     assert fresh_fact is not None
     assert fresh_fact["unlocked_seeds"] == ("小麦种子", "玉米种子", "土豆种子", "番茄种子")
     assert fresh_fact["stock_cap"] == 60

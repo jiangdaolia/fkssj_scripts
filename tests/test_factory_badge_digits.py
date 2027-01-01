@@ -21,7 +21,7 @@ from backend.engine.modules.island.factory import (
     ordered_recipes_for_building,
 )
 from backend.engine.modules.island.factory.click_ops import (
-    _observe_building_panel_queue,
+    observe_building_panel_queue,
 )
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.schema.assets import load_static_asset_bundle
@@ -651,7 +651,7 @@ def test_unified_observe_building_panel_zero_clicks_and_single_cell_fallback() -
             _slot1_rem,
             bldg_stock,
             bldg_stock_cap,
-        ) = _observe_building_panel_queue(
+        ) = observe_building_panel_queue(
             harness.ctx,
             initial_frame,
             official_name="材料厂",
@@ -774,7 +774,7 @@ def test_row3_scroll_uses_badge_digits_with_single_cell_fallback() -> None:
         _slot1_rem,
         bldg_stock,
         bldg_stock_cap,
-    ) = _observe_building_panel_queue(
+    ) = observe_building_panel_queue(
         harness.ctx,
         initial_frame,
         official_name="选种厂",
@@ -817,7 +817,7 @@ def test_row3_scroll_uses_badge_digits_with_single_cell_fallback() -> None:
     # 紧接同厂选格 slot 0~9（scroll_state={"row3": False}）时，坐标精准落在第 1~2 行顶部视图
     clicks_before = len(harness.bundle.raw_input.clicks)
     scroll_state = {"row3": False}
-    factory_mod._select_recipe_slot_fac(
+    factory_mod.select_recipe_slot_fac(
         harness.ctx,
         official_name="选种厂",
         node=ordered[0],
@@ -827,7 +827,7 @@ def test_row3_scroll_uses_badge_digits_with_single_cell_fallback() -> None:
         scroll_state=scroll_state,
         already_selected=False,
     )
-    factory_mod._select_recipe_slot_fac(
+    factory_mod.select_recipe_slot_fac(
         harness.ctx,
         official_name="选种厂",
         node=ordered[6],
@@ -907,7 +907,7 @@ def test_zero_click_high_confidence_falls_back_to_first_cell_when_cap_or_oasis_m
         _s1_a,
         bldg_stock_a,
         bldg_stock_cap_a,
-    ) = _observe_building_panel_queue(
+    ) = observe_building_panel_queue(
         harness_a.ctx,
         frame_a,
         official_name="材料厂",
@@ -988,7 +988,7 @@ def test_zero_click_high_confidence_falls_back_to_first_cell_when_cap_or_oasis_m
         _s1_b,
         bldg_stock_b,
         bldg_stock_cap_b,
-    ) = _observe_building_panel_queue(
+    ) = observe_building_panel_queue(
         harness_b.ctx,
         frame_b,
         official_name="选种厂",

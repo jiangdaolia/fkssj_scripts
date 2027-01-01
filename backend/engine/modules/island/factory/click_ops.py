@@ -28,7 +28,7 @@ from backend.engine.modules.island.factory.layout import (
     FACTORY_TOAST_ROI,
 )
 from backend.engine.modules.island.factory.vision import (
-    _extract_detail_fingerprint_fac,
+    extract_detail_fingerprint_fac,
     count_visual_occupied_queue_slots,
     detect_unlocked_green_recipe_cells,
     identify_queue_slots_self_referenced,
@@ -36,20 +36,20 @@ from backend.engine.modules.island.factory.vision import (
     parse_factory_detail_stock,
 )
 from backend.engine.modules.island.factory.ledger_sync import (
-    _confirm_instant_permanent_fac,
-    _confirm_long_non_instant_fac,
-    _is_instant_probe_enabled_fac,
-    _observed_queue_occupied_fac,
-    _post_click_settle_s_fac,
+    confirm_instant_permanent_fac,
+    confirm_long_non_instant_fac,
+    is_instant_probe_enabled_fac,
+    observed_queue_occupied_fac,
+    post_click_settle_s_fac,
     check_recipe_detail_precondition,
 )
 from backend.engine.modules.island.factory.navigation import (
-    _dismiss_shortage_modal_fac,
-    _safe_click_fac,
-    _select_recipe_slot_fac,
+    dismiss_shortage_modal_fac,
+    safe_click_fac,
+    select_recipe_slot_fac,
 )
-from backend.engine.modules.island.factory.produce_ops import _probe_and_drain_non_empty_slot1_fac
-from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.produce_ops import probe_and_drain_non_empty_slot1_fac
+from backend.engine.modules.island.factory.collect_ops import FactoryRingNavigator
 from backend.engine.modules.island.factory.runtime import UnifiedProduceRuntime
 from backend.engine.modules.island.factory.slot1_drain import (
     DEFAULT_SLOT1_NON_INSTANT_PROBE_S,
@@ -103,7 +103,7 @@ def _read_monotonic_s(ctx: TaskExecutionContext) -> float | None:
     return None
 
 
-def _observe_building_panel_queue(
+def observe_building_panel_queue(
     ctx: TaskExecutionContext,
     frame: CapturedFrame,
     *,
@@ -210,7 +210,7 @@ def _observe_building_panel_queue(
     matched_cnt = sum(bldg_in_progress.values())
     queue_occupied = min(
         DEFAULT_QUEUE_CAPACITY,
-        max(matched_cnt, _observed_queue_occupied_fac(ctx, latest_frame)),
+        max(matched_cnt, observed_queue_occupied_fac(ctx, latest_frame)),
     )
 
     slot1_remaining_s: float | None = None
@@ -244,7 +244,7 @@ def _observe_building_panel_queue(
     )
 
 
-def _expand_queue_slots(
+def expand_queue_slots(
     slot_items: Sequence[str | None] | None,
     bldg_in_progress: Mapping[str, int],
     *,
@@ -315,8 +315,8 @@ def _inspect_probe_frame(
 
     clean_r_secs = sanitize_factory_countdown_seconds(raw_r_secs)
     r_secs = int(clean_r_secs) if clean_r_secs is not None else 0
-    q_cnt = _observed_queue_occupied_fac(ctx, frame)
-    d_qty, d_fracs = _extract_detail_fingerprint_fac(ctx, frame)
+    q_cnt = observed_queue_occupied_fac(ctx, frame)
+    d_qty, d_fracs = extract_detail_fingerprint_fac(ctx, frame)
     c_text = "".join(
         line.text
         for line in ocr_roi(
@@ -352,7 +352,7 @@ def _select_validate_and_click_produce_once(
     - 详情卡物理原料不足 -> `"shortage"`。
     """
 
-    _select_recipe_slot_fac(
+    select_recipe_slot_fac(
         ctx,
         official_name=official_name,
         node=node,
@@ -363,7 +363,7 @@ def _select_validate_and_click_produce_once(
         already_selected=already_selected,
     )
     detail_frame = capture_frame(ctx)  # type: ignore[arg-type]
-    if _dismiss_shortage_modal_fac(
+    if dismiss_shortage_modal_fac(
         ctx, detail_frame, label="stage3_6_shortage_modal_close"
     ):
         return _SingleClickAttemptResult(
@@ -400,15 +400,15 @@ def _select_validate_and_click_produce_once(
                 early_outcome="shortage", frame=detail_frame
             )
 
-    pre_detail_qty, pre_detail_fracs = _extract_detail_fingerprint_fac(
+    pre_detail_qty, pre_detail_fracs = extract_detail_fingerprint_fac(
         ctx, detail_frame
     )
     if pre_detail_qty is None:
         pre_detail_qty = pre_obs_stock
     pre_visual_slots = count_visual_occupied_queue_slots(detail_frame.frame_bgr)
-    pre_queue_count = _observed_queue_occupied_fac(ctx, detail_frame)
+    pre_queue_count = observed_queue_occupied_fac(ctx, detail_frame)
 
-    _safe_click_fac(
+    safe_click_fac(
         ctx,
         FACTORY_PRODUCE_BTN_PT[0],
         FACTORY_PRODUCE_BTN_PT[1],
@@ -416,12 +416,12 @@ def _select_validate_and_click_produce_once(
         safe_radius_px=6.0,
         settle_s=0.0,
     )
-    safe_settle = _post_click_settle_s_fac(ctx)
+    safe_settle = post_click_settle_s_fac(ctx)
     if safe_settle > 0.0:
         sleep_interruptible(ctx, safe_settle)  # type: ignore[arg-type]
 
     post_frame = capture_frame(ctx)  # type: ignore[arg-type]
-    if _dismiss_shortage_modal_fac(
+    if dismiss_shortage_modal_fac(
         ctx, post_frame, label="stage3_6_shortage_modal_close"
     ):
         return _SingleClickAttemptResult(
@@ -489,7 +489,7 @@ def _select_validate_and_click_produce_once(
     )
 
 
-def _click_and_probe_slot1_unknown(
+def click_and_probe_slot1_unknown(
     ctx: TaskExecutionContext,
     state: AccountFactoryProgressState,
     *,
@@ -559,14 +559,14 @@ def _click_and_probe_slot1_unknown(
             if getattr(ctx, "ports", None) is not None:
                 for _ in range(6):
                     final_f = capture_frame(ctx)  # type: ignore[arg-type]
-                    if _observed_queue_occupied_fac(ctx, final_f) <= 0:
+                    if observed_queue_occupied_fac(ctx, final_f) <= 0:
                         break
                     if sleep_preemptible(ctx, 0.2):
                         break
         # 离厂单次收气泡铁律（ADR-0024）：第 1 槽探测确认秒产后绝不在途中点击「可领取」气泡，
         # 统一留待离开当前生产建筑前由单一离厂边界钩子收口。
         produced = max(1, node.yield_per_batch)
-        _confirm_instant_permanent_fac(ctx, state, node.item)
+        confirm_instant_permanent_fac(ctx, state, node.item)
         record_building_action_mutation(
             state,
             building=official_name,
@@ -612,7 +612,7 @@ def _click_and_probe_slot1_unknown(
         if prev_obs_raw is not None and float(prev_obs_raw) > 0.0
         else None
     )
-    probe_enabled = _is_instant_probe_enabled_fac(ctx)
+    probe_enabled = is_instant_probe_enabled_fac(ctx)
     waited_s = 0.0
     latest_f = post_frame
     final_rem_secs = attempt.rem_secs
@@ -643,7 +643,7 @@ def _click_and_probe_slot1_unknown(
 
             poll_f = capture_frame(ctx)  # type: ignore[arg-type]
             latest_f = poll_f
-            if _dismiss_shortage_modal_fac(
+            if dismiss_shortage_modal_fac(
                 ctx, poll_f, label="stage3_6_shortage_modal_close"
             ):
                 return "shortage_modal", None, None, None, poll_f
@@ -705,7 +705,7 @@ def _click_and_probe_slot1_unknown(
         rem_out_s = unit_duration_s
         should_mark_refreshed = probe_enabled
 
-    _confirm_long_non_instant_fac(
+    confirm_long_non_instant_fac(
         ctx,
         state,
         node.item,
@@ -740,7 +740,7 @@ def _click_and_probe_slot1_unknown(
     )
 
 
-def _click_queue_single_no_probe(
+def click_queue_single_no_probe(
     ctx: TaskExecutionContext,
     state: AccountFactoryProgressState,
     *,
@@ -785,7 +785,7 @@ def _click_queue_single_no_probe(
         and (attempt.post_stock_increased or attempt.is_short_cd)
     ):
         produced = max(1, node.yield_per_batch)
-        _confirm_instant_permanent_fac(ctx, state, node.item)
+        confirm_instant_permanent_fac(ctx, state, node.item)
         record_building_action_mutation(
             state,
             building=official_name,
@@ -883,7 +883,7 @@ def _credit_dequeued_items(
 
 def _poll_wait_queue_drain_5s(
     runtime: UnifiedProduceRuntime,
-    navigator: _FactoryRingNavigator,
+    navigator: FactoryRingNavigator,
     *,
     templates: Sequence[tuple[str, Any, Any]],
     initial_slot_items: list[str | None] | None,
@@ -946,7 +946,7 @@ def _poll_wait_queue_drain_5s(
         matched_cnt = sum(new_in_prog.values())
         new_occ = min(
             DEFAULT_QUEUE_CAPACITY,
-            max(matched_cnt, _observed_queue_occupied_fac(runtime.ctx, poll_frame)),
+            max(matched_cnt, observed_queue_occupied_fac(runtime.ctx, poll_frame)),
         )
         new_rem_s: float | None = None
         if new_occ > 0:
@@ -976,7 +976,7 @@ def _poll_wait_queue_drain_5s(
 
 def resolve_entry_queue_under_5s(
     runtime: UnifiedProduceRuntime,
-    navigator: _FactoryRingNavigator,
+    navigator: FactoryRingNavigator,
     *,
     templates: Sequence[tuple[str, Any, Any]],
     slot_items: list[str | None] | None,
@@ -1002,7 +1002,7 @@ def resolve_entry_queue_under_5s(
             slot1_remaining_s=None,
         )
 
-    raw_slots_for_cls = _expand_queue_slots(
+    raw_slots_for_cls = expand_queue_slots(
         slot_items, cur_in_prog, queue_occupied=queue_occupied
     )
     cls_slots = [None if s == "__unknown__" else s for s in raw_slots_for_cls]
@@ -1051,7 +1051,7 @@ def resolve_entry_queue_under_5s(
 
     if (
         entry_cls.classification == "fallback_probe_5s"
-        and _is_instant_probe_enabled_fac(runtime.ctx)
+        and is_instant_probe_enabled_fac(runtime.ctx)
     ):
         slot1_item = (
             slot_items[0]
@@ -1063,7 +1063,7 @@ def resolve_entry_queue_under_5s(
         )
         pre_wait_in_prog = dict(cur_in_prog)
         if not slot1_known_non_instant:
-            drain_res = _probe_and_drain_non_empty_slot1_fac(
+            drain_res = probe_and_drain_non_empty_slot1_fac(
                 runtime.ctx,
                 runtime.state,
                 frame=navigator.frame,
@@ -1144,7 +1144,7 @@ def resolve_entry_queue_under_5s(
             else next(iter(cur_in_prog.keys()), "")
         )
         if slot1_head and slot1_head != "__unknown__":
-            _confirm_long_non_instant_fac(
+            confirm_long_non_instant_fac(
                 runtime.ctx, runtime.state, slot1_head, None
             )
             runtime.effective_instant_items.discard(slot1_head)
@@ -1161,14 +1161,14 @@ def resolve_entry_queue_under_5s(
 __all__ = [
     "EntryQueueResolution",
     "_SingleClickAttemptResult",
-    "_click_and_probe_slot1_unknown",
-    "_click_queue_single_no_probe",
     "_credit_dequeued_items",
-    "_expand_queue_slots",
     "_inspect_probe_frame",
-    "_observe_building_panel_queue",
     "_poll_wait_queue_drain_5s",
     "_read_monotonic_s",
     "_select_validate_and_click_produce_once",
+    "click_and_probe_slot1_unknown",
+    "click_queue_single_no_probe",
+    "expand_queue_slots",
+    "observe_building_panel_queue",
     "resolve_entry_queue_under_5s",
 ]

@@ -331,7 +331,7 @@ async def test_factory_execute_guard_invalidates_dynamic_on_human_yield() -> Non
         async def _body(self, ctx, *, entry, session=None):
             raise OperationInterruptedError("human_input", signal_kind="human_input")
 
-    guarded = factory_mod._factory_execute_guard(_Probe._body)
+    guarded = factory_mod.factory_execute_guard(_Probe._body)
     with pytest.raises(OperationInterruptedError):
         await guarded(_Probe(), ctx, entry=None)
 
@@ -682,11 +682,11 @@ def test_factory_enter_and_withdraw_guards_invalidate_dynamic_on_hard_yield() ->
         return ctx, state
 
     class _Probe:
-        @factory_mod._factory_human_yield_guard
+        @factory_mod.factory_human_yield_guard
         async def enter(self, ctx, *, session=None):
             raise OperationInterruptedError("manual_pause", signal_kind="manual_pause")
 
-        @factory_mod._factory_human_yield_guard
+        @factory_mod.factory_human_yield_guard
         async def withdraw(self, ctx, *, reason=None, session=None):
             raise OperationInterruptedError("human_input", signal_kind="human_input")
 

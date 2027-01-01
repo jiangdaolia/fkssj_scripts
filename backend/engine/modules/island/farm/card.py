@@ -17,8 +17,8 @@ from backend.engine.shared.time_utils import format_shanghai_datetime
 
 from .layout import (
     FACT_FARM_PLOTS,
-    _SEED_MODE_LABELS,
-    _STRATEGY_LABELS,
+    SEED_MODE_LABELS,
+    STRATEGY_LABELS,
 )
 from .vision import judge_crop_full
 
@@ -215,12 +215,12 @@ def build_farm_card(
     )
 
     seed_mode_key = s4_farm.seed_factory_mode if s4_farm is not None else ""
-    seed_mode_label = _SEED_MODE_LABELS.get(
+    seed_mode_label = SEED_MODE_LABELS.get(
         seed_mode_key,
         "开启" if projection.farm.use_seed_factory_on_shortage else "关闭",
     )
     strategy_label = (
-        _STRATEGY_LABELS.get(s4_farm.replant_strategy, s4_farm.replant_strategy)
+        STRATEGY_LABELS.get(s4_farm.replant_strategy, s4_farm.replant_strategy)
         if (s4_farm is not None and s4_farm.replant_strategy)
         else "待巡检"
     )

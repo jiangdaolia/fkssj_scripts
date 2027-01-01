@@ -971,9 +971,9 @@ def test_step_factory_ring_invalidates_stage1_camera_reset_flag(
         item_real_durations_s={"粗铁": 0.0, "铜锭": 600.0},
         keep_stock=50,
     )
-    harness.ctx.set_module_output(fac._STAGE1_CAMERA_RESET_KEY, True)
+    harness.ctx.set_module_output(fac.STAGE1_CAMERA_RESET_KEY, True)
     frame = harness.bundle.window.capture_frame()
-    stepped = fac._step_factory_ring_common(
+    stepped = fac.step_factory_ring_common(
         harness.ctx,
         "prev",
         frame=frame,
@@ -981,12 +981,12 @@ def test_step_factory_ring_invalidates_stage1_camera_reset_flag(
         stage_prefix="task_collect",
     )
     assert stepped is True
-    assert harness.ctx.get_module_output(fac._STAGE1_CAMERA_RESET_KEY) is False
+    assert harness.ctx.get_module_output(fac.STAGE1_CAMERA_RESET_KEY) is False
 
     # direction="next" 成功切厂同样必须失效缓存
-    monkeypatch.setattr(fac_nav, "_click_verified_fac", lambda *_a, **_kw: True)
-    harness.ctx.set_module_output(fac._STAGE1_CAMERA_RESET_KEY, True)
-    stepped_next = fac._step_factory_ring_common(
+    monkeypatch.setattr(fac_nav, "click_verified_fac", lambda *_a, **_kw: True)
+    harness.ctx.set_module_output(fac.STAGE1_CAMERA_RESET_KEY, True)
+    stepped_next = fac.step_factory_ring_common(
         harness.ctx,
         "next",
         frame=harness.bundle.window.capture_frame(),
@@ -994,12 +994,12 @@ def test_step_factory_ring_invalidates_stage1_camera_reset_flag(
         stage_prefix="task_collect",
     )
     assert stepped_next is True
-    assert harness.ctx.get_module_output(fac._STAGE1_CAMERA_RESET_KEY) is False
+    assert harness.ctx.get_module_output(fac.STAGE1_CAMERA_RESET_KEY) is False
 
     # direction="next" 未成功切厂时应保留原缓存标记
-    monkeypatch.setattr(fac_nav, "_click_verified_fac", lambda *_a, **_kw: False)
-    harness.ctx.set_module_output(fac._STAGE1_CAMERA_RESET_KEY, True)
-    stepped_fail = fac._step_factory_ring_common(
+    monkeypatch.setattr(fac_nav, "click_verified_fac", lambda *_a, **_kw: False)
+    harness.ctx.set_module_output(fac.STAGE1_CAMERA_RESET_KEY, True)
+    stepped_fail = fac.step_factory_ring_common(
         harness.ctx,
         "next",
         frame=harness.bundle.window.capture_frame(),
@@ -1007,7 +1007,7 @@ def test_step_factory_ring_invalidates_stage1_camera_reset_flag(
         stage_prefix="task_collect",
     )
     assert stepped_fail is False
-    assert harness.ctx.get_module_output(fac._STAGE1_CAMERA_RESET_KEY) is True
+    assert harness.ctx.get_module_output(fac.STAGE1_CAMERA_RESET_KEY) is True
 
 
 def test_unified_non_empty_building_under_5min_skips_long_item_to_keep_under_5min() -> None:
@@ -1312,7 +1312,7 @@ def test_step3_project_non_empty_queue_advances_completed_slot1_without_ghost_sl
     """场景 17（Spec H1）：第 3 步投影非空多槽队列时若流逝时间跨过第 1 槽完工，
     必须推进至第 2 槽作为新队首并准确扣除剩余时间，绝不残留第 1 槽幽灵槽位。"""
     from backend.engine.modules.island.factory.loop import (
-        _project_non_empty_queue_at,
+        project_non_empty_queue_at,
     )
     from backend.engine.modules.island.factory.runtime import (
         UnifiedProduceRuntime,
@@ -1341,13 +1341,13 @@ def test_step3_project_non_empty_queue_advances_completed_slot1_without_ghost_sl
     )
     from backend.engine.modules.island import factory as fac
 
-    proj = fac._resolve_projection_fac(harness.ctx)
+    proj = fac.resolve_projection_fac(harness.ctx)
     rt = UnifiedProduceRuntime(
         harness.ctx, proj=proj, state=fp, task_id="island.factory:produce"
     )
     rt.queue_slots_by_building["材料厂"] = ["长绳", "粗纸"]
 
-    snap = _project_non_empty_queue_at(rt, "材料厂", t0_ms + 25_000)
+    snap = project_non_empty_queue_at(rt, "材料厂", t0_ms + 25_000)
     assert snap is not None
     assert snap.remaining_slots == ("粗纸",)
     assert snap.slot1_remaining_s is not None

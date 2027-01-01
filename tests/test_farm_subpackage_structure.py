@@ -19,6 +19,8 @@ from backend.schema.assets import load_static_asset_bundle
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
     analyze_subpackage_dag,
+    find_prefix_import_violations,
+    find_subpackage_private_import_violations,
     has_retired_python_source,
     load_flat_subpackage_sources,
 )
@@ -35,6 +37,7 @@ EXPECTED_LAYER_RANKS: dict[str, int] = {
     "grid": 2,
     "wakeup": 3,
     "navigation": 4,
+    "harvest_entry": 5,
     "harvest_legacy": 5,
     "replant_plan": 5,
     "harvest": 6,
@@ -89,6 +92,53 @@ def test_farm_subpackage_strict_unidirectional_dag_and_zero_lazy_reverse_imports
     assert cycles == [], f"island/farm/ 存在循环依赖: {cycles}"
 
 
+def test_farm_subpackage_zero_cross_file_private_imports() -> None:
+    """AST 守护：`island/farm/` 子包内部零跨文件私有符号/私有子模块导入。"""
+    assert FARM_PKG_DIR.is_dir()
+    sources = load_flat_subpackage_sources(FARM_PKG_DIR)
+    private_violations = find_subpackage_private_import_violations(
+        "backend.engine.modules.island.farm",
+        sources,
+        short_names=True,
+    )
+    assert private_violations == [], (
+        "island/farm/ 存在跨文件私有符号导入（包内协作契约应转为公开命名）：\n"
+        + "\n".join(private_violations)
+    )
+
+
+def test_farm_harvest_legacy_contains_only_fallback_logic() -> None:
+    """AST 守护：`farm/harvest_legacy.py` 仅保留旧面板回退逻辑，主线共享函数归属 `harvest_entry.py` 且 `harvest.py` 不依赖 `harvest_legacy`。"""
+    legacy_path = FARM_PKG_DIR / "harvest_legacy.py"
+    legacy_tree = ast.parse(legacy_path.read_text(encoding="utf-8"), filename=str(legacy_path))
+    defined_names = {
+        node.name
+        for node in legacy_tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    misplaced = sorted(
+        defined_names
+        & {
+            "collect_ledger_growing_yield",
+            "enter_farm_harvest",
+            "build_skip_gate_harvest_draft",
+        }
+    )
+    assert misplaced == [], f"farm/harvest_legacy.py 不得混放主线共享函数: {misplaced}"
+
+    harvest_path = FARM_PKG_DIR / "harvest.py"
+    harvest_legacy_hits = find_prefix_import_violations(
+        harvest_path.read_text(encoding="utf-8"),
+        module_name="backend.engine.modules.island.farm.harvest",
+        forbidden_prefixes=("backend.engine.modules.island.farm.harvest_legacy",),
+        is_package_init=False,
+        filename="harvest.py",
+    )
+    assert harvest_legacy_hits == [], (
+        f"主线 farm/harvest.py 不得反向导入 harvest_legacy.py: {harvest_legacy_hits}"
+    )
+
+
 def test_farm_subpackage_no_monolithic_functions() -> None:
     """AST 守护：原 5,846 行单体与 961/1,000 行收割补种巨石已拆解，单文件与单函数行数均受控。"""
     assert FARM_PKG_DIR.is_dir()
@@ -130,7 +180,7 @@ def test_farm_public_package_facade_backwards_compatible() -> None:
     assert callable(card.build_farm_card)
     assert callable(demand.compute_farm_crop_demands_from_table)
     assert callable(grid.walk_lattice_empty_plots)
-    assert callable(navigation._enter_farm_panel_common)
+    assert callable(navigation.enter_farm_panel_common)
     assert callable(harvest.execute_lattice_harvest)
     assert callable(replant.execute_replant_phase)
 

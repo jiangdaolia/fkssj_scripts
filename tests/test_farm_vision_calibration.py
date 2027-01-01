@@ -443,7 +443,7 @@ def test_visual_farm_tray_detectors_distinguish_sickle_seed_and_modals() -> None
 def test_read_farm_panel_ocr_without_prompt_text_and_without_crop_bar() -> None:
     """走查第 2~N 块田（read_crop_bar=False）且底部无文字提示时，视觉托盘识别仍须使 verified=True。"""
     from types import SimpleNamespace
-    from backend.engine.modules.island.farm import _read_farm_panel_ocr
+    from backend.engine.modules.island.farm import read_farm_panel_ocr
     from backend.vision.ports import CapturedFrame
 
     class _EmptyOcr:
@@ -462,7 +462,7 @@ def test_read_farm_panel_ocr_without_prompt_text_and_without_crop_bar() -> None:
         set_module_output=lambda _k, _v: None,
     )
 
-    sickle_parsed = _read_farm_panel_ocr(
+    sickle_parsed = read_farm_panel_ocr(
         ctx,  # type: ignore[arg-type]
         CapturedFrame(frame_id="f_sickle", frame_bgr=_make_synthetic_sickle_tray_frame(), timestamp_s=1.0),
         read_crop_bar=False,
@@ -473,7 +473,7 @@ def test_read_farm_panel_ocr_without_prompt_text_and_without_crop_bar() -> None:
     assert sickle_parsed["is_live_plant_prompt"] is False
     assert sickle_parsed["verified"] is True
 
-    seed_parsed = _read_farm_panel_ocr(
+    seed_parsed = read_farm_panel_ocr(
         ctx,  # type: ignore[arg-type]
         CapturedFrame(frame_id="f_seed", frame_bgr=_make_synthetic_seed_tray_frame(), timestamp_s=2.0),
         read_crop_bar=False,

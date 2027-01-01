@@ -192,7 +192,7 @@ def test_calibrate_missing_crop_ingredients_syncs_once_per_crop_and_dedups_wheat
 
     with (
         patch(
-            "backend.engine.modules.island.factory.wave1._select_recipe_slot_fac",
+            "backend.engine.modules.island.factory.wave1.select_recipe_slot_fac",
             side_effect=fake_select,
         ),
         patch(
@@ -221,7 +221,7 @@ def test_calibrate_missing_crop_ingredients_syncs_once_per_crop_and_dedups_wheat
     selected_items.clear()
     with (
         patch(
-            "backend.engine.modules.island.factory.wave1._select_recipe_slot_fac",
+            "backend.engine.modules.island.factory.wave1.select_recipe_slot_fac",
             side_effect=fake_select,
         ),
         patch(

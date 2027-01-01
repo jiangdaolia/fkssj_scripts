@@ -32,17 +32,17 @@ from backend.engine.modules.island.factory.vision import (
     resolve_recipe_slot_index,
 )
 from backend.engine.modules.island.factory.ledger_sync import (
-    _deduct_ingredients_fac,
-    _has_ingredients_fac,
+    deduct_ingredients_fac,
+    has_ingredients_fac,
     sync_free_stock_delta_to_raw,
 )
-from backend.engine.modules.island.factory.produce_ops import _try_click_produce_once_fac
+from backend.engine.modules.island.factory.produce_ops import try_click_produce_once_fac
 from backend.engine.modules.island.factory.seed_factory import (
     build_seed_factory_three_tier_plan,
     execute_seed_factory_three_tier_plan,
 )
-from backend.engine.modules.island.factory.click_ops import _click_and_probe_slot1_unknown
-from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.click_ops import click_and_probe_slot1_unknown
+from backend.engine.modules.island.factory.collect_ops import FactoryRingNavigator
 from backend.engine.seed_factory_planner import (
     SeedFactoryPlan,
     SeedFactoryPlanEntry,
@@ -199,7 +199,7 @@ def _record_special_building_dynamic_state(
 def service_special_building(
     runtime: Any,
     official_name: str,
-    navigator: _FactoryRingNavigator,
+    navigator: FactoryRingNavigator,
     *,
     claimed_freed: bool,
     free_slots: int,
@@ -499,8 +499,8 @@ def service_special_building(
     )
     can_probe_arsenal_slot1 = (
         getattr(ctx, "ports", None) is not None
-        and getattr(_try_click_produce_once_fac, "__qualname__", "")
-        == "_try_click_produce_once_fac"
+        and getattr(try_click_produce_once_fac, "__qualname__", "")
+        == "try_click_produce_once_fac"
     )
 
     arsenal_candidates: list[tuple[str, int, bool, int | None]] = []
@@ -567,7 +567,7 @@ def service_special_building(
                 or runtime.no_change_limit_hit
             ):
                 break
-            if not _has_ingredients_fac(node, runtime.raw_inventory):
+            if not has_ingredients_fac(node, runtime.raw_inventory):
                 break
             use_arsenal_slot1_probe = (
                 arsenal_is_empty
@@ -581,7 +581,7 @@ def service_special_building(
                     node, ordered_recipes=bldg_ordered, fallback_idx=idx_item
                 )
                 probe_outcome, _probe_unit_s, probe_rem_s, ev, probe_f = (
-                    _click_and_probe_slot1_unknown(
+                    click_and_probe_slot1_unknown(
                         ctx,
                         runtime.state,
                         official_name=official_name,
@@ -605,7 +605,7 @@ def service_special_building(
                 else:
                     outcome = probe_outcome
             else:
-                outcome, obs_flag, ev = _try_click_produce_once_fac(
+                outcome, obs_flag, ev = try_click_produce_once_fac(
                     ctx,
                     official_name=official_name,
                     node=node,
@@ -644,7 +644,7 @@ def service_special_building(
             runtime.consecutive_no_change = 0
             if ev is not None:
                 runtime.action_evidences.append(ev)
-            _deduct_ingredients_fac(node, runtime.raw_inventory)
+            deduct_ingredients_fac(node, runtime.raw_inventory)
             produced = max(1, node.yield_per_batch)
             if outcome == "crafted_instant":
                 runtime.raw_inventory[item_name] = (

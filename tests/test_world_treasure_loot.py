@@ -796,14 +796,14 @@ def test_farm_growing_plot_info_clamps_absurd_ocr_duration() -> None:
     from backend.engine.modules.island.farm import (
         FARM_COOLDOWN_NEXT_MATURE_AT_KEY,
         FARM_MAX_SINGLE_CHECK_WAIT_S,
-        _parse_growing_plot_info,
+        parse_growing_plot_info,
         resolve_stored_farm_wake_at_ms,
     )
 
-    crop_ok, rem_ok = _parse_growing_plot_info("胡萝卜 49分26秒 加速")
+    crop_ok, rem_ok = parse_growing_plot_info("胡萝卜 49分26秒 加速")
     assert crop_ok == "胡萝卜" and rem_ok == 49 * 60 + 26
 
-    crop_bad, rem_bad = _parse_growing_plot_info("小麦 500小时12分 加速")
+    crop_bad, rem_bad = parse_growing_plot_info("小麦 500小时12分 加速")
     assert crop_bad == "小麦" and rem_bad == 0
 
     now_ms = 1_798_334_000_000

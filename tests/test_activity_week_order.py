@@ -27,7 +27,7 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.demand_table import ModuleDemandTable
 from backend.engine.core.executor import TaskPipelineConfig, TaskPipelineExecutor
-from backend.engine.modules.activity._week_order_card import (
+from backend.engine.modules.activity.week_order.card import (
     ACTIVITY_CARD_NAME,
     WEEK_ORDER_COMPLETED_BUFFER_MS,
     WEEK_ORDER_COMPLETED_FALLBACK_SLEEP_MS,
@@ -41,7 +41,7 @@ from backend.engine.modules.activity._week_order_card import (
     WeekOrderRunResult,
     build_week_order_card,
 )
-from backend.engine.modules.activity._week_order_vision import (
+from backend.engine.modules.activity.week_order.vision import (
     WEEK_ORDER_GRAND_PRIZE_BADGE_ROI,
     WEEK_ORDER_GRAND_PRIZE_PT,
     WEEK_ORDER_GRAND_PRIZE_ROI,
@@ -966,7 +966,7 @@ async def test_shortage_branch_retries_before_degrading_and_recovers(
 ) -> None:
     saved_crops: list[tuple[tuple[int, int, int, int], str]] = []
     monkeypatch.setattr(
-        "backend.engine.modules.activity.week_order.save_unknown_item_crop_best_effort",
+        "backend.engine.shared.modals.save_unknown_item_crop_best_effort",
         lambda _bgr, roi, *, tag: saved_crops.append((tuple(roi), tag)),
     )
 
@@ -1056,7 +1056,7 @@ async def test_no_active_slots_diagnostic_crop_roi_covers_bottom_slots(
 ) -> None:
     saved_crops: list[tuple[tuple[int, int, int, int], str]] = []
     monkeypatch.setattr(
-        "backend.engine.modules.activity.week_order.save_unknown_item_crop_best_effort",
+        "backend.engine.shared.modals.save_unknown_item_crop_best_effort",
         lambda _bgr, roi, *, tag: saved_crops.append((tuple(roi), tag)),
     )
 
@@ -1384,10 +1384,6 @@ async def test_shortage_modal_parse_failure_and_no_change_retry_degrade(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     saved_tags: list[str] = []
-    monkeypatch.setattr(
-        "backend.engine.modules.activity.week_order.save_unknown_item_crop_best_effort",
-        lambda _bgr, _roi, *, tag: saved_tags.append(tag),
-    )
     monkeypatch.setattr(
         "backend.engine.shared.modals.save_unknown_item_crop_best_effort",
         lambda _bgr, _roi, *, tag: saved_tags.append(tag),

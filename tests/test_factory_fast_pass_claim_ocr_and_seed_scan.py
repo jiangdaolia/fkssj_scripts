@@ -18,9 +18,9 @@ from backend.engine.factory_progress_ledger import (
 )
 from backend.engine.modules.island import factory as fac
 from backend.engine.modules.island.factory import collect_ops as fac_collect_ops
-from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.collect_ops import FactoryRingNavigator
 from backend.engine.modules.island.factory.loop import (
-    _collect_short_non_empty_buildings,
+    collect_short_non_empty_buildings,
 )
 from backend.engine.modules.island.factory.runtime import UnifiedProduceRuntime
 from backend.engine.modules.island.factory.stock_scan import (
@@ -99,7 +99,7 @@ def test_factory_pacing_settle_tightened_without_affecting_non_factory_modules(
     assert vision_io.post_click_settle_s(default_ctx) == pytest.approx(0.20)
 
     # 工厂上下文默认 0.20s 自动收紧至 0.10s；离线 0.0 仍保持 0.0
-    assert fac._post_click_settle_s_fac(default_ctx) == pytest.approx(0.10)
+    assert fac.post_click_settle_s_fac(default_ctx) == pytest.approx(0.10)
     offline_ctx = CycleContext(
         account_id=1,
         epoch="ep_pacing",
@@ -109,7 +109,7 @@ def test_factory_pacing_settle_tightened_without_affecting_non_factory_modules(
         sink=None,
         post_click_settle_s=0.0,
     )
-    assert fac._post_click_settle_s_fac(offline_ctx) == 0.0
+    assert fac.post_click_settle_s_fac(offline_ctx) == 0.0
     smaller_ctx = CycleContext(
         account_id=1,
         epoch="ep_pacing",
@@ -119,7 +119,7 @@ def test_factory_pacing_settle_tightened_without_affecting_non_factory_modules(
         sink=None,
         post_click_settle_s=0.06,
     )
-    assert fac._post_click_settle_s_fac(smaller_ctx) == pytest.approx(0.06)
+    assert fac.post_click_settle_s_fac(smaller_ctx) == pytest.approx(0.06)
 
     # 离厂收气泡在真机节奏下传 0.18s，离线节奏下保持 0.0s
     recorded_settles: list[float | None] = []
@@ -148,7 +148,7 @@ def test_factory_pacing_settle_tightened_without_affecting_non_factory_modules(
         timestamp_s=1.0,
         frame_id="f_leave",
     )
-    fac._claim_visible_bubble_before_leave_fac(
+    fac.claim_visible_bubble_before_leave_fac(
         live_ctx,  # type: ignore[arg-type]
         frame,
         official_name="金属厂",
@@ -156,11 +156,11 @@ def test_factory_pacing_settle_tightened_without_affecting_non_factory_modules(
     assert recorded_settles == [pytest.approx(0.18)]
 
     # jitter_scale=0 离线确定性直通返回新区间中值 0.29s
-    assert fac._sample_instant_paced_interval_s_fac(live_ctx) == pytest.approx(0.29)  # type: ignore[arg-type]
+    assert fac.sample_instant_paced_interval_s_fac(live_ctx) == pytest.approx(0.29)  # type: ignore[arg-type]
 
     # 离线模式（post_click_settle_s=0.0）收气泡仍为 0.0s
     recorded_settles.clear()
-    fac._claim_visible_bubble_before_leave_fac(
+    fac.claim_visible_bubble_before_leave_fac(
         offline_ctx,
         frame,
         official_name="金属厂",
@@ -309,7 +309,7 @@ def test_navigator_triggers_on_pass_building_and_on_after_claim(
     claimed: list[str] = []
 
     def _fake_step_once(
-        self: _FactoryRingNavigator,
+        self: FactoryRingNavigator,
         *,
         stage_prefix: str = "task_produce",
         claim_before_leave: bool = True,
@@ -326,14 +326,14 @@ def test_navigator_triggers_on_pass_building_and_on_after_claim(
         timestamp_s=2.0,
         frame_id="f_claimed",
     )
-    monkeypatch.setattr(_FactoryRingNavigator, "step_once", _fake_step_once)
+    monkeypatch.setattr(FactoryRingNavigator, "step_once", _fake_step_once)
     monkeypatch.setattr(
         fac_collect_ops,
-        "_claim_visible_bubble_before_leave_fac",
+        "claim_visible_bubble_before_leave_fac",
         lambda *_args, **_kw: claimed_frame,
     )
 
-    nav = _FactoryRingNavigator(
+    nav = FactoryRingNavigator(
         ctx,  # type: ignore[arg-type]
         initial_frame=dummy_frame,
         initial_building="金属厂",
@@ -498,9 +498,9 @@ def test_collect_short_non_empty_buildings_strictly_under_300s_and_supports_excl
     rt.visited_order = ["药品厂", "家具作坊", "建材厂"]
     rt.non_empty_buildings = {"药品厂", "家具作坊", "建材厂"}
 
-    short_list = _collect_short_non_empty_buildings(rt)
+    short_list = collect_short_non_empty_buildings(rt)
     assert short_list == ["药品厂"]
-    assert _collect_short_non_empty_buildings(rt, exclude_buildings={"药品厂"}) == []
+    assert collect_short_non_empty_buildings(rt, exclude_buildings={"药品厂"}) == []
 
 
 def test_parse_factory_title_tolerates_floating_toast_prefix_noise() -> None:

@@ -9,7 +9,7 @@ from backend.engine.modules.island._wakeup_helpers import (
 
 FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
 FACT_BASIC_FIXED_REDUCTION: str = "island.basic:fixed_reduction"
-_STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
+STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
 START_FACTORY_PT: tuple[float, float] = (680.0, 1220.0)
 FALLBACK_START_FACTORY_PT: tuple[float, float] = (495.0, 1362.0)
 FACTORY_PREV_ARROW_PT: tuple[float, float] = (42.0, 395.0)
@@ -49,7 +49,7 @@ DEFAULT_FACTORY_QUEUE_CAPACITY = 6
 MAX_IDLE_INSTANT_PER_BUILDING = 10
 MAX_PROBE_ITEM_NO_CHANGE_RETRIES = 2
 MAX_RING_NAV_FAIL_RETRIES = 2
-_HUMAN_YIELD_SIGNALS: frozenset[str] = frozenset(
+HUMAN_YIELD_SIGNALS: frozenset[str] = frozenset(
     {
         "human_input",
         "human_yield",
@@ -67,7 +67,7 @@ _HUMAN_YIELD_SIGNALS: frozenset[str] = frozenset(
 )
 FACTORY_TITLE_RECAPTURE_DELAY_S: float = 0.5
 FACTORY_TITLE_RECAPTURE_MAX_ATTEMPTS: int = 5
-_DIRECT_ENTRY_MISSED_KEYS: set[tuple[int, str, tuple[float, float]]] = set()
+DIRECT_ENTRY_MISSED_KEYS: set[tuple[int, str, tuple[float, float]]] = set()
 
 __all__ = [
     "DEFAULT_FACTORY_CLAIM_BUBBLE_SETTLE_S",
@@ -81,6 +81,7 @@ __all__ = [
     "DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS",
     "DEFAULT_INSTANT_STAY_INTERVAL_S",
     "DEFAULT_INSTANT_VERIFY_MAX_ROUNDS",
+    "DIRECT_ENTRY_MISSED_KEYS",
     "FACTORY_CLAIMABLE_PT",
     "FACTORY_CLAIMABLE_ROI",
     "FACTORY_DETAIL_ROI",
@@ -110,12 +111,11 @@ __all__ = [
     "FACT_BASIC_FIXED_REDUCTION",
     "FACT_FACTORY_SNAPSHOT",
     "FALLBACK_START_FACTORY_PT",
+    "HUMAN_YIELD_SIGNALS",
     "MAX_FACTORY_LOOP_STEPS",
     "MAX_IDLE_INSTANT_PER_BUILDING",
     "MAX_PROBE_ITEM_NO_CHANGE_RETRIES",
     "MAX_RING_NAV_FAIL_RETRIES",
+    "STAGE1_CAMERA_RESET_KEY",
     "START_FACTORY_PT",
-    "_DIRECT_ENTRY_MISSED_KEYS",
-    "_HUMAN_YIELD_SIGNALS",
-    "_STAGE1_CAMERA_RESET_KEY",
 ]

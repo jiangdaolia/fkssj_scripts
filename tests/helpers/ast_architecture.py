@@ -570,6 +570,58 @@ def analyze_subpackage_dag(
     return find_graph_cycles(graph), layer_violations, lazy_violations
 
 
+def find_subpackage_private_import_violations(
+    pkg_prefix: str,
+    sources: Mapping[str, tuple[str, bool] | str],
+    *,
+    short_names: bool = True,
+) -> list[str]:
+    """检出子包内部跨文件导入私有子模块或单下划线私有符号（排除 `__dunder__`）的违例。"""
+    normalized: dict[str, tuple[str, bool]] = {}
+    for key, val in sources.items():
+        if isinstance(val, tuple):
+            normalized[key] = val
+        else:
+            normalized[key] = (val, key == "__init__" if short_names else key == pkg_prefix)
+
+    prefix_segs = len(pkg_prefix.split("."))
+    violations: list[str] = []
+
+    for mod_key, (src, is_init) in sorted(normalized.items()):
+        full_mod = (
+            (pkg_prefix if is_init else f"{pkg_prefix}.{mod_key}")
+            if short_names
+            else mod_key
+        )
+        for lineno, scope, target, sym in iter_import_records(
+            src,
+            module_name=full_mod,
+            is_package_init=is_init,
+            filename=f"{mod_key}.py" if short_names else mod_key,
+        ):
+            if target != pkg_prefix and not target.startswith(f"{pkg_prefix}."):
+                continue
+            tgt_parts = target.split(".")
+            private_mod_segs = [
+                seg
+                for seg in tgt_parts[prefix_segs:]
+                if seg.startswith("_") and not (seg.startswith("__") and seg.endswith("__"))
+            ]
+            is_private_sym = bool(
+                sym
+                and sym != "*"
+                and sym.startswith("_")
+                and not (sym.startswith("__") and sym.endswith("__"))
+            )
+            if private_mod_segs or is_private_sym:
+                scope_label = ".".join(scope) or "<module>"
+                detail = f"from {target} import {sym}" if sym else f"import {target}"
+                violations.append(
+                    f"{mod_key}:{lineno} ({scope_label}) 禁止子包内跨文件导入私有模块/符号: {detail}"
+                )
+    return violations
+
+
 def load_package_sources(
     pkg_dir: Path,
     *,
@@ -647,6 +699,7 @@ __all__ = [
     "find_private_layer_import_violations",
     "find_retired_module_import_violations",
     "find_strongly_connected_components",
+    "find_subpackage_private_import_violations",
     "has_retired_python_source",
     "iter_import_records",
     "load_flat_subpackage_sources",

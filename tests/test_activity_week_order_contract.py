@@ -10,7 +10,7 @@ import pytest
 
 from backend.engine.core.contracts import TaskOutcomeStatus
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.modules.activity._week_order_vision import (
+from backend.engine.modules.activity.week_order.vision import (
     WEEK_ORDER_GRAND_PRIZE_ROI,
     WEEK_ORDER_SKIP_ANIM_ROI,
     WEEK_ORDER_SLOT_COUNT_ROIS,

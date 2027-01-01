@@ -1,20 +1,7 @@
-"""不差钱商人（`activity.weekOrder`）纯视觉标定常量与面板解析层（基准 894×1674）。
-
-实机标定依据：`data/runtime-artifacts/fixtures/week_order_live/`（#312 / #313）：
-- 标题 `不差钱商人` `(45, 110, 330, 195)`、进度 `完成全部订单领大奖 <done>/<total>` `(45, 280, 440, 345)`、
-  剩余时间 `(730, 280, 875, 345)`、下方提示栏 `(250, 1230, 650, 1295)`；
-- 底部「全部交货」边框 `x=[334..563], y=[1528..1617]`，安全点击点 `(525.0, 1572.0)` 严格避开
-  `factory_auto_produce_vip (x2=480)`，半径 8px 内 0 命中全部 `DEFAULT_FORBIDDEN_CLICK_ZONES`；
-- 右上角红 `!` 感叹号检测 ROI `(530, 1500, 585, 1555)`；
-- 「跳过动画」复选框 `(675.0, 1572.0)` 与绿对勾检测 ROI `(645, 1540, 705, 1605)`；
-- 中心大奖 `(447.0, 795.0)`、卡片 ROI `(370, 710, 525, 875)` 与右上角提示角标 ROI `(490, 695, 545, 745)`；
-- 下方 5 槽当前订单区：卡片 ROI 与数字条 `y=1440..1485` 按亮绿色 (`green_px`) vs 纯白色 (`white_px`)
-  严格判别够交/缺料，并按有效数字像素兼容更少槽位订单。
-"""
+"""不差钱商人（`activity.weekOrder`）纯视觉与面板解析层（Layer 1，基准 894×1674）。"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
 
 import cv2
@@ -26,47 +13,28 @@ from backend.engine.shared.vision_io import ocr_roi
 from backend.vision.calibration import crop_ref
 from backend.vision.ports import CapturedFrame
 
-# ---------------------------------------------------------------------------
-# 1. 894×1674 基准标定 ROI 与安全点击坐标
-# ---------------------------------------------------------------------------
-
-WEEK_ORDER_TITLE_ROI: tuple[int, int, int, int] = (45, 110, 330, 195)
-WEEK_ORDER_PROGRESS_ROI: tuple[int, int, int, int] = (45, 280, 440, 345)
-# 整行进度文本偶发 OCR 粘连（如实机 `13/32` 误识为 `13月2`）时的右侧数字兜底子区
-WEEK_ORDER_PROGRESS_NUM_ROI: tuple[int, int, int, int] = (315, 280, 435, 345)
-WEEK_ORDER_REMAINING_ROI: tuple[int, int, int, int] = (730, 280, 875, 345)
-WEEK_ORDER_HINT_ROI: tuple[int, int, int, int] = (250, 1230, 650, 1295)
-
-# 底部「全部交货」按钮精确边框与右半区安全点击点（严避 factory_auto_produce_vip x2=480）
-WEEK_ORDER_SUBMIT_BTN_BBOX: tuple[int, int, int, int] = (334, 1528, 563, 1617)
-WEEK_ORDER_SUBMIT_BTN_PT: tuple[float, float] = (525.0, 1572.0)
-WEEK_ORDER_SUBMIT_BADGE_ROI: tuple[int, int, int, int] = (530, 1500, 585, 1555)
-
-# 「跳过动画」复选框安全点击点与绿对勾检测 ROI（严避 resident_active_refresh x1=730）
-WEEK_ORDER_SKIP_ANIM_PT: tuple[float, float] = (675.0, 1572.0)
-WEEK_ORDER_SKIP_ANIM_ROI: tuple[int, int, int, int] = (645, 1540, 705, 1605)
-
-# 中间 6×6 轮盘中心 2×2 大奖安全点击点与状态检测 ROI
-WEEK_ORDER_GRAND_PRIZE_PT: tuple[float, float] = (447.0, 795.0)
-WEEK_ORDER_GRAND_PRIZE_ROI: tuple[int, int, int, int] = (370, 710, 525, 875)
-WEEK_ORDER_GRAND_PRIZE_BADGE_ROI: tuple[int, int, int, int] = (490, 695, 545, 745)
-
-# 下方固定 5 槽基准卡片 ROI 与数字条纵轴区间
-WEEK_ORDER_SLOT_CARD_ROIS: tuple[tuple[int, int, int, int], ...] = (
-    (66, 1324, 200, 1439),
-    (225, 1324, 359, 1439),
-    (383, 1324, 517, 1439),
-    (542, 1324, 676, 1439),
-    (700, 1324, 835, 1439),
+from .layout import (
+    WEEK_ORDER_GRAND_PRIZE_BADGE_ROI,
+    WEEK_ORDER_GRAND_PRIZE_PT,
+    WEEK_ORDER_GRAND_PRIZE_ROI,
+    WEEK_ORDER_HINT_ROI,
+    WEEK_ORDER_PROGRESS_NUM_ROI,
+    WEEK_ORDER_PROGRESS_ROI,
+    WEEK_ORDER_REMAINING_ROI,
+    WEEK_ORDER_SKIP_ANIM_PT,
+    WEEK_ORDER_SKIP_ANIM_ROI,
+    WEEK_ORDER_SLOTS_DIAGNOSTIC_ROI,
+    WEEK_ORDER_SLOT_CARD_ROIS,
+    WEEK_ORDER_SLOT_COUNT_ROIS,
+    WEEK_ORDER_SLOT_COUNT_Y_RANGE,
+    WEEK_ORDER_SUBMIT_BADGE_ROI,
+    WEEK_ORDER_SUBMIT_BTN_BBOX,
+    WEEK_ORDER_SUBMIT_BTN_PT,
+    WEEK_ORDER_TITLE_ROI,
+    WEEK_ORDER_TOTAL_ORDERS_DEFAULT,
+    WeekOrderPanelSnapshot,
+    WeekOrderSlotState,
 )
-WEEK_ORDER_SLOT_COUNT_Y_RANGE: tuple[int, int] = (1440, 1485)
-WEEK_ORDER_SLOT_COUNT_ROIS: tuple[tuple[int, int, int, int], ...] = tuple(
-    (x1, WEEK_ORDER_SLOT_COUNT_Y_RANGE[0], x2, WEEK_ORDER_SLOT_COUNT_Y_RANGE[1])
-    for x1, _y1, x2, _y2 in WEEK_ORDER_SLOT_CARD_ROIS
-)
-# 槽位状态异常留证诊断 ROI：完整覆盖下方提示栏、5 槽卡片/数字条 (y=1324..1485) 与底部按钮区
-WEEK_ORDER_SLOTS_DIAGNOSTIC_ROI: tuple[int, int, int, int] = (40, 1230, 860, 1630)
-WEEK_ORDER_TOTAL_ORDERS_DEFAULT: int = 32
 
 # 像素统计阈值（实机：够交 green_px 101~146 / white_px 0；缺料 white_px 89 / green_px 0；
 # 红 ! red_px 675 vs 0；跳过动画已勾 green_px 411 vs 0；中心大奖已领绿对勾 >= 250 vs 0）
@@ -79,81 +47,6 @@ _GRAND_PRIZE_CLAIMED_GREEN_MIN_PX = 250
 _GRAND_PRIZE_BADGE_RED_MIN_PX = 120
 
 _PROGRESS_FRACTION_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
-
-
-# ---------------------------------------------------------------------------
-# 2. 数据结构
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class WeekOrderSlotState:
-    """不差钱商人下方单个订单槽位的亮绿/纯白数字状态。"""
-
-    index: int
-    card_roi: tuple[int, int, int, int]
-    count_roi: tuple[int, int, int, int]
-    green_px: int
-    white_px: int
-    is_active: bool
-    is_sufficient: bool
-    is_missing: bool
-
-
-@dataclass(frozen=True)
-class WeekOrderPanelSnapshot:
-    """「不差钱商人」主面板单帧结构化视觉观测。"""
-
-    is_panel: bool
-    title_text: str = ""
-    progress_text: str = ""
-    hint_text: str = ""
-    remaining_text: str = ""
-    orders_done: int | None = None
-    orders_total: int | None = None
-    remaining_seconds: int | None = None
-    slots: tuple[WeekOrderSlotState, ...] = ()
-    has_submit_badge: bool = False
-    skip_animation_checked: bool = False
-    grand_prize_claimed: bool = False
-    grand_prize_claimable: bool = False
-
-    @property
-    def active_slots(self) -> tuple[WeekOrderSlotState, ...]:
-        return tuple(slot for slot in self.slots if slot.is_active)
-
-    @property
-    def missing_slot_indices(self) -> tuple[int, ...]:
-        return tuple(slot.index for slot in self.slots if slot.is_missing)
-
-    @property
-    def all_slots_sufficient(self) -> bool:
-        active = self.active_slots
-        return bool(active) and all(
-            slot.is_sufficient and not slot.is_missing for slot in active
-        )
-
-    @property
-    def is_all_orders_done(self) -> bool:
-        return (
-            self.orders_done is not None
-            and self.orders_total is not None
-            and self.orders_total > 0
-            and self.orders_done >= self.orders_total
-        )
-
-    @property
-    def can_submit(self) -> bool:
-        return bool(
-            self.is_panel
-            and self.all_slots_sufficient
-            and not self.is_all_orders_done
-        )
-
-
-# ---------------------------------------------------------------------------
-# 3. 纯图像与文本解析函数
-# ---------------------------------------------------------------------------
 
 
 def _count_red_pixels(roi_bgr: np.ndarray) -> int:
@@ -196,9 +89,7 @@ def is_skip_animation_checked(frame_bgr: np.ndarray) -> bool:
     if frame_bgr is None or frame_bgr.size == 0:
         return False
     roi = crop_ref(frame_bgr, *WEEK_ORDER_SKIP_ANIM_ROI)
-    return (
-        _count_green_pixels(roi, h_lo=32, s_lo=95, v_lo=110) >= _SKIP_ANIM_GREEN_MIN_PX
-    )
+    return _count_green_pixels(roi, h_lo=32, s_lo=95, v_lo=110) >= _SKIP_ANIM_GREEN_MIN_PX
 
 
 def is_grand_prize_claimed(frame_bgr: np.ndarray) -> bool:
@@ -220,11 +111,7 @@ def is_grand_prize_claimable(
         return False
     if is_grand_prize_claimed(frame_bgr):
         return False
-    if (
-        orders_done is not None
-        and orders_total is not None
-        and orders_total > 0
-    ):
+    if orders_done is not None and orders_total is not None and orders_total > 0:
         return orders_done >= orders_total
     badge_roi = crop_ref(frame_bgr, *WEEK_ORDER_GRAND_PRIZE_BADGE_ROI)
     return _count_red_pixels(badge_roi) >= _GRAND_PRIZE_BADGE_RED_MIN_PX
@@ -312,18 +199,14 @@ def observe_week_order_panel(
     frame: CapturedFrame,
 ) -> WeekOrderPanelSnapshot:
     """综合观测「不差钱商人」主面板：标题、进度、倒计时、槽位齐备态、红 `!` 与跳过动画勾选态。"""
-    title_text = _join_ocr_text(
-        ctx, frame, WEEK_ORDER_TITLE_ROI, roi_name="week_order_title"
-    )
+    title_text = _join_ocr_text(ctx, frame, WEEK_ORDER_TITLE_ROI, roi_name="week_order_title")
     progress_text = _join_ocr_text(
         ctx, frame, WEEK_ORDER_PROGRESS_ROI, roi_name="week_order_progress"
     )
     remaining_text = _join_ocr_text(
         ctx, frame, WEEK_ORDER_REMAINING_ROI, roi_name="week_order_remaining"
     )
-    hint_text = _join_ocr_text(
-        ctx, frame, WEEK_ORDER_HINT_ROI, roi_name="week_order_hint"
-    )
+    hint_text = _join_ocr_text(ctx, frame, WEEK_ORDER_HINT_ROI, roi_name="week_order_hint")
 
     is_panel = (
         "不差钱商人" in title_text
@@ -389,10 +272,10 @@ __all__ = [
     "WEEK_ORDER_REMAINING_ROI",
     "WEEK_ORDER_SKIP_ANIM_PT",
     "WEEK_ORDER_SKIP_ANIM_ROI",
+    "WEEK_ORDER_SLOTS_DIAGNOSTIC_ROI",
     "WEEK_ORDER_SLOT_CARD_ROIS",
     "WEEK_ORDER_SLOT_COUNT_ROIS",
     "WEEK_ORDER_SLOT_COUNT_Y_RANGE",
-    "WEEK_ORDER_SLOTS_DIAGNOSTIC_ROI",
     "WEEK_ORDER_SUBMIT_BADGE_ROI",
     "WEEK_ORDER_SUBMIT_BTN_BBOX",
     "WEEK_ORDER_SUBMIT_BTN_PT",

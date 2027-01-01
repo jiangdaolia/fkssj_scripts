@@ -23,6 +23,7 @@ from tests.helpers.ast_architecture import (
     analyze_subpackage_dag,
     find_module_import_cycles,
     find_retired_module_import_violations,
+    find_subpackage_private_import_violations,
     has_retired_python_source,
     load_package_sources,
 )
@@ -33,6 +34,11 @@ FACTORY_PKG_ROOT = ISLAND_ROOT / "factory"
 FACTORY_PKG_PREFIX = "backend.engine.modules.island.factory"
 
 MAX_FACTORY_MODULE_LINES = 1500
+MAX_FACTORY_OPS_FUNCTION_LINES = 260
+DECOMPOSED_OPS_MODULES: tuple[str, ...] = (
+    "instant_ops.py",
+    "produce_ops.py",
+)
 
 RETIRED_FACTORY_LEGACY_PATHS: tuple[str, ...] = (
     "backend/engine/modules/island/factory.py",
@@ -205,6 +211,39 @@ def test_factory_subpackage_is_strict_acyclic_layered_dag_without_lazy_intra_imp
     )
 
 
+def test_factory_subpackage_zero_cross_file_private_imports() -> None:
+    """AST 守护：`island/factory/` 子包内部零跨文件私有符号/私有子模块导入。"""
+    sources = _load_factory_package_sources()
+    assert sources, "工厂子包为空"
+    private_violations = find_subpackage_private_import_violations(
+        FACTORY_PKG_PREFIX,
+        sources,
+        short_names=False,
+    )
+    assert not private_violations, (
+        "工厂子包存在跨文件私有符号导入（包内协作契约应转为公开命名）:\n"
+        + "\n".join(private_violations)
+    )
+
+
+def test_factory_instant_and_produce_ops_decomposed_below_line_budget() -> None:
+    """AST 守护：`instant_ops.py` 与 `produce_ops.py` 已拆解超长巨石操作函数，单函数行数 <= 260。"""
+    oversized: list[str] = []
+    for fname in DECOMPOSED_OPS_MODULES:
+        py_path = FACTORY_PKG_ROOT / fname
+        src = py_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                end_line = getattr(node, "end_lineno", node.lineno)
+                span = end_line - node.lineno + 1
+                if span > MAX_FACTORY_OPS_FUNCTION_LINES:
+                    oversized.append(
+                        f"{fname}:{node.lineno} {node.name} ({span} 行 > {MAX_FACTORY_OPS_FUNCTION_LINES})"
+                    )
+    assert not oversized, "生产建筑操作模块仍存在超长单函数:\n" + "\n".join(oversized)
+
+
 # ==================== 3. 合成违例自测（确保守护不可形同虚设） ====================
 
 
@@ -257,6 +296,19 @@ def test_synthetic_factory_dag_guard_detects_cycles_reverse_layers_lazy_and_fac_
     )
     fac_hits = find_fac_module_symbol_violations(bad_fac_src, filename="synthetic.py")
     assert len(fac_hits) >= 2, f"必须检出 _fac_module 定义与调用，实际: {fac_hits}"
+
+    # 4) 合成跨文件私有符号导入
+    private_sources = {
+        f"{FACTORY_PKG_PREFIX}.wave1": (
+            f"from {FACTORY_PKG_PREFIX}.click_ops import _secret_probe\n",
+            False,
+        ),
+        f"{FACTORY_PKG_PREFIX}.click_ops": ("def _secret_probe(): pass\n", False),
+    }
+    priv_hits = find_subpackage_private_import_violations(
+        FACTORY_PKG_PREFIX, private_sources, short_names=False
+    )
+    assert len(priv_hits) == 1, f"必须检出跨文件私有符号导入，实际: {priv_hits}"
 
 
 def test_retired_directory_guard_ignores_leftover_pycache_but_rejects_python_sources(

@@ -18,8 +18,8 @@ from backend.engine.shared.vision_io import raise_if_interrupted
 
 from . import grid as _farm_grid
 from .demand import (
-    compute_farm_crop_demands_from_table as _compute_farm_crop_demands_from_table,
-    extract_physical_stock_farm as _extract_physical_stock_farm,
+    compute_farm_crop_demands_from_table,
+    extract_physical_stock_farm,
 )
 from .grid import (
     FarmLatticeState,
@@ -27,23 +27,23 @@ from .grid import (
     probe_first_empty_plot_seed_tray,
 )
 from .layout import (
-    _FARM_LAST_FRAME_KEY,
-    _resolve_farm_cfg,
-    _resolve_projection_farm,
+    FARM_LAST_FRAME_KEY,
+    resolve_farm_cfg,
+    resolve_projection_farm,
 )
 from .navigation import (
-    _close_farm_if_not_clean_hud,
-    _enter_farm_panel_common,
-    _invalidate_farm_camera_state,
-    _reset_and_enter_column_head,
-    _step_sw_to_next_plot,
+    close_farm_if_not_clean_hud,
+    enter_farm_panel_common,
+    invalidate_farm_camera_state,
+    reset_and_enter_column_head,
+    step_sw_to_next_plot,
 )
 from .wakeup import (
-    _load_farm_runtime_state,
-    _observe_live_stocks_to_ledger,
-    _resolve_farm_plots_fact,
-    _resolve_fresh_factory_seed_fact,
-    _resolve_ledger_seed_stock_cap,
+    load_farm_runtime_state,
+    observe_live_stocks_to_ledger,
+    resolve_farm_plots_fact,
+    resolve_fresh_factory_seed_fact,
+    resolve_ledger_seed_stock_cap,
 )
 
 
@@ -86,9 +86,9 @@ async def prepare_replant_plan(
     live_crop_full_flags: Mapping[str, bool] | None = None,
 ) -> dict[str, Any]:
     """汇总波次空地、物理库存、在田生长抵扣、模块需求表并生成确定性 `FarmReplantPlan`。"""
-    proj = _resolve_projection_farm(ctx)
+    proj = resolve_projection_farm(ctx)
     farm_cfg = proj.farm
-    stage1_farm = _resolve_farm_plots_fact(ctx, farm_cfg)
+    stage1_farm = resolve_farm_plots_fact(ctx, farm_cfg)
     yield_per_plot = max(
         1, int(farm_cfg.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT)
     )
@@ -103,7 +103,7 @@ async def prepare_replant_plan(
             unlocked_seeds = tuple(fresh_factory_fact["unlocked_seeds"])
         fact_seed_stock = dict(fresh_factory_fact.get("seed_stock") or {})
     if seed_stock_cap is None:
-        seed_stock_cap = _resolve_ledger_seed_stock_cap(ctx)
+        seed_stock_cap = resolve_ledger_seed_stock_cap(ctx)
 
     wave_state = ctx.get_module_output(FARM_WAVE_STATE_KEY)
     if not isinstance(wave_state, dict) or wave_state.get("harvest_ref") != id(
@@ -126,8 +126,8 @@ async def prepare_replant_plan(
         ctx.set_module_output(FARM_WAVE_STATE_KEY, wave_state)
 
     available_empty = max(0, int(wave_state.get("remaining_empty", 0)))
-    physical_stock = _extract_physical_stock_farm(ctx)
-    runtime_state = await _load_farm_runtime_state(ctx)
+    physical_stock = extract_physical_stock_farm(ctx)
+    runtime_state = await load_farm_runtime_state(ctx)
     existing_plots_raw = dict(runtime_state.get("farmPlots") or {})
 
     removed_plot_ids: list[int] = []
@@ -186,7 +186,7 @@ async def prepare_replant_plan(
     ).items():
         growing_yield[c_name] = max(int(growing_yield.get(c_name, 0)), int(snap_qty))
 
-    rigid_gaps, item_rank = _compute_farm_crop_demands_from_table(
+    rigid_gaps, item_rank = compute_farm_crop_demands_from_table(
         ctx,
         proj,
         crop_stock=raw_crop_stock,
@@ -278,18 +278,18 @@ async def _maybe_probe_empty_plot_seed_tray(
         prior_lattice=(
             prior_lat_probe if isinstance(prior_lat_probe, FarmLatticeState) else None
         ),
-        enter_col_head=_reset_and_enter_column_head,
-        step_sw=_step_sw_to_next_plot,
-        close_panel=_close_farm_if_not_clean_hud,
-        clear_last_frame=lambda: ctx.set_module_output(_FARM_LAST_FRAME_KEY, None),
-        invalidate_camera=lambda: _invalidate_farm_camera_state(ctx),
+        enter_col_head=reset_and_enter_column_head,
+        step_sw=step_sw_to_next_plot,
+        close_panel=close_farm_if_not_clean_hud,
+        clear_last_frame=lambda: ctx.set_module_output(FARM_LAST_FRAME_KEY, None),
+        invalidate_camera=lambda: invalidate_farm_camera_state(ctx),
     )
     if probed is None:
         return plan_ctx, None
 
     p_seeds = dict(probed.parsed.get("seed_stock") or {})
     p_full = dict(probed.parsed.get("crop_full_flags") or {})
-    _observe_live_stocks_to_ledger(ctx, p_seeds)
+    observe_live_stocks_to_ledger(ctx, p_seeds)
     next_plan_ctx = await prepare_plan_fn(
         ctx,
         fresh_factory_fact=fresh_factory_fact,
@@ -300,11 +300,11 @@ async def _maybe_probe_empty_plot_seed_tray(
     if next_plan_ctx["plant_plan"]:
         return next_plan_ctx, probed
 
-    _close_farm_if_not_clean_hud(
+    close_farm_if_not_clean_hud(
         ctx, probed.frame, label="task:farm_replant_probe:close"
     )
-    _invalidate_farm_camera_state(ctx)
-    ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+    invalidate_farm_camera_state(ctx)
+    ctx.set_module_output(FARM_LAST_FRAME_KEY, None)
     return next_plan_ctx, None
 
 
@@ -315,7 +315,7 @@ async def enter_replant_phase(
 ) -> EntryVerificationResult:
     """补种阶段进场：校验开关/降级、准备规划、必要时补探空地托盘并分流短路/晶格/离线面板。"""
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
-    farm_cfg = _resolve_farm_cfg(ctx)
+    farm_cfg = resolve_farm_cfg(ctx)
 
     if not farm_cfg.enabled or not (
         farm_cfg.harvest_enabled and farm_cfg.planting_enabled
@@ -330,7 +330,7 @@ async def enter_replant_phase(
             "网页配置农田自动收割与开启种植开关未开启", target_name="农田"
         )
 
-    stage1_farm = _resolve_farm_plots_fact(ctx, farm_cfg)
+    stage1_farm = resolve_farm_plots_fact(ctx, farm_cfg)
     if stage1_farm.degraded or ctx.degradation.is_building_degraded("农田"):
         res = FarmReplantResult(
             enabled=True,
@@ -341,7 +341,7 @@ async def enter_replant_phase(
         ctx.set_module_output("island.farm:replant", res)
         return EntryVerificationResult.failed("农田建筑已局部降级", target_name="农田")
 
-    fresh_factory_fact = _resolve_fresh_factory_seed_fact(ctx)
+    fresh_factory_fact = resolve_fresh_factory_seed_fact(ctx)
     seed_factory_mode = (
         "reuse_fresh_fact" if fresh_factory_fact is not None else "disabled"
     )
@@ -361,7 +361,7 @@ async def enter_replant_phase(
     )
 
     if plan_ctx["available_empty"] <= 0 or not plan_ctx["plant_plan"]:
-        ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+        ctx.set_module_output(FARM_LAST_FRAME_KEY, None)
         return EntryVerificationResult.ok(
             target_name="农田",
             ocr_summary="farm_replant_short_circuit",
@@ -371,7 +371,7 @@ async def enter_replant_phase(
     if _farm_grid.is_live_lattice_walk_supported(ctx):
         prior_lattice = (plan_ctx.get("wave_state") or {}).get("farm_lattice")
         if preopened_empty_plot is None:
-            ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+            ctx.set_module_output(FARM_LAST_FRAME_KEY, None)
         return EntryVerificationResult.ok(
             target_name="农田",
             ocr_summary="farm_replant_lattice_ready",
@@ -390,7 +390,7 @@ async def enter_replant_phase(
             },
         )
 
-    probe = _enter_farm_panel_common(
+    probe = enter_farm_panel_common(
         ctx,
         purpose="replant",
         open_label="task:farm:open",
@@ -416,7 +416,7 @@ async def enter_replant_phase(
 
     farm_frame = probe["frame"]
     parsed = probe["parsed"]
-    _observe_live_stocks_to_ledger(
+    observe_live_stocks_to_ledger(
         ctx, parsed.get("crop_stock"), parsed.get("seed_stock")
     )
     return EntryVerificationResult.ok(

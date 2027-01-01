@@ -46,14 +46,14 @@ from .layout import (
     FARM_MAX_SINGLE_CHECK_WAIT_S,
     FARM_MAX_VALID_MATURE_REMAINING_S,
     SEED_FACTORY_OFFICIAL_NAME,
-    _FARM_FRESH_PLANTED_META_KEY,
-    _FARM_SKIP_GATE_KEY,
-    _resolve_projection_farm,
+    FARM_FRESH_PLANTED_META_KEY,
+    FARM_SKIP_GATE_KEY,
+    resolve_projection_farm,
 )
 from .vision import compute_dynamic_crop_caps
 
 
-async def _load_farm_runtime_state(
+async def load_farm_runtime_state(
     ctx: TaskExecutionContext | CycleContext,
 ) -> dict[str, Any]:
     if ctx.sink is not None:
@@ -63,7 +63,7 @@ async def _load_farm_runtime_state(
     return dict(ctx.runtime_state or {})
 
 
-async def _persist_farm_plots(
+async def persist_farm_plots(
     ctx: TaskExecutionContext | CycleContext,
     upsert_map: Mapping[int, Mapping[str, Any]],
     *,
@@ -100,21 +100,21 @@ def invalidate_farm_progress_on_human_yield(
     """人工退让或引擎重启后失效农田 0 点击跳过门禁，确保下轮重新巡检农田状态。"""
     if ctx is None:
         return
-    gate = ctx.get_module_output(_FARM_SKIP_GATE_KEY)
+    gate = ctx.get_module_output(FARM_SKIP_GATE_KEY)
     if isinstance(gate, dict):
         gate = dict(gate)
         gate["invalidated"] = True
         gate["invalidated_reason"] = str(reason or "human_yield")
-        ctx.set_module_output(_FARM_SKIP_GATE_KEY, gate)
+        ctx.set_module_output(FARM_SKIP_GATE_KEY, gate)
     else:
         ctx.set_module_output(
-            _FARM_SKIP_GATE_KEY,
+            FARM_SKIP_GATE_KEY,
             {"invalidated": True, "invalidated_reason": str(reason or "human_yield")},
         )
-    ctx.set_module_output(_FARM_FRESH_PLANTED_META_KEY, {})
+    ctx.set_module_output(FARM_FRESH_PLANTED_META_KEY, {})
 
 
-def _load_observed_crop_durations_s(
+def load_observed_crop_durations_s(
     ctx: TaskExecutionContext | CycleContext,
 ) -> dict[str, int]:
     """从 `island.farm` 当日状态读取已自动观测学习的作物真实生长耗时（秒）。"""
@@ -138,7 +138,7 @@ def _load_observed_crop_durations_s(
     return out
 
 
-async def _persist_observed_crop_durations_s(
+async def persist_observed_crop_durations_s(
     ctx: TaskExecutionContext | CycleContext,
     durations: Mapping[str, int],
 ) -> None:
@@ -156,7 +156,7 @@ async def _persist_observed_crop_durations_s(
     )
 
 
-def _compute_farm_cfg_sig(farm_cfg: Any) -> int:
+def compute_farm_cfg_sig(farm_cfg: Any) -> int:
     """计算农田关键种植参数配置指纹（正整数，与 `update_module_cooldowns` 整数契约一致），供持久化独立冷却检测热更穿透。"""
     targets = [
         (
@@ -182,7 +182,7 @@ def _compute_farm_cfg_sig(farm_cfg: Any) -> int:
     return digest if digest > 0 else 1
 
 
-def _read_farm_cooldown_value(
+def read_farm_cooldown_value(
     runtime_state: Mapping[str, Any] | None,
     key: str,
     *,
@@ -270,7 +270,7 @@ def resolve_earliest_farm_mature_ms(
                     candidates.append(wave_next)
 
         if not candidates:
-            skip_gate = _read_farm_output_from_source(source, _FARM_SKIP_GATE_KEY)
+            skip_gate = _read_farm_output_from_source(source, FARM_SKIP_GATE_KEY)
             if isinstance(skip_gate, Mapping) and not skip_gate.get("invalidated"):
                 gate_next = extract_positive_int(skip_gate.get("next_mature_at_ms"))
                 if gate_next is not None:
@@ -337,18 +337,18 @@ def resolve_stored_farm_wake_at_ms(
     if not isinstance(runtime_state, Mapping):
         return None, ""
     if farm_cfg is not None:
-        stored_sig = _read_farm_cooldown_value(
+        stored_sig = read_farm_cooldown_value(
             runtime_state, FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY, pick_max=False
         )
         if isinstance(stored_sig, int) and stored_sig > 0:
-            if stored_sig != _compute_farm_cfg_sig(farm_cfg):
+            if stored_sig != compute_farm_cfg_sig(farm_cfg):
                 return None, "cfg_changed"
 
     now_i = int(now_ms)
     max_valid_wake_ms = now_i + (FARM_MAX_VALID_MATURE_REMAINING_S + 600) * 1000
     max_single_check_ms = now_i + FARM_MAX_SINGLE_CHECK_WAIT_S * 1000
     candidates: list[tuple[int, str]] = []
-    raw_mature = _read_farm_cooldown_value(
+    raw_mature = read_farm_cooldown_value(
         runtime_state, FARM_COOLDOWN_NEXT_MATURE_AT_KEY
     )
     if isinstance(raw_mature, int) and raw_mature > 0:
@@ -357,7 +357,7 @@ def resolve_stored_farm_wake_at_ms(
             candidates.append(
                 (min(int(mature_wake), max_single_check_ms), "farm_shortest")
             )
-    raw_wake = _read_farm_cooldown_value(runtime_state, FARM_COOLDOWN_NEXT_WAKE_AT_KEY)
+    raw_wake = read_farm_cooldown_value(runtime_state, FARM_COOLDOWN_NEXT_WAKE_AT_KEY)
     if isinstance(raw_wake, int) and now_i < raw_wake <= max_valid_wake_ms:
         candidates.append((min(int(raw_wake), max_single_check_ms), "farm_fallback_5m"))
     if not candidates:
@@ -365,7 +365,7 @@ def resolve_stored_farm_wake_at_ms(
     return min(candidates, key=lambda item: item[0])
 
 
-def _format_farm_wait_summary(
+def format_farm_wait_summary(
     wake_at_ms: int,
     wake_tag: str,
     *,
@@ -387,7 +387,7 @@ async def _apply_farm_cooldown_updates(
     await persist_module_cooldowns(ctx, "island.farm", updates)
 
 
-async def _persist_farm_cooldowns(
+async def persist_farm_cooldowns(
     ctx: TaskExecutionContext | CycleContext,
     *,
     next_mature_at_ms: int | None,
@@ -420,7 +420,7 @@ async def _persist_farm_cooldowns(
     await _apply_farm_cooldown_updates(ctx, updates)
 
 
-async def _persist_farm_next_mature_at(
+async def persist_farm_next_mature_at(
     ctx: TaskExecutionContext | CycleContext,
     next_mature_at_ms: int | None,
     *,
@@ -436,7 +436,7 @@ async def _persist_farm_next_mature_at(
     await _apply_farm_cooldown_updates(ctx, {FARM_COOLDOWN_NEXT_MATURE_AT_KEY: val})
 
 
-def _can_skip_farm_harvest_via_gate(
+def can_skip_farm_harvest_via_gate(
     ctx: TaskExecutionContext | CycleContext,
     *,
     now_ms: int,
@@ -446,7 +446,7 @@ def _can_skip_farm_harvest_via_gate(
         return None
     if not _farm_grid.is_live_lattice_walk_supported(ctx):
         return None
-    gate = ctx.get_module_output(_FARM_SKIP_GATE_KEY)
+    gate = ctx.get_module_output(FARM_SKIP_GATE_KEY)
     if not isinstance(gate, Mapping):
         return None
     if gate.get("invalidated"):
@@ -470,7 +470,7 @@ def _can_skip_farm_harvest_via_gate(
     return result
 
 
-def _resolve_farm_plots_fact(
+def resolve_farm_plots_fact(
     ctx: TaskExecutionContext | CycleContext,
     farm_cfg: Any,
 ) -> FarmHarvestSnapshot:
@@ -523,7 +523,7 @@ def _resolve_farm_plots_fact(
     return FarmHarvestSnapshot(enabled=farm_cfg.enabled)
 
 
-def _resolve_fresh_factory_seed_fact(
+def resolve_fresh_factory_seed_fact(
     ctx: TaskExecutionContext | CycleContext,
 ) -> dict[str, Any] | None:
     """检查同波次 FactStore 是否有新鲜 FACT_FACTORY_SNAPSHOT 并零点击提取选种厂种子事实。"""
@@ -601,7 +601,7 @@ def _resolve_fresh_factory_seed_fact(
     }
 
 
-def _observe_live_stocks_to_ledger(
+def observe_live_stocks_to_ledger(
     ctx: TaskExecutionContext | CycleContext,
     *stock_maps: Mapping[str, Any] | None,
 ) -> None:
@@ -617,7 +617,7 @@ def _observe_live_stocks_to_ledger(
                 ctx.ledger.observe_live_stock(clean_name, max(0, int(qty)))
 
 
-def _resolve_ledger_seed_stock_cap(
+def resolve_ledger_seed_stock_cap(
     ctx: TaskExecutionContext | CycleContext,
 ) -> int | None:
     """从共享账本读取最近已知的选种厂动态种子上限（供本轮无工厂快照时回退）。"""
@@ -627,22 +627,22 @@ def _resolve_ledger_seed_stock_cap(
     return int(ledger_cap) if (isinstance(ledger_cap, int) and ledger_cap > 0) else None
 
 
-def _resolve_dynamic_crop_cap(
+def resolve_dynamic_crop_cap(
     ctx: TaskExecutionContext | CycleContext,
     *,
     seed_stock_cap: int | None = None,
 ) -> int:
-    proj = _resolve_projection_farm(ctx)
+    proj = resolve_projection_farm(ctx)
     yield_per_plot = max(
         1, int(proj.farm.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT)
     )
     eff_seed_cap = seed_stock_cap
     if eff_seed_cap is None:
-        fac_fact = _resolve_fresh_factory_seed_fact(ctx)
+        fac_fact = resolve_fresh_factory_seed_fact(ctx)
         if fac_fact is not None and fac_fact.get("stock_cap"):
             eff_seed_cap = int(fac_fact["stock_cap"])
     if eff_seed_cap is None:
-        eff_seed_cap = _resolve_ledger_seed_stock_cap(ctx)
+        eff_seed_cap = resolve_ledger_seed_stock_cap(ctx)
     caps = compute_dynamic_crop_caps(
         eff_seed_cap,
         yield_per_plot=yield_per_plot,
@@ -764,27 +764,27 @@ __all__ = [
     "DEFAULT_FARM_WAKEUP_DELAY_S",
     "DEFAULT_ISLAND_FALLBACK_COOLDOWN_S",
     "_apply_farm_cooldown_updates",
-    "_can_skip_farm_harvest_via_gate",
-    "_compute_farm_cfg_sig",
-    "_format_farm_wait_summary",
-    "_load_farm_runtime_state",
-    "_load_observed_crop_durations_s",
-    "_observe_live_stocks_to_ledger",
-    "_persist_farm_cooldowns",
-    "_persist_farm_next_mature_at",
-    "_persist_farm_plots",
-    "_persist_observed_crop_durations_s",
-    "_read_farm_cooldown_value",
     "_read_farm_output_from_source",
-    "_resolve_dynamic_crop_cap",
-    "_resolve_farm_plots_fact",
-    "_resolve_fresh_factory_seed_fact",
-    "_resolve_ledger_seed_stock_cap",
+    "can_skip_farm_harvest_via_gate",
+    "compute_farm_cfg_sig",
     "compute_farm_independent_wake_at_ms",
     "compute_farm_wakeup_at_ms",
+    "format_farm_wait_summary",
     "invalidate_farm_progress_on_human_yield",
     "is_farm_linked_cycle_enabled",
+    "load_farm_runtime_state",
+    "load_observed_crop_durations_s",
+    "observe_live_stocks_to_ledger",
+    "persist_farm_cooldowns",
+    "persist_farm_next_mature_at",
+    "persist_farm_plots",
+    "persist_observed_crop_durations_s",
+    "read_farm_cooldown_value",
+    "resolve_dynamic_crop_cap",
     "resolve_earliest_farm_mature_ms",
     "resolve_farm_next_wakeup",
+    "resolve_farm_plots_fact",
+    "resolve_fresh_factory_seed_fact",
+    "resolve_ledger_seed_stock_cap",
     "resolve_stored_farm_wake_at_ms",
 ]

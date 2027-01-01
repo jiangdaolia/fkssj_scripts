@@ -100,7 +100,7 @@ def test_adr0030_hud_full_basic_material_bar_and_inventory_merge() -> None:
     )
     fake_ctx = SimpleNamespace(fact_store=fs)
     working_inv: dict[str, int] = {"塑料": 3000}
-    fac._merge_hud_basic_materials_into_inventory_fac(fake_ctx, working_inv)  # type: ignore[arg-type]
+    fac.merge_hud_basic_materials_into_inventory_fac(fake_ctx, working_inv)  # type: ignore[arg-type]
     assert working_inv["木材"] == 4200
     assert working_inv["塑料"] == 3000  # 不覆盖已有精确账本值
     assert "玻璃" not in working_inv  # 无 cap 时绝不写入魔数
@@ -450,7 +450,7 @@ def test_adr0030_verify_bound_logs_warning_and_proceeds_to_non_instant_without_d
     # 模拟连点返回 0 增长且 OCR 仍读为 48（复核熔断）
     monkeypatch.setattr(
         fac_instant_ops,
-        "_batch_instant_craft_in_place_fac",
+        "batch_instant_craft_in_place_fac",
         lambda *args, **kwargs: (0, "ok", None, False),
     )
 

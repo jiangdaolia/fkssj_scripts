@@ -27,9 +27,9 @@ from backend.engine.modules.island.factory import (
     FACT_BASIC_FIXED_REDUCTION,
     FACT_FACTORY_SNAPSHOT,
     IslandFactoryModule,
-    _classify_slot1_probe_result,
-    _record_first_pass_building_scan_fac,
-    _try_click_produce_once_fac,
+    classify_slot1_probe_result,
+    record_first_pass_building_scan_fac,
+    try_click_produce_once_fac,
     ordered_recipes_for_building,
 )
 from backend.engine.pipeline_types import FactoryBuildingSnapshot
@@ -158,7 +158,7 @@ def test_instant_animation_probe_recognizes_flash_countdown_as_instant_and_recor
     node = _node("淡水")
     working_stock = {"木材": 1000, "塑料": 1000, "淡水": 0}
 
-    outcome, obs_flag, ev = _try_click_produce_once_fac(
+    outcome, obs_flag, ev = try_click_produce_once_fac(
         ctx,
         official_name="海水提取厂",
         node=node,
@@ -187,7 +187,7 @@ def test_instant_animation_probe_still_long_records_effective_duration() -> None
     node = _node("淡水")
     working_stock = {"木材": 1000, "塑料": 1000, "淡水": 0}
 
-    outcome, obs_flag, ev = _try_click_produce_once_fac(
+    outcome, obs_flag, ev = try_click_produce_once_fac(
         ctx,
         official_name="海水提取厂",
         node=node,
@@ -224,7 +224,7 @@ def test_instant_animation_probe_skips_when_pre_queue_not_empty() -> None:
 
     harness.bundle.ocr._resolver = _ocr_with_pre_queue
 
-    outcome, obs_flag, ev = _try_click_produce_once_fac(
+    outcome, obs_flag, ev = try_click_produce_once_fac(
         ctx,
         official_name="海水提取厂",
         node=node,
@@ -249,7 +249,7 @@ def test_classify_slot1_probe_result_boundaries() -> None:
     """队列非空第 1 槽 3.0s 探测纯判类：仅判 non_instant 或 skip，绝不判秒产、彻底无 claimable。"""
     # 3s 后同品仍在第 1 槽且队列数未减（无论倒计时是否读出）-> non_instant
     assert (
-        _classify_slot1_probe_result(
+        classify_slot1_probe_result(
             before_slot1_item="木板",
             before_queue_count=2,
             after_slot1_item="木板",
@@ -259,7 +259,7 @@ def test_classify_slot1_probe_result_boundaries() -> None:
         == "non_instant"
     )
     assert (
-        _classify_slot1_probe_result(
+        classify_slot1_probe_result(
             before_slot1_item="木板",
             before_queue_count=1,
             after_slot1_item="木板",
@@ -270,7 +270,7 @@ def test_classify_slot1_probe_result_boundaries() -> None:
     )
     # 无法重匹配但队列未减且第 1 槽仍有 >5s 倒计时 -> non_instant
     assert (
-        _classify_slot1_probe_result(
+        classify_slot1_probe_result(
             before_slot1_item="木板",
             before_queue_count=1,
             after_slot1_item=None,
@@ -281,7 +281,7 @@ def test_classify_slot1_probe_result_boundaries() -> None:
     )
     # 队列总数减少（防 [淡水, 淡水] -> [淡水] 前个秒产走掉后个同名顶上误判）-> skip
     assert (
-        _classify_slot1_probe_result(
+        classify_slot1_probe_result(
             before_slot1_item="淡水",
             before_queue_count=2,
             after_slot1_item="淡水",
@@ -292,7 +292,7 @@ def test_classify_slot1_probe_result_boundaries() -> None:
     )
     # 第 1 槽换人或消失 -> skip（绝不判秒产！）
     assert (
-        _classify_slot1_probe_result(
+        classify_slot1_probe_result(
             before_slot1_item="淡水",
             before_queue_count=2,
             after_slot1_item="海藻泥",
@@ -302,7 +302,7 @@ def test_classify_slot1_probe_result_boundaries() -> None:
         == "skip"
     )
     assert (
-        _classify_slot1_probe_result(
+        classify_slot1_probe_result(
             before_slot1_item="淡水",
             before_queue_count=1,
             after_slot1_item=None,
@@ -313,7 +313,7 @@ def test_classify_slot1_probe_result_boundaries() -> None:
     )
     # 无法重匹配且无长倒计时 -> skip
     assert (
-        _classify_slot1_probe_result(
+        classify_slot1_probe_result(
             before_slot1_item="木板",
             before_queue_count=1,
             after_slot1_item=None,
@@ -352,7 +352,7 @@ def test_record_first_pass_scan_syncs_hud_seven_basic_materials_to_stock() -> No
         FactoryDailyCalibration("day"),
         FactoryDynamicProgress(),
     )
-    _record_first_pass_building_scan_fac(
+    record_first_pass_building_scan_fac(
         _Ctx(),  # type: ignore[arg-type]
         state,
         official_name="海水提取厂",
@@ -787,7 +787,7 @@ def test_produce_visual_slot_occupancy_triggers_2_5s_probe_before_countdown_fade
 
     harness.bundle.ocr._resolver = _ocr_visual
 
-    outcome, obs_flag, ev = _try_click_produce_once_fac(
+    outcome, obs_flag, ev = try_click_produce_once_fac(
         ctx,
         official_name="海水提取厂",
         node=node,
@@ -1235,7 +1235,7 @@ def test_pre_queue_non_empty_never_classifies_instant_even_with_claimable_and_sh
 
     harness.bundle.ocr._resolver = _ocr_bread_claimable_while_queuing_alcohol
 
-    outcome, obs_flag, ev = _try_click_produce_once_fac(
+    outcome, obs_flag, ev = try_click_produce_once_fac(
         ctx,
         official_name="农作物厨房",
         node=node,
@@ -1289,7 +1289,7 @@ def test_empty_queue_stale_claimable_bubble_classifies_long_even_without_countdo
 
     harness.bundle.ocr._resolver = _ocr_stale_claimable_still_in_queue
 
-    outcome, obs_flag, ev = _try_click_produce_once_fac(
+    outcome, obs_flag, ev = try_click_produce_once_fac(
         ctx,
         official_name="材料厂",
         node=node,
@@ -3007,7 +3007,7 @@ def test_non_empty_slot1_5s_probe_respects_real_clock_including_capture_overhead
     import numpy as np
 
     from backend.engine.factory_progress_bridge import resolve_factory_progress_state
-    from backend.engine.modules.island.factory import _probe_and_drain_non_empty_slot1_fac
+    from backend.engine.modules.island.factory import probe_and_drain_non_empty_slot1_fac
 
     rng = np.random.default_rng(3101)
     pat_clay = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
@@ -3062,7 +3062,7 @@ def test_non_empty_slot1_5s_probe_respects_real_clock_including_capture_overhead
         sidebar_expanded=False,
     )
     t0 = harness.bundle.clock.monotonic()
-    res = _probe_and_drain_non_empty_slot1_fac(
+    res = probe_and_drain_non_empty_slot1_fac(
         harness.ctx,
         fp,
         frame=init_frame,

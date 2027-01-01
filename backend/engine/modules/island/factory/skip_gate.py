@@ -25,12 +25,12 @@ from backend.engine.recipe_dag import (
 )
 from backend.engine.scheduling_projector import SchedulingProjection
 from backend.engine.modules.island.factory.ledger_sync import (
-    _enrich_instant_items_from_daily_fac,
-    _has_ingredients_fac,
-    _merge_hud_basic_materials_into_inventory_fac,
-    _resolve_effective_instant_items,
-    _resolve_factory_snapshots_fac,
-    _resolve_unlocked_items_by_building_fac,
+    enrich_instant_items_from_daily_fac,
+    has_ingredients_fac,
+    merge_hud_basic_materials_into_inventory_fac,
+    resolve_effective_instant_items,
+    resolve_factory_snapshots_fac,
+    resolve_unlocked_items_by_building_fac,
     compute_earliest_factory_wakeup_ms,
     extract_farm_seed_demands,
     extract_order_demands_and_priorities,
@@ -95,7 +95,7 @@ def _has_special_building_pending_work(
             free_slots = max(0, int(bldg_snap.free_slots))
 
         if special_name == "选种厂":
-            unlocked_map = _resolve_unlocked_items_by_building_fac(ctx)
+            unlocked_map = resolve_unlocked_items_by_building_fac(ctx)
             unlocked_seeds = unlocked_map.get(
                 "选种厂"
             ) or state.daily.unlocked_items_by_building.get("选种厂")
@@ -106,8 +106,8 @@ def _has_special_building_pending_work(
                 and ctx.recipes.get(k) is not None
                 and ctx.recipes[k].building_official == "选种厂"
             }
-            _, _, eff_inst_sf = _resolve_effective_instant_items(ctx)
-            _enrich_instant_items_from_daily_fac(ctx, state, eff_inst_sf)
+            _, _, eff_inst_sf = resolve_effective_instant_items(ctx)
+            enrich_instant_items_from_daily_fac(ctx, state, eff_inst_sf)
             sf_existing_slots: tuple[str, ...] = ()
             sf_slot1_rem_s: float | None = None
             if bldg_dyn is not None and bldg_dyn.queue_slots:
@@ -160,7 +160,7 @@ def _has_special_building_pending_work(
                         if entry.quantity <= 0:
                             continue
                         s_node = ctx.recipes.get(entry.seed)
-                        if s_node is not None and _has_ingredients_fac(s_node, raw_inventory):
+                        if s_node is not None and has_ingredients_fac(s_node, raw_inventory):
                             can_craft_any = True
                             break
                     if can_craft_any:
@@ -219,9 +219,9 @@ def evaluate_produce_skip_decision(
         )
 
     now_ms = ctx.now_ms()
-    stage1_factories = _resolve_factory_snapshots_fac(ctx)
-    _, _, eff_instant = _resolve_effective_instant_items(ctx)
-    _enrich_instant_items_from_daily_fac(ctx, state, eff_instant)
+    stage1_factories = resolve_factory_snapshots_fac(ctx)
+    _, _, eff_instant = resolve_effective_instant_items(ctx)
+    enrich_instant_items_from_daily_fac(ctx, state, eff_instant)
 
     raw_inv: dict[str, int] = dict(state.dynamic.stock)
     for b_snap in stage1_factories.values():
@@ -230,7 +230,7 @@ def evaluate_produce_skip_decision(
     if ctx.ledger is not None:
         for it, qty in ctx.ledger.stock.items():
             raw_inv[it] = max(0, int(qty))
-    _merge_hud_basic_materials_into_inventory_fac(ctx, raw_inv)
+    merge_hud_basic_materials_into_inventory_fac(ctx, raw_inv)
 
     in_prog: dict[str, int] = (
         dict(ctx.ledger.in_progress) if ctx.ledger is not None else {}

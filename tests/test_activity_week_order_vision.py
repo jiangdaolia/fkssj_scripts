@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import pytest
 
-from backend.engine.modules.activity._week_order_vision import (
+from backend.engine.modules.activity.week_order.vision import (
     WEEK_ORDER_GRAND_PRIZE_BADGE_ROI,
     WEEK_ORDER_GRAND_PRIZE_PT,
     WEEK_ORDER_GRAND_PRIZE_ROI,

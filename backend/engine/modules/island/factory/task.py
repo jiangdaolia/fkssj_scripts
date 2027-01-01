@@ -41,24 +41,24 @@ from backend.engine.modules.island.factory.layout import (
     DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S,
     FACT_BASIC_FIXED_REDUCTION,
     FACT_FACTORY_SNAPSHOT,
-    _STAGE1_CAMERA_RESET_KEY,
+    STAGE1_CAMERA_RESET_KEY,
 )
 from backend.engine.recipe_dag import normalize_factory_to_official
 from backend.engine.modules.island.factory.ledger_sync import (
-    _enrich_instant_items_from_daily_fac,
-    _factory_execute_guard,
-    _factory_human_yield_guard,
-    _resolve_effective_instant_items,
-    _resolve_factory_snapshots_fac,
-    _resolve_projection_fac,
-    _sync_factory_daily_calibration_fac,
+    enrich_instant_items_from_daily_fac,
+    factory_execute_guard,
+    factory_human_yield_guard,
+    resolve_effective_instant_items,
+    resolve_factory_snapshots_fac,
+    resolve_projection_fac,
+    sync_factory_daily_calibration_fac,
     resolve_schedulable_factory_snapshots,
 )
 from backend.engine.modules.island.factory.loop import execute_unified_factory_produce
 from backend.engine.modules.island.factory.navigation import (
-    _ensure_stage1_camera_reset_fac,
-    _open_start_factory_common,
-    _withdraw_factory_panel_common,
+    ensure_stage1_camera_reset_fac,
+    open_start_factory_common,
+    withdraw_factory_panel_common,
 )
 from backend.engine.modules.island.factory.skip_gate import evaluate_produce_skip_decision
 from backend.engine.modules.island.hud_facts import HudBaselineFactProvider
@@ -146,7 +146,7 @@ class FactoryProduceTask(BaseAutonomousTask):
     descriptor: TaskDescriptor = _FACTORY_PRODUCE_DESCRIPTOR
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
-        fac_cfg = _resolve_projection_fac(view).factory
+        fac_cfg = resolve_projection_fac(view).factory
         if not fac_cfg.enabled:
             return TaskEligibility.disabled("网页配置工厂总开关未开启")
         if not fac_cfg.produce_enabled:
@@ -341,7 +341,7 @@ class FactoryProduceTask(BaseAutonomousTask):
             )
         return None
 
-    @_factory_human_yield_guard
+    @factory_human_yield_guard
     async def enter(
         self,
         ctx: TaskExecutionContext,
@@ -350,7 +350,7 @@ class FactoryProduceTask(BaseAutonomousTask):
     ) -> EntryVerificationResult:
         _ = session
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
-        proj = _resolve_projection_fac(ctx)
+        proj = resolve_projection_fac(ctx)
         fac_proj = proj.factory
         if not fac_proj.enabled or not fac_proj.produce_enabled:
             return EntryVerificationResult.failed(
@@ -358,9 +358,9 @@ class FactoryProduceTask(BaseAutonomousTask):
             )
 
         state = resolve_factory_progress_state(ctx)
-        _sync_factory_daily_calibration_fac(ctx, state)
-        _, _, eff_instant = _resolve_effective_instant_items(ctx)
-        _enrich_instant_items_from_daily_fac(ctx, state, eff_instant)
+        sync_factory_daily_calibration_fac(ctx, state)
+        _, _, eff_instant = resolve_effective_instant_items(ctx)
+        enrich_instant_items_from_daily_fac(ctx, state, eff_instant)
         if ctx.ledger is not None:
             ctx.ledger.set_inventory_snapshot(effective_instant_items=eff_instant)
 
@@ -368,7 +368,7 @@ class FactoryProduceTask(BaseAutonomousTask):
         # 第 0 步：0 点击跳过预判与定点唤醒点推算（先于截帧与进场点击，确保满槽/未到期严格 0 截帧 0 点击）
         skip_check = evaluate_produce_skip_decision(ctx, state, proj=proj)
         if skip_check.should_skip:
-            stage1_factories = _resolve_factory_snapshots_fac(ctx)
+            stage1_factories = resolve_factory_snapshots_fac(ctx)
             schedulable_snaps = resolve_schedulable_factory_snapshots(
                 stage1_factories,
                 proj=proj,
@@ -400,9 +400,9 @@ class FactoryProduceTask(BaseAutonomousTask):
             except RuntimeError:
                 pass
 
-        camera_reset_was_cached = bool(ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY))
-        _ensure_stage1_camera_reset_fac(ctx)
-        frame, official_name, level, raw_title = _open_start_factory_common(
+        camera_reset_was_cached = bool(ctx.get_module_output(STAGE1_CAMERA_RESET_KEY))
+        ensure_stage1_camera_reset_fac(ctx)
+        frame, official_name, level, raw_title = open_start_factory_common(
             ctx, stage_prefix="task_produce"
         )
         # 镜头缓存漂移兜底：若本次跳过了装备厂镜头复位且点空（未打开任何工厂面板），
@@ -412,9 +412,9 @@ class FactoryProduceTask(BaseAutonomousTask):
             and not str(raw_title or "").strip()
             and camera_reset_was_cached
         ):
-            ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
-            _ensure_stage1_camera_reset_fac(ctx)
-            frame, official_name, level, raw_title = _open_start_factory_common(
+            ctx.set_module_output(STAGE1_CAMERA_RESET_KEY, False)
+            ensure_stage1_camera_reset_fac(ctx)
+            frame, official_name, level, raw_title = open_start_factory_common(
                 ctx, stage_prefix="task_produce_after_reset"
             )
         if official_name is None:
@@ -443,7 +443,7 @@ class FactoryProduceTask(BaseAutonomousTask):
             },
         )
 
-    @_factory_execute_guard
+    @factory_execute_guard
     async def execute(
         self,
         ctx: TaskExecutionContext,
@@ -472,7 +472,7 @@ class FactoryProduceTask(BaseAutonomousTask):
             task_id=self.descriptor.task_id,
         )
 
-    @_factory_human_yield_guard
+    @factory_human_yield_guard
     async def withdraw(
         self,
         ctx: TaskExecutionContext,
@@ -481,7 +481,7 @@ class FactoryProduceTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        _withdraw_factory_panel_common(
+        withdraw_factory_panel_common(
             ctx,
             shortage_label="task:factory:recover_shortage",
             close_label="task_produce:close_factory_panel",

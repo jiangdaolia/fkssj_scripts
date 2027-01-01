@@ -980,9 +980,9 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
         demand_table=demand_table,
         fact_store=FactStore(),
     )
-    from backend.engine.modules.island.factory.ledger_sync import _factory_loop_direction
+    from backend.engine.modules.island.factory.ledger_sync import factory_loop_direction
 
-    assert _factory_loop_direction(ctx) == "prev"
+    assert factory_loop_direction(ctx) == "prev"
     await ctx.hydrate_persisted_state()
 
     # --- 第 1 趟（单原子工厂建账）：首击补点+备选入口、左箭头闭环、11 个绿格(含上滑第3行)逐格建账、6 槽去绿底自匹配 ---
