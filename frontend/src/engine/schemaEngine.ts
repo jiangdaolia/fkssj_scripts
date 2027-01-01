@@ -1074,7 +1074,48 @@ export function migrateAndNormalizeDraftConfig(
     deleteWildcardParts(data, depPattern.split('.'))
   }
 
-  const merged = mergeWithDefaults(SCHEMA_DEFAULTS, data) as Record<string, any>
+  const mergedRaw = mergeWithDefaults(SCHEMA_DEFAULTS, data) as Record<string, any>
+  // 仅保留默认树已知的顶层命名空间，剔除根级未知残留键（与后端 normalizer.py 一致）
+  const merged: Record<string, any> = {}
+  for (const key of Object.keys(SCHEMA_DEFAULTS)) {
+    if (key in mergedRaw) merged[key] = mergedRaw[key]
+  }
+
+  // 规则 3：英雄委任优先级仅保留已知项、保序去重并补齐剩余默认项（与后端 sync.py 一致）
+  const defaultAppointPriority: unknown[] = Array.isArray(SCHEMA_DEFAULTS.hero?.appointPriority)
+    ? SCHEMA_DEFAULTS.hero.appointPriority
+    : []
+  if (defaultAppointPriority.length > 0 && Array.isArray(merged.hero?.appointPriority)) {
+    const validSet = new Set(defaultAppointPriority)
+    const validAp: unknown[] = []
+    for (const item of merged.hero.appointPriority) {
+      if (validSet.has(item) && !validAp.includes(item)) {
+        validAp.push(item)
+      }
+    }
+    for (const item of defaultAppointPriority) {
+      if (!validAp.includes(item)) {
+        validAp.push(item)
+      }
+    }
+    merged.hero.appointPriority = validAp
+  }
+
+  // 规则 4：城战舰队指令结构存在时，将 null 城市列表与跟随玩家名归一为空容器/空串（与后端 sync.py 一致）
+  const cwFleets = merged.world?.cityWar?.fleets
+  if (Array.isArray(cwFleets)) {
+    for (const fleet of cwFleets) {
+      if (fleet && typeof fleet === 'object' && Array.isArray(fleet.orders)) {
+        for (const order of fleet.orders) {
+          if (order && typeof order === 'object') {
+            if (order.cityIds == null) order.cityIds = []
+            if (order.excludeCityIds == null) order.excludeCityIds = []
+            if (order.followPlayer == null) order.followPlayer = ''
+          }
+        }
+      }
+    }
+  }
 
   // 声明式锁定字段强兜底（如原子工厂闭环下永久锁定开启的 gain / produce）
   for (const field of ALL_SCHEMA_FIELDS) {
