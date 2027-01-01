@@ -332,6 +332,12 @@ class VisionTemplateStore:
             tmp_path = target_path.with_suffix(".png.tmp")
             tmp_path.write_bytes(encoded.tobytes())
             tmp_path.replace(target_path)
+            self._persist_item_manifest_entry(
+                target_dir,
+                item_name=clean_name,
+                filename=target_path.name,
+                reference_panel=reference_panel,
+            )
 
         tpl = ItemTemplate(
             name=clean_name,
@@ -346,6 +352,32 @@ class VisionTemplateStore:
         )
         self._items[clean_name] = tpl
         return tpl
+
+    def _persist_item_manifest_entry(
+        self,
+        items_dir: Path,
+        *,
+        item_name: str,
+        filename: str,
+        reference_panel: str,
+    ) -> None:
+        """原子更新覆盖层 items/manifest.yaml 中的物品来源元数据（如 reference_panel）。"""
+        manifest_path = items_dir / "manifest.yaml"
+        existing = _read_yaml_mapping(manifest_path) if manifest_path.is_file() else {}
+        manifest_data: dict[str, Any] = dict(existing)
+        manifest_data.setdefault("schemaVersion", 1)
+        raw_items = manifest_data.get("items")
+        items_map: dict[str, Any] = dict(raw_items) if isinstance(raw_items, Mapping) else {}
+        entry = dict(items_map.get(item_name, {})) if isinstance(items_map.get(item_name), Mapping) else {}
+        entry["file"] = filename
+        entry["reference_panel"] = reference_panel
+        items_map[item_name] = entry
+        manifest_data["items"] = items_map
+
+        rendered = yaml.safe_dump(manifest_data, allow_unicode=True, sort_keys=False)
+        tmp_manifest = manifest_path.with_suffix(".yaml.tmp")
+        tmp_manifest.write_text(rendered, encoding="utf-8")
+        tmp_manifest.replace(manifest_path)
 
     def get_bubble_template(self, name: str = "building_bubble") -> BubbleTemplate:
         if name not in self._bubbles:

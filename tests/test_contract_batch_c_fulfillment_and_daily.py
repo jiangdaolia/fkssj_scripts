@@ -1763,6 +1763,7 @@ def _build_resident_harness(
             "resident": {
                 "enabled": True,
                 "dailyCap": daily_cap,
+                "stockThreshold": 0,
                 "blockedMaterials": ["酒精"],
                 "skipProductionRequiredOrders": False,
             },
@@ -1868,8 +1869,8 @@ def _make_resident_scenario() -> TaskContractScenario:
             harness=harness,
             inject_facts=base_facts,
             inject_stock=base_stock,
-            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-            expected_finish_scope=FinishScope.CYCLE,
+            expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+            expected_finish_scope=None,
             expect_made_progress=False,
         )
 

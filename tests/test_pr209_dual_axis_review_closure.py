@@ -698,7 +698,7 @@ async def test_note_5_resident_and_guild_wait_summary_accurate_when_demand_write
     assert h_res.ctx.demand_table is not None
     assert not h_res.ctx.demand_table.has_source("island.resident:deliver")
     assert "已登记模块需求表" not in rep_res.outcome.wait_summary
-    assert "未启用需求写表" in rep_res.outcome.wait_summary
+    assert "冷却" in rep_res.outcome.wait_summary or "重检间隔" in rep_res.outcome.wait_summary
 
     # --- 2) 联盟募兵：orderShortageMode="aid"（decompose_shortage_to_factory=False） ---
     f_cities = _make_alliance_cities_frame(tpl_store, has_recommended_city=True)

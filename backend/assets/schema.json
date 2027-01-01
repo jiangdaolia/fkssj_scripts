@@ -202,7 +202,7 @@
       },
       "resident": {
         "enabled": false,
-        "orderReward": false,
+        "orderReward": true,
         "blockedMaterials": [],
         "skipMetalOrders": false,
         "stockThreshold": 10,
@@ -3848,7 +3848,7 @@
               "min": 0,
               "max": 500,
               "precision": 0,
-              "tooltip": "提交后，每种所需材料的剩余库存都必须严格大于此值（例如默认 10 表示提交后至少剩余 11）；等于或低于阈值时留待手动提交且不触发排产备料。0 表示不额外限制（够交即提交）。",
+              "tooltip": "提交后，每种所需材料的剩余库存都必须不少于此值（>=，例如默认 10 表示提交后至少剩余 10）；少于阈值（含缺货）时直接执行单槽免费刷新换新单，不再写入模块需求表。0 表示不额外限制（够交即提交）。",
               "ordinal": 76,
               "storage": "desiredConfig",
               "visibility": {
@@ -3863,7 +3863,7 @@
               "search": {
                 "label": "库存阈值",
                 "breadcrumb": "基地 › 居民需求",
-                "text": "库存阈值 基地 › 居民需求 提交后,每种所需材料的剩余库存都必须严格大于此值(例如默认 10 表示提交后至少剩余 11);等于或低于阈值时留待手动提交且不触发排产备料。0 表示不额外限制(够交即提交)。 island.resident.stockthreshold"
+                "text": "库存阈值 基地 › 居民需求 提交后,每种所需材料的剩余库存都必须不少于此值(>=,例如默认 10 表示提交后至少剩余 10);少于阈值(含缺货)时直接执行单槽免费刷新换新单,不再写入模块需求表。0 表示不额外限制(够交即提交)。 island.resident.stockthreshold"
               }
             },
             {
@@ -3969,7 +3969,7 @@
               "section": "居民需求",
               "sectionNote": "Lv.2 解锁",
               "kind": "number",
-              "tooltip": "今日已满足达到这个数就不再满足，0 表示不限制。",
+              "tooltip": "今日已满足达到这个数就不再满足；游戏原生最高上限为 40（0 表示沿用默认上限 40，设为大于 0 且小于 40 的正整数时按更低上限提前停跑）。",
               "when": [
                 "island.resident.enabled"
               ],
@@ -3977,7 +3977,7 @@
               "min": 0,
               "max": 999,
               "precision": 0,
-              "placeholder": "0，不限制",
+              "placeholder": "0，默认上限 40",
               "ordinal": 80,
               "storage": "desiredConfig",
               "visibility": {
@@ -3992,7 +3992,7 @@
               "search": {
                 "label": "每日满足上限",
                 "breadcrumb": "基地 › 居民需求",
-                "text": "每日满足上限 基地 › 居民需求 今日已满足达到这个数就不再满足,0 表示不限制。 island.resident.dailycap"
+                "text": "每日满足上限 基地 › 居民需求 今日已满足达到这个数就不再满足;游戏原生最高上限为 40(0 表示沿用默认上限 40,设为大于 0 且小于 40 的正整数时按更低上限提前停跑)。 island.resident.dailycap"
               }
             },
             {
@@ -4002,7 +4002,7 @@
               "section": "居民需求",
               "sectionNote": "Lv.2 解锁",
               "kind": "switch",
-              "tooltip": "",
+              "tooltip": "默认开启：自动检测并免费领取顶部「今日满足需求」多阶段里程碑外卖袋奖励（含阶段达标推进与 40/40 最终奖励），并自动关闭「恭喜获得」结算层。",
               "when": [
                 "island.resident.enabled"
               ],
@@ -4017,11 +4017,11 @@
                   }
                 ]
               },
-              "default": false,
+              "default": true,
               "search": {
                 "label": "自动领取进度奖励",
                 "breadcrumb": "基地 › 居民需求",
-                "text": "自动领取进度奖励 基地 › 居民需求 island.resident.orderreward"
+                "text": "自动领取进度奖励 基地 › 居民需求 默认开启:自动检测并免费领取顶部今日满足需求多阶段里程碑外卖袋奖励(含阶段达标推进与 40/40 最终奖励),并自动关闭恭喜获得结算层。 island.resident.orderreward"
               }
             }
           ]

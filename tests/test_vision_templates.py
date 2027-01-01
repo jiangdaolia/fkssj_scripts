@@ -177,3 +177,55 @@ def test_template_store_rejects_invalid_calibration_or_missing_forbidden_zones(
     )
     with pytest.raises(ValueError, match="Invalid rect x bounds"):
         VisionTemplateStore(override_dir=bad_anchor_override)
+
+
+def test_register_learned_item_template_persists_reference_panel_manifest_across_restart(
+    tmp_path: Path,
+) -> None:
+    """热写入覆盖目录必须同步原子落盘 manifest.yaml 中的 reference_panel，确保跨重启尺度保真与升级可追溯。"""
+    from backend.vision.templates import VisionTemplateStore
+
+    override_dir = tmp_path / "vision-overrides"
+    store = VisionTemplateStore(override_dir=override_dir)
+
+    resident_rgba = np.zeros((128, 128, 4), dtype=np.uint8)
+    cv2.circle(resident_rgba, (64, 64), 32, (40, 140, 230, 255), -1)
+    cv2.circle(resident_rgba, (64, 64), 32, (20, 20, 20, 255), 3)
+
+    other_rgba = np.zeros((142, 142, 4), dtype=np.uint8)
+    cv2.rectangle(other_rgba, (36, 36), (106, 106), (90, 180, 110, 255), -1)
+
+    tpl = store.register_learned_item_template(
+        "南瓜", resident_rgba, reference_panel="resident", persist=True
+    )
+    assert tpl.reference_panel == "resident"
+    assert tpl.alpha_mask is not None
+    store.register_learned_item_template(
+        "银锭", other_rgba, reference_panel="factory", persist=True
+    )
+
+    manifest_path = override_dir / "items" / "manifest.yaml"
+    assert manifest_path.is_file()
+    assert (override_dir / "items" / "南瓜.png").is_file()
+
+    # 模拟进程重启后重新加载覆盖层：南瓜必须仍保持 reference_panel="resident"
+    reloaded = VisionTemplateStore(override_dir=override_dir)
+    reloaded_pumpkin = reloaded.get_item_template("南瓜")
+    assert reloaded_pumpkin.source == "override"
+    assert reloaded_pumpkin.reference_panel == "resident"
+    assert reloaded_pumpkin.alpha_mask is not None
+    assert reloaded.get_item_template("银锭").reference_panel == "factory"
+
+    # 工厂高清模板覆盖升级同名物品后，manifest 必须同步更新为 "factory" 且保留其他物品条目
+    hi_res_rgba = np.zeros((142, 142, 4), dtype=np.uint8)
+    cv2.circle(hi_res_rgba, (71, 71), 42, (35, 130, 245, 255), -1)
+    reloaded.register_learned_item_template(
+        "南瓜", hi_res_rgba, reference_panel="factory", persist=True
+    )
+
+    reloaded_again = VisionTemplateStore(override_dir=override_dir)
+    upgraded = reloaded_again.get_item_template("南瓜")
+    assert upgraded.reference_panel == "factory"
+    assert upgraded.image_bgr.shape[:2] == (142, 142)
+    assert reloaded_again.get_item_template("银锭").reference_panel == "factory"
+

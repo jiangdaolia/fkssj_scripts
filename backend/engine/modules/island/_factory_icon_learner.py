@@ -17,6 +17,9 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.modules.island._vision_helpers import (
+    should_persist_learned_item_template,
+)
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.vision.calibration import crop_ref
 
@@ -115,7 +118,7 @@ def is_item_icon_missing(
     ctx: TaskExecutionContext | CycleContext,
     item_name: str,
 ) -> bool:
-    """判断指定官方物品名在当前视觉模板库中是否尚未拥有透明底 RGBA 图标。"""
+    """判断指定官方物品名是否缺失工厂高清透明底 RGBA 图标（含允许覆盖升级来自居民面板的低清模板）。"""
     clean_name = str(item_name or "").strip()
     if not clean_name or clean_name not in DEFAULT_RECIPE_CATALOG:
         return False
@@ -128,7 +131,9 @@ def is_item_icon_missing(
         tpl = store.get_item_template(clean_name)
     except Exception:
         return True
-    return getattr(tpl, "alpha_mask", None) is None
+    if getattr(tpl, "alpha_mask", None) is None:
+        return True
+    return str(getattr(tpl, "reference_panel", "factory")) == "resident"
 
 
 def maybe_learn_factory_item_icon(
@@ -136,7 +141,7 @@ def maybe_learn_factory_item_icon(
     frame_bgr: np.ndarray | None,
     item_name: str,
 ) -> bool:
-    """当工厂详情卡已选中 `item_name` 且图标库尚未收录其 RGBA 模板时，安全抽取并热注册。"""
+    """当工厂详情卡已选中 `item_name` 且图标库尚未收录其工厂高清 RGBA 模板时，安全抽取并热注册。"""
     if getattr(ctx, "dry_run", False):
         return False
     clean_name = str(item_name or "").strip()
@@ -145,15 +150,6 @@ def maybe_learn_factory_item_icon(
     store = _resolve_template_store(ctx)
     if store is None or not hasattr(store, "register_learned_item_template"):
         return False
-    ports = getattr(ctx, "ports", None)
-    # 离线虚拟时钟 / 合成帧夹具避免向本机 data/vision-overrides/ 落盘脏文件
-    is_offline_fixture = bool(
-        ports is not None
-        and (
-            hasattr(ports.window, "_frames")
-            or bool(getattr(getattr(ports, "clock", None), "is_virtual", False))
-        )
-    )
     rgba = extract_factory_preview_rgba(frame_bgr)
     if rgba is None:
         return False
@@ -162,7 +158,7 @@ def maybe_learn_factory_item_icon(
             clean_name,
             rgba,
             reference_panel="factory",
-            persist=not is_offline_fixture,
+            persist=should_persist_learned_item_template(ctx, store),
         )
     except Exception:
         return False

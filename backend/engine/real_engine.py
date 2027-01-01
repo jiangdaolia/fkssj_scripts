@@ -142,6 +142,7 @@ from backend.engine.three_module_loop import (
     resolve_earliest_league_hangup_due_ms,
     resolve_earliest_museum_due_ms,
     resolve_earliest_radar_due_ms,
+    resolve_earliest_resident_due_ms,
 )
 from backend.engine.wave_log_tracker import (
     WaveLogTracker,
@@ -1377,6 +1378,23 @@ class RealExecutionEngine:
             now_ms=now_ms,
         )
 
+    def _resolve_resident_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="island.resident",
+            task_id="island.resident:deliver",
+        )
+        if not allowed:
+            return None
+        return resolve_earliest_resident_due_ms(
+            session.modular_ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
     def _resolve_independent_group_wake_ms(
         self,
         session: _RealAccountSession,
@@ -1553,6 +1571,11 @@ class RealExecutionEngine:
             )
             if earliest_floater_ms is not None and int(earliest_floater_ms) > now_ms:
                 candidates.append(int(earliest_floater_ms))
+            earliest_resident_ms = self._resolve_resident_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if earliest_resident_ms is not None and int(earliest_resident_ms) > now_ms:
+                candidates.append(int(earliest_resident_ms))
             if candidates:
                 t_regular = min(candidates)
             else:
@@ -1661,6 +1684,9 @@ class RealExecutionEngine:
             earliest_floater_ms = self._resolve_floater_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_resident_ms = self._resolve_resident_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             next_wake_at, _source = compute_shortest_production_wake_at_ms(
                 now_ms=now_ms,
                 earliest_production_ms=earliest_factory_ms,
@@ -1683,6 +1709,7 @@ class RealExecutionEngine:
                 earliest_homeland_workshop_ms=earliest_homeland_ms,
                 earliest_radar_ms=earliest_radar_ms,
                 earliest_floater_ms=earliest_floater_ms,
+                earliest_resident_ms=earliest_resident_ms,
             )
             t_regular = next_wake_at
             wake_kind = "regular"
@@ -1729,6 +1756,7 @@ class RealExecutionEngine:
         arena_due = self._resolve_arena_sweep_earliest_due_ms(session, now_ms=now_ms)
         homeland_due = self._resolve_homeland_workshop_earliest_due_ms(session, now_ms=now_ms)
         radar_due = self._resolve_radar_earliest_due_ms(session, now_ms=now_ms)
+        resident_due = self._resolve_resident_earliest_due_ms(session, now_ms=now_ms)
         production_candidates = [
             int(ts)
             for ts in (
@@ -1746,6 +1774,7 @@ class RealExecutionEngine:
                 arena_due,
                 homeland_due,
                 radar_due,
+                resident_due,
             )
             if ts is not None
         ]

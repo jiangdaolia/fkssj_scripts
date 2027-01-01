@@ -183,17 +183,19 @@ class GuildFulfillmentResult:
 
 @dataclass(frozen=True)
 class ResidentOrderRecord:
-    """单笔居民订单的零点击识别与交付/跳过记录。"""
+    """单笔居民订单的零点击识别与交付/刷新/冷却记录。"""
 
     slot_index: int
     items: tuple[tuple[str | None, int, int], ...] = ()
     submitted: bool = False
     skipped_reason: str = ""
+    state: str = ""
+    refresh_at_ms: int | None = None
 
 
 @dataclass(frozen=True)
 class ResidentFulfillmentResult:
-    """阶段 2 居民订单（仅耗自由库存、零冷却连交重扫）履约结果。"""
+    """居民订单四槽提交、免费刷新、多阶段领奖与最小冷却唤醒履约结果（ADR-0038）。"""
 
     enabled: bool
     submitted_count: int = 0
@@ -203,6 +205,12 @@ class ResidentFulfillmentResult:
     unmet_demands: dict[str, int] = field(default_factory=dict)
     records: tuple[ResidentOrderRecord, ...] = ()
     shortage_modal_dismissed: int = 0
+    refreshed_count: int = 0
+    next_due_at_ms: int | None = None
+    slot_refresh_at_ms: dict[int, int] = field(default_factory=dict)
+    wake_fallback_used: bool = False
+    stage_progress: tuple[int, int] | None = None
+    milestones_claimed: int = 0
 
 
 @dataclass(frozen=True)

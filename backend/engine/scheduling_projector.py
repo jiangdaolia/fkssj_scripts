@@ -205,6 +205,17 @@ class TradeOrderProjection:
     daily_load_limit: int
 
 
+DEFAULT_RESIDENT_NATIVE_DAILY_CAP: int = 40
+
+
+def resolve_effective_resident_daily_cap(configured_daily_cap: int) -> int:
+    """将居民订单配置的 `dailyCap` 折算为生效上限：游戏原生最高 40，仅正数且 `< 40` 时提前截断。"""
+    cap = max(0, int(configured_daily_cap))
+    if 0 < cap < DEFAULT_RESIDENT_NATIVE_DAILY_CAP:
+        return cap
+    return DEFAULT_RESIDENT_NATIVE_DAILY_CAP
+
+
 @dataclass(frozen=True)
 class ResidentOrderProjection:
     """居民订单投影。"""
@@ -217,6 +228,7 @@ class ResidentOrderProjection:
     skip_metal_orders: bool
     skip_production_required_orders: bool
     blocked_materials: tuple[str, ...]
+    effective_daily_cap: int = DEFAULT_RESIDENT_NATIVE_DAILY_CAP
 
 
 @dataclass(frozen=True)
@@ -304,6 +316,9 @@ class SchedulingProjection:
             },
             "resident": {
                 "enabled": self.resident.enabled,
+                "orderReward": self.resident.order_reward,
+                "configuredDailyCap": self.resident.daily_cap,
+                "effectiveDailyCap": self.resident.effective_daily_cap,
                 "skipProductionRequiredOrders": self.resident.skip_production_required_orders,
                 "skipCropOrders": self.resident.skip_crop_orders,
                 "skipMetalOrders": self.resident.skip_metal_orders,
@@ -842,11 +857,13 @@ def project_scheduling_config(
         for x in (raw_blocked if isinstance(raw_blocked, (list, tuple)) else [])
         if str(x).strip()
     )
+    raw_resident_daily_cap = max(0, _safe_int(resident_cfg.get("dailyCap", 0), 0))
     resident_proj = ResidentOrderProjection(
         enabled=resident_connected and bool(resident_cfg.get("enabled", False)),
-        order_reward=bool(resident_cfg.get("orderReward", False)),
-        daily_cap=max(0, _safe_int(resident_cfg.get("dailyCap", 0), 0)),
-        stock_threshold=max(0, _safe_int(resident_cfg.get("stockThreshold", 0), 0)),
+        order_reward=bool(resident_cfg.get("orderReward", True)),
+        daily_cap=raw_resident_daily_cap,
+        effective_daily_cap=resolve_effective_resident_daily_cap(raw_resident_daily_cap),
+        stock_threshold=max(0, _safe_int(resident_cfg.get("stockThreshold", 10), 10)),
         skip_crop_orders=bool(resident_cfg.get("skipCropOrders", False)),
         skip_metal_orders=bool(resident_cfg.get("skipMetalOrders", False)),
         skip_production_required_orders=bool(
@@ -954,6 +971,7 @@ __all__ = [
     "DEFAULT_NATIVE_STOCK_CAP",
     "DEFAULT_RECIPES_YAML_PATH",
     "DEFAULT_RECIPE_CATALOG",
+    "DEFAULT_RESIDENT_NATIVE_DAILY_CAP",
     "DEFAULT_SEED_FACTORY_QUEUE_CAPACITY",
     "DemandSwitchResolver",
     "FACTORY_OFFICIAL_TO_SHORT",
@@ -987,4 +1005,5 @@ __all__ = [
     "plan_seed_factory_three_tier",
     "predict_instant_craft_items",
     "project_scheduling_config",
+    "resolve_effective_resident_daily_cap",
 ]

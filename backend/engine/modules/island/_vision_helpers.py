@@ -21,6 +21,7 @@ from backend.vision.ports import (
     OperationInterruptedError,
     PlatformPorts,
 )
+from backend.vision.templates import DEFAULT_OVERRIDE_DIR
 
 # 公共安全导航与弹窗关闭坐标（894×1674 基准坐标系，零重叠 9 类付费硬黑名单）
 RED_BACK_PT: tuple[float, float] = (75.0, 1565.0)
@@ -318,6 +319,31 @@ def match_ui_anchor(
     return bool(res is not None and getattr(res, "matched", False))
 
 
+def should_persist_learned_item_template(
+    ctx: TaskExecutionContext | CycleContext,
+    store: Any,
+) -> bool:
+    """决定自学习物品模板是否落盘：干跑禁止落盘；隔离覆盖目录允许落盘；默认目录在离线夹具下禁止落盘。"""
+    if getattr(ctx, "dry_run", False):
+        return False
+    override_dir = getattr(store, "override_dir", None)
+    if override_dir is not None:
+        try:
+            if override_dir.resolve() != DEFAULT_OVERRIDE_DIR.resolve():
+                return True
+        except Exception:
+            pass
+    ports = getattr(ctx, "ports", None)
+    is_offline_fixture = bool(
+        ports is not None
+        and (
+            hasattr(ports.window, "_frames")
+            or bool(getattr(getattr(ports, "clock", None), "is_virtual", False))
+        )
+    )
+    return not is_offline_fixture
+
+
 def sync_daily_ledger_to_ctx(
     ctx: TaskExecutionContext | CycleContext, updated: Mapping[str, Any]
 ) -> None:
@@ -373,6 +399,7 @@ __all__ = [
     "require_ports",
     "safe_click",
     "safe_drag",
+    "should_persist_learned_item_template",
     "sleep_interruptible",
     "sleep_preemptible",
     "sync_daily_ledger_to_ctx",

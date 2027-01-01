@@ -1,14 +1,16 @@
-"""居民订单专属视觉原语、ROI 坐标、活跃页签识别与里程碑宝箱检测（ADR-0031）。"""
+"""居民订单专属视觉原语、实机标定 ROI 坐标、活跃页签识别与里程碑宝箱检测（ADR-0038）。"""
 
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.modules.island._supply_helpers import parse_duration_seconds_optional
 from backend.engine.modules.island._vision_helpers import (
     ocr_roi,
     post_click_settle_s as _settle_s,
@@ -20,10 +22,32 @@ from backend.vision.pipeline import (
     has_red_numerator,
     parse_fraction,
 )
-from backend.vision.ports import CapturedFrame
+from backend.vision.ports import CapturedFrame, OcrLine
+from backend.vision.resident_safety import (
+    RESIDENT_COOLDOWN_HINT_ROI,
+    RESIDENT_COOLDOWN_ORANGE_THRESHOLD,
+    RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI,
+    RESIDENT_COOLDOWN_TIMER_ROI,
+    RESIDENT_HEADER_ROI,
+    RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI,
+    RESIDENT_ITEM_POPUP_BUY_ORANGE_THRESHOLD,
+    RESIDENT_PROGRESS_TITLE_ROI,
+    RESIDENT_REFRESH_BRIGHT_BLUE_THRESHOLD,
+    RESIDENT_REFRESH_BTN_PT,
+    RESIDENT_REFRESH_BTN_ROI,
+    RESIDENT_REFRESH_LABEL_ROI,
+    RESIDENT_REFRESH_WHITE_ARROW_THRESHOLD,
+    RESIDENT_SUBMIT_BTN_ROI,
+    bright_blue_pixel_ratio,
+    has_cooldown_speedup_button_visual,
+    has_free_refresh_button_visual,
+    has_resident_item_popup_visual,
+    orange_pixel_ratio,
+    white_pixel_ratio,
+)
 
 # ---------------------------------------------------------------------------
-# 居民订单专属 ROI 与安全点击坐标（基准 894×1674，严禁点击物品图标，100% 避开 10 类付费硬黑名单）
+# 居民订单专属 ROI 与安全点击坐标（基准 894×1674；已知物品 0 点击，未知物品仅一次性安全点查图标底缘 y=1362，100% 避开 10 类付费硬黑名单）
 # ---------------------------------------------------------------------------
 
 RESIDENT_SHORTCUT_PT: tuple[float, float] = (65.0, 1125.0)
@@ -31,14 +55,12 @@ RESIDENT_SHORTCUT_BADGE_ROI: tuple[int, int, int, int] = (75, 1068, 122, 1118)
 RESIDENT_SHORTCUT_BADGE_GREEN_THRESHOLD: float = 0.08
 
 # 顶部「今日满足需求：X/Y」进度区与外卖袋里程碑宝箱区（y ≈ 645..755）
-RESIDENT_PROGRESS_TITLE_ROI: tuple[int, int, int, int] = (95, 650, 445, 755)
 RESIDENT_MILESTONE_BAG_ROI: tuple[int, int, int, int] = (460, 645, 595, 755)
 RESIDENT_MILESTONE_BAG_PT: tuple[float, float] = (520.0, 705.0)
 RESIDENT_MILESTONE_RED_THRESHOLD: float = 0.08
 
 # 兼容旧符号导出，实际进场验真以 RESIDENT_PROGRESS_TITLE_ROI + RESIDENT_HEADER_ROI 为准
 RESIDENT_PLAZA_TITLE_ROI: tuple[int, int, int, int] = RESIDENT_PROGRESS_TITLE_ROI
-RESIDENT_HEADER_ROI: tuple[int, int, int, int] = (250, 1185, 630, 1255)
 RESIDENT_SLOT_COUNT_ROI: tuple[int, int, int, int] = (62, 1188, 818, 1250)
 
 # 4 位固定并排居民头像页签中心与顶部白托条（用于零点击判定当前选中页签）
@@ -65,28 +87,66 @@ RESIDENT_ITEM_XS_BY_COUNT: dict[int, tuple[int, ...]] = {
 RESIDENT_ICON_CY = 1320
 
 # 底部主按钮（绿「满足TA」 / 蓝「获取物品」）
-RESIDENT_SUBMIT_BTN_ROI: tuple[int, int, int, int] = (342, 1515, 542, 1600)
 # 点击右半区 (505, 1557)，严格避开 factory_auto_produce_vip (x2=480) 与 resident_active_refresh (x1=730)
 RESIDENT_SUBMIT_BTN_PT: tuple[float, float] = (505.0, 1557.0)
+RESIDENT_ICON_HALF_SIZE: int = 64
+RESIDENT_RGBA_MIN_SIMILARITY: float = 0.72
+RESIDENT_RGBA_MIN_MARGIN: float = 0.08
 RESIDENT_TEMPLATE_CCOEFF_MIN: float = 0.45
+RESIDENT_COOLDOWN_WAKE_BUFFER_MS: int = 10_000
+
+# ---------------------------------------------------------------------------
+# ADR-0038 / #325 实机标定基线（21 帧脱敏样本 resident_order_live，基准 894×1674）
+# （免费刷新与冷却禁区坐标已单源上移至 `backend.vision.resident_safety` 并在此复导出）
+# ---------------------------------------------------------------------------
+
+# 未知物品图标一次性安全点查与物品详情浮层标定（1/2/3 件槽位均水平居中固定，底边固定 y≈1240）
+# 图标底缘 y=1362 严格位于 Layer C `shortage_modal_buy_diamond` (y2=1350) 下方 +12px，0 命中 10 类黑名单
+RESIDENT_ITEM_INSPECT_CLICK_Y: float = 1362.0
+RESIDENT_ITEM_INSPECT_CLICK_RADIUS_PX: float = 4.0
+RESIDENT_ITEM_POPUP_FRAME_ROI: tuple[int, int, int, int] = (120, 690, 774, 1245)
+# 顶部官方中文名区（含紧邻 `拥有: N` 作为 Apple Vision 文本基线，5/5 零杂字命中 1/2 行描述浮层）
+RESIDENT_ITEM_POPUP_TITLE_ROI: tuple[int, int, int, int] = (285, 730, 740, 910)
+# 浮层底部绿色「前往获取」避让区与底部危险带（黄色钻石购买禁区由 resident_safety 单源导出）
+RESIDENT_ITEM_POPUP_GOTO_AVOID_ROI: tuple[int, int, int, int] = (475, 1086, 705, 1208)
+RESIDENT_ITEM_POPUP_BOTTOM_HAZARD_ROI: tuple[int, int, int, int] = (120, 1080, 774, 1220)
+# 浮层外上方安全关闭空白区（实测 5/5 一击关闭且远离全部 10 类黑名单与弹窗顶部）
+RESIDENT_ITEM_POPUP_DISMISS_PT: tuple[float, float] = (447.0, 500.0)
 
 _FRACTION_TOKEN_RE = re.compile(r"(\d[\d,，]*)\s*[/／]\s*(\d[\d,，]*)")
 
 
-def _identify_verified_resident_item(
+def resident_item_icon_roi(cx: int) -> tuple[int, int, int, int]:
+    """根据居民订单槽位中心横坐标返回 128×128 图标裁剪 ROI（基准 894×1674）。"""
+    half = RESIDENT_ICON_HALF_SIZE
+    return (int(cx) - half, RESIDENT_ICON_CY - half, int(cx) + half, RESIDENT_ICON_CY + half)
+
+
+def identify_resident_item_in_roi(
     ports: object,
     frame_bgr: np.ndarray,
     icon_roi: tuple[int, int, int, int],
 ) -> str | None:
-    """尽力匹配居民面板图标，并用中心 70% 核 `TM_CCOEFF_NORMED >= 0.45` 二次防误匹配。
+    """采用透明底 RGBA 跨底色匹配识别居民面板物品图标（对齐贸易港口）。
 
-    杜绝浅灰白卡片背景下 `TM_SQDIFF_NORMED` 将生鱼片/木板/卷纸等无关图标误判为「衣服」
-    而污染共享账本库存；模板库未收录的物品安全返回 `None`。
+    - 4 通道透明底模板（`alpha_mask is not None`）经 `OpenCVVisionPipeline` Alpha 掩码多尺度
+      `TM_CCOEFF_NORMED` 配合 `threshold=0.72` 与 `min_margin=0.08` 直接裁决，0 点击跨浅灰白/浅紫底命中；
+    - 仅对旧式无透明通道 3 通道模板保留中心 70% 核 `TM_CCOEFF_NORMED >= 0.45` 二次防误匹配；
+    - 模板库未收录的物品或无关图形安全返回 `None`。
     """
     vision = getattr(ports, "vision", None)
     if vision is None:
         return None
-    match = vision.identify_item_in_roi(frame_bgr, icon_roi, panel="resident")
+    try:
+        match = vision.identify_item_in_roi(
+            frame_bgr,
+            icon_roi,
+            panel="resident",
+            threshold=RESIDENT_RGBA_MIN_SIMILARITY,
+            min_margin=RESIDENT_RGBA_MIN_MARGIN,
+        )
+    except TypeError:
+        match = vision.identify_item_in_roi(frame_bgr, icon_roi, panel="resident")
     if match is None or not getattr(match, "matched", True) or not match.item_name:
         return None
     store = getattr(vision, "template_store", None)
@@ -95,6 +155,8 @@ def _identify_verified_resident_item(
     try:
         tpl_entry = store.get_item_template(match.item_name)
     except Exception:
+        return match.item_name
+    if getattr(tpl_entry, "alpha_mask", None) is not None:
         return match.item_name
     tpl_bgr = getattr(tpl_entry, "image_bgr", None)
     if tpl_bgr is None or tpl_bgr.size == 0 or tpl_bgr.ndim != 3:
@@ -118,6 +180,15 @@ def _identify_verified_resident_item(
     return match.item_name
 
 
+def _identify_verified_resident_item(
+    ports: object,
+    frame_bgr: np.ndarray,
+    icon_roi: tuple[int, int, int, int],
+) -> str | None:
+    """向后兼容别名：委托 `identify_resident_item_in_roi`。"""
+    return identify_resident_item_in_roi(ports, frame_bgr, icon_roi)
+
+
 @dataclass(frozen=True)
 class ResidentOrderSnapshot:
     """居民订单面板当前页签的结构化视觉快照。"""
@@ -127,9 +198,18 @@ class ResidentOrderSnapshot:
     blue_btn: bool
     active_tab: int | None
     progress: tuple[int, int] | None = None
+    in_cooldown: bool = False
+    cooldown_remaining_s: int | None = None
+    item_xs: tuple[int, ...] = ()
 
     def signature(self) -> tuple[object, ...]:
-        return (self.items, self.green_btn, self.blue_btn, self.active_tab)
+        return (
+            self.items,
+            self.green_btn,
+            self.blue_btn,
+            self.active_tab,
+            self.in_cooldown,
+        )
 
 
 def blue_pixel_ratio(roi_bgr: np.ndarray) -> float:
@@ -197,19 +277,30 @@ def resident_submit_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
     return max(wait_s, 0.9)
 
 
+def parse_resident_progress_from_lines(
+    lines: Sequence[OcrLine],
+) -> tuple[int, int] | None:
+    """从顶部进度区 OCR 文本行中解析多阶段进度 `(X, M)`（兼容全角斜杠，过滤超范围噪点）。"""
+    for line in lines:
+        raw_text = str(getattr(line, "text", "") or "").replace("／", "/")
+        frac = parse_fraction(raw_text)
+        if frac is None:
+            continue
+        x, m = frac
+        if 0 <= x <= 200 and 1 <= m <= 200:
+            return x, m
+    return None
+
+
 def parse_resident_progress_fraction(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
 ) -> tuple[int, int] | None:
-    """从顶部「今日满足需求：X/Y」读取当前进度分数（OCR 模糊时安全返回 None）。"""
+    """从顶部「今日满足需求：X/M」读取当前进度分数（OCR 模糊时安全返回 None）。"""
     lines = ocr_roi(
         ctx, frame, RESIDENT_PROGRESS_TITLE_ROI, roi_name="resident_plaza_title"
     )
-    for line in lines:
-        frac = parse_fraction(line.text)
-        if frac is not None and frac[1] > 0:
-            return frac
-    return None
+    return parse_resident_progress_from_lines(lines)
 
 
 def _snap_slot_x(cx_ref: float, total_count: int, fallback_idx: int) -> int:
@@ -223,18 +314,96 @@ def _snap_slot_x(cx_ref: float, total_count: int, fallback_idx: int) -> int:
     return int(round(max(120.0, min(770.0, cx_ref))))
 
 
+def read_resident_cooldown_remaining_s(
+    ctx: TaskExecutionContext | CycleContext,
+    frame: CapturedFrame,
+) -> int | None:
+    """从居民槽位刷新冷却倒计时区 `RESIDENT_COOLDOWN_TIMER_ROI` 解析剩余秒数（不可读返回 None）。"""
+    lines = ocr_roi(
+        ctx,
+        frame,
+        RESIDENT_COOLDOWN_TIMER_ROI,
+        roi_name="resident_cooldown_timer",
+    )
+    text = " ".join(str(ln.text or "").strip() for ln in lines if str(ln.text or "").strip())
+    secs = parse_duration_seconds_optional(text)
+    if secs is None or secs < 0:
+        return None
+    return int(secs)
+
+
+def detect_resident_cooldown_slot(
+    ctx: TaskExecutionContext | CycleContext,
+    frame: CapturedFrame,
+    *,
+    green_btn: bool | None = None,
+    blue_btn: bool | None = None,
+) -> tuple[bool, int | None]:
+    """判定当前居民页签是否处于刷新冷却态，并尽力读取剩余冷却秒数（严格 0 点击）。"""
+    has_refresh_btn = has_free_refresh_button_visual(frame.frame_bgr)
+    if has_cooldown_speedup_button_visual(frame.frame_bgr) and not has_refresh_btn:
+        return True, read_resident_cooldown_remaining_s(ctx, frame)
+
+    if green_btn is None or blue_btn is None:
+        btn_roi = crop_ref(frame.frame_bgr, *RESIDENT_SUBMIT_BTN_ROI)
+        green_btn = green_pixel_ratio(btn_roi) > 0.15
+        blue_btn = blue_pixel_ratio(btn_roi) > 0.15
+
+    if green_btn or blue_btn or has_refresh_btn:
+        return False, None
+
+    hint_lines = ocr_roi(
+        ctx, frame, RESIDENT_COOLDOWN_HINT_ROI, roi_name="resident_cooldown_hint"
+    )
+    hint_text = " ".join(str(ln.text or "").strip() for ln in hint_lines)
+    speedup_lines = ocr_roi(
+        ctx,
+        frame,
+        RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI,
+        roi_name="resident_cooldown_speedup",
+    )
+    speedup_text = " ".join(str(ln.text or "").strip() for ln in speedup_lines)
+    if any(tok in hint_text for tok in ("协商", "倒计时", "冷却")) or "立即完成" in speedup_text:
+        return True, read_resident_cooldown_remaining_s(ctx, frame)
+    return False, None
+
+
 def read_resident_order_snapshot(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
 ) -> ResidentOrderSnapshot:
-    """零点击识别当前居民订单全部槽位的 `<拥有>/<需求>`、红字缺货态、按钮颜色与选中页签。
+    """零点击识别当前居民订单全部槽位的 `<拥有>/<需求>`、红字缺货态、按钮颜色、冷却态与选中页签。
 
-    优先单次整行 OCR `RESIDENT_FRACTION_ROW_ROI`（零重叠、1 次 OCR 读齐 1~3 项）；
-    若离线单测未注册 `resident_fraction_row`，自动回退 `resident_slot_count` + `resident_slot_{i}` 兼容路径。
-    图标模板匹配为尽力而为（未收录进模板库时不阻断提交流程）。
+    优先识别刷新冷却态避免误扫；正常单优先单次整行 OCR `RESIDENT_FRACTION_ROW_ROI`
+    （零重叠、1 次 OCR 读齐 1~3 项）；若离线单测未注册 `resident_fraction_row`，
+    自动回退 `resident_slot_count` + `resident_slot_{i}` 兼容路径。
     """
     ports = require_ports(ctx)
+    btn_roi = crop_ref(frame.frame_bgr, *RESIDENT_SUBMIT_BTN_ROI)
+    green_btn = green_pixel_ratio(btn_roi) > 0.15
+    blue_btn = blue_pixel_ratio(btn_roi) > 0.15
+    active_tab = detect_active_resident_tab(frame.frame_bgr)
+    progress = parse_resident_progress_fraction(ctx, frame)
+
+    in_cooldown, cooldown_remaining_s = detect_resident_cooldown_slot(
+        ctx,
+        frame,
+        green_btn=green_btn,
+        blue_btn=blue_btn,
+    )
+    if in_cooldown:
+        return ResidentOrderSnapshot(
+            items=(),
+            green_btn=False,
+            blue_btn=False,
+            active_tab=active_tab,
+            progress=progress,
+            in_cooldown=True,
+            cooldown_remaining_s=cooldown_remaining_s,
+        )
+
     parsed: list[tuple[str | None, int | None, int | None, bool]] = []
+    parsed_xs: list[int] = []
 
     row_lines = ocr_roi(
         ctx, frame, RESIDENT_FRACTION_ROW_ROI, roi_name="resident_fraction_row"
@@ -281,11 +450,12 @@ def read_resident_order_snapshot(
                 if cx_ref is not None
                 else xs_canon[idx]
             )
-            icon_roi = (sx - 64, RESIDENT_ICON_CY - 64, sx + 64, RESIDENT_ICON_CY + 64)
-            item_name = _identify_verified_resident_item(ports, frame.frame_bgr, icon_roi)
+            icon_roi = resident_item_icon_roi(sx)
+            item_name = identify_resident_item_in_roi(ports, frame.frame_bgr, icon_roi)
             frac_box = (sx - 65, 1378, sx + 65, 1428)
             red = has_red_numerator(crop_ref(frame.frame_bgr, *frac_box))
             parsed.append((item_name, owned, need, red))
+            parsed_xs.append(sx)
     else:
         cnt_lines = ocr_roi(
             ctx, frame, RESIDENT_SLOT_COUNT_ROI, roi_name="resident_slot_count"
@@ -312,8 +482,8 @@ def read_resident_order_snapshot(
 
         xs = RESIDENT_ITEM_XS_BY_COUNT[slot_count]
         for idx, sx in enumerate(xs):
-            icon_roi = (sx - 64, RESIDENT_ICON_CY - 64, sx + 64, RESIDENT_ICON_CY + 64)
-            item_name = _identify_verified_resident_item(ports, frame.frame_bgr, icon_roi)
+            icon_roi = resident_item_icon_roi(sx)
+            item_name = identify_resident_item_in_roi(ports, frame.frame_bgr, icon_roi)
             frac_box = (sx - 65, 1378, sx + 65, 1428)
             frac_lines = ocr_roi(ctx, frame, frac_box, roi_name=f"resident_slot_{idx}")
             frac = parse_fraction("".join(line.text for line in frac_lines))
@@ -321,29 +491,50 @@ def read_resident_order_snapshot(
             owned = frac[0] if frac is not None else None
             need = frac[1] if frac is not None else None
             parsed.append((item_name, owned, need, red))
+            parsed_xs.append(sx)
 
-    btn_roi = crop_ref(frame.frame_bgr, *RESIDENT_SUBMIT_BTN_ROI)
-    green_btn = green_pixel_ratio(btn_roi) > 0.15
-    blue_btn = blue_pixel_ratio(btn_roi) > 0.15
-    active_tab = detect_active_resident_tab(frame.frame_bgr)
     return ResidentOrderSnapshot(
         items=tuple(parsed),
         green_btn=green_btn,
         blue_btn=blue_btn,
         active_tab=active_tab,
+        progress=progress,
+        item_xs=tuple(parsed_xs),
     )
 
 
 __all__ = [
+    "RESIDENT_COOLDOWN_HINT_ROI",
+    "RESIDENT_COOLDOWN_ORANGE_THRESHOLD",
+    "RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI",
+    "RESIDENT_COOLDOWN_TIMER_ROI",
+    "RESIDENT_COOLDOWN_WAKE_BUFFER_MS",
     "RESIDENT_FRACTION_ROW_ROI",
     "RESIDENT_HEADER_ROI",
     "RESIDENT_ICON_CY",
+    "RESIDENT_ICON_HALF_SIZE",
+    "RESIDENT_ITEM_INSPECT_CLICK_RADIUS_PX",
+    "RESIDENT_ITEM_INSPECT_CLICK_Y",
+    "RESIDENT_ITEM_POPUP_BOTTOM_HAZARD_ROI",
+    "RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI",
+    "RESIDENT_ITEM_POPUP_BUY_ORANGE_THRESHOLD",
+    "RESIDENT_ITEM_POPUP_DISMISS_PT",
+    "RESIDENT_ITEM_POPUP_FRAME_ROI",
+    "RESIDENT_ITEM_POPUP_GOTO_AVOID_ROI",
+    "RESIDENT_ITEM_POPUP_TITLE_ROI",
     "RESIDENT_ITEM_XS_BY_COUNT",
     "RESIDENT_MILESTONE_BAG_PT",
     "RESIDENT_MILESTONE_BAG_ROI",
     "RESIDENT_MILESTONE_RED_THRESHOLD",
     "RESIDENT_PLAZA_TITLE_ROI",
     "RESIDENT_PROGRESS_TITLE_ROI",
+    "RESIDENT_REFRESH_BRIGHT_BLUE_THRESHOLD",
+    "RESIDENT_REFRESH_BTN_PT",
+    "RESIDENT_REFRESH_BTN_ROI",
+    "RESIDENT_REFRESH_LABEL_ROI",
+    "RESIDENT_REFRESH_WHITE_ARROW_THRESHOLD",
+    "RESIDENT_RGBA_MIN_MARGIN",
+    "RESIDENT_RGBA_MIN_SIMILARITY",
     "RESIDENT_SHORTCUT_BADGE_GREEN_THRESHOLD",
     "RESIDENT_SHORTCUT_BADGE_ROI",
     "RESIDENT_SHORTCUT_PT",
@@ -354,11 +545,22 @@ __all__ = [
     "RESIDENT_TAB_STRIP_ROIS",
     "ResidentOrderSnapshot",
     "blue_pixel_ratio",
+    "bright_blue_pixel_ratio",
     "detect_active_resident_tab",
+    "detect_resident_cooldown_slot",
+    "has_cooldown_speedup_button_visual",
+    "has_free_refresh_button_visual",
+    "has_resident_item_popup_visual",
     "has_resident_shortcut_ready_badge",
+    "identify_resident_item_in_roi",
     "is_milestone_bag_claimable",
+    "orange_pixel_ratio",
     "parse_resident_progress_fraction",
+    "parse_resident_progress_from_lines",
+    "read_resident_cooldown_remaining_s",
     "read_resident_order_snapshot",
     "red_pixel_ratio",
+    "resident_item_icon_roi",
     "resident_submit_settle_s",
+    "white_pixel_ratio",
 ]
