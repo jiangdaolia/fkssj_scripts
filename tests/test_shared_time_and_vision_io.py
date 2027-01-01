@@ -113,10 +113,71 @@ def test_normalize_shanghai_day_token_handles_int_and_str_forms() -> None:
 
 
 def test_next_shanghai_midnight_ms_with_and_without_buffer() -> None:
+    from backend.engine.core import time_window
+
+    assert time_utils.next_shanghai_midnight_ms is time_window.next_shanghai_midnight_ms
     ts = _ts_ms(2026, 12, 27, 14, 30, 0)
     expected_midnight = _ts_ms(2026, 12, 28, 0, 0, 0)
     assert time_utils.next_shanghai_midnight_ms(ts) == expected_midnight
     assert time_utils.next_shanghai_midnight_ms(ts, buffer_ms=5_000) == expected_midnight + 5_000
+
+
+def test_sample_jittered_cooldown_and_positive_jitter_wake_ms() -> None:
+    import random
+
+    rng_fixed_low = SimpleNamespace(uniform=lambda lo, hi: lo)
+    rng_fixed_high = SimpleNamespace(uniform=lambda lo, hi: hi)
+    ctx_low = SimpleNamespace(rng=rng_fixed_low)
+    ctx_high = SimpleNamespace(rng=rng_fixed_high)
+
+    base_5h = 5 * 3600 * 1000
+    assert time_utils.sample_jittered_cooldown_ms(ctx_low, base_5h, jitter_ratio=0.20) == 4 * 3600 * 1000
+    assert time_utils.sample_jittered_cooldown_ms(ctx_high, base_5h, jitter_ratio=0.20) == 6 * 3600 * 1000
+    assert time_utils.sample_jittered_cooldown_ms(random.Random(42), base_5h, jitter_ratio=0.0) == base_5h
+
+    base_ts = 1_700_000_000_000
+    assert (
+        time_utils.sample_positive_jitter_wake_ms(
+            base_ts, rng_fixed_low, min_jitter_ms=60_000, max_jitter_ms=600_000
+        )
+        == base_ts + 60_000
+    )
+    assert (
+        time_utils.sample_positive_jitter_wake_ms(
+            base_ts, rng_fixed_high, min_jitter_ms=60_000, max_jitter_ms=600_000
+        )
+        == base_ts + 600_000
+    )
+    assert (
+        time_utils.sample_positive_jitter_wake_ms(
+            base_ts, None, min_jitter_ms=60_000, max_jitter_ms=60_000
+        )
+        == base_ts + 60_000
+    )
+
+
+def test_parse_duration_seconds_detail_supports_days_precision_and_ocr_digits() -> None:
+    # Days + Chinese units with precision flag
+    assert time_utils.parse_duration_seconds_detail("5天", allow_days=True) == (5 * 86400, False)
+    assert time_utils.parse_duration_seconds_detail("3天10小时", allow_days=True) == (
+        3 * 86400 + 10 * 3600,
+        False,
+    )
+    assert time_utils.parse_duration_seconds_detail("9小时15分") == (9 * 3600 + 15 * 60, False)
+    assert time_utils.parse_duration_seconds_detail("1分20秒") == (80, True)
+    assert time_utils.parse_duration_seconds_detail("00:05:30") == (330, True)
+    assert time_utils.parse_duration_seconds_detail("05:30") == (330, True)
+    # OCR O/o tolerance & dot separator
+    assert time_utils.parse_duration_seconds_detail(
+        "O1:02:O3", allow_ocr_letter_digits=True, allow_cn_units=False
+    ) == (3723, True)
+    assert time_utils.parse_duration_seconds_detail(
+        "00.10:24", allow_dot_sep=True, allow_cn_units=False
+    ) == (624, True)
+    assert time_utils.parse_duration_seconds_detail(
+        "25:00:00", allow_cn_units=False, max_hours=24
+    ) == (None, True)
+    assert time_utils.parse_duration_seconds_detail("无关文本") == (None, True)
 
 
 def test_second_half_hour_alignment_and_predicate() -> None:

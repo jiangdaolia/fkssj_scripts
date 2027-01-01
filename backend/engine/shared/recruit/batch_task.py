@@ -21,6 +21,10 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.module_state import (
+    persist_module_cooldowns,
+    read_module_cooldown_ms,
+)
 from backend.engine.shared.recruit.batch_runner import (
     BatchStopReason,
     run_shared_batch_recruit,
@@ -41,8 +45,6 @@ from backend.engine.shared.weekly_policy import (
     align_due_with_weekly_window,
     evaluate_weekly_gating,
     format_weekly_score_display,
-    persist_module_cooldowns,
-    read_module_cooldown_ms,
     record_weekly_estimated_score,
 )
 from backend.vision.ports import CapturedFrame

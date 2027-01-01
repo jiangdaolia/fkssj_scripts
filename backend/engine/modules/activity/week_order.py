@@ -87,6 +87,8 @@ from backend.engine.shared.modals import (
     read_shortage_modal_deficits,
     save_unknown_item_crop_best_effort,
 )
+from backend.engine.shared.module_state import persist_module_cooldowns
+from backend.engine.shared.navigation import withdraw_via_red_back_to_clean_hud
 from backend.engine.shared.time_utils import live_now_ms
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
@@ -187,30 +189,16 @@ async def _persist_week_order_cooldown(
     cooldown_kind_code: int,
     result: WeekOrderRunResult,
 ) -> None:
-    """持久化写入冷却到期时间与休眠类型，并同步更新当前及 legacy runtime_state。"""
-    patch: dict[str, int] = {
-        WEEK_ORDER_COOLDOWN_KEY: int(next_due_at_ms),
-        WEEK_ORDER_COOLDOWN_KIND_KEY: int(cooldown_kind_code),
-    }
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(module_id, patch)
-
-    updated_rt = dict(ctx.runtime_state)
-    merged_cds = dict(updated_rt.get("cooldowns") or {})
-    merged_cds[f"{module_id}:{WEEK_ORDER_COOLDOWN_KEY}"] = int(next_due_at_ms)
-    merged_cds[f"{module_id}:{WEEK_ORDER_COOLDOWN_KIND_KEY}"] = int(cooldown_kind_code)
-    updated_rt["cooldowns"] = merged_cds
-
-    raw_mod_cds = dict(updated_rt.get("moduleCooldowns") or {})
-    mod_entry = dict(raw_mod_cds.get(module_id) or {})
-    mod_entry[WEEK_ORDER_COOLDOWN_KEY] = int(next_due_at_ms)
-    mod_entry[WEEK_ORDER_COOLDOWN_KIND_KEY] = int(cooldown_kind_code)
-    raw_mod_cds[module_id] = mod_entry
-    updated_rt["moduleCooldowns"] = raw_mod_cds
-
-    updated_rt[WEEK_ORDER_RUNTIME_SNAPSHOT_KEY] = result.to_snapshot_dict()
-    ctx.runtime_state = updated_rt
+    """持久化写入冷却到期时间与休眠类型，并同步更新 runtime_state 与快照。"""
+    await persist_module_cooldowns(
+        ctx,
+        module_id,
+        {
+            WEEK_ORDER_COOLDOWN_KEY: int(next_due_at_ms),
+            WEEK_ORDER_COOLDOWN_KIND_KEY: int(cooldown_kind_code),
+        },
+        runtime_extras={WEEK_ORDER_RUNTIME_SNAPSHOT_KEY: result.to_snapshot_dict()},
+    )
 
 
 def _submit_settle_s(ctx: TaskExecutionContext) -> float:
@@ -1440,12 +1428,8 @@ class ActivityWeekOrderDeliverTask(BaseAutonomousTask):
     ) -> None:
         _ = (reason, session)
         wait_s = _settle_s(ctx)
-        # 自内向外幂等撤退：缺货弹窗 → 恭喜获得遮罩 → 左下红返回 RED_BACK_PT 回干净基地 HUD
-        for step_idx in range(6):
-            raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            if _is_clean_hud(ctx, frame):
-                return
+
+        def _handle_inner_modal(frame: CapturedFrame, step_idx: int) -> bool:
             if is_shortage_modal_open(ctx, frame):
                 if not close_shortage_modal_verified(
                     ctx,
@@ -1457,7 +1441,7 @@ class ActivityWeekOrderDeliverTask(BaseAutonomousTask):
                         frame,
                         label=f"task:weekOrder:withdraw_shortage_fallback_{step_idx}",
                     )
-                continue
+                return True
             if is_congrats_modal(
                 ctx,
                 frame,
@@ -1472,18 +1456,25 @@ class ActivityWeekOrderDeliverTask(BaseAutonomousTask):
                     title_roi_name="week_order_withdraw_congrats_title",
                     hint_roi_name="week_order_withdraw_congrats_hint",
                 )
-                continue
-            safe_click(
-                ctx,
-                RED_BACK_PT[0],
-                RED_BACK_PT[1],
-                label=(
-                    "task:weekOrder:withdraw_back"
-                    if step_idx == 0
-                    else f"task:weekOrder:withdraw_back_{step_idx}"
-                ),
-                settle_s=wait_s,
-            )
+                return True
+            return False
+
+        # 自内向外幂等撤退：缺货弹窗 → 恭喜获得遮罩 → 左下红返回 RED_BACK_PT 回干净基地 HUD
+        withdraw_via_red_back_to_clean_hud(
+            ctx,
+            label_prefix="task:weekOrder:withdraw",
+            max_steps=6,
+            back_pt=RED_BACK_PT,
+            safe_radius_px=None,
+            settle_s=wait_s,
+            on_non_clean_frame=_handle_inner_modal,
+            label_fn=lambda step_idx: (
+                "task:weekOrder:withdraw_back"
+                if step_idx == 0
+                else f"task:weekOrder:withdraw_back_{step_idx}"
+            ),
+            verify_final_frame=False,
+        )
 
 
 class ActivityWeekOrderModule(BaseGameplayModule):

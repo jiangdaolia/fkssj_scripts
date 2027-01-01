@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
+from backend.engine.shared.time_utils import parse_duration_seconds_detail
 from backend.engine.shared.vision_io import (
     WorldOcrLine,
     crop_roi,
@@ -107,9 +108,6 @@ _REFUGEE_ICON_OCCUPIED_MIN_RATIO = 0.25
 _RADAR_LEVEL_RE = re.compile(r"情报\s*([0-9]{1,2})\s*级")
 _PROGRESS_SLASH_RE = re.compile(r"(?<!\d)(\d{1,3})\s*[/／]\s*(\d{1,3})(?!\d)")
 _PROGRESS_DIGITS_RE = re.compile(r"(?<!\d)(\d{4,6})(?!\d)")
-_COUNTDOWN_RE = re.compile(
-    r"(?<![0-9])([0-9Oo]{1,2})(?:\s*[:：]\s*([0-9Oo]{2})\s*[:：.\s]\s*|\s+([0-9Oo]{2})\s*[:：]\s*)([0-9Oo]{2})(?![0-9])"
-)
 _KNOWN_PROGRESS_MAXIMA: tuple[int, ...] = (10, 20, 30, 40, 50, 60, 80, 100, 120, 150, 200)
 
 
@@ -295,19 +293,15 @@ def parse_level_progress(text: str) -> LevelProgress | None:
 
 def parse_refresh_countdown_s(text: str) -> int | None:
     """解析海图刷新倒计时（兼容顶部常规与 0 图钉正中横幅 `HH:MM:SS` 及 `O`/`0` 容错）。"""
-    clean = str(text or "").strip()
-    if not clean:
-        return None
-    m = _COUNTDOWN_RE.search(clean)
-    if m is None:
-        return None
-    h = int(m.group(1).replace("O", "0").replace("o", "0"))
-    raw_min = m.group(2) if m.group(2) is not None else m.group(3)
-    minute = int(raw_min.replace("O", "0").replace("o", "0"))
-    sec = int(m.group(4).replace("O", "0").replace("o", "0"))
-    if minute >= 60 or sec >= 60 or h > 24:
-        return None
-    return h * 3600 + minute * 60 + sec
+    parsed, _ = parse_duration_seconds_detail(
+        text,
+        allow_mmss=False,
+        allow_cn_units=False,
+        allow_en_units=False,
+        allow_ocr_letter_digits=True,
+        max_hours=24,
+    )
+    return parsed
 
 
 def classify_radar_title(raw_title: str) -> tuple[RadarEventType, str]:

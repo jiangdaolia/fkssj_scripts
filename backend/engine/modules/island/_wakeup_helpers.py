@@ -2,26 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
-
 from backend.engine.core.contracts import WakeupQueryView
+from backend.engine.shared.module_state import (
+    extract_positive_int,
+    read_module_cooldown_ms,
+)
 
 DEFAULT_ISLAND_FALLBACK_COOLDOWN_S: float = 300.0
 DEFAULT_FARM_WAKEUP_DELAY_S: float = 120.0
 DEFAULT_FARM_MAX_SINGLE_CHECK_WAIT_S: float = 1800.0
 DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S: float = 1800.0
-
-
-def extract_positive_int(raw: Any) -> int | None:
-    """将输入值归一化为严格正整数毫秒时间戳（拒绝 `bool`、非数值与 `<= 0`）。"""
-    if isinstance(raw, bool) or raw is None:
-        return None
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if val > 0 else None
 
 
 def resolve_module_cooldown_due_ms(
@@ -46,23 +36,9 @@ def resolve_module_cooldown_due_ms(
         if due_out is not None:
             candidates.append(due_out)
 
-    rt_map = view.runtime_state
-    if isinstance(rt_map, Mapping):
-        rt_candidates: list[int] = []
-        flat_cds = rt_map.get("cooldowns")
-        if isinstance(flat_cds, Mapping):
-            cd_ts = extract_positive_int(flat_cds.get(f"{module_id}:{cooldown_key}"))
-            if cd_ts is not None:
-                rt_candidates.append(cd_ts)
-        mod_cds = rt_map.get("moduleCooldowns")
-        if isinstance(mod_cds, Mapping):
-            m_cd = mod_cds.get(module_id)
-            if isinstance(m_cd, Mapping):
-                cd_ts = extract_positive_int(m_cd.get(cooldown_key))
-                if cd_ts is not None:
-                    rt_candidates.append(cd_ts)
-        if rt_candidates:
-            candidates.append(max(rt_candidates))
+    rt_due = read_module_cooldown_ms(view.runtime_state, module_id, cooldown_key)
+    if rt_due is not None:
+        candidates.append(rt_due)
 
     if not candidates:
         return None

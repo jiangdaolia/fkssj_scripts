@@ -82,6 +82,8 @@ from backend.engine.modules.battle.league_challenge import (
     is_league_challenge_enabled,
     read_league_challenge_next_due_ms,
 )
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.time_utils import sample_jittered_cooldown_ms
 from backend.engine.shared.vision_io import (
     capture_frame,
     frame_mad as _frame_mad,
@@ -145,11 +147,9 @@ def read_league_hangup_next_due_ms(
 
 
 def _sample_5h_cooldown_ms(ctx: TaskExecutionContext | CycleContext) -> int:
-    factor = ctx.rng.uniform(
-        1.0 - LEAGUE_FIVE_HOUR_JITTER_RATIO,
-        1.0 + LEAGUE_FIVE_HOUR_JITTER_RATIO,
+    return sample_jittered_cooldown_ms(
+        ctx, LEAGUE_FIVE_HOUR_BASE_MS, jitter_ratio=LEAGUE_FIVE_HOUR_JITTER_RATIO
     )
-    return int(round(LEAGUE_FIVE_HOUR_BASE_MS * factor))
 
 
 async def _persist_league_hangup_cooldown(
@@ -580,24 +580,18 @@ def _build_league_card(
     )
 
     if not hangup_enabled and not challenge_enabled:
-        return CardContribution(
-            card_name=LEAGUE_CARD_NAME,
-            module_id=module_id,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": "waiting",
-                "title": "积分赛自动化未开启",
-                "desc": "可在「挑战 → 积分赛」开启总开关与「挂机奖励领取」或「自动挑战」",
-            },
-            header_stats=[
-                {"label": "挂机领奖", "value": "已关闭", "color": "gray"},
-                {"label": "自动挑战", "value": "已关闭", "color": "gray"},
-            ],
-            kv_list=[
-                {"label": "挂机领奖", "value": "关闭"},
-                {"label": "自动挑战", "value": "关闭"},
-            ],
+        return (
+            CardBuilder(LEAGUE_CARD_NAME, module_id=module_id, updated_at=now_ms)
+            .latest(
+                "waiting",
+                "积分赛自动化未开启",
+                "可在「挑战 → 积分赛」开启总开关与「挂机奖励领取」或「自动挑战」",
+            )
+            .add_header_stat("挂机领奖", "已关闭", color="gray")
+            .add_header_stat("自动挑战", "已关闭", color="gray")
+            .add_kv("挂机领奖", "关闭")
+            .add_kv("自动挑战", "关闭")
+            .build()
         )
 
     dan_label = (
@@ -634,31 +628,25 @@ def _build_league_card(
     if hangup_enabled and not challenge_enabled and challenge_result is None:
         in_cooldown = next_hangup_due is not None and now_ms < next_hangup_due
         if result is None:
-            return CardContribution(
-                card_name=LEAGUE_CARD_NAME,
-                module_id=module_id,
-                updated_at=now_ms,
-                latest={
-                    "ts": now_ms,
-                    "status": "waiting" if in_cooldown else "info",
-                    "title": (
+            return (
+                CardBuilder(LEAGUE_CARD_NAME, module_id=module_id, updated_at=now_ms)
+                .latest(
+                    "waiting" if in_cooldown else "info",
+                    (
                         f"冷却中，下次领奖 {_format_shanghai_hhmmss(next_hangup_due)}"
                         if in_cooldown
                         else "等待本轮进入跨服积分赛领取挂机奖励"
                     ),
-                    "desc": "每 5 小时左右（4~6h 抖动）自动领取跨服积分赛挂机积分币",
-                },
-                header_stats=[
-                    {
-                        "label": "下次领奖",
-                        "value": _format_shanghai_hhmmss(next_hangup_due) if in_cooldown else "待巡检",
-                        "color": "blue" if in_cooldown else "gray",
-                    },
-                ],
-                kv_list=[
-                    {"label": "领奖周期", "value": "5h ± 20%（4~6 小时）"},
-                    {"label": "下次领奖", "value": _format_shanghai_hhmmss(next_hangup_due)},
-                ],
+                    "每 5 小时左右（4~6h 抖动）自动领取跨服积分赛挂机积分币",
+                )
+                .add_header_stat(
+                    "下次领奖",
+                    _format_shanghai_hhmmss(next_hangup_due) if in_cooldown else "待巡检",
+                    color="blue" if in_cooldown else "gray",
+                )
+                .add_kv("领奖周期", "5h ± 20%（4~6 小时）")
+                .add_kv("下次领奖", _format_shanghai_hhmmss(next_hangup_due))
+                .build()
             )
         if result.claimed:
             amount_str = (
@@ -691,28 +679,23 @@ def _build_league_card(
                 "title": "积分赛挂机领奖未观测到变化",
                 "desc": f"跳过原因：{result.skipped_reason or 'unknown'}",
             }
-        return CardContribution(
-            card_name=LEAGUE_CARD_NAME,
-            module_id=module_id,
-            updated_at=now_ms,
-            latest=latest,
-            header_stats=[
-                {"label": "段位", "value": dan_label, "color": "blue" if dan_label != "--" else "gray"},
-                {"label": "积分", "value": score_label},
-                {
-                    "label": "下次领奖",
-                    "value": _format_shanghai_hhmmss(next_hangup_due),
-                    "color": "green" if result.claimed else "blue",
-                },
-            ],
-            kv_list=[
-                {"label": "当前段位", "value": dan_label},
-                {"label": "当前排名", "value": rank_label},
-                {"label": "当前积分", "value": score_label},
-                {"label": "收益速率", "value": rate_label},
-                {"label": "累积收益", "value": accumulated_label},
-                {"label": "下次领奖", "value": _format_shanghai_hhmmss(next_hangup_due)},
-            ],
+        return (
+            CardBuilder(LEAGUE_CARD_NAME, module_id=module_id, updated_at=now_ms)
+            .set_latest(latest)
+            .add_header_stat("段位", dan_label, color="blue" if dan_label != "--" else "gray")
+            .add_header_stat("积分", score_label)
+            .add_header_stat(
+                "下次领奖",
+                _format_shanghai_hhmmss(next_hangup_due),
+                color="green" if result.claimed else "blue",
+            )
+            .add_kv("当前段位", dan_label)
+            .add_kv("当前排名", rank_label)
+            .add_kv("当前积分", score_label)
+            .add_kv("收益速率", rate_label)
+            .add_kv("累积收益", accumulated_label)
+            .add_kv("下次领奖", _format_shanghai_hhmmss(next_hangup_due))
+            .build()
         )
 
     # 含自动挑战的综合卡片视图
@@ -813,13 +796,12 @@ def _build_league_card(
             ]
         )
 
-    return CardContribution(
-        card_name=LEAGUE_CARD_NAME,
-        module_id=module_id,
-        updated_at=now_ms,
-        latest=latest,
-        header_stats=header_stats,
-        kv_list=kv_list,
+    return (
+        CardBuilder(LEAGUE_CARD_NAME, module_id=module_id, updated_at=now_ms)
+        .set_latest(latest)
+        .set_header_stats(header_stats)
+        .set_kv_list(kv_list)
+        .build()
     )
 
 

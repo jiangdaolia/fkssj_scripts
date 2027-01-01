@@ -20,7 +20,10 @@ from backend.engine.shared.fulfillment import (
     record_consumer_stock_spent,
     set_consumer_demands,
 )
-from backend.engine.shared.modals import read_shortage_modal_deficits
+from backend.engine.shared.modals import (
+    close_shortage_modal_verified,
+    read_shortage_modal_deficits,
+)
 from backend.engine.shared.time_utils import live_now_ms
 from backend.engine.shared.vision_io import (
     capture_frame,
@@ -34,7 +37,6 @@ from backend.vision.ports import CapturedFrame
 from .berth_state import make_persist_berth_return_commit
 from .vision import (
     _classify_berth_state,
-    _close_shortage_modal_verified,
     _is_shortage_modal_open,
     _load_all_settle_s,
     _ship_depart_settle_s,
@@ -158,7 +160,7 @@ async def execute_two_phase_load_all(
             roi_name=f"trade_shortage_list_b{berth_idx}_{phase_tag}",
             save_crop_tag=f"trade_shortage_b{berth_idx}",
         )
-        closed = _close_shortage_modal_verified(
+        closed = close_shortage_modal_verified(
             ctx,
             modal_frame,
             label=f"task:trade:shortage_close_b{berth_idx}_{phase_tag}",

@@ -7,6 +7,7 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.modules.island.factory.layout import (
     FACT_BASIC_FIXED_REDUCTION,
     FACT_FACTORY_SNAPSHOT,
@@ -417,20 +418,13 @@ def build_factory_card(ctx: CycleContext) -> CardContribution:
     proj_summary = (
         getattr(ctx, "projection_summary", None) or projection.to_summary_dict()
     )
-    return CardContribution(
-        card_name="工厂",
-        module_id="island.factory",
-        updated_at=now_ms,
-        header_stats=header_stats,
-        overview=overview,
-        overview_kind="factory",
-        kv_list=kv_list,
-        tables=factory_tables,
-        meta={"schedulingProjection": proj_summary["factory"]},
-        latest={
-            "ts": now_ms,
-            "status": latest_status,
-            "title": latest_title,
-            "desc": latest_desc,
-        },
+    return (
+        CardBuilder("工厂", module_id="island.factory", updated_at=now_ms)
+        .set_header_stats(header_stats)
+        .set_overview(overview, kind="factory")
+        .set_kv_list(kv_list)
+        .set_tables(factory_tables)
+        .set_meta("schedulingProjection", proj_summary["factory"])
+        .latest(latest_status, latest_title, latest_desc)
+        .build()
     )

@@ -36,6 +36,10 @@ from backend.engine.rewarded_ad_ledger import (
     get_rewarded_ad_ledger,
     read_ad_recheck_due_at_ms,
 )
+from backend.engine.shared.module_state import (
+    persist_module_cooldowns,
+    read_module_daily_state,
+)
 from backend.engine.shared.time_utils import format_shanghai_hhmm
 from backend.vision.ports import CapturedFrame
 from backend.vision.rewarded_ad import (
@@ -77,13 +81,7 @@ def read_rewarded_ad_module_daily_state(
     module_id: str,
 ) -> dict[str, Any]:
     """只读读取 `daily_ledger['moduleStates'][module_id]`。"""
-    if not isinstance(daily_ledger, Mapping):
-        return {}
-    mod_states = daily_ledger.get("moduleStates")
-    if not isinstance(mod_states, Mapping):
-        return {}
-    raw = mod_states.get(module_id)
-    return dict(raw) if isinstance(raw, Mapping) else {}
+    return dict(read_module_daily_state(module_id, daily_ledger=daily_ledger))
 
 
 def compute_ad_recheck_due_at_ms(now_ms: int) -> int:
@@ -99,19 +97,11 @@ async def persist_ad_recheck_due_at_ms(
 ) -> None:
     """将激励广告下次 12 小时复检时间戳（对齐至后半小时）持久化写入冷却状态并同步内存。"""
     aligned_due = align_to_second_half_hour_ms(int(next_due_at_ms))
-    namespaced_key = f"{module_id}:{AD_EXHAUSTED_RECHECK_COOLDOWN_KEY}"
-    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
-    cooldowns[namespaced_key] = aligned_due
-    updated_rt = dict(ctx.runtime_state)
-    updated_rt["cooldowns"] = cooldowns
-    ctx.runtime_state = updated_rt
-
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(
-                module_id,
-                {AD_EXHAUSTED_RECHECK_COOLDOWN_KEY: aligned_due},
-            )
+    await persist_module_cooldowns(
+        ctx,
+        module_id,
+        {AD_EXHAUSTED_RECHECK_COOLDOWN_KEY: aligned_due},
+    )
 
 
 def evaluate_rewarded_ad_eligibility(

@@ -53,6 +53,10 @@ from backend.engine.shared.modals import (
     close_shortage_modal_verified,
     read_shortage_modal_deficits,
 )
+from backend.engine.shared.module_state import (
+    persist_module_cooldowns,
+    read_module_cooldown_ms,
+)
 from backend.engine.modules.island._museum_vision import (
     MUSEUM_COMPLETE_CLAIM_BTN_PT,
     MUSEUM_COOLDOWN_KEY,
@@ -103,7 +107,6 @@ from backend.engine.shared.vision_io import (
     raise_if_interrupted,
     safe_click,
     sleep_interruptible,
-    sync_runtime_state_to_ctx,
 )
 from backend.vision.ports import CapturedFrame
 
@@ -167,19 +170,7 @@ def _configured_explore_factor(cfg_source: Any) -> int:
 def _read_stored_next_due_ms(
     runtime_state: Mapping[str, Any] | None, module_id: str
 ) -> int | None:
-    if not isinstance(runtime_state, Mapping):
-        return None
-    cooldowns = runtime_state.get("cooldowns")
-    if not isinstance(cooldowns, Mapping):
-        return None
-    raw = cooldowns.get(f"{module_id}:{MUSEUM_COOLDOWN_KEY}")
-    if isinstance(raw, bool) or raw is None:
-        return None
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if val > 0 else None
+    return read_module_cooldown_ms(runtime_state, module_id, MUSEUM_COOLDOWN_KEY)
 
 
 async def _persist_museum_cooldown(
@@ -190,19 +181,11 @@ async def _persist_museum_cooldown(
     now_ms: int,
 ) -> None:
     """将下次 4 小时/返航到期时间戳持久化写入 `real_engine_runtime_state.cooldowns_json`。"""
-    namespaced_key = f"{module_id}:{MUSEUM_COOLDOWN_KEY}"
-    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
-    cooldowns[namespaced_key] = int(next_due_at_ms)
-    updated_rt = dict(ctx.runtime_state)
-    updated_rt["cooldowns"] = cooldowns
-    sync_runtime_state_to_ctx(ctx, updated_rt)
-
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(
-                module_id,
-                {MUSEUM_COOLDOWN_KEY: int(next_due_at_ms)},
-            )
+    await persist_module_cooldowns(
+        ctx,
+        module_id,
+        {MUSEUM_COOLDOWN_KEY: int(next_due_at_ms)},
+    )
 
 
 def _extract_min_remaining_s(

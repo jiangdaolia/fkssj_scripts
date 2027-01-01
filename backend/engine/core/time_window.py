@@ -30,6 +30,13 @@ def format_shanghai_day(ts_ms: int) -> str:
     return dt.strftime("%Y-%m-%d")
 
 
+def next_shanghai_midnight_ms(now_ms: int, *, buffer_ms: int = 0) -> int:
+    """计算下一个北京时间 00:00:00（可选叠加毫秒缓冲 `buffer_ms`）的时间戳。"""
+    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
+    next_day = (dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(next_day.timestamp() * 1000) + int(buffer_ms)
+
+
 def format_shanghai_datetime(
     ts_ms: int | None,
     *,
@@ -241,6 +248,7 @@ __all__ = [
     "is_within_city_war_window",
     "is_within_hosting_window",
     "next_hosting_window_open_ms",
+    "next_shanghai_midnight_ms",
     "parse_hhmm_to_minutes",
     "resolve_enabled_city_war_fleet_indices",
 ]

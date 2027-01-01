@@ -37,11 +37,10 @@ from backend.engine.modules.island.factory.vision import (
     resolve_recipe_slot_index,
 )
 from backend.engine.recipe_dag import RecipeNode
-from backend.engine.shared.modals import is_shortage_modal_open
+from backend.engine.shared.modals import dismiss_shortage_modal_if_present
 from backend.engine.shared.navigation import has_red_back_button
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
-    SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
     click_verified_modal_control,
     is_clean_hud_frame,
@@ -134,16 +133,11 @@ def _dismiss_shortage_modal_fac(
     *,
     label: str = "stage_shortage_modal_close",
 ) -> bool:
-    if not is_shortage_modal_open(ctx, frame):
-        return False
-    return _click_verified_fac(
+    return dismiss_shortage_modal_if_present(
         ctx,
         frame,
-        anchor_name="shortage_modal_close_x",
-        expected_pt=SHORTAGE_MODAL_CLOSE_X_PT,
-        panel_verified=True,
         label=label,
-        safe_radius_px=4.0,
+        settle_s=_post_click_settle_s_fac(ctx),
     )
 
 

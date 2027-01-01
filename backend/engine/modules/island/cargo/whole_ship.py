@@ -27,7 +27,6 @@ from .vision import (
     TRADE_CRATE_CARD_DISMISS_PT,
     TRADE_CRATE_DETAIL_ROI,
     TRADE_CRATE_XS,
-    _dismiss_shortage_modal,
     _parse_trade_crate_card,
     _save_unknown_item_crop_best_effort,
     count_checked_crates,
@@ -38,6 +37,7 @@ from backend.engine.shared.fulfillment import (
     compute_consumer_forbidden_items,
     set_consumer_demands,
 )
+from backend.engine.shared.modals import dismiss_shortage_modal_if_present
 from backend.engine.shared.time_utils import live_now_ms
 from backend.engine.shared.vision_io import (
     capture_frame,
@@ -296,7 +296,9 @@ def _probe_crate_detail_readonly(
         )
         panel_state["card_open"] = True
         card_frame = capture_frame(ctx)
-        if _dismiss_shortage_modal(ctx, card_frame):
+        if dismiss_shortage_modal_if_present(
+            ctx, card_frame, label="task:trade:shortage_modal_close"
+        ):
             panel_state["card_open"] = False
             after = capture_frame(ctx)
             panel_state["latest_port_frame"] = after

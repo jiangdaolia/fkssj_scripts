@@ -37,6 +37,8 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.fact_store import FACT_HUD_TOP_BAR
 from backend.engine.core.time_window import next_hosting_window_open_ms
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.navigation import dismiss_and_withdraw_to_clean_hud
 from backend.engine.shared.time_utils import (
     format_shanghai_day,
     format_shanghai_hhmmss,
@@ -47,6 +49,7 @@ from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     SAFE_MODAL_DISMISS_PT,
     capture_frame,
+    match_ui_anchor,
     ocr_roi,
     raise_if_interrupted,
     require_ports,
@@ -615,31 +618,19 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        ports = require_ports(ctx)
-        for step in range(3):
-            raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            if ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud:
-                return
-            try:
-                back_match = ports.vision.match_ui_anchor(frame.frame_bgr, "red_back_btn")
-                has_red_back = bool(back_match.matched)
-            except KeyError:
-                has_red_back = False
-            if has_red_back:
-                _click_with_tuning(
-                    ctx,
-                    RED_BACK_PT[0],
-                    RED_BACK_PT[1],
-                    label=f"stage0:withdraw_red_back_{step}",
-                )
-            else:
-                _click_with_tuning(
-                    ctx,
-                    SAFE_MODAL_DISMISS_PT[0],
-                    SAFE_MODAL_DISMISS_PT[1],
-                    label=f"stage0:withdraw_dismiss_modal_{step}",
-                )
+        require_ports(ctx)
+        dismiss_and_withdraw_to_clean_hud(
+            ctx,
+            label_prefix="stage0:withdraw",
+            dismiss_pt=SAFE_MODAL_DISMISS_PT,
+            back_pt=RED_BACK_PT,
+            max_steps=3,
+            safe_radius_px=None,
+            back_label_suffix="red_back",
+            dismiss_label_suffix="dismiss_modal",
+            has_red_back_fn=lambda f: match_ui_anchor(ctx, f, "red_back_btn"),
+            verify_final_frame=False,
+        )
 
 
 class IslandBasicModule(BaseGameplayModule):
@@ -836,22 +827,20 @@ class IslandBasicModule(BaseGameplayModule):
             if kickoff_resume_at_ms is not None
             else _SUBSTATE_TITLES.get(run_status, "真实视觉执行引擎已就绪")
         )
-        return CardContribution(
-            card_name="登录与连接",
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            timeline=True,
-            header_stats=header_stats,
-            kv_list=kv_list,
-            latest={
-                "ts": now_ms,
-                "status": latest_status,
-                "title": latest_title,
-                "desc": (
+        return (
+            CardBuilder("登录与连接", module_id=self.descriptor.module_id, updated_at=now_ms)
+            .with_timeline(True)
+            .set_header_stats(header_stats)
+            .set_kv_list(kv_list)
+            .latest(
+                latest_status,
+                latest_title,
+                (
                     f"绑定窗口：{ctx.window_title or '未指定窗口'} · "
                     f"配置修订 #v{ctx.config_revision} · {wake_desc}"
                 ),
-            },
+            )
+            .build()
         )
 
 

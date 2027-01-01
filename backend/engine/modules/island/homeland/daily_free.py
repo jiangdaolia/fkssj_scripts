@@ -21,6 +21,10 @@ import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
+from backend.engine.shared.module_state import (
+    persist_module_daily_state,
+    read_module_daily_state,
+)
 from backend.engine.shared.time_utils import format_shanghai_day
 from backend.engine.modules.island.homeland.safety import (
     HOMELAND_MODAL_OUTSIDE_SAFE_PT,
@@ -50,7 +54,6 @@ from backend.engine.shared.vision_io import (
     frame_mad,
     post_click_settle_s,
     raise_if_interrupted,
-    sync_daily_ledger_to_ctx,
 )
 from backend.vision.ports import CapturedFrame
 
@@ -129,15 +132,12 @@ def _resolve_raw_module_daily_state(
         return dict(raw) if isinstance(raw, Mapping) else {}
 
     ledger = getattr(ctx, "daily_ledger", None)
-    if not isinstance(ledger, Mapping):
-        return {}
-    ledger_day = str(ledger.get("dayKey") or getattr(ctx, "day_key", "") or "").strip()
-    if ledger_day and ledger_day != cur_day:
-        return {}
-    mod_states = ledger.get("moduleStates")
-    if isinstance(mod_states, Mapping) and isinstance(mod_states.get(module_id), Mapping):
-        return copy.deepcopy(dict(mod_states[module_id]))
-    return {}
+    if isinstance(ledger, Mapping):
+        ledger_day = str(ledger.get("dayKey") or getattr(ctx, "day_key", "") or "").strip()
+        if ledger_day and ledger_day != cur_day:
+            return {}
+    found = read_module_daily_state(module_id, day_key=cur_day, ctx=ctx)
+    return copy.deepcopy(dict(found)) if found else {}
 
 
 def read_homeland_daily_free_state(
@@ -167,27 +167,13 @@ async def persist_homeland_daily_free_patch(
     """将每日免费双账本增量持久化写入 `real_engine_daily_ledgers.module_states_json`（无 sink 时写内存镜像）。"""
     ts_ms = live_now_ms(ctx)
     cur_day = format_shanghai_day(ts_ms)
-    sink = getattr(ctx, "sink", None)
-    if sink is not None and hasattr(sink, "update_module_daily_state"):
-        updated = await ctx.update_module_daily_state(module_id, patch)
-        sync_daily_ledger_to_ctx(ctx, ctx.daily_ledger)
-        return dict(updated) if isinstance(updated, Mapping) else {}
-
-    existing_ledger = dict(getattr(ctx, "daily_ledger", None) or {})
-    ledger_day = str(existing_ledger.get("dayKey") or getattr(ctx, "day_key", "") or "").strip()
-    if ledger_day and ledger_day != cur_day:
-        mod_states: dict[str, Any] = {}
-    else:
-        raw_mods = existing_ledger.get("moduleStates")
-        mod_states = copy.deepcopy(dict(raw_mods)) if isinstance(raw_mods, Mapping) else {}
-    cur_mod = dict(mod_states.get(module_id) or {})
-    cur_mod.update(copy.deepcopy(dict(patch)))
-    mod_states[module_id] = cur_mod
-    existing_ledger["dayKey"] = cur_day
-    existing_ledger["moduleStates"] = mod_states
-    ctx.day_key = cur_day
-    sync_daily_ledger_to_ctx(ctx, existing_ledger)
-    return copy.deepcopy(cur_mod)
+    return await persist_module_daily_state(
+        ctx,
+        module_id,
+        patch,
+        day_key=cur_day,
+        now_ms=ts_ms,
+    )
 
 
 # ---------------------------------------------------------------------------
