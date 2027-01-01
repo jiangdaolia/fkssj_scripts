@@ -1422,7 +1422,7 @@ async def test_slice3_diving_atomic_2_5s_curtain_shielded_from_soft_preempt_and_
     1. 验证默认注册表 `build_default_module_registry()` 下 8 个模块全部正确暴露 11 个规范 TaskDescriptor；
     2. 验证潜水 2.5s 过场复拍原子段屏蔽内层 P0 软抢占，复拍完成后在安全检查点走规范退路回写差额。
     """
-    from backend.engine.core import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
 
     default_reg = build_default_module_registry()
     expected_11 = {

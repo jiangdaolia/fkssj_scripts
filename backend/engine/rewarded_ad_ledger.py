@@ -13,8 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
 from backend.engine.core.contracts import CardContribution, TaskEligibility
-from backend.engine.core.time_window import align_to_second_half_hour_ms
-from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.core.time_window import align_to_second_half_hour_ms, format_shanghai_day
 from backend.vision.hud_gate import FaultCode
 
 # ---------------------------------------------------------------------------

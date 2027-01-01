@@ -15,7 +15,8 @@ from backend.engine.core.contracts import (
     TaskEligibilityStatus,
     TaskOutcomeStatus,
 )
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.modules.island._museum_card import (
     MUSEUM_CARD_NAME,
     build_museum_card,

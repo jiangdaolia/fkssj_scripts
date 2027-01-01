@@ -17,7 +17,8 @@ from backend.engine.core.contracts import (
     TaskOutcomeStatus,
     WithdrawReason,
 )
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.modules.island._equip_card import (
     EQUIP_CARD_NAME,
     EQUIP_RUNTIME_SNAPSHOT_KEY,

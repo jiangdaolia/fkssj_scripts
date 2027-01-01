@@ -947,7 +947,7 @@ def test_editors_task_priorities_is_single_sot_and_matches_registry_entries_and_
     """防漂移守卫：删除硬编码回退表后，editors.json 与 ModuleRegistry 全部任务条目、折叠别名与默认顺序 100% 一致。"""
     import backend.schema.task_priorities as tp_mod
     from backend.engine.core.contracts import TaskRole
-    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
     from backend.schema.assets import load_static_asset_bundle
     from backend.schema.task_priorities import TASK_PRIORITY_TIERS, load_task_priorities_spec
 

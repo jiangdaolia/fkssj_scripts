@@ -514,7 +514,7 @@ def test_cli_run_task_dry_run_sandbox_persist_and_injections(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """run-task 覆盖 --dry-run 零业务点击、默认沙盒零污染生产库、--persist 真实写回、--no-deps 与参数注入。"""
-    from backend.engine.core.window_mutex import FakeWindowLockProbe
+    from backend.engine.runtime.window_mutex import FakeWindowLockProbe
     from backend.schema.assets import load_static_asset_bundle
     from backend.store.database import StateStore
 
@@ -680,7 +680,7 @@ def test_cli_run_task_window_mutex_conflict_forbidden_click_and_emergency_stop(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """run-task 在窗口互斥占用时立即拒跑，且全程受 10 类付费硬黑名单与急停/人工退让保护。"""
-    from backend.engine.core.window_mutex import FakeWindowLockProbe
+    from backend.engine.runtime.window_mutex import FakeWindowLockProbe
 
     template_store = VisionTemplateStore()
     clean = _synthesize_clean_hud_frame(template_store)
@@ -750,7 +750,7 @@ def test_cli_run_task_circuit_breaker_snapshot_and_subprocess_help(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """退场未净熔断时返回非零退出码与脱敏异常截图路径，且子进程 help 零 PyObjC 正常执行。"""
-    from backend.engine.core.window_mutex import FakeWindowLockProbe
+    from backend.engine.runtime.window_mutex import FakeWindowLockProbe
 
     template_store = VisionTemplateStore()
     clean = _synthesize_clean_hud_frame(template_store)

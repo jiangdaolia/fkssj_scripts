@@ -32,7 +32,8 @@ from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     TaskOutcomeStatus,
 )
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.farm_replant_planner import plan_farm_replant
 from backend.engine.modules.island.farm.vision import (
     FARM_CAMERA_PAN_START_PT,

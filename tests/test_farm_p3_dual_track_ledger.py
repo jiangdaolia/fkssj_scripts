@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from backend.engine.core import build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core.contracts import PriorityTier, TaskRole
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.scheduling_projector import (

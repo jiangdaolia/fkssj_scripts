@@ -909,7 +909,7 @@ def test_cli_run_task_max_ads_parsing_exemption_and_external_jump_exit_code(
 ) -> None:
     import json
 
-    from backend.engine.core.window_mutex import FileWindowLockProbe
+    from backend.engine.runtime.window_mutex import FileWindowLockProbe
     from backend.cli import main as cli_main
     from backend.vision.templates import VisionTemplateStore
     from backend.vision.testing import build_offline_platform_ports
@@ -1049,7 +1049,7 @@ def test_cli_run_task_max_ads_parsing_exemption_and_external_jump_exit_code(
 async def test_real_engine_mounts_epoch_scoped_rewarded_ad_ledger_and_resets_on_new_epoch(
     tmp_path: Path,
 ) -> None:
-    from backend.engine.core.window_mutex import FileWindowLockProbe
+    from backend.engine.runtime.window_mutex import FileWindowLockProbe
     from backend.engine.real_engine import RealExecutionEngine
     from backend.vision.templates import VisionTemplateStore
     from backend.vision.testing import build_offline_platform_ports

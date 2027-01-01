@@ -363,10 +363,10 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
 ) -> None:
     """Slice 1: 10 类原生模块快照（零 layout.metrics、零伪造 endsAt、联盟单 section、局部降级 alert）、
     实机 role_card 字段边界、单阶段至多 1 条聚合事件及下一次托管时间窗开启时刻计算。"""
+    from backend.engine.assembly import build_default_module_registry
     from backend.engine.core import (
         CardAssembler,
         CycleContext,
-        build_default_module_registry,
     )
     from backend.engine.modules.island.basic import next_hosting_window_open_ms
     from backend.engine.modules.welfare.daily import WelfareDailyOutput

@@ -25,6 +25,7 @@ import pytest
 
 from backend.app import create_app
 from backend.engine import core as engine_core
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     BaseGameplayModule,
     CycleContext,
@@ -38,7 +39,6 @@ from backend.engine.core import (
     TaskExecutionOutcome,
     TaskRole,
     TaskScheduler,
-    build_default_module_registry,
 )
 from backend.engine.core import card_assembler as card_assembler_mod
 from backend.engine.core import contracts as contracts_mod

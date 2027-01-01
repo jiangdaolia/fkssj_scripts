@@ -14,16 +14,19 @@ import copy
 import hashlib
 import re
 import time
-from datetime import datetime
 from typing import Any, Callable, Mapping
-from zoneinfo import ZoneInfo
 
-from backend.engine.card_prefs import DEFAULT_25_CARD_MODULES, WORLD_9_SECTION_KEYS
+from backend.schema.card_prefs import DEFAULT_25_CARD_MODULES, WORLD_9_SECTION_KEYS
+from backend.engine.core.time_window import (
+    SHANGHAI_TZ as SHANGHAI_TZ,
+    format_shanghai_datetime as format_shanghai_datetime,
+    format_shanghai_day as format_shanghai_day,
+    is_within_hosting_window as is_within_hosting_window,
+)
 from backend.engine.protocol import CapabilityStatus, EngineSink
 from backend.engine.wave_log_tracker import build_mock_wave_kwargs
 from backend.schema.assets import StaticAssetBundle, load_static_asset_bundle
 
-SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 TICK_STEP_MS = 5_000
 MAX_CHAT_MESSAGES = 60
 
@@ -32,70 +35,6 @@ _MOCK_EPOCH_GEN_RE = re.compile(r"^mock-\d+-g(\d+)-")
 
 def _default_clock_ms() -> int:
     return int(time.time() * 1000)
-
-
-def format_shanghai_datetime(ts_ms: int) -> str:
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%Y/%m/%d %H:%M:%S")
-
-
-def format_shanghai_day(ts_ms: int) -> str:
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%Y-%m-%d")
-
-
-def _parse_hhmm_to_minutes(token: str, *, allow_24: bool = False) -> int | None:
-    parts = token.strip().split(":")
-    if len(parts) != 2:
-        return None
-    if not (parts[0].isdigit() and parts[1].isdigit()):
-        return None
-    hour = int(parts[0])
-    minute = int(parts[1])
-    if allow_24 and hour == 24 and minute == 0:
-        return 1440
-    if 0 <= hour <= 23 and 0 <= minute <= 59:
-        return hour * 60 + minute
-    return None
-
-
-def is_within_hosting_window(hosting_time: str, now_ms: int) -> bool:
-    """按 Asia/Shanghai 判定当前时刻是否落在 basic.hostingTime 托管活跃时间窗内。
-
-    空字符串代表 1440 分钟全天启用；支持多段逗号分隔区间与跨午夜区间（如 20:00-02:00，左闭右开）。
-    """
-    cleaned = (hosting_time or "").strip()
-    if not cleaned:
-        return True
-
-    dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
-    cur_min = dt.hour * 60 + dt.minute
-
-    valid_segments: list[tuple[int, int]] = []
-    for raw_seg in cleaned.split(","):
-        seg = raw_seg.strip()
-        if not seg or "-" not in seg:
-            continue
-        left, right = seg.split("-", 1)
-        start_min = _parse_hhmm_to_minutes(left, allow_24=False)
-        end_min = _parse_hhmm_to_minutes(right, allow_24=True)
-        if start_min is None or end_min is None:
-            continue
-        valid_segments.append((start_min, end_min))
-
-    if not valid_segments:
-        return True
-
-    for start_min, end_min in valid_segments:
-        if start_min == end_min:
-            return True
-        if start_min < end_min:
-            if start_min <= cur_min < end_min:
-                return True
-        else:
-            if cur_min >= start_min or cur_min < end_min:
-                return True
-    return False
 
 
 def _det_u64(seed: int, *parts: Any) -> int:
@@ -2488,12 +2427,15 @@ class MockEngine:
         pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
             account_id, include_failed=True
         )
+        from backend.engine.assembly import get_default_module_registry
+
         return build_static_scheduler_snapshot(
             desired_config=desired_config,
             daily_ledger=daily_ledger,
             runtime_state=runtime_state,
             now_ms=now_ms,
             queue_state=q_state,
+            registry=get_default_module_registry(),
             pending_redeem_codes=pending_codes,
             degraded_reasons=degraded_tasks,
         )
@@ -2501,6 +2443,7 @@ class MockEngine:
     async def set_task_paused(
         self, account_id: int, target_id: str, paused: bool
     ) -> dict[str, Any]:
+        from backend.engine.assembly import get_default_module_registry
         from backend.engine.core.task_control import apply_paused_target_mutation
 
         async with self._lock:
@@ -2508,7 +2451,7 @@ class MockEngine:
             current_paused = await self._sink.get_paused_tasks(account_id)
             canonical_key, affected_ids, next_paused = apply_paused_target_mutation(
                 current_paused,
-                None,
+                get_default_module_registry(),
                 target_id,
                 bool(paused),
             )
@@ -2556,11 +2499,14 @@ class MockEngine:
     async def clear_task_degradation(
         self, account_id: int, task_id: str
     ) -> dict[str, Any]:
+        from backend.engine.assembly import get_default_module_registry
         from backend.engine.core.task_control import resolve_clear_degradation_target
 
         async with self._lock:
             now_ms = self._clock()
-            clean_target, matched_descs = resolve_clear_degradation_target(None, task_id)
+            clean_target, matched_descs = resolve_clear_degradation_target(
+                get_default_module_registry(), task_id
+            )
             session = self._sessions.get(account_id)
             if session is None:
                 snap = self._sink.store.get_runtime_snapshot(account_id)
@@ -2619,15 +2565,15 @@ class MockEngine:
         self, account_id: int, task_id: str
     ) -> dict[str, Any]:
         """模拟引擎单任务一键直接启动：校验活跃状态与暂停门禁，解除降级，执行单次模拟并按本次结果更新倒计时。"""
+        from backend.engine.assembly import get_default_module_registry
         from backend.engine.core.task_control import (
             TaskControlConflictError,
-            resolve_effective_task_registry,
             resolve_trigger_task_target,
         )
 
         async with self._lock:
             now_ms = self._clock()
-            eff_reg = resolve_effective_task_registry(None)
+            eff_reg = get_default_module_registry()
             tdesc = resolve_trigger_task_target(eff_reg, task_id)
             session = self._sessions.get(account_id)
             if session is None:

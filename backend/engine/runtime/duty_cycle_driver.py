@@ -29,12 +29,12 @@ from backend.engine.core.contracts import WakeupCandidate, WakeupQueryView
 from backend.engine.core.time_window import (
     format_shanghai_day,
     is_city_war_exclusive_active,
+    is_within_hosting_window,
+    next_hosting_window_open_ms,
 )
 from backend.engine.factory_progress_bridge import (
     invalidate_factory_progress_on_human_yield,
 )
-from backend.engine.mock_engine import is_within_hosting_window
-from backend.engine.modules.island.basic import next_hosting_window_open_ms
 from backend.engine.modules.island.farm import (
     invalidate_farm_progress_on_human_yield,
 )

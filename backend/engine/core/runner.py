@@ -37,7 +37,7 @@ from backend.engine.core.executor import (
 )
 from backend.engine.core.fact_store import FactProvider, FactStore
 from backend.engine.core.ledger import SharedResourceLedger
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.vision.hud_gate import FaultCode
@@ -290,9 +290,11 @@ class StandaloneTaskRunner:
         pipeline_config: TaskPipelineConfig | None = None,
         fact_providers: Iterable[FactProvider] = (),
     ) -> None:
-        self._registry = (
-            registry if registry is not None else build_default_module_registry()
-        )
+        if registry is None:
+            raise ValueError(
+                "StandaloneTaskRunner 必须显式传入 ModuleRegistry（可通过 backend.engine.assembly.build_default_module_registry() 装配）"
+            )
+        self._registry = registry
         self._executor = (
             executor
             if executor is not None

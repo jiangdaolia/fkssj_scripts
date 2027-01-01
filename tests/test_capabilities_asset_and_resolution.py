@@ -379,7 +379,7 @@ def test_capabilities_asset_declares_all_registered_tasks_25_cards_demand_labels
         is_zero_diamond_redline_field,
         resolve_task_log_card,
     )
-    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
 
     bundle = load_static_asset_bundle()
     caps = bundle.capabilities

@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
-from backend.vision.ports import InterruptCheck, OperationInterruptedError
+from backend.vision.ports import InterruptCheck, OperationInterruptedError, PlatformError
 
 # 脚本自身注入 Quartz CGEvent 时写入 kCGEventSourceUserData 的唯一签名（ASCII "FKSS"），
 # 供 HumanActivityMonitor 精准过滤脚本事件，避免自触发人工退让。
@@ -41,7 +41,7 @@ _PERMISSION_LABELS: dict[str, str] = {
 }
 
 
-class MacOSPlatformError(RuntimeError):
+class MacOSPlatformError(PlatformError):
     """macOS 平台适配层基础错误（非 macOS 运行环境、缺失框架或权限不足）。"""
 
 

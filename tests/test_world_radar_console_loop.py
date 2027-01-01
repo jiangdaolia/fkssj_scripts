@@ -21,7 +21,7 @@ from backend.engine.core import (
 )
 from backend.engine.core.contracts import EligibilityView, TaskEligibilityStatus
 from backend.engine.core.fact_store import FactStore
-from backend.engine.core.registry import build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.shared.world_fleet.layout import RADAR_CLAIM_BADGE_ROI
 from backend.engine.modules.world.radar import (
     WORLD_RADAR_MODULE_ID,
