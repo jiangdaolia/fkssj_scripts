@@ -241,8 +241,8 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
         predicted_instant_items=predicted_instant,
     )
 
-    from backend.engine.core.demand_table import (
-        ModuleDemandTable,
+    from backend.engine.core.demand_table import ModuleDemandTable
+    from backend.engine.demand_deduction_planner import (
         compute_priority_deducted_demands,
     )
 

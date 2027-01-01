@@ -21,9 +21,11 @@ from backend.engine.core.contracts import (
     TaskExecutionDraft,
 )
 from backend.engine.core.demand_table import (
-    compute_higher_priority_forbidden_items,
     resolve_active_demand_rows,
     resolve_demand_table,
+)
+from backend.engine.demand_deduction_planner import (
+    compute_higher_priority_forbidden_items,
 )
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.engine.shared.time_utils import live_now_ms

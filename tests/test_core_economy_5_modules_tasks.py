@@ -645,7 +645,7 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             )
 
         async def _exec_produce(self, ctx: CycleContext) -> TaskExecutionOutcome:
-            from backend.engine.core.demand_table import compute_priority_deducted_demands
+            from backend.engine.demand_deduction_planner import compute_priority_deducted_demands
 
             if ctx.demand_table is None or ctx.ledger is None:
                 return TaskExecutionOutcome.completed(made_progress=False)

@@ -12,8 +12,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Collection, Mapping, Protocol, Sequence
+from typing import Collection, Mapping, Sequence
 
+from backend.engine.projection_types import (
+    SchedulingProjection,
+    SchedulingProjectionLike,
+)
 from backend.schema.recipes import (
     CANONICAL_ARSENAL_ITEMS,
     CANONICAL_CROP_ORDER,
@@ -35,16 +39,6 @@ from backend.schema.recipes import (
     normalize_factory_to_short,
     strip_seed_suffix,
 )
-
-class SchedulingProjectionLike(Protocol):
-    """配方 DAG 与选种厂规划器只读消费排产投影所需的最小结构协议（消除 recipe_dag/seed_factory_planner -> scheduling_projector 循环依赖）。"""
-
-    farm: Any
-    factory: Any
-    guild_recruitment: Any
-    resident: Any
-    native_stock_cap: int
-    dropped_demand_sources: Any
 
 DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS = 5
 
@@ -308,7 +302,7 @@ def _distribute_child_demand_by_source(
 
 
 def compute_idle_farm_crop_gaps(
-    projection: SchedulingProjectionLike,
+    projection: SchedulingProjection | SchedulingProjectionLike,
     recipes: Mapping[str, RecipeNode],
     remaining_inv: Mapping[str, int],
     remaining_in_prod: Mapping[str, int],
@@ -369,7 +363,7 @@ _compute_idle_farm_crop_gaps = compute_idle_farm_crop_gaps
 
 
 def compute_topological_net_gaps(
-    projection: SchedulingProjectionLike,
+    projection: SchedulingProjection | SchedulingProjectionLike,
     *,
     demands_by_source: Mapping[str, Mapping[str, int]],
     inventory: Mapping[str, int] | None = None,
@@ -739,7 +733,7 @@ def compute_topological_net_gaps(
 
 
 def plan_seed_factory_restock(
-    projection: SchedulingProjectionLike,
+    projection: SchedulingProjection | SchedulingProjectionLike,
     *,
     seed_inventory: Mapping[str, int] | None = None,
     seed_in_production: Mapping[str, int] | None = None,
@@ -787,7 +781,7 @@ def plan_seed_factory_restock(
 
 
 def plan_arsenal_factory_restock(
-    projection: SchedulingProjectionLike,
+    projection: SchedulingProjection | SchedulingProjectionLike,
     *,
     inventory: Mapping[str, int] | None = None,
     in_production: Mapping[str, int] | None = None,

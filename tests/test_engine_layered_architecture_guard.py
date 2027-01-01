@@ -149,14 +149,19 @@ SHARED_FORBIDDEN_PREFIXES: tuple[str, ...] = (
 )
 
 PURE_DOMAIN_PLANNER_FIXED_FILES: tuple[str, ...] = (
+    "projection_types.py",
     "recipe_dag.py",
+    "demand_deduction_planner.py",
     "farm_replant_planner.py",
     "factory_planner_common.py",
     "factory_production_planner.py",
     "factory_wave2_planner.py",
     "seed_factory_planner.py",
-    "factory_progress_ledger.py",
     "rewarded_ad_ledger.py",
+)
+
+PURE_DOMAIN_PLANNER_FIXED_PACKAGES: tuple[str, ...] = (
+    "factory_progress_ledger",
 )
 
 RETIRED_LEGACY_MODULE_PATHS: tuple[str, ...] = (
@@ -923,14 +928,21 @@ def test_rule4_cross_domain_modules_forbid_private_module_and_symbol_imports() -
 
 
 def test_rule5_top_level_pure_domain_planners_forbid_modules_imports() -> None:
-    """规则 5：顶层纯领域规划器与模型禁止导入任何 `backend.engine.modules.*`。"""
+    """规则 5：顶层纯领域规划器、纯领域子包与模型禁止导入任何 `backend.engine.modules.*`。"""
     target_paths: dict[str, Path] = {}
     for fixed_name in PURE_DOMAIN_PLANNER_FIXED_FILES:
         p = ENGINE_ROOT / fixed_name
         assert p.is_file(), f"缺少预期顶层纯领域模块：{p}"
-        target_paths[p.name] = p
+        target_paths[p.relative_to(REPO_ROOT).as_posix()] = p
+    for pkg_name in PURE_DOMAIN_PLANNER_FIXED_PACKAGES:
+        pkg_dir = ENGINE_ROOT / pkg_name
+        assert pkg_dir.is_dir(), f"缺少预期顶层纯领域子包：{pkg_dir}"
+        pkg_files = sorted(pkg_dir.rglob("*.py"))
+        assert pkg_files, f"纯领域子包为空：{pkg_dir}"
+        for py_path in pkg_files:
+            target_paths[py_path.relative_to(REPO_ROOT).as_posix()] = py_path
     for p in sorted(ENGINE_ROOT.glob("*planner*.py")):
-        target_paths[p.name] = p
+        target_paths[p.relative_to(REPO_ROOT).as_posix()] = p
 
     violations: list[str] = []
     for py_path in sorted(target_paths.values()):
@@ -939,7 +951,7 @@ def test_rule5_top_level_pure_domain_planners_forbid_modules_imports() -> None:
                 py_path.read_text(encoding="utf-8"),
                 module_name=_module_name_for_path(py_path),
                 forbidden_prefixes=("backend.engine.modules",),
-                is_package_init=False,
+                is_package_init=(py_path.name == "__init__.py"),
                 filename=py_path.relative_to(REPO_ROOT).as_posix(),
             )
         )

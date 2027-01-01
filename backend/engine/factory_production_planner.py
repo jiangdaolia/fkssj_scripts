@@ -20,8 +20,10 @@ from dataclasses import dataclass
 from typing import Collection, Mapping, Sequence
 
 from backend.engine.core.demand_table import (
-    HigherPriorityForbiddenCache as HigherPriorityForbiddenCache,
     OrderedDemandRow as OrderedDemandRow,
+)
+from backend.engine.demand_deduction_planner import (
+    HigherPriorityForbiddenCache as HigherPriorityForbiddenCache,
     PriorityDeductedDemandPlan as PriorityDeductedDemandPlan,
     compute_factory_deducted_demands as compute_factory_deducted_demands,
     compute_higher_priority_forbidden_items as compute_higher_priority_forbidden_items,

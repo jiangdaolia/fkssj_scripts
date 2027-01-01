@@ -456,7 +456,7 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
         )
 
     def _exec_resident(ctx: CycleContext) -> TaskExecutionOutcome:
-        from backend.engine.core.demand_table import compute_higher_priority_forbidden_items
+        from backend.engine.demand_deduction_planner import compute_higher_priority_forbidden_items
 
         task_id = "island.resident:deliver"
         execution_trace.append(task_id)
@@ -1133,7 +1133,7 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             )
 
     def _exec_resident_c(ctx: CycleContext) -> TaskExecutionOutcome:
-        from backend.engine.core.demand_table import compute_higher_priority_forbidden_items
+        from backend.engine.demand_deduction_planner import compute_higher_priority_forbidden_items
 
         task_id = "island.resident:deliver"
         round_events_log.append(task_id)
