@@ -1492,7 +1492,7 @@ async def test_slice4_degradation_alert_snapshot_preview_circuit_breaker_recover
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", [
     "expire", "recent_input", "raise_failed", "stop", "web_pause", "overlay_pause", "resting", "mock",
-    "cooling_recent", "cooling_idle", "resting_recent", "resting_idle",
+    "cooling_recent", "cooling_idle", "cooling_fg_recent", "cooling_fg_idle", "resting_recent", "resting_idle",
     "yield_pause", "yield_stop", "yield_breaker",
 ])
 async def test_startup_buffer_lifecycle(tmp_path: Path, action: str) -> None:
@@ -1628,26 +1628,43 @@ async def test_startup_buffer_lifecycle(tmp_path: Path, action: str) -> None:
                     assert await real_engine.step_duty_cycle(aid) == "resting_wait"
 
                 wake_ms = app.state.store.get_real_engine_runtime_state(aid)["nextWakeAt"]
-                idle_s = 59 if action.endswith("_recent") else 60
+                is_fg_cooling = action.startswith("cooling_fg_")
+                idle_s = (
+                    (14 if action.endswith("_recent") else 15)
+                    if is_fg_cooling
+                    else (59 if action.endswith("_recent") else 60)
+                )
                 bundle.clock.advance((wake_ms - bundle.clock.now_ms()) / 1000 - idle_s)
                 bundle.activity_monitor.trigger_human_input()
-                bundle.activity_monitor.frontmost_app_name = "Google Chrome"
-                bundle.activity_monitor.set_foreground_active(False)
+                if is_fg_cooling:
+                    bundle.activity_monitor.frontmost_app_name = "微信"
+                    bundle.activity_monitor.set_foreground_active(True)
+                else:
+                    bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+                    bundle.activity_monitor.set_foreground_active(False)
                 bundle.clock.advance(idle_s + 0.001)
                 raises = bundle.window.raise_count
                 captures = bundle.window.capture_count
+                t_before_wake = bundle.clock.monotonic()
                 task = asyncio.create_task(real_engine.step_duty_cycle(aid))
                 try:
-                    if idle_s == 59:
+                    if action.endswith("_recent"):
                         assert await real_engine.wait_for_status(aid, "yielding", timeout_s=0.5) == "yielding"
                         yielded = await account()
-                        assert yielded["yieldSource"] == "wake_background_not_idle"
-                        assert yielded["yieldReason"] == "唤醒时游戏在后台且未静默满 60s"
-                        assert yielded["yieldForegroundApp"] == "Google Chrome"
+                        if is_fg_cooling:
+                            assert yielded["yieldSource"] == "human_input"
+                            assert yielded["yieldReason"] == "检测到键鼠活动"
+                            assert yielded["yieldForegroundApp"] is None
+                        else:
+                            assert yielded["yieldSource"] == "wake_background_not_idle"
+                            assert yielded["yieldReason"] == "唤醒时游戏在后台且未静默满 60s"
+                            assert yielded["yieldForegroundApp"] == "Google Chrome"
                         assert bundle.window.raise_count == raises
                         assert bundle.window.capture_count == captures
                     assert await asyncio.wait_for(task, timeout=1) == "cycled"
-                    assert bundle.window.raise_count == raises + 1
+                    if action.endswith("_idle"):
+                        assert bundle.clock.monotonic() - t_before_wake < 15.0
+                    assert bundle.window.raise_count == (raises if is_fg_cooling else raises + 1)
                     assert bundle.window.capture_count > captures
                     assert (await account())["yieldSource"] is None
                 finally:

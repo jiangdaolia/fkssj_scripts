@@ -1186,7 +1186,11 @@ class SafetyRuntime:
                     and event.kind == "human_input"
                     and event.timestamp_s > self._acknowledged_event_ts
                 ):
-                    return "human_input"
+                    idle_s = monitor.seconds_since_last_human_input(now_s)
+                    if not math.isfinite(idle_s):
+                        idle_s = max(0.0, now_s - float(event.timestamp_s))
+                    if idle_s < max(0.0, float(self.config.foreground_idle_resume_s)):
+                        return "human_input"
             # 已前台无遮挡：零 raise_window 调用短路成功
             self._acknowledge_non_emergency_interrupt()
             self.last_window_raised = True
