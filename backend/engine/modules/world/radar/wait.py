@@ -15,7 +15,7 @@ import random
 from typing import Any
 
 from backend.engine.modules.world.fleet_state import FleetState, WorldFleetStatus
-from backend.engine.modules.world.radar_vision import RadarEventType
+from backend.engine.modules.world.radar.vision import RadarEventType
 
 RADAR_NEXT_REFRESH_COOLDOWN_KEY: str = "next_refresh_due_at"
 RADAR_NEXT_REFRESH_CFG_SIG_KEY: str = "next_refresh_cfg_sig"

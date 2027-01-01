@@ -25,11 +25,11 @@ from backend.vision.ports import CapturedFrame
 
 _LOGGER = logging.getLogger(__name__)
 
-_ASSETS_DIR = Path(__file__).resolve().parents[3] / "assets"
+_ASSETS_DIR = Path(__file__).resolve().parents[4] / "assets"
 _SEED_CATALOG_PATH = _ASSETS_DIR / "merged-offline-seed-catalog.json"
 BUILTIN_REWARD_TEMPLATES_DIR = _ASSETS_DIR / "vision" / "treasure_loot" / "rewards"
 DEFAULT_LEARNED_REWARD_TEMPLATES_DIR = (
-    Path(__file__).resolve().parents[4]
+    Path(__file__).resolve().parents[5]
     / "data"
     / "runtime-artifacts"
     / "vision_learned"
