@@ -18,15 +18,15 @@ from backend.engine.core.fact_store import FactStore
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.core.scheduler import TaskScheduler
-from backend.engine.modules.battle._stage_afk_common import (
+from backend.engine.shared.stage_afk import (
     HANGUP_CLOSE_X_PT,
     HANGUP_CONGRATS_DISMISS_PT,
     HANGUP_FREE_CLAIM_BTN_PT,
     HANGUP_MODAL_FULL_ROI,
-    RED_BACK_PT,
     STAGE_BOTTOM_TAB_PT,
     STAGE_HANGUP_TV_PT,
 )
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.modules.welfare.daily import (
     FIVE_HOUR_BASE_MS,
     FIVE_HOUR_JITTER_RATIO,

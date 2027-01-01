@@ -1710,7 +1710,7 @@ def test_all_fulfillment_module_coordinates_and_jitter_envelopes_avoid_all_9_for
         ALLIANCE_REC_CITY_CARD_PT,
         GUILD_SUBMIT_BTN_PT,
     )
-    from backend.engine.modules.island._fulfillment_helpers import RED_BACK_PT
+    from backend.engine.shared.vision_io import RED_BACK_PT
     from backend.engine.modules.island.cargo import (
         TRADE_BERTH_SPECS,
         TRADE_CRATE_CARD_DISMISS_PT,

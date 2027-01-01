@@ -46,7 +46,7 @@ from backend.engine.factory_progress_ledger import (
     should_skip_factory_visit,
 )
 from backend.engine.modules.guild.order import GuildOrderModule
-from backend.engine.modules.island._fulfillment_helpers import (
+from backend.engine.shared.fulfillment import (
     compute_consumer_forbidden_items,
 )
 from backend.engine.modules.island.cargo import (

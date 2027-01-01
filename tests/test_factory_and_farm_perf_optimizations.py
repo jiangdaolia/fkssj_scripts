@@ -31,7 +31,7 @@ from backend.engine.modules.island._farm_vision import (
     FARM_SELECTED_PLOT_CENTER_PT,
     FARM_TOPLEFT_CROP_BAR_ROI,
 )
-from backend.engine.modules.island._vision_helpers import ocr_roi
+from backend.engine.shared.vision_io import ocr_roi
 from backend.engine.modules.island.factory import (
     FACTORY_QUEUE_SLOT_W,
     FACTORY_QUEUE_SLOT_XS,

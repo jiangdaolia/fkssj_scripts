@@ -425,9 +425,9 @@ def test_41_fixture_frames_refugee_green_digit_whitelist_passes(frame_id: str) -
     frames = load_world_radar_frames()
     rig = build_world_rig(frames=frames, start=frame_id, register_fixture_ocr=True)
     frame = rig.bundle.window.capture_frame()
-    from backend.engine.modules.world import _io
+    from backend.engine.shared.vision_io import ocr_lines_abs
 
-    lines = _io.ocr_lines(rig.ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
+    lines = ocr_lines_abs(rig.ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
     assessment = assess_refugee_popup_sufficiency(frame.frame_bgr, lines)
     assert assessment.sufficient is True
     assert assessment.slot_count == 2

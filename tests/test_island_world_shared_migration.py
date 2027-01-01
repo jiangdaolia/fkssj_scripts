@@ -59,8 +59,6 @@ def test_world_domain_uses_shared_layer_without_legacy_io_or_island_helpers() ->
     }
     violations: list[str] = []
     for py_path in sorted(world_dir.rglob("*.py")):
-        if py_path.name == "_io.py":
-            continue
         rel = py_path.relative_to(REPO_ROOT)
         for lineno, mod, names in _collect_import_targets(py_path):
             if mod in forbidden_modules:
@@ -85,11 +83,6 @@ def test_world_domain_uses_shared_layer_without_legacy_io_or_island_helpers() ->
 
 def test_island_domain_uses_shared_layer_without_legacy_helpers_or_duplicates() -> None:
     island_dir = REPO_ROOT / "backend/engine/modules/island"
-    legacy_files_kept_for_contract = {
-        "_vision_helpers.py",
-        "_shortage_modal.py",
-        "_fulfillment_helpers.py",
-    }
     forbidden_modules = {
         "backend.engine.modules.island._vision_helpers",
         "backend.engine.modules.island._shortage_modal",
@@ -128,8 +121,6 @@ def test_island_domain_uses_shared_layer_without_legacy_helpers_or_duplicates() 
 
     violations: list[str] = []
     for py_path in sorted(island_dir.rglob("*.py")):
-        if py_path.name in legacy_files_kept_for_contract:
-            continue
         rel = py_path.relative_to(REPO_ROOT)
         for lineno, mod, names in _collect_import_targets(py_path):
             if mod in forbidden_modules:

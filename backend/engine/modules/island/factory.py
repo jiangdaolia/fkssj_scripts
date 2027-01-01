@@ -44,6 +44,8 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.core.executor import (
@@ -52,6 +54,7 @@ from backend.engine.core.executor import (
 from backend.engine.factory_progress_bridge import (
     invalidate_factory_progress_on_human_yield,
     persist_factory_progress_state,
+    resolve_earliest_factory_claim_ms as _resolve_bridge_factory_claim_ms,
     resolve_factory_progress_state,
 )
 from backend.engine.factory_progress_ledger import (
@@ -86,6 +89,10 @@ from backend.engine.modules.island._supply_helpers import (
     FACTORY_TITLE_ROI,
     parse_factory_title,
     reset_stage1_equip_camera,
+)
+from backend.engine.modules.island._wakeup_helpers import (
+    DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S,
+    extract_positive_int,
 )
 from backend.engine.shared.modals import is_shortage_modal_open
 from backend.engine.shared.navigation import has_red_back_button
@@ -3741,6 +3748,205 @@ class FactoryProduceTask(BaseAutonomousTask):
         if not fac_cfg.produce_enabled:
             return TaskEligibility.disabled("网页配置工厂排产开关未开启")
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        if not view.is_task_allowed("island.factory", self.descriptor.task_id):
+            return None
+        factory_cfg = view.get_config_slice("island", "factory")
+        if not isinstance(factory_cfg, Mapping) or not bool(
+            factory_cfg.get("enabled", False)
+        ):
+            return None
+
+        now_i = int(view.now_ms)
+        ctx = view.ctx
+
+        raw_disabled = factory_cfg.get("disabledFactories", ())
+        disabled_factories: tuple[str, ...] = (
+            tuple(str(entry) for entry in raw_disabled)
+            if isinstance(raw_disabled, (list, tuple, set, frozenset))
+            else ()
+        )
+        proj = view.projection
+        if proj is None and ctx is not None:
+            proj = getattr(ctx, "projection", None)
+        if proj is not None and getattr(proj, "factory", None) is not None:
+            effective_disabled: list[str] = []
+            for entry in disabled_factories:
+                b_policy = proj.factory.get_building(entry)
+                if b_policy is not None and b_policy.produce_enabled:
+                    continue
+                effective_disabled.append(entry)
+            disabled_factories = tuple(effective_disabled)
+        degraded_buildings = tuple(sorted(view.degraded_buildings))
+
+        if view.independent_module_loops:
+            if ctx is None:
+                return None
+            claim_ms = _resolve_bridge_factory_claim_ms(
+                ctx,
+                now_ms=now_i,
+                disabled_factories=disabled_factories,
+                degraded_buildings=degraded_buildings,
+            )
+            if claim_ms is None or int(claim_ms) <= now_i:
+                return None
+            max_wait_ms = now_i + int(
+                round(DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S * 1000.0)
+            )
+            return WakeupCandidate(
+                wake_at_ms=min(int(claim_ms), max_wait_ms),
+                source="factory_shortest",
+                reason="生产建筑最早在产完工唤醒",
+                module_id="island.factory",
+                task_id=self.descriptor.task_id,
+            )
+
+        policy = view.cycle_loop_policy
+        is_shortest_mode = bool(
+            policy is not None and policy.use_shortest_production_wakeup
+        )
+
+        if not is_shortest_mode:
+            if ctx is None:
+                return None
+            claim_ms = _resolve_bridge_factory_claim_ms(
+                ctx,
+                now_ms=now_i,
+                disabled_factories=disabled_factories,
+                degraded_buildings=degraded_buildings,
+            )
+            if claim_ms is None or int(claim_ms) <= now_i:
+                return None
+            return WakeupCandidate(
+                wake_at_ms=int(claim_ms),
+                source="factory_shortest",
+                reason="生产建筑最早在产完工唤醒",
+                module_id="island.factory",
+                task_id=self.descriptor.task_id,
+            )
+
+        earliest_factory_ms: int | None = None
+        if ctx is not None:
+            earliest_factory_ms = _resolve_bridge_factory_claim_ms(
+                ctx,
+                now_ms=now_i,
+                disabled_factories=disabled_factories,
+                degraded_buildings=degraded_buildings,
+            )
+            if (
+                earliest_factory_ms is None
+                and view.anchor_stage_completed_at_ms is not None
+            ):
+                earliest_factory_ms = _resolve_bridge_factory_claim_ms(
+                    ctx,
+                    now_ms=int(view.anchor_stage_completed_at_ms),
+                    disabled_factories=disabled_factories,
+                    degraded_buildings=degraded_buildings,
+                )
+
+        f_state = getattr(ctx, "factory_progress_state", None) if ctx is not None else None
+        if (
+            f_state is None
+            and ctx is not None
+            and getattr(ctx, "factory_progress_store", None) is not None
+        ):
+            f_state = resolve_factory_progress_state(ctx)
+        f_dyn = getattr(f_state, "dynamic", None) if f_state is not None else None
+
+        if earliest_factory_ms is None:
+            fallback_candidates: list[int] = []
+            if (
+                f_dyn is not None
+                and not getattr(f_dyn, "dirty_reason", None)
+                and getattr(f_dyn, "calibrated", False) is not True
+            ):
+                disabled_official = {
+                    norm
+                    for entry in disabled_factories
+                    if (norm := normalize_factory_to_official(entry))
+                }
+                degraded_official: set[str] = set()
+                for entry in degraded_buildings:
+                    degraded_official.add(entry)
+                    norm_d = normalize_factory_to_official(entry)
+                    if norm_d:
+                        degraded_official.add(norm_d)
+                raw_min_v_fb = getattr(f_dyn, "min_next_visit_at_ms", None)
+                min_visit_fb = extract_positive_int(raw_min_v_fb)
+                for b_key, bldg in (getattr(f_dyn, "buildings", None) or {}).items():
+                    raw_name = str(
+                        getattr(bldg, "official_name", "") or b_key or ""
+                    ).strip()
+                    off_name = normalize_factory_to_official(raw_name)
+                    if off_name and off_name in disabled_official:
+                        continue
+                    if (off_name and off_name in degraded_official) or (
+                        raw_name and raw_name in degraded_official
+                    ):
+                        continue
+                    if not getattr(bldg, "queue_slots", None):
+                        continue
+                    claim_val = extract_positive_int(
+                        getattr(bldg, "next_claim_at_ms", None)
+                    )
+                    if claim_val is not None:
+                        if min_visit_fb is not None:
+                            claim_val = max(claim_val, min_visit_fb)
+                        fallback_candidates.append(claim_val)
+
+            if not fallback_candidates:
+                produce_out = view.get_task_output("island.factory:produce")
+                if isinstance(produce_out, Mapping):
+                    out_wake = extract_positive_int(produce_out.get("nextWakeupMs"))
+                    if out_wake is not None:
+                        fallback_candidates.append(out_wake)
+
+            if not fallback_candidates:
+                fac_cd = view.get_module_cooldowns("island.factory")
+                cd_wake = extract_positive_int(fac_cd.get("nextClaimAt"))
+                if cd_wake is not None:
+                    fallback_candidates.append(cd_wake)
+
+            if fallback_candidates:
+                earliest_factory_ms = min(fallback_candidates)
+
+        if earliest_factory_ms is None:
+            return None
+
+        fac_target_ms = int(earliest_factory_ms)
+        if (
+            f_dyn is not None
+            and getattr(f_dyn, "calibrated", False) is True
+            and not getattr(f_dyn, "dirty_reason", None)
+        ):
+            min_visit_ms = extract_positive_int(
+                getattr(f_dyn, "min_next_visit_at_ms", None)
+            )
+            if min_visit_ms is not None:
+                fac_target_ms = max(fac_target_ms, min_visit_ms)
+
+        if fac_target_ms > now_i:
+            return WakeupCandidate(
+                wake_at_ms=fac_target_ms,
+                source="factory_shortest",
+                reason="生产建筑最早在产完工唤醒",
+                module_id="island.factory",
+                task_id=self.descriptor.task_id,
+            )
+        if (
+            view.anchor_stage_completed_at_ms is not None
+            and fac_target_ms > int(view.anchor_stage_completed_at_ms)
+        ):
+            return WakeupCandidate(
+                wake_at_ms=now_i,
+                source="factory_due_now",
+                reason="工厂阶段结束后在产制品已到期，立即唤醒",
+                module_id="island.factory",
+                task_id=self.descriptor.task_id,
+                allow_immediate=True,
+            )
+        return None
 
     @_factory_human_yield_guard
     async def enter(

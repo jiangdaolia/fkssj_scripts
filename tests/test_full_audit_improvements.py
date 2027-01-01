@@ -26,7 +26,7 @@ from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.executor import TaskPipelineConfig, TaskPipelineExecutor
 from backend.engine.core.registry import BaseAutonomousTask, BaseGameplayModule, ModuleDescriptor, ModuleRegistry
 from backend.engine.core.scheduler import TaskScheduler
-from backend.engine.modules._rewarded_ad_common import (
+from backend.engine.shared.rewarded_ad import (
     build_non_success_ad_draft,
     evaluate_rewarded_ad_eligibility,
 )
@@ -43,7 +43,7 @@ from backend.engine.modules.hero.free_recruit import (
 )
 from backend.engine.modules.island._museum_vision import parse_countdown_seconds
 from backend.engine.modules.island._resident_vision import _FRACTION_TOKEN_RE
-from backend.engine.modules.island._supply_helpers import parse_duration_seconds_optional
+from backend.engine.shared.time_utils import parse_duration_seconds_optional
 from backend.engine.modules.island.farm import _format_farm_wait_summary
 from backend.engine.modules.island.gather.diving import parse_diving_top_anchor
 from backend.engine.modules.island.resident import ResidentOrderSnapshot, _evaluate_order_snapshot

@@ -35,13 +35,13 @@ from backend.engine.modules.activity._week_order_vision import (
     parse_week_order_progress,
     parse_week_order_remaining_seconds,
 )
-from backend.engine.modules.island._shortage_modal import (
+from backend.engine.shared.modals import (
     CONGRATS_DISMISS_PT,
     is_congrats_modal,
     is_shortage_modal_open,
     read_shortage_modal_deficits,
 )
-from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.vision.calibration import (
     DEFAULT_FORBIDDEN_CLICK_ZONES,
     REF_WIN_H,

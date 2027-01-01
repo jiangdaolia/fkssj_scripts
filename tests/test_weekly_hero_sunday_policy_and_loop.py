@@ -11,7 +11,7 @@ import pytest
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.weekly_policy import (
     evaluate_weekly_gating,
     read_weekly_score_record,
 )
@@ -35,7 +35,7 @@ from backend.engine.modules.hero.sunday_cultivation import (
     run_hero_starup_pass,
     run_sunday_hero_cultivation,
 )
-from backend.engine.modules.island._vision_helpers import capture_frame
+from backend.engine.shared.vision_io import capture_frame
 from backend.vision.calibration import DEFAULT_CALIBRATION, REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore

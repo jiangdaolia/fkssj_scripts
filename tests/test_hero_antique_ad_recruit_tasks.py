@@ -855,7 +855,7 @@ def test_probe_recruit_tv_upscales_2x_on_vm_typo_or_bad_cap_and_keeps_cache() ->
     """回归：VM 1x 低分下首次 OCR 为「招毒1次」「(0/8)」「(8/3)」时触发 2x 放大补读，
     正常高分帧零触发 2x，无图标帧不放行 `(0:3)`，同帧不同倍率缓存键互不碰撞。
     """
-    from backend.engine.modules.island._vision_helpers import ocr_roi
+    from backend.engine.shared.vision_io import ocr_roi
 
     hero_avail = _make_recruit_frame(active="hero", has_tv=True)
     antique_gone = _make_recruit_frame(active="antique", has_tv=False)

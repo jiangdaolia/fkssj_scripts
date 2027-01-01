@@ -1,7 +1,7 @@
 """基地上游产供与校准模块（Ticket #50）领域专属解析与黑板库存同步辅助。
 
-共享视觉捕获、安全点击与模态关闭原语统一收敛于 `_vision_helpers.py`，本模块仅保留基地上游
-专属辅助并原样重导出共享符号以保持调用方 100% 向后兼容。
+本模块仅收敛基地专属逻辑（左侧装备厂快捷栏镜头复位、工作库存回写、生产建筑标题 OCR 解析）；
+通用视觉 I/O、弹窗处理与时间解析已统一收口至 `backend.engine.shared.*`。
 """
 
 from __future__ import annotations
@@ -15,29 +15,10 @@ from backend.engine.recipe_dag import (
     FACTORY_OFFICIAL_TO_SHORT,
     normalize_factory_to_official,
 )
-from backend.engine.shared.modals import dismiss_shortage_modal_if_present
-from backend.engine.shared.time_utils import (
-    SHANGHAI_TZ,
-    format_shanghai_hhmmss,
-    live_now_ms,
-    parse_duration_seconds,
-    parse_duration_seconds_optional,
-    parse_named_counts,
-)
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
-    SAFE_MODAL_DISMISS_PT,
-    SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
-    click_verified_modal_control,
-    ocr_roi,
-    pause_instant_craft,
-    raise_if_interrupted,
-    require_ports,
     safe_click,
-    safe_drag,
-    sleep_interruptible,
-    sleep_preemptible,
 )
 from backend.vision.ports import OcrLine
 
@@ -343,29 +324,9 @@ __all__ = [
     "EQUIP_SHORTCUT_PT",
     "FACTORY_TITLE_ROI",
     "FARM_WAVE_STATE_KEY",
-    "RED_BACK_PT",
-    "SAFE_MODAL_DISMISS_PT",
-    "SHANGHAI_TZ",
-    "SHORTAGE_MODAL_CLOSE_X_PT",
-    "capture_frame",
-    "click_verified_modal_control",
-    "dismiss_shortage_modal_if_present",
     "ensure_stage1_camera_reset",
     "invalidate_stage1_camera_reset",
-    "format_shanghai_hhmmss",
-    "invalidate_stage1_camera_reset",
-    "live_now_ms",
-    "ocr_roi",
-    "parse_duration_seconds",
-    "parse_duration_seconds_optional",
     "parse_factory_title",
-    "parse_named_counts",
-    "pause_instant_craft",
-    "raise_if_interrupted",
-    "require_ports",
-    "safe_click",
-    "safe_drag",
-    "sleep_interruptible",
-    "sleep_preemptible",
+    "reset_stage1_equip_camera",
     "sync_working_stock_to_context",
 ]
