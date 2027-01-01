@@ -648,11 +648,9 @@ async def test_reconnect_interval_change_takes_effect_immediately_and_hot_reload
 def test_consumer_modules_ast_guard_forbids_legacy_ledger_and_waiting_resource() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     targets = (
-        repo_root / "backend/engine/modules/island/resident.py",
+        *sorted((repo_root / "backend/engine/modules/island/resident").glob("*.py")),
         repo_root / "backend/engine/modules/guild/order.py",
-        repo_root / "backend/engine/modules/island/cargo.py",
-        repo_root / "backend/engine/modules/island/_cargo_fallback.py",
-        repo_root / "backend/engine/modules/island/_cargo_card.py",
+        *sorted((repo_root / "backend/engine/modules/island/cargo").glob("*.py")),
     )
     forbidden_symbols = {
         "set_task_demands",

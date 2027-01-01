@@ -72,7 +72,7 @@ def test_daily_free_dual_ledger_persists_across_restart_cascades_and_resets_at_s
     tmp_path: Path,
 ) -> None:
     """双账本写入 real_engine_daily_ledgers.module_states_json['island.homeland']，跨重启保留、删号级联且跨上海 0 点自动复位。"""
-    from backend.engine.modules.island._homeland_daily_free import (
+    from backend.engine.modules.island.homeland.daily_free import (
         FREE_CHEST_CLAIMED_KEY,
         FREE_STAMINA_CLAIMED_KEY,
         persist_homeland_daily_free_patch,
@@ -277,16 +277,16 @@ def _draw_reward_zone_item(frame: np.ndarray, *, has_item: bool) -> None:
 
 def test_reward_zone_detection_zero_false_positives_and_empty_board_counting() -> None:
     """实机/合成无奖工坊帧零误报；出现红角标+白下箭时精准正检；正确统计 63 格空位。"""
-    from backend.engine.modules.island._homeland_daily_free import (
+    from backend.engine.modules.island.homeland.daily_free import (
         WORKSHOP_REWARD_ZONE_PT,
         count_empty_board_cells,
         detect_reward_zone,
     )
-    from backend.engine.modules.island._homeland_templates import (
+    from backend.engine.modules.island.homeland.templates import (
         DEFAULT_HOMELAND_SEED_DIR,
         HomelandIconStore,
     )
-    from backend.engine.modules.island._homeland_vision import COLS, ROWS
+    from backend.engine.modules.island.homeland.vision import COLS, ROWS
     from tests.helpers.homeland_fixtures import (
         build_synthetic_workshop_frame,
         load_homeland_live_fixtures,
@@ -389,22 +389,22 @@ def _build_daily_free_e2e_harness(
     import cv2
 
     from backend.engine.core.registry import ModuleRegistry
-    from backend.engine.modules.island._homeland_daily_free import (
+    from backend.engine.modules.island.homeland.daily_free import (
         WORKSHOP_REWARD_ZONE_PT,
         WORKSHOP_SHOP_ENTRY_PT,
         WORKSHOP_STAMINA_BAR_PT,
     )
-    from backend.engine.modules.island._homeland_nav import (
+    from backend.engine.modules.island.homeland.nav import (
         HOMELAND_MODAL_OUTSIDE_SAFE_PT,
         HOMELAND_SHELTER_EXIT_PT,
         HOMELAND_WORKSHOP_EXIT_SAFE_PT,
         SHELTER_ENTER_WORKSHOP_PT,
     )
-    from backend.engine.modules.island._homeland_templates import (
+    from backend.engine.modules.island.homeland.templates import (
         DEFAULT_HOMELAND_SEED_DIR,
         HomelandIconStore,
     )
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.vision import (
         COLS,
         ROWS,
         SHOP_CLOSE_X_PT,
@@ -524,7 +524,7 @@ def _build_daily_free_e2e_harness(
         if scr == "hud_panned" and roi_name == "homeland_command_center":
             return []
         if scr == "cmd_bubble" and roi_name == "homeland_command_bubble":
-            from backend.engine.modules.island._homeland_nav import COMMAND_CENTER_BUBBLE_ROI
+            from backend.engine.modules.island.homeland.nav import COMMAND_CENTER_BUBBLE_ROI
 
             bx1, by1, _, _ = COMMAND_CENTER_BUBBLE_ROI
             return [
@@ -740,7 +740,7 @@ def test_e2e_first_claim_both_free_items_extracts_rewards_stops_when_full_and_pe
     """首领双项：商店免费宝箱 -> 奖励区逐个取出落盘（满盘即停不空点）-> 购买体力免费+100 正交验真增长 -> SQLite 持久化。"""
     from backend.engine.core.contracts import TaskOutcomeStatus
     from backend.engine.core.runner import StandaloneTaskRunner
-    from backend.engine.modules.island._homeland_daily_free import (
+    from backend.engine.modules.island.homeland.daily_free import (
         FREE_CHEST_CLAIMED_KEY,
         FREE_STAMINA_CLAIMED_KEY,
     )
@@ -802,7 +802,7 @@ def test_e2e_observed_manual_claim_records_ledgers_with_zero_extra_clicks(
     """玩家当日已手动领过（限购归零/按钮灰显/已领）：立即落盘双账本、零额外领取点击并安全关窗。"""
     from backend.engine.core.contracts import TaskOutcomeStatus
     from backend.engine.core.runner import StandaloneTaskRunner
-    from backend.engine.modules.island._homeland_daily_free import (
+    from backend.engine.modules.island.homeland.daily_free import (
         FREE_CHEST_CLAIMED_KEY,
         FREE_CHEST_SOURCE_KEY,
         FREE_STAMINA_CLAIMED_KEY,
@@ -854,7 +854,7 @@ def test_e2e_same_day_reentry_skips_all_modals_and_still_extracts_visible_reward
 ) -> None:
     """同日双项已标记后再次进工坊全程零开窗（仍可取出工坊奖励区待领物品）；关闭 buyFree 完全不触发两项检查与点击。"""
     from backend.engine.core.runner import StandaloneTaskRunner
-    from backend.engine.modules.island._homeland_daily_free import (
+    from backend.engine.modules.island.homeland.daily_free import (
         FREE_CHEST_CLAIMED_KEY,
         FREE_STAMINA_CLAIMED_KEY,
     )
@@ -928,7 +928,7 @@ def test_e2e_shanghai_midnight_reset_re_enables_both_free_claims_after_restart(
 ) -> None:
     """跨 Asia/Shanghai 0 点端到端回放：当日首领 -> 同日重启后零开窗 -> 跨 0 点自动复位再次双领。"""
     from backend.engine.core.runner import StandaloneTaskRunner
-    from backend.engine.modules.island._homeland_daily_free import (
+    from backend.engine.modules.island.homeland.daily_free import (
         FREE_CHEST_CLAIMED_KEY,
         FREE_STAMINA_CLAIMED_KEY,
     )
@@ -1006,7 +1006,7 @@ def test_e2e_soft_preempt_and_hard_interrupt_checkpoints_preserve_ledger_without
     """软抢占中途让出：保留已领宝箱账本、安全退场且绝不推进 10h 周期，恢复后仅补领体力；硬中断零追加点击穿透。"""
     from backend.engine.core.contracts import TaskOutcomeStatus
     from backend.engine.core.runner import StandaloneTaskRunner
-    from backend.engine.modules.island._homeland_daily_free import (
+    from backend.engine.modules.island.homeland.daily_free import (
         FREE_CHEST_CLAIMED_KEY,
         FREE_STAMINA_CLAIMED_KEY,
     )
@@ -1097,7 +1097,7 @@ def test_e2e_stamina_claim_without_observed_increase_does_not_mark_ledger_false_
 ) -> None:
     """点击免费 +100 后若正交验真未见工坊体力实际增长，严禁误标已领或虚报进展。"""
     from backend.engine.core.runner import StandaloneTaskRunner
-    from backend.engine.modules.island._homeland_daily_free import (
+    from backend.engine.modules.island.homeland.daily_free import (
         FREE_CHEST_CLAIMED_KEY,
         FREE_STAMINA_CLAIMED_KEY,
     )
@@ -1145,12 +1145,12 @@ def test_shop_free_chest_fade_in_limit_1_of_1_never_marks_already_claimed_or_pol
     tmp_path: Path,
 ) -> None:
     """商店弹窗渐入期绿占比低或 OCR 漏读「免费」但仍见「日限购1/1」时，绝不误判 already_claimed=True 或污染当日账本。"""
-    from backend.engine.modules.island._homeland_daily_free import (
+    from backend.engine.modules.island.homeland.daily_free import (
         FREE_CHEST_CLAIMED_KEY,
         run_homeland_daily_free_phase,
     )
-    from backend.engine.modules.island._homeland_templates import HomelandIconStore
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.templates import HomelandIconStore
+    from backend.engine.modules.island.homeland.vision import (
         SHOP_FREE_CHEST_BTN_RECT,
         detect_modal,
     )
@@ -1249,11 +1249,11 @@ def test_shop_free_chest_fade_in_limit_1_of_1_never_marks_already_claimed_or_pol
 
 def test_real_live_modal_fixtures_or_ci_parity_block_all_paid_rows_and_allow_free_buttons() -> None:
     """实机脱敏商店/购买体力夹具（CI 无夹具时切同构合成帧，0 skipped）硬断言免费放行、100 钻/3 元/商店钻石全禁。"""
-    from backend.engine.modules.island._homeland_templates import (
+    from backend.engine.modules.island.homeland.templates import (
         DEFAULT_HOMELAND_SEED_DIR,
         HomelandIconStore,
     )
-    from backend.engine.modules.island._homeland_vision import (
+    from backend.engine.modules.island.homeland.vision import (
         SHOP_FREE_CHEST_BTN_PT,
         STAMINA_FREE_BTN_PT,
         detect_modal,

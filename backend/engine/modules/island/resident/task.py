@@ -54,7 +54,7 @@ from backend.engine.modules.island._wakeup_helpers import (
     resolve_module_cooldown_due_ms,
 )
 from backend.engine.shared.vision_io import RED_BACK_PT
-from backend.engine.modules.island._resident_card import (
+from .card import (
     RESIDENT_COOLDOWN_KEY,
     RESIDENT_DELIVER_TASK_ID,
     RESIDENT_MODULE_ID,
@@ -67,24 +67,24 @@ from backend.engine.modules.island._resident_card import (
     read_resident_stored_next_due_ms,
     set_resident_runtime_progress_meta,
 )
-from backend.engine.modules.island._resident_item_learner import (
+from .item_learner import (
     dismiss_resident_item_popup,
     is_resident_item_popup_open,
 )
-from backend.engine.modules.island._resident_loop import (
+from .loop import (
     MAX_RESIDENT_LOOP_ITERATIONS,
     MAX_RESIDENT_SUBMISSIONS_PER_VISIT,
     ResidentVisitSession,
     run_resident_slot_loop,
 )
-from backend.engine.modules.island._resident_ops import (
+from .ops import (
     MAX_MILESTONE_CLAIMS_PER_CHECK,
     RESIDENT_INSTANT_SHORTAGE_RECHECK_MS,
     calibrate_daily_ledger_from_progress,
     claim_ready_milestone_bags,
     scan_all_slots_cooldown_before_exit,
 )
-from backend.engine.modules.island._resident_vision import (
+from .vision import (
     RESIDENT_FRACTION_ROW_ROI,
     RESIDENT_HEADER_ROI,
     RESIDENT_ICON_CY,
