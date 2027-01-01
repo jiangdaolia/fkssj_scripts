@@ -1,4 +1,4 @@
-"""居民订单专属视觉原语、ROI 坐标、活跃页签识别与里程碑宝箱检测（ADR-0031）。"""
+"""居民订单专属视觉原语、实机标定 ROI 坐标、活跃页签识别与里程碑宝箱检测（ADR-0038）。"""
 
 from __future__ import annotations
 
@@ -69,6 +69,37 @@ RESIDENT_SUBMIT_BTN_ROI: tuple[int, int, int, int] = (342, 1515, 542, 1600)
 # 点击右半区 (505, 1557)，严格避开 factory_auto_produce_vip (x2=480) 与 resident_active_refresh (x1=730)
 RESIDENT_SUBMIT_BTN_PT: tuple[float, float] = (505.0, 1557.0)
 RESIDENT_TEMPLATE_CCOEFF_MIN: float = 0.45
+
+# ---------------------------------------------------------------------------
+# ADR-0038 / #325 实机标定基线（21 帧脱敏样本 resident_order_live，基准 894×1674）
+# ---------------------------------------------------------------------------
+
+# 1. 右下免费刷新按钮（位于 Layer C `resident_active_refresh`，须经专用强上下文证明单次放行）
+RESIDENT_REFRESH_BTN_ROI: tuple[int, int, int, int] = (730, 1515, 845, 1615)
+RESIDENT_REFRESH_LABEL_ROI: tuple[int, int, int, int] = (730, 1575, 845, 1625)
+RESIDENT_REFRESH_BTN_PT: tuple[float, float] = (788.0, 1562.0)
+RESIDENT_REFRESH_BRIGHT_BLUE_THRESHOLD: float = 0.35
+RESIDENT_REFRESH_WHITE_ARROW_THRESHOLD: float = 0.05
+
+# 2. 单槽刷新冷却倒计时态与冷却期橙黄「立即完成」付费/加速禁区（100% 严禁点击）
+RESIDENT_COOLDOWN_HINT_ROI: tuple[int, int, int, int] = (90, 1055, 805, 1145)
+RESIDENT_COOLDOWN_TIMER_ROI: tuple[int, int, int, int] = (240, 1165, 650, 1295)
+RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI: tuple[int, int, int, int] = (320, 1510, 570, 1605)
+RESIDENT_COOLDOWN_ORANGE_THRESHOLD: float = 0.40
+
+# 3. 未知物品图标一次性安全点查与物品详情浮层标定（1/2/3 件槽位均水平居中固定，底边固定 y≈1240）
+# 图标底缘 y=1362 严格位于 Layer C `shortage_modal_buy_diamond` (y2=1350) 下方 +12px，0 命中 10 类黑名单
+RESIDENT_ITEM_INSPECT_CLICK_Y: float = 1362.0
+RESIDENT_ITEM_INSPECT_CLICK_RADIUS_PX: float = 4.0
+RESIDENT_ITEM_POPUP_FRAME_ROI: tuple[int, int, int, int] = (120, 690, 774, 1245)
+# 顶部官方中文名区（含紧邻 `拥有: N` 作为 Apple Vision 文本基线，5/5 零杂字命中 1/2 行描述浮层）
+RESIDENT_ITEM_POPUP_TITLE_ROI: tuple[int, int, int, int] = (285, 730, 740, 910)
+# 浮层底部黄色「购买 💎」禁区与绿色「前往获取」避让区（100% 严禁点击）
+RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI: tuple[int, int, int, int] = (196, 1086, 438, 1208)
+RESIDENT_ITEM_POPUP_GOTO_AVOID_ROI: tuple[int, int, int, int] = (475, 1086, 705, 1208)
+RESIDENT_ITEM_POPUP_BOTTOM_HAZARD_ROI: tuple[int, int, int, int] = (120, 1080, 774, 1220)
+# 浮层外上方安全关闭空白区（实测 5/5 一击关闭且远离全部 10 类黑名单与弹窗顶部）
+RESIDENT_ITEM_POPUP_DISMISS_PT: tuple[float, float] = (447.0, 500.0)
 
 _FRACTION_TOKEN_RE = re.compile(r"(\d[\d,，]*)\s*[/／]\s*(\d[\d,，]*)")
 
@@ -150,6 +181,53 @@ def red_pixel_ratio(roi_bgr: np.ndarray) -> float:
     mask2 = cv2.inRange(hsv, np.array([168, 120, 100]), np.array([179, 255, 255]))
     mask = cv2.bitwise_or(mask1, mask2)
     return float((mask > 0).mean())
+
+
+def bright_blue_pixel_ratio(roi_bgr: np.ndarray) -> float:
+    """计算 ROI 内高亮度亮蓝按钮像素占比（排斥底栏深蓝 V≈128，锁定免费刷新按钮 V>=175）。"""
+    if roi_bgr is None or roi_bgr.size == 0 or roi_bgr.ndim != 3:
+        return 0.0
+    hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, np.array([95, 100, 175]), np.array([125, 255, 255]))
+    return float((mask > 0).mean())
+
+
+def white_pixel_ratio(roi_bgr: np.ndarray) -> float:
+    """计算 ROI 内高亮度纯白像素占比（用于识别免费刷新按钮居中白色双向箭头）。"""
+    if roi_bgr is None or roi_bgr.size == 0 or roi_bgr.ndim != 3:
+        return 0.0
+    hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, np.array([0, 0, 200]), np.array([180, 45, 255]))
+    return float((mask > 0).mean())
+
+
+def orange_pixel_ratio(roi_bgr: np.ndarray) -> float:
+    """计算 ROI 内高饱和橙黄色像素占比（用于识别冷却期「立即完成」与浮层黄色钻石购买禁区）。"""
+    if roi_bgr is None or roi_bgr.size == 0 or roi_bgr.ndim != 3:
+        return 0.0
+    hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, np.array([14, 120, 150]), np.array([34, 255, 255]))
+    return float((mask > 0).mean())
+
+
+def has_free_refresh_button_visual(frame_bgr: np.ndarray) -> bool:
+    """纯图像判据：判定右下 `resident_active_refresh` 区域是否呈现亮蓝底 + 白色双箭头免费刷新按钮。"""
+    if frame_bgr is None or frame_bgr.size == 0 or frame_bgr.ndim != 3:
+        return False
+    roi = crop_ref(frame_bgr, *RESIDENT_REFRESH_BTN_ROI)
+    return (
+        bright_blue_pixel_ratio(roi) >= RESIDENT_REFRESH_BRIGHT_BLUE_THRESHOLD
+        and white_pixel_ratio(roi) >= RESIDENT_REFRESH_WHITE_ARROW_THRESHOLD
+        and orange_pixel_ratio(roi) <= 0.05
+    )
+
+
+def has_cooldown_speedup_button_visual(frame_bgr: np.ndarray) -> bool:
+    """纯图像判据：判定底部正中是否呈现冷却期橙黄色「立即完成」付费/加速禁区按钮。"""
+    if frame_bgr is None or frame_bgr.size == 0 or frame_bgr.ndim != 3:
+        return False
+    roi = crop_ref(frame_bgr, *RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI)
+    return orange_pixel_ratio(roi) >= RESIDENT_COOLDOWN_ORANGE_THRESHOLD
 
 
 def detect_active_resident_tab(frame_bgr: np.ndarray) -> int | None:
@@ -335,15 +413,32 @@ def read_resident_order_snapshot(
 
 
 __all__ = [
+    "RESIDENT_COOLDOWN_HINT_ROI",
+    "RESIDENT_COOLDOWN_ORANGE_THRESHOLD",
+    "RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI",
+    "RESIDENT_COOLDOWN_TIMER_ROI",
     "RESIDENT_FRACTION_ROW_ROI",
     "RESIDENT_HEADER_ROI",
     "RESIDENT_ICON_CY",
+    "RESIDENT_ITEM_INSPECT_CLICK_RADIUS_PX",
+    "RESIDENT_ITEM_INSPECT_CLICK_Y",
+    "RESIDENT_ITEM_POPUP_BOTTOM_HAZARD_ROI",
+    "RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI",
+    "RESIDENT_ITEM_POPUP_DISMISS_PT",
+    "RESIDENT_ITEM_POPUP_FRAME_ROI",
+    "RESIDENT_ITEM_POPUP_GOTO_AVOID_ROI",
+    "RESIDENT_ITEM_POPUP_TITLE_ROI",
     "RESIDENT_ITEM_XS_BY_COUNT",
     "RESIDENT_MILESTONE_BAG_PT",
     "RESIDENT_MILESTONE_BAG_ROI",
     "RESIDENT_MILESTONE_RED_THRESHOLD",
     "RESIDENT_PLAZA_TITLE_ROI",
     "RESIDENT_PROGRESS_TITLE_ROI",
+    "RESIDENT_REFRESH_BRIGHT_BLUE_THRESHOLD",
+    "RESIDENT_REFRESH_BTN_PT",
+    "RESIDENT_REFRESH_BTN_ROI",
+    "RESIDENT_REFRESH_LABEL_ROI",
+    "RESIDENT_REFRESH_WHITE_ARROW_THRESHOLD",
     "RESIDENT_SHORTCUT_BADGE_GREEN_THRESHOLD",
     "RESIDENT_SHORTCUT_BADGE_ROI",
     "RESIDENT_SHORTCUT_PT",
@@ -354,11 +449,16 @@ __all__ = [
     "RESIDENT_TAB_STRIP_ROIS",
     "ResidentOrderSnapshot",
     "blue_pixel_ratio",
+    "bright_blue_pixel_ratio",
     "detect_active_resident_tab",
+    "has_cooldown_speedup_button_visual",
+    "has_free_refresh_button_visual",
     "has_resident_shortcut_ready_badge",
     "is_milestone_bag_claimable",
+    "orange_pixel_ratio",
     "parse_resident_progress_fraction",
     "read_resident_order_snapshot",
     "red_pixel_ratio",
     "resident_submit_settle_s",
+    "white_pixel_ratio",
 ]

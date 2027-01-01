@@ -12,5 +12,6 @@
 ## Consequences
 
 - **对 [ADR-0001](./0001-deterministic-panel-navigation-and-hybrid-vision-gates.md) 的精确局部演进**：保留 `ADR-0001` 的确定性路径优先、混合视觉门禁与普通点击/拖拽 100% 绝对零豁免原则；细化其黑名单执行层为 Layer A/B/C 三层，仅经视觉管线单帧多锚点正向验真签发且写入 JSONL 审计的强上下文证明可放行 Layer B/C。
+- **后续局部演进引用**：[ADR-0038](./0038-resident-orders-free-refresh-cooldown-wake-and-item-self-learning.md) 在保留 `resident_active_refresh` 属于 Layer C 默认 100% 拦截的前提下，扩展新增 `resident_free_refresh` 单帧多锚点强上下文证明，仅当居民广场面板在场且右下按钮处于纯免费可刷新态（负向排斥冷却倒计时、橙黄「立即完成」禁区与钻石/广告特征）时单次放行。
 - **可测试性与审计硬契约**：两类强上下文证明（`radar_fullscreen_map`、`world_target_cta`）与高危付费子卡拦截必须基于脱敏实机帧夹具（`world_radar_probe_85` / `world_radar_probe_86` 共 41 帧）通过正反例离线回放测试验证，确保业务代码无法伪造证明且误入 `购买 💎` 场景 100% 拦截。
 - **领域术语同步落盘**：仓库根目录 [GLOSSARY.md](../../GLOSSARY.md) 新增 `### 世界探索与舰队` 分节，正式沉淀 **联盟情报**、**情报等级**、**舰队** 与 **汽油** 四项规范术语。
