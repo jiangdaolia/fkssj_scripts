@@ -44,6 +44,7 @@ from backend.engine.modules.island._vision_helpers import (
     sleep_interruptible,
 )
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W, check_forbidden_click, crop_ref
+from backend.vision.choice_event import detect_resident_choice_event
 from backend.vision.floater_vision import find_open_sea_blank_point
 from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
 from backend.vision.ports import CapturedFrame, FloaterDetection
@@ -606,6 +607,41 @@ def _handle_non_hud_overlay_after_click(
     if any(kw in joined for kw in _SEABEAST_PANEL_KEYWORDS):
         _ok, final_frame = _safe_retreat_to_clean_hud(ctx, overlay_frame, settle_s=settle_s)
         return ("dismissed_seabeast", None, final_frame)
+
+    # 3.8 基地居民二选一随机事件弹窗（如「偶遇幸存者」等，无 ✕ 且点空白无法关闭）-> 安全选一项并收尾回干净 HUD
+    choice_event = detect_resident_choice_event(
+        overlay_frame.frame_bgr,
+        lambda img, roi, roi_name: ports.vision.ocr_roi(
+            img,
+            roi,
+            frame_id=overlay_frame.frame_id,
+            roi_name=roi_name,
+        ),
+    )
+    if choice_event is not None:
+        cx, cy = choice_event.click_pt
+        safe_click(
+            ctx,
+            cx,
+            cy,
+            label="floater:resolve_resident_choice_event",
+            settle_s=max(0.45, settle_s),
+        )
+        nxt = _grab_stable_frame(ctx, prefer_stream=False, stream_timeout_s=0.4) or overlay_frame
+        if not is_clean_hud_frame(ctx, nxt):
+            nxt_lines = ocr_roi(ctx, nxt, _MODAL_BODY_OCR_ROI, roi_name="floater_overlay_body")
+            nxt_joined = "".join(str(line.text or "") for line in nxt_lines)
+            if any(kw in nxt_joined for kw in _REWARD_CONGRATS_KEYWORDS):
+                safe_click(
+                    ctx,
+                    CONGRATS_SAFE_BLANK_PT[0],
+                    CONGRATS_SAFE_BLANK_PT[1],
+                    label="floater:dismiss_choice_event_congrats",
+                    settle_s=settle_s,
+                )
+                nxt = _grab_stable_frame(ctx, prefer_stream=False, stream_timeout_s=0.3) or nxt
+        _ok, final_frame = _safe_retreat_to_clean_hud(ctx, nxt, settle_s=settle_s)
+        return ("dismissed_choice_event", None, final_frame)
 
     # 4. 免费领取按钮（非付费、零钻石）-> 安全点击领奖并退回干净 HUD
     free_btn = _find_safe_ocr_button(lines, _MODAL_BODY_OCR_ROI, _FREE_CLAIM_KEYWORDS)

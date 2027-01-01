@@ -795,3 +795,97 @@ async def test_try_recover_hud_gate_failure_waits_through_splash_loading() -> No
     assert runtime.unknown_modal_reload_attempts == 0
 
 
+@pytest.mark.asyncio
+async def test_try_recover_hud_gate_failure_survives_blank_transition_then_sdk_loading_race() -> None:
+    """复现 2027-01-01 00:40:43 实机事故：重载后首帧尚无「初始化sdk」文案，ensure_clean_hud 防抖复检帧才刷出开屏读条时绝不误熔断。"""
+    store = VisionTemplateStore()
+    f_unknown = np.full((REF_WIN_H, REF_WIN_W, 3), (88, 72, 102), dtype=np.uint8)
+    f_transition = np.full((REF_WIN_H, REF_WIN_W, 3), (120, 145, 175), dtype=np.uint8)
+    f_splash = np.full((REF_WIN_H, REF_WIN_W, 3), (65, 85, 110), dtype=np.uint8)
+    f_clean = _make_clean_hud_frame(store)
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("u1", f_unknown),
+            ("u2", f_unknown),
+            ("reload_probe", f_transition),  # 重载后新窗口刚出现（非黑屏）
+            ("post_reload_transition", f_transition),  # try_recover 首帧：尚无「初始化sdk」OCR 文案
+            ("recheck_sdk", f_splash),  # ensure_clean_hud 防抖复检帧：此时已渲染出「初始化sdk」
+            ("splash_wait", f_splash),  # 回环后继续等待加载
+            ("clean_hud", f_clean),  # 加载完成恢复干净主界面
+        ],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    bundle.ocr.register(
+        "recheck_sdk",
+        "network_status",
+        [OcrLine("初始化sdk", 0.90), OcrLine("若加载失败，请尝试删除小程序重新搜索进入", 0.95)],
+    )
+    bundle.ocr.register("splash_wait", "network_status", [OcrLine("加载游戏配置", 0.90)])
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=2,
+        epoch="ep-try-recover-race",
+        config=SafetyRuntimeConfig(
+            max_unknown_modal_reloads=1,
+            black_screen_menu_settle_s=0.01,
+            black_screen_reload_poll_s=0.01,
+            black_screen_reload_wait_s=0.05,
+            loading_poll_s=0.01,
+            reconnect_jitter_ratio=0.0,
+        ),
+    )
+
+    failed_gate = runtime.hud_gate.ensure_clean_hud(
+        account_id=2, epoch="ep-try-recover-race", stage="exit_gate:island.floater:scan"
+    )
+    assert failed_gate.passed is False
+    assert failed_gate.fault_code is FaultCode.UNKNOWN_BLOCKING_MODAL
+
+    recovered = await runtime.try_recover_hud_gate_failure(
+        failed_gate, stage="exit_gate:island.floater:scan"
+    )
+    assert recovered.passed is True
+    assert runtime.unknown_modal_reload_attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_resolve_connectivity_waits_when_hud_gate_recheck_lands_on_sdk_loading() -> None:
+    """resolve_connectivity_and_hud 遇到防抖复检帧恰好落入「初始化sdk」加载屏时，直接等待加载而非消耗重载次数或熔断。"""
+    store = VisionTemplateStore()
+    f_transition = np.full((REF_WIN_H, REF_WIN_W, 3), (120, 145, 175), dtype=np.uint8)
+    f_splash = np.full((REF_WIN_H, REF_WIN_W, 3), (65, 85, 110), dtype=np.uint8)
+    f_clean = _make_clean_hud_frame(store)
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("first_transition", f_transition),  # resolve 首帧尚无 loading 文案
+            ("recheck_sdk", f_splash),  # HudGate 防抖复检帧渲染出「初始化sdk」
+            ("clean_hud", f_clean),  # 等待一轮后加载完成进入干净主界面
+        ],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    bundle.ocr.register("recheck_sdk", "network_status", [OcrLine("初始化sdk", 0.92)])
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=2,
+        epoch="ep-resolve-race",
+        config=SafetyRuntimeConfig(
+            max_unknown_modal_reloads=1,
+            loading_poll_s=0.01,
+            reconnect_jitter_ratio=0.0,
+        ),
+    )
+
+    ok, breaker = await runtime.resolve_connectivity_and_hud()
+    assert ok is True
+    assert breaker is None
+    assert runtime.unknown_modal_reload_attempts == 0
+    assert bundle.raw_input.clicks == ()
+
+
+

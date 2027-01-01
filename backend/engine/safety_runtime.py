@@ -2364,6 +2364,49 @@ class SafetyRuntime:
         )
         return True
 
+    async def _maybe_wait_reloading_frame(
+        self,
+        frame: CapturedFrame,
+        *,
+        loading_elapsed_s: float,
+        prev_frame: CapturedFrame | None = None,
+        allow_transition_motion: bool = False,
+    ) -> tuple[bool, float]:
+        """检查帧是否处于加载读条、黑屏或重载启动期画面过渡态；若是且未超时则静默等待一轮。"""
+        if loading_elapsed_s >= self.config.max_loading_wait_s:
+            return False, loading_elapsed_s
+
+        wait_reason: str | None = None
+        if detect_black_screen(frame.frame_bgr).is_black_screen:
+            wait_reason = "重载后黑屏过渡"
+        else:
+            conn_issue = await self._run_sync(self.detect_connectivity_issue, frame)
+            if conn_issue is not None and conn_issue[0] == "loading":
+                wait_reason = conn_issue[1]
+            elif (
+                allow_transition_motion
+                and prev_frame is not None
+                and compute_canvas_frame_mad(prev_frame.frame_bgr, frame.frame_bgr) >= 8.0
+            ):
+                wait_reason = "重载启动画面过渡中"
+
+        if wait_reason is None:
+            return False, loading_elapsed_s
+
+        wait_s = self._apply_jitter(self.config.loading_poll_s)
+        self._log_trajectory(
+            stage="connectivity",
+            action="loading_wait",
+            outcome="waiting",
+            detail=f"检测到加载画面（{wait_reason}），静默等待 {wait_s:.2f}s",
+        )
+        slept = await self._sleep_nonblocking(
+            wait_s,
+            interrupt_check=self.check_interrupt,
+            slice_s=self.config.poll_slice_s,
+        )
+        return True, loading_elapsed_s + slept
+
     async def try_recover_hud_gate_failure(
         self,
         gate_res: HudGateResult,
@@ -2389,33 +2432,17 @@ class SafetyRuntime:
             if pending is not None:
                 raise OperationInterruptedError(pending, signal_kind=pending)
             cur_frame = await self._run_sync(self.ports.window.capture_frame)
-            if detect_black_screen(cur_frame.frame_bgr).is_black_screen:
-                if loading_elapsed_s >= self.config.max_loading_wait_s:
-                    return gate_res
-                wait_s = self._apply_jitter(self.config.loading_poll_s)
-                loading_elapsed_s += await self._sleep_nonblocking(
-                    wait_s,
-                    interrupt_check=self.check_interrupt,
-                    slice_s=self.config.poll_slice_s,
-                )
+            waited, loading_elapsed_s = await self._maybe_wait_reloading_frame(
+                cur_frame,
+                loading_elapsed_s=loading_elapsed_s,
+            )
+            if waited:
                 continue
+            if detect_black_screen(cur_frame.frame_bgr).is_black_screen:
+                return gate_res
             conn_issue = await self._run_sync(self.detect_connectivity_issue, cur_frame)
             if conn_issue is not None and conn_issue[0] == "loading":
-                if loading_elapsed_s >= self.config.max_loading_wait_s:
-                    return gate_res
-                wait_s = self._apply_jitter(self.config.loading_poll_s)
-                self._log_trajectory(
-                    stage="connectivity",
-                    action="loading_wait",
-                    outcome="waiting",
-                    detail=f"检测到加载画面（{conn_issue[1]}），静默等待 {wait_s:.2f}s",
-                )
-                loading_elapsed_s += await self._sleep_nonblocking(
-                    wait_s,
-                    interrupt_check=self.check_interrupt,
-                    slice_s=self.config.poll_slice_s,
-                )
-                continue
+                return gate_res
             retried: HudGateResult = await self._run_sync(
                 self.hud_gate.ensure_clean_hud,
                 account_id=self.account_id,
@@ -2428,6 +2455,20 @@ class SafetyRuntime:
                 self.last_clean_hud_frame = retried.last_frame
                 self.black_screen_reload_attempts = 0
                 self.unknown_modal_reload_attempts = 0
+                return retried
+            # 竞态防护：重载刚切出新窗口首帧尚未渲染出「初始化sdk」文案时，
+            # ensure_clean_hud 防抖复检帧（retried.last_frame）可能已进入加载读条或过渡动画；
+            # 非硬安全红线场景须回环继续等待加载完成，绝不把开屏读条误判为未知遮挡直接熔断。
+            if retried.fault_code in self._RELOAD_RECOVERABLE_HUD_FAULTS:
+                retried_frame = retried.last_frame or cur_frame
+                waited_after, loading_elapsed_s = await self._maybe_wait_reloading_frame(
+                    retried_frame,
+                    loading_elapsed_s=loading_elapsed_s,
+                    prev_frame=cur_frame,
+                    allow_transition_motion=True,
+                )
+                if waited_after:
+                    continue
             return retried
 
     async def resolve_connectivity_and_hud(
@@ -2441,6 +2482,7 @@ class SafetyRuntime:
         """校验窗口、处理加载等待/断线指数退避/顶号冷却重连/定期重载，并收敛至干净基地 HUD 门禁。"""
         loading_elapsed_s = 0.0
         periodic_reload_attempted = False
+        just_reloaded = False
 
         while True:
             pending = self.check_interrupt()
@@ -2731,6 +2773,7 @@ class SafetyRuntime:
                     frame,
                     allow_periodic_reload=allow_periodic_reload,
                 ):
+                    just_reloaded = True
                     continue
 
             # 非网络异常帧：将已捕获帧直接传入 HudGate 执行四锚点 + P0–P3 消解
@@ -2754,12 +2797,26 @@ class SafetyRuntime:
                 self.unknown_modal_reload_attempts = 0
                 return True, None
 
+            # 竞态防护：若 ensure_clean_hud 防抖复检帧已进入加载读条/黑屏或重载过渡态，
+            # 优先回到加载等待循环，既不误消耗重载次数也不误触发安全熔断。
+            if gate_res.fault_code in self._RELOAD_RECOVERABLE_HUD_FAULTS:
+                retried_frame = gate_res.last_frame or frame
+                waited_after, loading_elapsed_s = await self._maybe_wait_reloading_frame(
+                    retried_frame,
+                    loading_elapsed_s=loading_elapsed_s,
+                    prev_frame=frame,
+                    allow_transition_motion=just_reloaded,
+                )
+                if waited_after:
+                    continue
+
             # 非硬安全红线（非付费/非外跳/非强制引导）未知遮挡允许有界自动重载小程序自愈一次
             if await self._try_reload_recoverable_hud_fault(
                 gate_res.last_frame or frame,
                 fault_code=gate_res.fault_code,
                 stage=stage,
             ):
+                just_reloaded = True
                 continue
 
             breaker = await self.trigger_circuit_breaker(

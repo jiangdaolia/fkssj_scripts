@@ -1039,6 +1039,96 @@ async def test_executor_exit_gate_two_tier_escalation_degraded_and_circuit_break
     assert safety_cb.run_status == "error"
 
 
+@pytest.mark.asyncio
+async def test_executor_exit_gate_does_not_degrade_task_on_cross_day_poster_popup() -> None:
+    """复现 2027-01-01 00:00:08 事故：任务正常退回主界面后恰逢 0 点跨天活动海报，HudGate 收起后不误记本会话任务降级且正常落盘日台账。"""
+    from backend.engine.core.contracts import BaseAutonomousTask, TaskOutcomeStatus
+    from backend.engine.core.executor import TaskPipelineExecutor
+    from backend.engine.safety_runtime import SafetyRuntime
+    from backend.vision.ports import OcrLine
+
+    store = VisionTemplateStore()
+    clean_frame = _synthesize_clean_hud_frame(store)
+    poster_frame = np.full((REF_WIN_H, REF_WIN_W, 3), (42, 48, 62), dtype=np.uint8)
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("entry_clean", clean_frame),
+            ("withdraw_probe", poster_frame),
+            ("exit_poster", poster_frame),
+            ("after_poster_clean", clean_frame),
+        ],
+        template_store=store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    bundle.ocr.register(
+        "exit_poster",
+        "cross_day_checkbox",
+        [OcrLine("今日不再弹出", 0.96, (100, 70, 260, 100))],
+    )
+
+    safety = SafetyRuntime(ports=bundle.ports, account_id=2, epoch="ep-cross-day-exit")
+    ctx = TaskExecutionContext.standalone(
+        account_id=2,
+        epoch="ep-cross-day-exit",
+        ports=bundle.ports,
+        safety=safety,
+    )
+    committed: list[str] = []
+
+    class _CleanWithdrawTask(BaseAutonomousTask):
+        descriptor = TaskDescriptor(
+            task_id="battle.trial:sweep",
+            display_name="试炼副本免费扫荡",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P2,
+            leaves_clean_hud=True,
+        )
+
+        async def enter(
+            self, task_ctx: TaskExecutionContext, *, session=None
+        ) -> EntryVerificationResult:
+            return EntryVerificationResult.ok("试炼副本")
+
+        async def execute(
+            self,
+            task_ctx: TaskExecutionContext,
+            *,
+            entry: EntryVerificationResult,
+            session=None,
+        ) -> TaskExecutionDraft:
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.DAILY,
+                claimed_made_progress=True,
+                action_evidences=(ActionEvidence(kind="trial_sweep", before=1, after=0, delta=1),),
+                daily_exhaustion=DailyExhaustionEvidence(
+                    kind="trial_zero",
+                    observed_text="剩余次数 0/3",
+                    remaining=0,
+                    verified_on_target=True,
+                ),
+                daily_commit_fn=lambda: committed.append("battle.trial:sweep"),
+            )
+
+        async def withdraw(
+            self,
+            task_ctx: TaskExecutionContext,
+            *,
+            reason: WithdrawReason,
+            session=None,
+        ) -> None:
+            return None
+
+    rep = await TaskPipelineExecutor().run_task_unit(_CleanWithdrawTask(), ctx)
+    assert rep.exit_gate_fallback_used is False
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep.outcome.finish_scope is FinishScope.DAILY
+    assert safety.degradation.is_task_degraded("battle.trial:sweep") is False
+    assert committed == ["battle.trial:sweep"]
+    assert any(t.detail == "hud_gate_dismissed_external_system_popup" for t in rep.stage_timings)
+
+
 # ---------------------------------------------------------------------------
 # Slice 5: dry_run 零业务点击与 panel_group 同面板批处理隔离
 # ---------------------------------------------------------------------------

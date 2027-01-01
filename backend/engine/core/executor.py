@@ -271,6 +271,27 @@ def judge_task_draft(
     return outcome, evidence_report, should_commit_daily
 
 
+# 仅当 exit_gate 补跑 HudGate 消解的全部动作都属于外部系统突发/跨天/推广/随机事件弹窗时，
+# 视为任务已正常退回主界面但恰好遭遇系统级弹窗，不将该任务误判为本会话局部降级。
+_EXIT_GATE_EXTERNAL_POPUP_ACTIONS: frozenset[str] = frozenset(
+    {
+        "dismiss_cross_day_poster",
+        "dismiss_promo_poster_dim_margin",
+        "dismiss_mid_activity_banner",
+        "dismiss_promo_modal_close_x",
+        "dismiss_activity_countdown_poster",
+        "resolve_resident_choice_event",
+    }
+)
+
+
+def _is_external_system_popup_only(gate_res: HudGateResult) -> bool:
+    """判断 HudGate 兜底是否仅消解了明确的白名单外部系统级突发弹窗。"""
+    if not gate_res.passed or not gate_res.actions:
+        return False
+    return all(action.action in _EXIT_GATE_EXTERNAL_POPUP_ACTIONS for action in gate_res.actions)
+
+
 class TaskPipelineExecutor:
     """调度器与单任务独立运行器共用的六阶段强制门禁执行引擎（ADR-0014）。"""
 
@@ -1203,45 +1224,62 @@ class TaskPipelineExecutor:
             if self.config.enforce_hud_gates and task_ctx.ports is not None:
                 is_clean_after, after_frame = await self.capture_and_check_clean_hud(task_ctx)
                 if not is_clean_after:
-                    exit_gate_fallback_used = True
-                    exit_gate_dirty_snapshot = await self._capture_degraded_snapshot(
-                        task_ctx,
-                        stage=f"exit_gate:{task_id}",
-                        frame_bgr=getattr(after_frame, "frame_bgr", None),
-                    )
                     gate_res = await self.ensure_clean_hud_with_gate(
                         task_ctx,
                         stage=f"exit_gate:{task_id}",
                         initial_frame=after_frame,
                     )
                     if gate_res.passed:
-                        warn_msg = (
-                            f"任务 {task_id} 撤退后未回到干净主界面，内核补跑 HudGate 收敛成功"
-                            f"（steps={gate_res.steps_taken}），已告警并记本会话任务降级"
-                        )
-                        warnings.append(warn_msg)
-                        logger.warning(warn_msg)
-                        resolved_snap = exit_gate_dirty_snapshot or degraded_snapshot_path
-                        degraded_snapshot_path = resolved_snap
-                        outcome = TaskExecutionOutcome(
-                            status=TaskOutcomeStatus.DEGRADED,
-                            finish_scope=None,
-                            made_progress=outcome.made_progress,
-                            error_reason=warn_msg,
-                            snapshot_path=resolved_snap,
-                            event=outcome.event,
-                            peer_outcomes=dict(outcome.peer_outcomes),
-                        )
-                        degraded_reason_to_report = warn_msg
-                        degraded_stage_to_report = "exit_gate"
-                        self._record_timing(
-                            timings,
-                            stage="exit_gate",
-                            started_ms=t0,
-                            ended_ms=task_ctx.now_ms(),
-                            status="degraded",
-                            detail="hud_gate_fallback_recovered_and_degraded",
-                        )
+                        if _is_external_system_popup_only(gate_res):
+                            action_names = ", ".join(a.action for a in gate_res.actions)
+                            logger.info(
+                                "任务 %s 退场主界面恰逢系统级突发弹窗（%s），HudGate 已安全收起（steps=%d），不记任务降级",
+                                task_id,
+                                action_names,
+                                gate_res.steps_taken,
+                            )
+                            self._record_timing(
+                                timings,
+                                stage="exit_gate",
+                                started_ms=t0,
+                                ended_ms=task_ctx.now_ms(),
+                                status="ok",
+                                detail="hud_gate_dismissed_external_system_popup",
+                            )
+                        else:
+                            exit_gate_fallback_used = True
+                            exit_gate_dirty_snapshot = await self._capture_degraded_snapshot(
+                                task_ctx,
+                                stage=f"exit_gate:{task_id}",
+                                frame_bgr=getattr(after_frame, "frame_bgr", None),
+                            )
+                            warn_msg = (
+                                f"任务 {task_id} 撤退后未回到干净主界面，内核补跑 HudGate 收敛成功"
+                                f"（steps={gate_res.steps_taken}），已告警并记本会话任务降级"
+                            )
+                            warnings.append(warn_msg)
+                            logger.warning(warn_msg)
+                            resolved_snap = exit_gate_dirty_snapshot or degraded_snapshot_path
+                            degraded_snapshot_path = resolved_snap
+                            outcome = TaskExecutionOutcome(
+                                status=TaskOutcomeStatus.DEGRADED,
+                                finish_scope=None,
+                                made_progress=outcome.made_progress,
+                                error_reason=warn_msg,
+                                snapshot_path=resolved_snap,
+                                event=outcome.event,
+                                peer_outcomes=dict(outcome.peer_outcomes),
+                            )
+                            degraded_reason_to_report = warn_msg
+                            degraded_stage_to_report = "exit_gate"
+                            self._record_timing(
+                                timings,
+                                stage="exit_gate",
+                                started_ms=t0,
+                                ended_ms=task_ctx.now_ms(),
+                                status="degraded",
+                                detail="hud_gate_fallback_recovered_and_degraded",
+                            )
                     else:
                         self._record_timing(
                             timings,

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 from backend.vision.artifacts import RollingJsonlTrajectoryLogger
 from backend.vision.calibration import REF_TITLE_H, VerifiedAnchorProof
+from backend.vision.choice_event import detect_resident_choice_event
 from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.pipeline import has_red_back_btn
 from backend.vision.ports import (
@@ -891,6 +892,26 @@ class HudGate:
                 "dismiss_activity_countdown_poster",
                 f"点击底部安全暗区收起全屏活动倒计时海报（命中：{countdown_kw}）",
                 ((POSTER_BOTTOM_DIM_PT[0], POSTER_BOTTOM_DIM_PT[1], None),),
+            )
+
+        # P2f: 基地居民二选一随机事件弹窗（如「偶遇幸存者」「发现海上资源补给」「居民想要离开」等）；
+        # 严守 CODING_STANDARDS #6：置于 P0–P2e 与 P1w(paid_hazard_subcard) 之后、P3 之前，
+        # 先过双羊皮纸卡 + 中央暗缝 + 左右双蓝钮正交视觉门禁，再过零付费/零广告 OCR 红线校验后安全二选一。
+        choice_event = detect_resident_choice_event(
+            frame.frame_bgr,
+            lambda img, roi, roi_name: vision.ocr_roi(
+                img,
+                roi,
+                frame_id=frame.frame_id,
+                roi_name=roi_name,
+            ),
+        )
+        if choice_event is not None:
+            return (
+                "P2",
+                "resolve_resident_choice_event",
+                choice_event.detail,
+                ((choice_event.click_pt[0], choice_event.click_pt[1], None),),
             )
 
         # P3a: 左下角红色返回箭头按钮（退出子面板）
