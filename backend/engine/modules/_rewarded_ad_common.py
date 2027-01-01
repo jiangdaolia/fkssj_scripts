@@ -23,6 +23,10 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
 )
+from backend.engine.core.time_window import (
+    SECOND_HALF_HOUR_WINDOW_REASON,
+    align_to_second_half_hour_ms,
+)
 from backend.engine.rewarded_ad_ledger import (
     AD_EXHAUSTED_RECHECK_COOLDOWN_KEY,
     AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
@@ -30,6 +34,7 @@ from backend.engine.rewarded_ad_ledger import (
     AD_UNAVAILABLE_TASK_COOLDOWN_MS,
     AdOutcomeDecision,
     RewardedAdSessionLedger,
+    _format_shanghai_hhmm,
     build_rewarded_ad_card_contribution,
     extract_rewarded_ad_config,
 )
@@ -88,11 +93,16 @@ def read_rewarded_ad_module_daily_state(
     return dict(raw) if isinstance(raw, Mapping) else {}
 
 
+def compute_ad_recheck_due_at_ms(now_ms: int) -> int:
+    """计算激励广告 12 小时复检到期时间戳，并对齐至 Asia/Shanghai 小时后半小时（:30~:59）。"""
+    return align_to_second_half_hour_ms(int(now_ms) + AD_EXHAUSTED_RECHECK_COOLDOWN_MS)
+
+
 def read_ad_recheck_due_at_ms(
     runtime_state: Mapping[str, Any] | None,
     module_id: str,
 ) -> int | None:
-    """只读读取激励广告模块的 12 小时周期复检到期时间戳（`cooldowns_json` 持久化）。"""
+    """只读读取激励广告模块的 12 小时周期复检到期时间戳（`cooldowns_json` 持久化，并对齐至后半小时）。"""
     if not isinstance(runtime_state, Mapping):
         return None
     raw: Any = None
@@ -111,7 +121,7 @@ def read_ad_recheck_due_at_ms(
         val = int(raw)
     except (TypeError, ValueError):
         return None
-    return val if val > 0 else None
+    return align_to_second_half_hour_ms(val) if val > 0 else None
 
 
 async def persist_ad_recheck_due_at_ms(
@@ -120,10 +130,11 @@ async def persist_ad_recheck_due_at_ms(
     module_id: str,
     next_due_at_ms: int,
 ) -> None:
-    """将激励广告下次 12 小时复检时间戳持久化写入 `real_engine_runtime_state.cooldowns_json` 并同步内存。"""
+    """将激励广告下次 12 小时复检时间戳（对齐至后半小时）持久化写入 `real_engine_runtime_state.cooldowns_json` 并同步内存。"""
+    aligned_due = align_to_second_half_hour_ms(int(next_due_at_ms))
     namespaced_key = f"{module_id}:{AD_EXHAUSTED_RECHECK_COOLDOWN_KEY}"
     cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
-    cooldowns[namespaced_key] = int(next_due_at_ms)
+    cooldowns[namespaced_key] = aligned_due
     updated_rt = dict(ctx.runtime_state)
     updated_rt["cooldowns"] = cooldowns
     ctx.runtime_state = updated_rt
@@ -135,7 +146,7 @@ async def persist_ad_recheck_due_at_ms(
         if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
             await ctx.update_module_cooldowns(
                 module_id,
-                {AD_EXHAUSTED_RECHECK_COOLDOWN_KEY: int(next_due_at_ms)},
+                {AD_EXHAUSTED_RECHECK_COOLDOWN_KEY: aligned_due},
             )
 
 
@@ -146,7 +157,7 @@ def evaluate_rewarded_ad_eligibility(
     module_id: str,
     respect_recheck_cooldown: bool = True,
 ) -> TaskEligibility:
-    """合并激励广告 12 小时复检冷却、账本等待源与模块冷却等待源。"""
+    """合并激励广告 12 小时复检冷却、账本等待源、模块冷却与后半小时窗口门控（:30~:59）。"""
     if respect_recheck_cooldown:
         recheck_due = read_ad_recheck_due_at_ms(view.runtime_state, module_id)
         if recheck_due is not None and int(view.now_ms) < recheck_due:
@@ -170,7 +181,7 @@ def evaluate_rewarded_ad_eligibility(
             if ledger_elig.wake_at_ms is not None:
                 wait_candidates.append(
                     (
-                        int(ledger_elig.wake_at_ms),
+                        align_to_second_half_hour_ms(int(ledger_elig.wake_at_ms)),
                         ledger_elig.reason,
                         ledger_elig.persistent_schedule,
                     )
@@ -180,7 +191,9 @@ def evaluate_rewarded_ad_eligibility(
 
     ready_mod_cd, mod_due_ms = view.is_cooldown_ready(module_id)
     if not ready_mod_cd and mod_due_ms is not None:
-        wait_candidates.append((int(mod_due_ms), "module_cooldown_active", False))
+        wait_candidates.append(
+            (align_to_second_half_hour_ms(int(mod_due_ms)), "module_cooldown_active", False)
+        )
 
     if wait_candidates:
         earliest_ms, earliest_reason, persistent = min(wait_candidates, key=lambda x: x[0])
@@ -190,7 +203,40 @@ def evaluate_rewarded_ad_eligibility(
             persistent=persistent,
         )
 
+    # 仅在每小时后半小时（Asia/Shanghai :30~:59）执行，前半小时顺延至本小时 :30:00 避开整点万吨抢船
+    window_start = align_to_second_half_hour_ms(view.now_ms)
+    if int(view.now_ms) < window_start:
+        return TaskEligibility.waiting_schedule(
+            window_start,
+            reason=SECOND_HALF_HOUR_WINDOW_REASON,
+            persistent=True,
+        )
+
     return TaskEligibility.runnable()
+
+
+def build_second_half_hour_wait_draft(
+    ctx: TaskExecutionContext,
+    *,
+    claimed_made_progress: bool = False,
+    action_evidences: Sequence[ActionEvidence] = (),
+    event: TaskEventContribution | None = None,
+) -> TaskExecutionDraft | None:
+    """执行期拉起广告前复核后半小时窗口：非手动触发且落入前半小时（:00~:29）时停止新开广告并顺延至本小时 :30:00。"""
+    if getattr(ctx, "is_manual_trigger", False):
+        return None
+    now_ms = int(ctx.now_ms())
+    window_start = align_to_second_half_hour_ms(now_ms)
+    if now_ms >= window_start:
+        return None
+    return TaskExecutionDraft.waiting_schedule(
+        window_start,
+        persistent=True,
+        wait_summary=f"避开前半小时抢船，下次 {_format_shanghai_hhmm(window_start)}",
+        claimed_made_progress=claimed_made_progress,
+        action_evidences=tuple(action_evidences),
+        event=event,
+    )
 
 
 def resolve_ad_player_outcome(
@@ -253,7 +299,7 @@ def build_non_success_ad_draft(
                 action_evidences=evidences_tuple,
                 event=_ev("连败降级"),
             )
-        wake_ms = (
+        wake_ms = align_to_second_half_hour_ms(
             decision.effective_wake_at_ms
             if (decision is not None and decision.effective_wake_at_ms is not None)
             else now_ms + AD_UNAVAILABLE_TASK_COOLDOWN_MS
@@ -270,7 +316,7 @@ def build_non_success_ad_draft(
     if ad_result.status is RewardedAdStatus.FAILED_TIMEOUT:
         is_load_timeout = "广告加载超时" in str(ad_result.detail or "")
         if is_load_timeout and decision is not None and not decision.should_degrade:
-            wake_ms = (
+            wake_ms = align_to_second_half_hour_ms(
                 decision.effective_wake_at_ms
                 if decision.effective_wake_at_ms is not None
                 else now_ms + AD_UNAVAILABLE_TASK_COOLDOWN_MS
@@ -344,8 +390,12 @@ __all__ = [
     "AD_EXHAUSTED_RECHECK_COOLDOWN_KEY",
     "AD_EXHAUSTED_RECHECK_COOLDOWN_MS",
     "AD_EXHAUSTED_RECHECK_REASON",
+    "SECOND_HALF_HOUR_WINDOW_REASON",
+    "align_to_second_half_hour_ms",
     "build_guarded_rewarded_ad_card",
     "build_non_success_ad_draft",
+    "build_second_half_hour_wait_draft",
+    "compute_ad_recheck_due_at_ms",
     "evaluate_rewarded_ad_eligibility",
     "is_still_in_rewarded_ad",
     "persist_ad_recheck_due_at_ms",

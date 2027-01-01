@@ -70,3 +70,11 @@
   1. `RewardedAdConfig` 新增 `loading_retry_after_s = 5.0` 与 `loading_retry_max = 1`，`RewardedAdPlayerService.watch_rewarded_ad` 新增可选回调 `retry_trigger: Callable[[CapturedFrame], bool] | None = None`（零 `backend.engine.*` 反向依赖）；
   2. `LOADING` 持续满 `5.0s` 仍未检出广告顶栏、结算层、挽留弹窗、不可用提示且未处于 `shortcut_probe` 确认连帧时，经硬中断与防外跳复核后调用 `retry_trigger(frame)`：调用方**必须先在当前帧正向验真仍处于原入口面板且触发按钮依然可点（未售完/计数未变/气泡仍在/无付费高危词）**，方可执行最多 `1` 次零黑名单安全坐标补点并重置本轮 `14.0s` 加载计时窗；若画面已切走或处于加载过渡态，`retry_trigger` 零点击返回 `False`，严禁盲点；
   3. 全部 6 处激励广告入口（`welfare.adShop`、`hero.adRecruit`、`antique.adRecruit`、`battle.trial.adSweep`、`battle.stage.adAfk`、`island.floater`）统一接入该正向验真补点回调；10 类付费硬黑名单零豁免与广告期三区域正向围栏保持不变。
+
+## 2027-01-01 局部演进：激励广告统一仅在每小时后半小时（`:30~:59`）执行
+
+- **背景**：与 [ADR-0033](./0033-island-floater-pan-salvage-and-scstream-fix.md) 外海漂浮物打捞与小游戏定期重载保持一致，每小时前半小时（`Asia/Shanghai :00~:29`）为整点万吨货轮抢船高峰期；单条激励广告持续约 25～35s 且中途不强退，若在前半小时发起会挤压整点抢船窗口。
+- **演进边界**：
+  1. 抽离共享时间窗纯领域工具 `backend/engine/core/time_window.py`（`align_to_second_half_hour_ms`、`is_in_second_half_hour`、`SECOND_HALF_HOUR_WINDOW_REASON`），由 `island.floater` 与全部 5 个常驻激励广告自治任务共同复用；
+  2. 全部 5 个激励广告任务在资格评估（`evaluate_rewarded_ad_eligibility`）与执行期每次拉起广告前（`build_second_half_hour_wait_draft`）均执行后半小时门控：若当前时刻落在前半小时（`:00~:29`），零点击顺延至本小时 `:30:00`（返回 `WAITING_SCHEDULE(persistent=True, reason="second_half_hour_window")`）；若执行中跨入下一小时前半小时，则保留已完成进展与正交证据并停止新开下一条广告；
+  3. 12 小时持久化复检冷却（`compute_ad_recheck_due_at_ms` / `read_ad_recheck_due_at_ms` / `persist_ad_recheck_due_at_ms`）以及 `AD_UNAVAILABLE`（15m）、共享广告池（30m）与试炼礼让退避时间戳均自动对齐至后半小时；控制台「一键直接启动」（`ctx.is_manual_trigger=True`）显式豁免后半小时限制；福利卡片在前半小时展示「等待后半小时 · 将于 XX:30 执行」。

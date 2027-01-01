@@ -335,6 +335,7 @@ async def test_ad_shop_5s_retry_trigger_verifies_context_and_reclicks_once() -> 
     bundle = build_offline_platform_ports(
         frames=[f_entry, *f_waits, f_ad, f_settle, f_after],
         jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
         repeat_last=True,
     )
     for fid in ("shop_entry", *(fid for fid, _ in f_waits)):
@@ -371,6 +372,7 @@ async def test_ad_shop_5s_retry_trigger_verifies_context_and_reclicks_once() -> 
     bundle_neg = build_offline_platform_ports(
         frames=[("shop_entry", shop_avail), ("shop_discount", shop_discount)],
         jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
         repeat_last=True,
     )
     _register_shop_ocr(bundle_neg.ocr, "shop_entry", item_key=item_key, texts=["今日可领取1次", "免费"])
@@ -441,7 +443,12 @@ async def test_recruit_5s_retry_trigger_reclicks_only_when_count_unchanged(
         ("rec_settle", _blank((70, 70, 80))),
         ("rec_after", f_gone),
     ]
-    bundle = build_offline_platform_ports(frames=frames, jitter_scale=0.0, repeat_last=True)
+    bundle = build_offline_platform_ports(
+        frames=frames,
+        jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
+        repeat_last=True,
+    )
     for fid in ("rec_entry", *(f"rec_wait_{i}" for i in range(6))):
         _register_recruit_ocr(bundle.ocr, fid, target=target, tv_texts=["招募1次", "(2/3)"])
     _register_ready_ad(bundle.ocr, "rec_ad_ready")
@@ -475,6 +482,7 @@ async def test_recruit_5s_retry_trigger_reclicks_only_when_count_unchanged(
     bundle_neg = build_offline_platform_ports(
         frames=[("rec_0", f_avail), ("rec_1", f_avail)],
         jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
         repeat_last=True,
     )
     _register_recruit_ocr(bundle_neg.ocr, "rec_0", target=target, tv_texts=["招募1次", "(0/3)"])
@@ -516,6 +524,7 @@ async def test_trial_ad_sweep_5s_retry_trigger_reclicks_purple_bubble_once() -> 
         frames=frames,
         template_store=store,
         jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
         repeat_last=True,
     )
     _register_ready_ad(bundle.ocr, "t_ad_ready")
@@ -572,6 +581,7 @@ async def test_stage_ad_afk_5s_retry_trigger_reclicks_2h_bubble_once() -> None:
         frames=frames,
         template_store=store,
         jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
         repeat_last=True,
     )
     for fid in ("s_modal", *(f"s_wait_{i}" for i in range(6)), "s_after"):

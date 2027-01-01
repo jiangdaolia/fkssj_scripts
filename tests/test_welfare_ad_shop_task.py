@@ -209,7 +209,9 @@ def test_ad_shop_evaluate_eligibility_switches_cooldowns_budget_and_daily_state(
     assert elig_cd.persistent_schedule is False
     assert elig_cd.wake_at_ms == t0 + AD_UNAVAILABLE_TASK_COOLDOWN_MS
 
-    # 5. 跨任务 3 连败激活 30m 共享广告池冷却 -> WAITING_SCHEDULE 至 pool_cooldown_until_ms
+    # 5. 跨任务 3 连败激活 30m 共享广告池冷却 -> WAITING_SCHEDULE 至 pool_cooldown_until_ms（对齐至后半小时）
+    from backend.engine.core.time_window import align_to_second_half_hour_ms
+
     ledger.record_outcome("hero.adRecruit:claim", "AD_UNAVAILABLE", now_ms=t0 + 2_000, desired_config=_make_ad_config())
     ledger.record_outcome("antique.adRecruit:claim", "AD_UNAVAILABLE", now_ms=t0 + 3_000, desired_config=_make_ad_config())
     view_pool_cd = EligibilityView(
@@ -222,7 +224,7 @@ def test_ad_shop_evaluate_eligibility_switches_cooldowns_budget_and_daily_state(
     elig_pool = task.evaluate_eligibility(view_pool_cd)
     assert elig_pool.status is TaskEligibilityStatus.WAITING_SCHEDULE
     assert elig_pool.persistent_schedule is False
-    assert elig_pool.wake_at_ms == t0 + 3_000 + AD_POOL_COOLDOWN_MS
+    assert elig_pool.wake_at_ms == align_to_second_half_hour_ms(t0 + 3_000 + AD_POOL_COOLDOWN_MS)
 
     # 6. maxPerWake 波次预算耗尽 -> FINISHED_CYCLE (wave_ad_budget_exhausted)
     ledger_budget = RewardedAdSessionLedger(epoch="ep-2")
@@ -364,7 +366,9 @@ def test_ad_shop_primary_nav_claim_shortcut_and_daily_completion() -> None:
         ("withdraw_clean", clean),
         ("exit_clean", clean),
     ]
-    bundle = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+    bundle = build_offline_platform_ports(
+        frames=frames, template_store=store, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+    )
     _register_ad_shop_ocr(
         bundle.ocr,
         "ad_init",
@@ -447,7 +451,9 @@ def test_ad_shop_fallback_taskboard_nav_when_primary_misses() -> None:
         ("withdraw_clean", clean),
         ("exit_clean", clean),
     ]
-    bundle = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+    bundle = build_offline_platform_ports(
+        frames=frames, template_store=store, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+    )
     bundle.ocr.register(
         "taskboard_open",
         "taskboard_list",
@@ -496,7 +502,9 @@ def test_ad_shop_preempt_and_wave_budget_yield_never_mark_daily() -> None:
         ("withdraw_clean", clean),
         ("exit_clean", clean),
     ]
-    bundle_a = build_offline_platform_ports(frames=frames_a, template_store=store, jitter_scale=0.0)
+    bundle_a = build_offline_platform_ports(
+        frames=frames_a, template_store=store, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+    )
     _register_ad_shop_ocr(bundle_a.ocr, "ad_init")
     _register_ad_shop_ocr(bundle_a.ocr, "ad_after_1", slot_texts={"legendHeroShard": ["已售完"]})
     preempt_flag = {"hit": False}
@@ -521,7 +529,9 @@ def test_ad_shop_preempt_and_wave_budget_yield_never_mark_daily() -> None:
     assert len(player_a.calls) == 1
 
     # Case B: maxPerWake=1 耗尽 -> FinishScope.CYCLE，绝不误标 DAILY
-    bundle_b = build_offline_platform_ports(frames=frames_a, template_store=store, jitter_scale=0.0)
+    bundle_b = build_offline_platform_ports(
+        frames=frames_a, template_store=store, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+    )
     _register_ad_shop_ocr(bundle_b.ocr, "ad_init")
     _register_ad_shop_ocr(bundle_b.ocr, "ad_after_1", slot_texts={"legendHeroShard": ["已售完"]})
     player_b = _ScriptedPlayer([RewardedAdResult(RewardedAdStatus.REWARDED_COMPLETED, 22.0, True, 1, "ok")])
@@ -565,7 +575,9 @@ def test_ad_shop_three_tier_error_governance_and_dry_run() -> None:
             ("withdraw_clean", clean),
             ("exit_clean", clean),
         ]
-        bundle = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+        bundle = build_offline_platform_ports(
+            frames=frames, template_store=store, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+        )
         _register_ad_shop_ocr(bundle.ocr, "ad_init")
         p = _ScriptedPlayer([player_outcome]) if not dry_run else _ScriptedPlayer([])
         ctx = TaskExecutionContext.standalone(

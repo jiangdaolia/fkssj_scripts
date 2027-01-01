@@ -44,9 +44,10 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.modules._rewarded_ad_common import (
-    AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
     build_guarded_rewarded_ad_card,
     build_non_success_ad_draft,
+    build_second_half_hour_wait_draft,
+    compute_ad_recheck_due_at_ms,
     evaluate_rewarded_ad_eligibility,
     persist_ad_recheck_due_at_ms,
     read_rewarded_ad_module_daily_state,
@@ -464,7 +465,7 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
 
         # 3. 已确认 < 00:01:00：正向确认紫色气泡 [📺 2小时收益] 不存在 -> 进入 12 小时持久化复检冷却
         if insp.bubble_absent_confirmed:
-            next_recheck_ms = ctx.now_ms() + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
+            next_recheck_ms = compute_ad_recheck_due_at_ms(ctx.now_ms())
             ctx.set_module_output(
                 self._module_id,
                 {"claimedThisRun": 0, "exhaustedToday": True, "freeClaimReset": free_claim_reset_done},
@@ -512,6 +513,11 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
                 claimed_made_progress=False,
                 resume_context={"freeClaimReset": free_claim_reset_done},
             )
+
+        window_wait = build_second_half_hour_wait_draft(ctx, claimed_made_progress=False)
+        if window_wait is not None:
+            await _persist_state(claimed=0, exhausted=False, status_text=window_wait.wait_summary)
+            return window_wait
 
         # 4. 存在紫色气泡 -> 点击左偏安全点 (712, 1295) 拉起激励广告（settlement_mode='modal'）
         safe_click(
@@ -600,7 +606,7 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
                 },
             )
 
-            next_recheck_ms = ctx.now_ms() + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
+            next_recheck_ms = compute_ad_recheck_due_at_ms(ctx.now_ms())
 
             async def _commit_claimed() -> None:
                 await persist_ad_recheck_due_at_ms(

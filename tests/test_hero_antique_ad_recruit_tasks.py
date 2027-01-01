@@ -228,14 +228,16 @@ def test_recruit_evaluate_eligibility_switches_cooldowns_and_budget() -> None:
         EligibilityView(account_id=1, day_key="2026-12-19", now_ms=t0 + 1_000, desired_config=_make_ad_config(), rewarded_ad_ledger=ledger)
     ).status is TaskEligibilityStatus.RUNNABLE
 
-    # 跨任务 3 连败 -> 池冷却阻断全部
+    # 跨任务 3 连败 -> 池冷却阻断全部（对齐至后半小时）
+    from backend.engine.core.time_window import align_to_second_half_hour_ms
+
     ledger.record_outcome("antique.adRecruit:claim", "AD_UNAVAILABLE", now_ms=t0 + 2_000)
     ledger.record_outcome("welfare.adShop:claim", "AD_UNAVAILABLE", now_ms=t0 + 3_000)
     elig_a = antique_task.evaluate_eligibility(
         EligibilityView(account_id=1, day_key="2026-12-19", now_ms=t0 + 5_000, desired_config=_make_ad_config(), rewarded_ad_ledger=ledger)
     )
     assert elig_a.status is TaskEligibilityStatus.WAITING_SCHEDULE
-    assert elig_a.wake_at_ms == t0 + 3_000 + AD_POOL_COOLDOWN_MS
+    assert elig_a.wake_at_ms == align_to_second_half_hour_ms(t0 + 3_000 + AD_POOL_COOLDOWN_MS)
 
     # 波次预算耗尽 -> FINISHED_CYCLE
     ledger_b = RewardedAdSessionLedger(epoch="ep-b")
@@ -316,7 +318,9 @@ def test_hero_ad_recruit_full_3of3_flow_and_orthogonal_evidence() -> None:
         ("withdraw_clean", clean),
         ("exit_clean", clean),
     ]
-    bundle = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+    bundle = build_offline_platform_ports(
+        frames=frames, template_store=store, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+    )
     bundle.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
     _register_recruit_ocr(bundle.ocr, "h_0of3", target="hero", tv_texts=["招募1次", "(0/3)"])
     _register_recruit_ocr(bundle.ocr, "h_1of3", target="hero", tv_texts=["招募1次", "(1/3)"])
@@ -373,7 +377,9 @@ def test_antique_ad_recruit_switches_to_right_tab_and_respects_budget_preempt_an
         ("withdraw_clean", clean),
         ("exit_clean", clean),
     ]
-    bundle = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+    bundle = build_offline_platform_ports(
+        frames=frames, template_store=store, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+    )
     bundle.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
     _register_recruit_ocr(bundle.ocr, "opened_hero_tab", target="hero", tv_texts=["招募1次", "(0/3)"])
     _register_recruit_ocr(bundle.ocr, "switched_antique_0", target="antique", tv_texts=["招募1次", "(0/3)"])
@@ -398,7 +404,9 @@ def test_antique_ad_recruit_switches_to_right_tab_and_respects_budget_preempt_an
     bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)
 
     # 2. EXTERNAL_JUMP_DETECTED -> 立即零点击触发全局安全熔断
-    bundle_j = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+    bundle_j = build_offline_platform_ports(
+        frames=frames, template_store=store, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+    )
     bundle_j.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
     _register_recruit_ocr(bundle_j.ocr, "opened_hero_tab", target="hero", tv_texts=["招募1次", "(0/3)"])
     _register_recruit_ocr(bundle_j.ocr, "switched_antique_0", target="antique", tv_texts=["招募1次", "(0/3)"])
@@ -417,7 +425,9 @@ def test_antique_ad_recruit_switches_to_right_tab_and_respects_budget_preempt_an
     assert exc_j.value.breaker.fault_code is FaultCode.AD_EXTERNAL_JUMP
 
     # 3. OperationInterruptedError -> 零点击穿透
-    bundle_i = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+    bundle_i = build_offline_platform_ports(
+        frames=frames, template_store=store, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+    )
     bundle_i.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
     _register_recruit_ocr(bundle_i.ocr, "opened_hero_tab", target="hero", tv_texts=["招募1次", "(0/3)"])
     _register_recruit_ocr(bundle_i.ocr, "switched_antique_0", target="antique", tv_texts=["招募1次", "(0/3)"])
@@ -434,7 +444,9 @@ def test_antique_ad_recruit_switches_to_right_tab_and_respects_budget_preempt_an
         )
 
     # 4. dry_run=True -> 零业务点击（不点小电视）
-    bundle_d = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+    bundle_d = build_offline_platform_ports(
+        frames=frames, template_store=store, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+    )
     bundle_d.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
     _register_recruit_ocr(bundle_d.ocr, "opened_hero_tab", target="hero", tv_texts=["招募1次", "(0/3)"])
     _register_recruit_ocr(bundle_d.ocr, "switched_antique_0", target="antique", tv_texts=["招募1次", "(0/3)"])
@@ -511,7 +523,9 @@ def test_antique_ad_recruit_post_ad_steady_recapture_and_residual_settlement_dis
         ("withdraw_clean", clean),
         ("exit_clean", clean),
     ]
-    bundle = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+    bundle = build_offline_platform_ports(
+        frames=frames, template_store=store, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+    )
     bundle.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
     _register_recruit_ocr(bundle.ocr, "opened_hero_tab", target="hero", tv_texts=["招募1次", "(0/3)"])
     _register_recruit_ocr(bundle.ocr, "switched_antique_0", target="antique", tv_texts=["招募1次", "(0/3)"])
@@ -569,6 +583,7 @@ def test_antique_ad_recruit_budget_exhausted_with_unverified_no_change_returns_d
         frames=frames,
         template_store=store,
         jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
         repeat_last=True,
     )
     bundle.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
@@ -658,6 +673,7 @@ def test_hero_ad_recruit_verifies_progress_when_post_ad_ocr_drops_slash() -> Non
         frames=frames,
         template_store=store,
         jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
         repeat_last=True,
     )
     bundle.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
@@ -713,7 +729,11 @@ def test_hero_ad_recruit_debounces_transient_absent_and_uses_12h_recheck_cycle()
         ("exit_clean", clean),
     ]
     bundle1 = build_offline_platform_ports(
-        frames=frames_debounce, template_store=store, jitter_scale=0.0, repeat_last=True
+        frames=frames_debounce,
+        template_store=store,
+        jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
+        repeat_last=True,
     )
     bundle1.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
     _register_recruit_ocr(bundle1.ocr, "opened_transient_absent", target="hero", tv_texts=[])
@@ -739,7 +759,7 @@ def test_hero_ad_recruit_debounces_transient_absent_and_uses_12h_recheck_cycle()
     )
 
     # Case 2: 连续 2 帧均确认 absent（0 次观看）-> 落盘 12 小时持久化冷却，不虚报 claimedCount=3
-    t0 = 1_770_100_000_000
+    t0 = 1_770_100_000_000 + 10 * 60 * 1000  # 2026-02-03 14:36:40+08:00（后半小时）
     frames_absent = [
         ("clean_0", clean),
         ("hero_main", hero_main),
@@ -970,6 +990,7 @@ def test_ad_recruit_e2e_recovers_from_vm_zhaodu_ocr_via_2x_upscale(target: str) 
         frames=frames,
         template_store=store,
         jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
         repeat_last=True,
     )
     bundle.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])

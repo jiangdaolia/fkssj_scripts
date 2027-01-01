@@ -1068,6 +1068,7 @@ def _build_battle_trial_ad_sweep_scenario():
             registry=reg,
             template_store=store,
             desired_config=cfg,
+            start_wall_ms=1_770_000_000_000,
             preempt_check_fn=lambda: bool(st["preempt_armed"]),
         )
         harness.ctx.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=f"ep-cm-trial-{mode}")
@@ -1283,6 +1284,7 @@ def _build_battle_stage_ad_afk_scenario():
             registry=reg,
             template_store=store,
             desired_config=cfg,
+            start_wall_ms=1_770_000_000_000,
             preempt_check_fn=lambda: (mode == "preempt"),
         )
         harness.ctx.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=f"ep-cm-stage-{mode}")
@@ -1595,6 +1597,7 @@ def _build_welfare_ad_shop_scenario():
             registry=reg,
             template_store=store,
             desired_config=cfg,
+            start_wall_ms=1_770_000_000_000,
             preempt_check_fn=lambda: bool(st["preempt_armed"]),
         )
         harness.ctx.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=f"ep-cm-shop-{mode}")
@@ -1878,6 +1881,7 @@ def _build_ad_recruit_scenario(target: str):
             registry=reg,
             template_store=store,
             desired_config=cfg,
+            start_wall_ms=1_770_000_000_000,
             preempt_check_fn=lambda: bool(st["preempt_armed"]),
         )
         harness.ctx.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=f"ep-cm-{target}-{mode}")

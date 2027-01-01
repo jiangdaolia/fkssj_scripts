@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
 from backend.engine.core.contracts import CardContribution, TaskEligibility
+from backend.engine.core.time_window import align_to_second_half_hour_ms
 from backend.engine.mock_engine import format_shanghai_day
 from backend.vision.hud_gate import FaultCode
 
@@ -748,7 +749,7 @@ def _read_recheck_due_from_runtime_state(
         val = int(raw)
     except (TypeError, ValueError):
         return None
-    return val if val > 0 else None
+    return align_to_second_half_hour_ms(val) if val > 0 else None
 
 
 def build_rewarded_ad_card_section(
@@ -771,9 +772,15 @@ def build_rewarded_ad_card_section(
     )
 
     pool_until = ledger.active_pool_cooldown_until_ms(now_ms=now_ms) if ledger is not None else None
+    pool_display_until = align_to_second_half_hour_ms(pool_until) if pool_until is not None else None
     wave_watched = ledger.wave_watched_count if ledger is not None else 0
     wave_limit = ledger.effective_max_per_wake(desired_config) if ledger is not None else int(ad_cfg.get("maxPerWake", 0) or 0)
     wave_exhausted = ledger.is_wave_budget_exhausted(desired_config) if ledger is not None else False
+    second_half_window_start: int | None = None
+    if int(now_ms) > 0:
+        aligned_now = align_to_second_half_hour_ms(int(now_ms))
+        if int(now_ms) < aligned_now:
+            second_half_window_start = aligned_now
 
     rows: list[dict[str, Any]] = []
     today_claimed_total = 0
@@ -808,7 +815,7 @@ def build_rewarded_ad_card_section(
                 try:
                     parsed_due = int(raw_persisted_due)
                     if parsed_due > 0:
-                        recheck_due_ms = parsed_due
+                        recheck_due_ms = align_to_second_half_hour_ms(parsed_due)
                 except (TypeError, ValueError):
                     pass
 
@@ -868,15 +875,22 @@ def build_rewarded_ad_card_section(
                     if daily_limit > 0
                     else f"今日已领 {claimed_today}"
                 )
-        elif pool_until is not None:
+        elif pool_display_until is not None:
             state_label = "广告池冷却"
-            detail_text = f"共享广告池冷却至 {_format_shanghai_hhmm(pool_until)}"
+            detail_text = f"共享广告池冷却至 {_format_shanghai_hhmm(pool_display_until)}"
         elif task_cd_until is not None:
             state_label = "退避等待"
-            detail_text = f"无可用激励广告，退避至 {_format_shanghai_hhmm(task_cd_until)}"
+            detail_text = (
+                f"无可用激励广告，退避至 {_format_shanghai_hhmm(align_to_second_half_hour_ms(task_cd_until))}"
+            )
         elif wave_exhausted:
             state_label = "本波达上限"
             detail_text = f"本波限流已达上限（{wave_watched}/{wave_limit}），下波轮转续跑"
+        elif second_half_window_start is not None:
+            state_label = "等待后半小时"
+            detail_text = (
+                f"避开前半小时抢船，将于 {_format_shanghai_hhmm(second_half_window_start)} 执行"
+            )
         elif prog is not None and prog.status_text:
             state_label = "可领取"
             detail_text = prog.status_text
@@ -904,8 +918,8 @@ def build_rewarded_ad_card_section(
 
     if not master_enabled:
         overall_status = "未开启（默认关闭）"
-    elif pool_until is not None:
-        overall_status = f"共享广告池冷却至 {_format_shanghai_hhmm(pool_until)}"
+    elif pool_display_until is not None:
+        overall_status = f"共享广告池冷却至 {_format_shanghai_hhmm(pool_display_until)}"
     elif wave_exhausted and wave_limit > 0:
         overall_status = f"本波限流已满（{wave_watched}/{wave_limit}），下波轮转续跑"
     elif degraded_count > 0:

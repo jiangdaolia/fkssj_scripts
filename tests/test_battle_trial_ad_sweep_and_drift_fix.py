@@ -635,9 +635,8 @@ async def test_trial_ad_sweep_wave_budget_soft_preempt_unavailable_and_external_
     from backend.engine.rewarded_ad_ledger import AD_POOL_COOLDOWN_MS
 
     shared_ledger = RewardedAdSessionLedger(epoch="ep-unavail")
-    base_ms = 1_770_000_000_000
+    run_ms = 1_770_000_000_000
     for attempt in range(1, 4):
-        run_ms = base_ms + (attempt - 1) * (AD_UNAVAILABLE_TASK_COOLDOWN_MS + 60_000)
         mod_u, (_, ctx_u, _), _ = _build_trial_ad_env(
             tab_states={
                 "heroExp": "ad_purple_ready",
@@ -653,6 +652,8 @@ async def test_trial_ad_sweep_wave_budget_soft_preempt_unavailable_and_external_
         if attempt < 3:
             assert rep_u.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
             assert rep_u.outcome.persistent_schedule is False
+            assert rep_u.outcome.wake_at_ms is not None
+            run_ms = int(rep_u.outcome.wake_at_ms) + 60_000
             assert rep_u.outcome.wake_at_ms is not None
             assert rep_u.outcome.wake_at_ms >= t_before + AD_UNAVAILABLE_TASK_COOLDOWN_MS
         else:

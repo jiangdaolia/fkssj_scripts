@@ -218,6 +218,7 @@ async def test_spec3_executor_failed_timeout_zero_click_withdraw_then_exit_gate_
         frames=[("hud", f_hud)],
         template_store=store,
         jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
         repeat_last=True,
     )
     orig_cap = bundle.window.capture_frame

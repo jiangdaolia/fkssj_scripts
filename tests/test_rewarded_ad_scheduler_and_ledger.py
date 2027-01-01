@@ -740,7 +740,7 @@ def test_welfare_card_shows_12h_recheck_cooldown_and_clears_when_expired() -> No
         build_rewarded_ad_card_section,
     )
 
-    t0 = 1_797_700_000_000
+    t0 = 1_797_700_000_000 + 30 * 60 * 1000  # 2026-12-20 01:36:40+08:00（后半小时）
     due_ms = t0 + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
     cfg = {"welfare": {"rewardedAd": {"enabled": True}}}
     daily_ledger = {

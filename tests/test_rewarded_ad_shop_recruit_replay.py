@@ -297,7 +297,9 @@ def test_real_player_service_e2e_replay_for_ad_shop_and_antique_recruit() -> Non
         ("05_shop_tab2_adshop_6of6_sold_out", all_frames["05_shop_tab2_adshop_6of6_sold_out"]),
         ("05_shop_tab2_adshop_6of6_sold_out", all_frames["05_shop_tab2_adshop_6of6_sold_out"]),
     ]
-    b_shop = build_offline_platform_ports(frames=shop_seq, jitter_scale=0.0)
+    b_shop = build_offline_platform_ports(
+        frames=shop_seq, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+    )
     register_recorded_ocr(b_shop.ocr)
     _register_transcripts(b_shop.ocr)
     f_shop0 = b_shop.ports.window.capture_frame()
@@ -337,7 +339,9 @@ def test_real_player_service_e2e_replay_for_ad_shop_and_antique_recruit() -> Non
         ("09_antique_recruit_3of3_exhausted", all_frames["09_antique_recruit_3of3_exhausted"]),
         ("09_antique_recruit_3of3_exhausted", all_frames["09_antique_recruit_3of3_exhausted"]),
     ]
-    b_ant = build_offline_platform_ports(frames=ant_seq, jitter_scale=0.0)
+    b_ant = build_offline_platform_ports(
+        frames=ant_seq, jitter_scale=0.0, start_wall_ms=1_770_000_000_000
+    )
     register_recorded_ocr(b_ant.ocr)
     _register_transcripts(b_ant.ocr)
     f_ant0 = b_ant.ports.window.capture_frame()

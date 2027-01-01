@@ -39,9 +39,10 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.modules._rewarded_ad_common import (
-    AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
     build_guarded_rewarded_ad_card,
     build_non_success_ad_draft,
+    build_second_half_hour_wait_draft,
+    compute_ad_recheck_due_at_ms,
     evaluate_rewarded_ad_eligibility,
     is_still_in_rewarded_ad,
     persist_ad_recheck_due_at_ms,
@@ -734,6 +735,16 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
                     )
                 break
 
+            # 拉起广告前复核是否仍在后半小时窗口（非手动触发跨入前半小时则顺延至 :30:00 避开抢船）
+            window_wait = build_second_half_hour_wait_draft(
+                ctx,
+                claimed_made_progress=claimed_now > 0,
+                action_evidences=action_evidences,
+                event=_make_event(suffix="避开前半小时抢船"),
+            )
+            if window_wait is not None:
+                return window_wait
+
             # 点击左侧小电视安全点前先复核波次预算，防止同波次已满时超看
             if ledger is not None and ledger.is_wave_budget_exhausted(ctx.desired_config):
                 ledger.mark_yielded_for_budget(self.descriptor.task_id)
@@ -947,7 +958,7 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
             )
 
         if tv_absent_verified:
-            next_recheck_ms = end_now_ms + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
+            next_recheck_ms = compute_ad_recheck_due_at_ms(end_now_ms)
             daily_patch = {
                 "dailyCompleted": True,
                 "exhaustedToday": True,

@@ -181,7 +181,11 @@ async def test_end_to_end_real_frames_12_13_trial_ad_sweep_and_14_15_16_stage_af
         "ad_polls": 0,
     }
     b_trial = build_offline_platform_ports(
-        frames=[("hud", f_hud)], template_store=store, jitter_scale=0.0, repeat_last=True
+        frames=[("hud", f_hud)],
+        template_store=store,
+        jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
+        repeat_last=True,
     )
     orig_cap_t = b_trial.window.capture_frame
     orig_clk_t = b_trial.ports.input_driver.click
@@ -264,7 +268,11 @@ async def test_end_to_end_real_frames_12_13_trial_ad_sweep_and_14_15_16_stage_af
     # --- B. 闯关挂机 2 小时收益：实机帧 14 (>=1min) -> 免费清零 -> 实机帧 15 (<1min 紫色气泡) -> 完播 -> 实机帧 16 (耗尽) ---
     stage_state: dict[str, Any] = {"screen": "hud", "modal_fid": "14_stage_afk_before_claim_over1min"}
     b_stage = build_offline_platform_ports(
-        frames=[("hud", f_hud)], template_store=store, jitter_scale=0.0, repeat_last=True
+        frames=[("hud", f_hud)],
+        template_store=store,
+        jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
+        repeat_last=True,
     )
     orig_cap_s = b_stage.window.capture_frame
     orig_clk_s = b_stage.ports.input_driver.click

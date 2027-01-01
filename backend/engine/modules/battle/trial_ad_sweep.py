@@ -39,8 +39,10 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.modules._rewarded_ad_common import (
-    AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
+    align_to_second_half_hour_ms,
     build_guarded_rewarded_ad_card,
+    build_second_half_hour_wait_draft,
+    compute_ad_recheck_due_at_ms,
     evaluate_rewarded_ad_eligibility,
     persist_ad_recheck_due_at_ms,
     read_rewarded_ad_module_daily_state,
@@ -306,6 +308,17 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
                 )
                 break
 
+            # 第 2 档：紫色气泡待看态 -> 拉起广告前复核后半小时窗口（非手动触发跨入前半小时则顺延至 :30:00）
+            window_wait = build_second_half_hour_wait_draft(
+                ctx,
+                claimed_made_progress=claimed_this_run > 0,
+                action_evidences=action_evidences,
+            )
+            if window_wait is not None:
+                unavailable_wake_ms = window_wait.wake_at_ms
+                unavailable_reason = window_wait.wait_summary
+                break
+
             # 第 2 档：紫色气泡待看态 -> 点击零黑名单安全点 (600, 600) 拉起激励广告
             safe_click(
                 ctx,
@@ -404,7 +417,7 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
                 if decision is not None and decision.should_degrade:
                     fatal_issue = decision.degrade_reason or f"试炼广告扫荡连续无可用广告降级：{ad_res.detail}"
                 else:
-                    unavailable_wake_ms = (
+                    unavailable_wake_ms = align_to_second_half_hour_ms(
                         decision.effective_wake_at_ms
                         if (decision is not None and decision.effective_wake_at_ms is not None)
                         else (ctx.now_ms() + AD_UNAVAILABLE_TASK_COOLDOWN_MS)
@@ -415,7 +428,7 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
             if ad_res.status is RewardedAdStatus.FAILED_TIMEOUT:
                 is_load_timeout = "广告加载超时" in str(ad_res.detail or "")
                 if is_load_timeout and decision is not None and not decision.should_degrade:
-                    unavailable_wake_ms = (
+                    unavailable_wake_ms = align_to_second_half_hour_ms(
                         decision.effective_wake_at_ms
                         if decision.effective_wake_at_ms is not None
                         else (ctx.now_ms() + AD_UNAVAILABLE_TASK_COOLDOWN_MS)
@@ -479,10 +492,11 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
             )
 
         if unavailable_wake_ms is not None:
+            is_window_wait = unavailable_reason.startswith("避开前半小时抢船")
             await _persist_progress(exhausted_all=False, status_text=unavailable_reason)
             return TaskExecutionDraft.waiting_schedule(
                 unavailable_wake_ms,
-                persistent=False,
+                persistent=is_window_wait,
                 wait_summary=unavailable_reason,
                 claimed_made_progress=claimed_this_run > 0,
                 action_evidences=tuple(action_evidences),
@@ -499,7 +513,7 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
             )
 
         if all_three_exhausted:
-            next_recheck_ms = ctx.now_ms() + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
+            next_recheck_ms = compute_ad_recheck_due_at_ms(ctx.now_ms())
 
             async def _commit_recheck() -> None:
                 await persist_ad_recheck_due_at_ms(
@@ -554,7 +568,7 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
                 reason = f"试炼 {joined} 仍为未耗尽纯免费态，短退避礼让经验收取纯免费扫荡先行"
                 await _persist_progress(exhausted_all=False, status_text=reason)
                 return TaskExecutionDraft.waiting_schedule(
-                    ctx.now_ms() + TRIAL_FREE_SWEEP_YIELD_BACKOFF_MS,
+                    align_to_second_half_hour_ms(ctx.now_ms() + TRIAL_FREE_SWEEP_YIELD_BACKOFF_MS),
                     persistent=False,
                     wait_summary=reason,
                     claimed_made_progress=claimed_this_run > 0,

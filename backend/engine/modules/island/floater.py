@@ -37,6 +37,10 @@ from backend.engine.core.contracts import (
     TaskRole,
 )
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
+from backend.engine.core.time_window import (
+    SECOND_HALF_HOUR_WINDOW_REASON,
+    align_to_second_half_hour_ms,
+)
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.island._floater_patrol import run_sea_patrol_salvage
 from backend.engine.modules.island._supply_helpers import (
@@ -94,13 +98,7 @@ def _resolve_last_scanned_from_runtime(runtime_state: Mapping[str, Any] | None) 
     return val if val > 0 else None
 
 
-def align_floater_due_to_second_half_hour_ms(ts_ms: int) -> int:
-    """将时间戳对齐至 Asia/Shanghai 小时后半小时（:30~:59）；落在前半小时（:00~:29）则顺延至本小时 :30:00，避开整点万吨抢船。"""
-    dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=SHANGHAI_TZ)
-    if dt.minute >= 30:
-        return int(ts_ms)
-    aligned = dt.replace(minute=30, second=0, microsecond=0)
-    return int(aligned.timestamp() * 1000)
+align_floater_due_to_second_half_hour_ms = align_to_second_half_hour_ms
 
 
 def _resolve_next_due_from_runtime(runtime_state: Mapping[str, Any] | None) -> int | None:
@@ -198,7 +196,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
         if view.now_ms < window_start:
             return TaskEligibility.waiting_schedule(
                 window_start,
-                reason="second_half_hour_window",
+                reason=SECOND_HALF_HOUR_WINDOW_REASON,
                 persistent=True,
             )
         # ADR-0033：每 3 小时无条件巡海打捞全量目标（含特殊漂浮物/浮标/激励广告浮物），不再因基础原料满仓跳过
@@ -258,7 +256,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 FloaterScanResult(
                     enabled=True,
                     scanned=False,
-                    skipped_reason="second_half_hour_window",
+                    skipped_reason=SECOND_HALF_HOUR_WINDOW_REASON,
                     next_due_at_ms=window_start,
                 ),
             )

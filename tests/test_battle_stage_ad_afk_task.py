@@ -472,9 +472,8 @@ async def test_stage_afk_vip_modal_shortcut_unavailable_missing_anchor_and_exter
 
     # 3. AD_UNAVAILABLE：前 2 次 15m 非持久退避，第 3 次转 DEGRADED 并触发 30m 共享广告池冷却
     shared_ledger = RewardedAdSessionLedger(epoch="ep-stage-unavail")
-    base_ms = 1_770_000_000_000
+    run_ms = 1_770_000_000_000
     for attempt in range(1, 4):
-        run_ms = base_ms + (attempt - 1) * (AD_UNAVAILABLE_TASK_COOLDOWN_MS + 60_000)
         mod_u, (_, ctx_u, _), _ = _build_stage_afk_env(
             initial_timer_text="挂机时间:00:00:05(最多9小时)",
             has_bubble_after_reset=True,
@@ -489,6 +488,7 @@ async def test_stage_afk_vip_modal_shortcut_unavailable_missing_anchor_and_exter
             assert rep_u.outcome.persistent_schedule is False
             assert rep_u.outcome.wake_at_ms is not None
             assert rep_u.outcome.wake_at_ms >= t0 + AD_UNAVAILABLE_TASK_COOLDOWN_MS
+            run_ms = int(rep_u.outcome.wake_at_ms) + 60_000
         else:
             assert rep_u.outcome.status is TaskOutcomeStatus.DEGRADED
             assert shared_ledger.pool_cooldown_until_ms is not None
@@ -551,6 +551,7 @@ async def test_stage_afk_enter_retries_popup_animation_and_accepts_ocr_jitter_ti
         frames=[("hud", f_hud)],
         template_store=store,
         jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
         repeat_last=True,
     )
     orig_cap = bundle.window.capture_frame
