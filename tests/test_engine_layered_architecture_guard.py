@@ -1,16 +1,18 @@
-"""全仓单向分层静态 AST 架构守护与旧寄生模块退场契约测试（Spec #330 / #341 / ADR-0039）。
+"""全后端单向分层静态 AST 架构守护、动态唤醒禁区与包内零环契约测试（Spec #330 / #356 / #361 / ADR-0039 / ADR-0040）。
 
-统一强制校验六大架构边界：
-1. 视觉层 `backend/vision/` 零反向导入 `engine/`、`store/`、`routes/`、`api/`、`app/`、`cli/`；
-2. 调度内核 `backend/engine/core/` 零反向导入 `backend/engine/modules/`（仅允许默认注册表装配最小白名单）；
-3. 共享基础层 `backend/engine/shared/` 零反向导入 `backend/engine/modules/`、`real_engine`、
-   `safety_runtime`、`store/`、`routes/`、`api/`、`app/`、`cli/`，且包内模块依赖图严格无环（DAG）；
-4. 跨业务域（`modules/<domain_a>` → `modules/<domain_b>`）禁止导入任何 `_private` 模块或 `_private` 符号，
-   且禁止导入任何 `modules/_*` 顶层私有模块；
-5. 顶层纯领域规划器与模型（`recipe_dag.py`、`*planner*.py`、`factory_progress_ledger.py`、
-   `rewarded_ad_ledger.py`）禁止导入任何 `backend.engine.modules.*`（含所有私有与公开业务模块）；
-6. 已由 `backend/engine/shared/` 完全替代的 10 个旧寄生辅助模块物理删除且全仓零导入残留、
-   `island/_supply_helpers.py` 零双轨重导出通用共享符号、激励广告 12h 复检到期读取保持单一权威实现。
+统一复用 `tests/helpers/ast_architecture.py` 单一公共辅助模块，强制校验全后端单向架构边界：
+1. 视觉层 `backend/vision/` 零反向导入 `engine`/`store`/`routes`/`api`/`app`/`cli`/`schema`/`catalog`；
+2. 配置契约层 `backend/schema/`、词典层 `backend/catalog/` 与存储层 `backend/store/` 严格单向，零反向导入引擎或上层；
+3. 路由层 `backend/routes/` 零导入 `cli`/`app`/`vision.macos`；命令行层 `backend/cli/` 零导入 `app`/`routes`；
+4. 调度内核 `backend/engine/core/` 零反向导入 `modules`/`assembly`/`runtime`/`mock_engine`/`store`/`vision.macos`/`routes`/`api`/`app`/`cli`（零 `core/registry.py` 白名单）；
+5. 运行时层 `backend/engine/runtime/` 零反向导入 `modules`/`mock_engine`/`routes`/`api`/`app`/`cli`；
+6. 装配层 `backend/engine/assembly.py` 零反向导入 `routes`/`api`/`app`/`cli`/`mock_engine`；
+7. 共享基础层 `backend/engine/shared/` 零反向导入上层/业务模块，且内部严格 DAG 无环；
+8. 跨业务域（`modules/<domain_a>` → `modules/<domain_b>`）禁止一切平级直连（公开与私有）及 `modules._*`；
+9. 非视觉生产代码严禁跨层导入 `backend.vision` 私有子模块或私有符号，业务模块严禁导入 `backend.vision.macos`；
+10. 顶层纯领域规划器与模型禁止导入 `backend.engine.modules.*`，生产代码除 `app.py`/`mock_engine.py` 外零导入 `mock_engine`；
+11. 唤醒禁区由 `ModuleRegistry` 动态遍历全部已注册模块推导，彻底淘汰滞后手写模块清单；
+12. 旧寄生模块与 `three_module_loop` 彻底物理删除且全仓零残留。
 """
 
 from __future__ import annotations
@@ -20,16 +22,28 @@ from pathlib import Path
 
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
+    find_cross_domain_import_violations,
     find_module_import_cycles,
+    find_module_import_sccs,
+    find_prefix_import_violations,
+    find_private_layer_import_violations,
+    find_retired_module_import_violations,
     has_retired_python_source,
-    iter_import_records as _iter_import_records,
+    load_package_sources,
+    load_top_level_package_sources,
     module_name_for_path as _module_name_for_path,
+    scan_directory_prefix_violations,
 )
 
-VISION_ROOT = REPO_ROOT / "backend" / "vision"
-STORE_ROOT = REPO_ROOT / "backend" / "store"
-SCHEMA_ROOT = REPO_ROOT / "backend" / "schema"
-ENGINE_ROOT = REPO_ROOT / "backend" / "engine"
+BACKEND_ROOT = REPO_ROOT / "backend"
+VISION_ROOT = BACKEND_ROOT / "vision"
+STORE_ROOT = BACKEND_ROOT / "store"
+SCHEMA_ROOT = BACKEND_ROOT / "schema"
+CATALOG_ROOT = BACKEND_ROOT / "catalog"
+ROUTES_ROOT = BACKEND_ROOT / "routes"
+CLI_ROOT = BACKEND_ROOT / "cli"
+ENGINE_ROOT = BACKEND_ROOT / "engine"
+ASSEMBLY_PATH = ENGINE_ROOT / "assembly.py"
 RUNTIME_ROOT = ENGINE_ROOT / "runtime"
 CORE_ROOT = ENGINE_ROOT / "core"
 SHARED_ROOT = ENGINE_ROOT / "shared"
@@ -42,23 +56,91 @@ VISION_FORBIDDEN_PREFIXES: tuple[str, ...] = (
     "backend.api",
     "backend.app",
     "backend.cli",
+    "backend.schema",
+    "backend.catalog",
+)
+
+SCHEMA_FORBIDDEN_PREFIXES: tuple[str, ...] = (
+    "backend.engine",
+    "backend.store",
+    "backend.routes",
+    "backend.api",
+    "backend.app",
+    "backend.cli",
+    "backend.vision",
+    "backend.catalog",
+)
+
+CATALOG_FORBIDDEN_PREFIXES: tuple[str, ...] = (
+    "backend.engine",
+    "backend.store",
+    "backend.routes",
+    "backend.api",
+    "backend.app",
+    "backend.cli",
+    "backend.vision",
+)
+
+STORE_FORBIDDEN_PREFIXES: tuple[str, ...] = (
+    "backend.engine",
+    "backend.routes",
+    "backend.api",
+    "backend.app",
+    "backend.cli",
+    "backend.vision",
+)
+
+ROUTES_FORBIDDEN_PREFIXES: tuple[str, ...] = (
+    "backend.cli",
+    "backend.app",
+    "backend.vision.macos",
+)
+
+CLI_FORBIDDEN_PREFIXES: tuple[str, ...] = (
+    "backend.app",
+    "backend.routes",
 )
 
 CORE_FORBIDDEN_MODULE_PREFIX = "backend.engine.modules"
 CORE_FORBIDDEN_PREFIXES: tuple[str, ...] = (
     "backend.engine.modules",
     "backend.engine.assembly",
+    "backend.engine.runtime",
     "backend.engine.mock_engine",
     "backend.store",
     "backend.vision.macos",
+    "backend.routes",
+    "backend.api",
+    "backend.app",
+    "backend.cli",
 )
 # ADR-0040：彻底撤销 core -> modules 导入白名单
 CORE_MODULES_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
+
+RUNTIME_FORBIDDEN_PREFIXES: tuple[str, ...] = (
+    "backend.engine.modules",
+    "backend.engine.mock_engine",
+    "backend.routes",
+    "backend.api",
+    "backend.app",
+    "backend.cli",
+)
+
+ASSEMBLY_FORBIDDEN_PREFIXES: tuple[str, ...] = (
+    "backend.routes",
+    "backend.api",
+    "backend.app",
+    "backend.cli",
+    "backend.engine.mock_engine",
+)
 
 SHARED_FORBIDDEN_PREFIXES: tuple[str, ...] = (
     "backend.engine.modules",
     "backend.engine.real_engine",
     "backend.engine.safety_runtime",
+    "backend.engine.mock_engine",
+    "backend.engine.assembly",
+    "backend.engine.runtime",
     "backend.store",
     "backend.routes",
     "backend.api",
@@ -108,27 +190,24 @@ REAL_ENGINE_FORBIDDEN_WAKEUP_CONSTANTS: frozenset[str] = frozenset(
     }
 )
 
-REAL_ENGINE_FORBIDDEN_WAKEUP_MODULE_LITERALS: frozenset[str] = frozenset(
-    {
-        "island.farm",
-        "island.factory",
-        "island.resident",
-        "island.museum",
-        "island.equip",
-        "island.pet.breed",
-        "island.homeland",
-        "island.floater",
-        "world.radar",
-        "world.treasureLoot",
-        "hero.recruit",
-        "antique.recruit",
-        "antique.core",
-        "hero.growth",
-        "welfare.daily",
-        "battle.league",
-        "battle.arena",
-    }
-)
+
+def build_dynamic_wakeup_forbidden_module_literals() -> frozenset[str]:
+    """由 `ModuleRegistry` 动态推导全部已注册模块/能力/任务 ID 禁区集合（取代滞后手写清单）。"""
+    from backend.engine.assembly import get_default_module_registry
+
+    registry = get_default_module_registry()
+    literals: set[str] = set()
+    for mod in registry.modules:
+        desc = mod.descriptor
+        if desc.module_id:
+            literals.add(desc.module_id)
+        if desc.capability_id:
+            literals.add(desc.capability_id)
+        for unit in mod.task_units():
+            if unit.descriptor.task_id:
+                literals.add(unit.descriptor.task_id)
+    return frozenset(literals)
+
 
 RETIRED_LEGACY_MODULE_NAMES: frozenset[str] = frozenset(
     p.removesuffix(".py").replace("/", ".") for p in RETIRED_LEGACY_MODULE_PATHS
@@ -148,45 +227,6 @@ ISLAND_SUPPLY_ALLOWED_EXPORTS: frozenset[str] = frozenset(
 )
 
 
-def _matches_any_prefix(target: str, prefixes: tuple[str, ...]) -> bool:
-    for prefix in prefixes:
-        if target == prefix or target.startswith(f"{prefix}."):
-            return True
-    return False
-
-
-def find_prefix_import_violations(
-    source: str,
-    *,
-    module_name: str,
-    forbidden_prefixes: tuple[str, ...],
-    is_package_init: bool = False,
-    filename: str = "<memory>",
-    allowlist: frozenset[tuple[str, str]] = frozenset(),
-) -> list[str]:
-    """检出对指定禁止前缀列表的任何导入（含延迟与相对导入），支持顶层函数级白名单。"""
-    violations: list[str] = []
-    for lineno, scope_stack, target, sym in _iter_import_records(
-        source,
-        module_name=module_name,
-        is_package_init=is_package_init,
-        filename=filename,
-    ):
-        if scope_stack and (filename, scope_stack[0]) in allowlist:
-            continue
-        scope_label = ".".join(scope_stack) or "<module>"
-        if _matches_any_prefix(target, forbidden_prefixes):
-            detail = f"from {target} import {sym}" if sym else f"import {target}"
-            violations.append(f"{filename}:{lineno} ({scope_label}): {detail}")
-        elif sym and sym != "*":
-            candidate = f"{target}.{sym}" if target else sym
-            if _matches_any_prefix(candidate, forbidden_prefixes):
-                violations.append(
-                    f"{filename}:{lineno} ({scope_label}): from {target} import {sym}"
-                )
-    return violations
-
-
 def find_shared_import_cycles(
     module_sources: dict[str, tuple[str, bool]],
 ) -> list[list[str]]:
@@ -201,51 +241,14 @@ def find_cross_domain_private_import_violations(
     is_package_init: bool = False,
     filename: str = "<memory>",
 ) -> list[str]:
-    """检出 `modules/<domain_a>` 导入 `modules/_*` 或 `modules/<domain_b>` 私有模块/私有符号的违例。"""
-    mod_parts = module_name.split(".")
-    if len(mod_parts) < 4 or mod_parts[:3] != ["backend", "engine", "modules"]:
-        return []
-    current_domain = mod_parts[3]
-    violations: list[str] = []
-
-    for lineno, scope_stack, target, sym in _iter_import_records(
+    """检出 `modules/<domain_a>` 跨业务域平级直连或导入 `modules._*` 的违例。"""
+    return find_cross_domain_import_violations(
         source,
         module_name=module_name,
         is_package_init=is_package_init,
         filename=filename,
-    ):
-        scope_label = ".".join(scope_stack) or "<module>"
-
-        # Case 1: from backend.engine.modules import _something
-        if target == "backend.engine.modules":
-            if sym and sym.startswith("_"):
-                violations.append(
-                    f"{filename}:{lineno} ({scope_label}): from {target} import {sym}"
-                )
-            continue
-
-        if not target.startswith("backend.engine.modules."):
-            continue
-
-        tgt_parts = target.split(".")
-        target_domain = tgt_parts[3] if len(tgt_parts) >= 4 else ""
-
-        # Case 2: 顶层私有模块 backend.engine.modules._*
-        if target_domain.startswith("_"):
-            detail = f"from {target} import {sym}" if sym else f"import {target}"
-            violations.append(f"{filename}:{lineno} ({scope_label}): {detail}")
-            continue
-
-        # Case 3: 跨业务域导入私有子模块或私有符号
-        if target_domain and target_domain != current_domain:
-            has_private_module_seg = any(seg.startswith("_") for seg in tgt_parts[3:])
-            has_private_symbol = bool(sym and sym.startswith("_"))
-            if has_private_module_seg or has_private_symbol:
-                detail = f"from {target} import {sym}" if sym else f"import {target}"
-                violations.append(
-                    f"{filename}:{lineno} ({scope_label}) [{current_domain} -> {target_domain}]: {detail}"
-                )
-    return violations
+        forbid_all_cross_domain=True,
+    )
 
 
 def find_retired_three_module_symbol_violations(
@@ -303,8 +306,14 @@ def find_real_engine_hardcoded_wakeup_violations(
     source: str,
     *,
     filename: str = "backend/engine/real_engine.py",
+    forbidden_module_literals: frozenset[str] | None = None,
 ) -> list[str]:
     """检出 `real_engine.py` 与 `runtime/**/*.py` 按具体玩法名硬编码唤醒解析方法或在统一唤醒汇聚中硬编码玩法分支的违例。"""
+    forbidden_literals = (
+        forbidden_module_literals
+        if forbidden_module_literals is not None
+        else build_dynamic_wakeup_forbidden_module_literals()
+    )
     tree = ast.parse(source, filename=filename)
     violations: list[str] = []
 
@@ -353,7 +362,7 @@ def find_real_engine_hardcoded_wakeup_violations(
                     elif (
                         isinstance(sub, ast.Constant)
                         and isinstance(sub.value, str)
-                        and sub.value in REAL_ENGINE_FORBIDDEN_WAKEUP_MODULE_LITERALS
+                        and sub.value in forbidden_literals
                     ):
                         violations.append(
                             f"{filename}:{sub.lineno} ({node.name}): hardcoded module id {sub.value!r}"
@@ -437,7 +446,7 @@ def test_layered_ast_guards_catch_synthetic_violations_across_all_rules() -> Non
         == 6
     )
 
-    # Rule 3b: shared internal cycle detection (2-cycle & 3-cycle)
+    # Rule 3b: shared internal cycle & Tarjan SCC detection (2-cycle & 3-cycle)
     cyclic_shared = {
         "backend.engine.shared.a": ("from backend.engine.shared import b\n", False),
         "backend.engine.shared.b": ("from .c import fn\n", False),
@@ -450,8 +459,16 @@ def test_layered_ast_guards_catch_synthetic_violations_across_all_rules() -> Non
         "backend.engine.shared.b",
         "backend.engine.shared.c",
     }
+    sccs = find_module_import_sccs(cyclic_shared)
+    assert sccs == [
+        [
+            "backend.engine.shared.a",
+            "backend.engine.shared.b",
+            "backend.engine.shared.c",
+        ]
+    ]
 
-    # Rule 4: cross-domain private module & private symbol
+    # Rule 4: cross-domain peer direct imports (public & private) and modules._*
     cross_bad = "\n".join(
         [
             "from backend.engine.modules._rewarded_ad_common import foo",
@@ -459,7 +476,8 @@ def test_layered_ast_guards_catch_synthetic_violations_across_all_rules() -> Non
             "from ..welfare.daily import _sample_5h_cooldown_ms",
             "def _lazy():",
             "    from ..antique import _cultivation_policy",
-            "    from backend.engine.modules.world import layout",  # 公开模块公开符号：合法
+            "    from backend.engine.modules.world import radar",  # 跨业务域公开平级直连亦禁止
+            "    from . import arena",  # 同业务域导入：合法
         ]
     )
     cross_hits = find_cross_domain_private_import_violations(
@@ -467,7 +485,28 @@ def test_layered_ast_guards_catch_synthetic_violations_across_all_rules() -> Non
         module_name="backend.engine.modules.battle.stage_ad_afk",
         filename="backend/engine/modules/battle/stage_ad_afk.py",
     )
-    assert len(cross_hits) == 4, f"Expected 4 private cross-domain violations, got: {cross_hits}"
+    assert len(cross_hits) == 5, (
+        f"Expected 5 cross-domain peer/private violations, got: {cross_hits}"
+    )
+
+    # Rule 9: modules -> vision private module / private symbol
+    vision_priv_bad = "\n".join(
+        [
+            "from backend.vision.templates import _read_bgr_image, _resolve_safe_child",
+            "from backend.vision.factory_badge_digits import _load_templates_cached",
+            "from backend.vision._internal import secret_fn",
+            "from backend.vision.templates import VisionTemplateStore",  # 公开符号：合法
+        ]
+    )
+    vision_priv_hits = find_private_layer_import_violations(
+        vision_priv_bad,
+        module_name="backend.engine.modules.island.homeland.templates",
+        layer_prefix="backend.vision",
+        filename="backend/engine/modules/island/homeland/templates.py",
+    )
+    assert len(vision_priv_hits) == 4, (
+        f"Expected 4 private vision import violations, got: {vision_priv_hits}"
+    )
 
     # Rule 5: pure domain planner -> modules
     planner_bad = "\n".join(
@@ -549,69 +588,194 @@ def test_layered_ast_guards_catch_synthetic_violations_across_all_rules() -> Non
     )
 
 
+    # Rule 7c: 动态 ModuleRegistry 唤醒禁区覆盖新注册模块与任务 ID（不再依赖滞后手工列表）
+    dynamic_literals = build_dynamic_wakeup_forbidden_module_literals()
+    for expected_dynamic_id in (
+        "activity.weekOrder",
+        "cityWar.core",
+        "island.cargo",
+        "welfare.adShop",
+        "island.factory:produce",
+    ):
+        assert expected_dynamic_id in dynamic_literals, (
+            f"动态唤醒禁区缺少已注册模块/任务 ID：{expected_dynamic_id}"
+        )
+    dynamic_wakeup_bad = "\n".join(
+        [
+            "class FakeDynamicEngine:",
+            "    def compute_quiescent_cooldown_window(self, session, *, now_ms):",
+            "        if session.kind == 'activity.weekOrder' or session.task == 'cityWar.core:battle':",
+            "            return now_ms",
+            "        return now_ms + 60_000",
+        ]
+    )
+    dynamic_hits = find_real_engine_hardcoded_wakeup_violations(
+        dynamic_wakeup_bad,
+        filename="backend/engine/runtime/wakeup_aggregator.py",
+    )
+    assert len(dynamic_hits) == 2, (
+        f"动态唤醒禁区应拦截 activity.weekOrder 与 cityWar.core:battle，实际：{dynamic_hits}"
+    )
+
+
 # ---------------------------------------------------------------------------
-# 2. 全仓五大单向分层静态 AST 守护
+# 2. 全后端单向分层静态 AST 守护
 # ---------------------------------------------------------------------------
 
 
 def test_rule1_vision_layer_zero_reverse_imports() -> None:
-    """规则 1：`backend/vision/` 零反向导入 engine/store/routes/api/app/cli，且无 `vision/cli.py`。"""
+    """规则 1：`backend/vision/` 零反向导入 engine/store/routes/api/app/cli/schema/catalog，且无 `vision/cli.py`。"""
     assert VISION_ROOT.is_dir()
-    assert not (VISION_ROOT / "cli.py").exists(), "backend/vision/cli.py 严禁回潮"
+    assert not has_retired_python_source(VISION_ROOT / "cli.py"), (
+        "backend/vision/cli.py 严禁回潮"
+    )
     py_files = sorted(VISION_ROOT.rglob("*.py"))
     assert len(py_files) >= 10
 
-    violations: list[str] = []
-    for py_path in py_files:
-        violations.extend(
-            find_prefix_import_violations(
-                py_path.read_text(encoding="utf-8"),
-                module_name=_module_name_for_path(py_path),
-                forbidden_prefixes=VISION_FORBIDDEN_PREFIXES,
-                is_package_init=(py_path.name == "__init__.py"),
-                filename=py_path.relative_to(REPO_ROOT).as_posix(),
-            )
-        )
+    violations = scan_directory_prefix_violations(
+        VISION_ROOT,
+        forbidden_prefixes=VISION_FORBIDDEN_PREFIXES,
+    )
     assert violations == [], "视觉层反向导入违例：\n" + "\n".join(violations)
 
 
 def test_rule2_core_layer_zero_reverse_imports_of_modules() -> None:
-    """规则 2：`backend/engine/core/` 严格零反向导入 modules / assembly / store / mock_engine / vision.macos（零白名单）。"""
+    """规则 2：`backend/engine/core/` 严格零反向导入 modules / assembly / runtime / store / mock_engine / vision.macos / routes / cli / app（零白名单）。"""
     assert CORE_ROOT.is_dir()
     py_files = sorted(CORE_ROOT.rglob("*.py"))
     assert len(py_files) >= 10
 
-    violations: list[str] = []
-    for py_path in py_files:
-        violations.extend(
-            find_prefix_import_violations(
-                py_path.read_text(encoding="utf-8"),
-                module_name=_module_name_for_path(py_path),
-                forbidden_prefixes=CORE_FORBIDDEN_PREFIXES,
-                is_package_init=(py_path.name == "__init__.py"),
-                filename=py_path.relative_to(REPO_ROOT).as_posix(),
-                allowlist=CORE_MODULES_IMPORT_ALLOWLIST,
-            )
-        )
+    violations = scan_directory_prefix_violations(
+        CORE_ROOT,
+        forbidden_prefixes=CORE_FORBIDDEN_PREFIXES,
+        allowlist=CORE_MODULES_IMPORT_ALLOWLIST,
+    )
     assert violations == [], "调度内核越层导入违例：\n" + "\n".join(violations)
 
 
+def test_core_package_has_zero_internal_cycles() -> None:
+    """包内零环守卫：`backend/engine/core/` 调度内核严格无环（零 SCC、零 DFS 环）。"""
+    assert CORE_ROOT.is_dir()
+    core_sources = load_package_sources(CORE_ROOT)
+    assert len(core_sources) >= 10
+
+    sccs = find_module_import_sccs(core_sources, ignore_self_edges=True)
+    cycles = find_module_import_cycles(core_sources, ignore_self_edges=True)
+    assert sccs == [] and cycles == [], (
+        "backend/engine/core/ 存在包内循环依赖：\n"
+        f"  SCCs: {sccs}\n"
+        f"  Cycles: {[' -> '.join(c) for c in cycles]}"
+    )
+
+
+def test_hero_domain_has_zero_internal_cycles() -> None:
+    """包内零环守卫：`backend/engine/modules/hero/` 英雄业务域严格无环（零 SCC、零 DFS 环）。"""
+    hero_root = MODULES_ROOT / "hero"
+    assert hero_root.is_dir()
+    hero_sources = load_package_sources(hero_root)
+    assert len(hero_sources) >= 5
+
+    sccs = find_module_import_sccs(hero_sources, ignore_self_edges=True)
+    cycles = find_module_import_cycles(hero_sources, ignore_self_edges=True)
+    assert sccs == [] and cycles == [], (
+        "backend/engine/modules/hero/ 存在包内循环依赖：\n"
+        f"  SCCs: {sccs}\n"
+        f"  Cycles: {[' -> '.join(c) for c in cycles]}"
+    )
+
+
+def test_engine_top_level_package_has_zero_internal_cycles() -> None:
+    """包内零环守卫：`backend/engine/` 顶层模块严格无环（零 SCC、零 DFS 环；不涉及待 #363 拆解的 `backend/vision/`）。"""
+    assert ENGINE_ROOT.is_dir()
+    engine_top_sources = load_top_level_package_sources(ENGINE_ROOT, include_init=True)
+    assert len(engine_top_sources) >= 15
+
+    sccs = find_module_import_sccs(engine_top_sources, ignore_self_edges=True)
+    cycles = find_module_import_cycles(engine_top_sources, ignore_self_edges=True)
+    assert sccs == [] and cycles == [], (
+        "backend/engine/ 顶层存在包内循环依赖：\n"
+        f"  SCCs: {sccs}\n"
+        f"  Cycles: {[' -> '.join(c) for c in cycles]}"
+    )
+
+
 def test_rule6_store_and_schema_layers_zero_reverse_imports_of_engine() -> None:
-    """规则 6：`backend/store/` 与 `backend/schema/` 严禁反向导入 `backend.engine.*`（ADR-0040 / #357）。"""
-    violations: list[str] = []
-    for root_dir in (STORE_ROOT, SCHEMA_ROOT):
-        assert root_dir.is_dir()
-        for py_path in sorted(root_dir.rglob("*.py")):
-            violations.extend(
-                find_prefix_import_violations(
-                    py_path.read_text(encoding="utf-8"),
-                    module_name=_module_name_for_path(py_path),
-                    forbidden_prefixes=("backend.engine",),
-                    is_package_init=(py_path.name == "__init__.py"),
-                    filename=py_path.relative_to(REPO_ROOT).as_posix(),
-                )
+    """规则 6：`backend/schema/`、`backend/catalog/` 与 `backend/store/` 严格单向，零反向导入引擎或上层（ADR-0040）。"""
+    assert SCHEMA_ROOT.is_dir()
+    assert CATALOG_ROOT.is_dir()
+    assert STORE_ROOT.is_dir()
+
+    schema_violations = scan_directory_prefix_violations(
+        SCHEMA_ROOT, forbidden_prefixes=SCHEMA_FORBIDDEN_PREFIXES
+    )
+    catalog_violations = scan_directory_prefix_violations(
+        CATALOG_ROOT, forbidden_prefixes=CATALOG_FORBIDDEN_PREFIXES
+    )
+    store_violations = scan_directory_prefix_violations(
+        STORE_ROOT, forbidden_prefixes=STORE_FORBIDDEN_PREFIXES
+    )
+    assert schema_violations == [], "配置契约层越层导入违例：\n" + "\n".join(schema_violations)
+    assert catalog_violations == [], "候选词典层越层导入违例：\n" + "\n".join(catalog_violations)
+    assert store_violations == [], "存储层越层导入违例：\n" + "\n".join(store_violations)
+
+
+def test_rule8_routes_cli_runtime_and_assembly_strict_unidirectional_layering() -> None:
+    """规则 8：`routes/`、`cli/`、`engine/runtime/` 与 `engine/assembly.py` 严格遵守全后端单向分层红线。"""
+    assert ROUTES_ROOT.is_dir()
+    assert CLI_ROOT.is_dir()
+    assert RUNTIME_ROOT.is_dir()
+    assert ASSEMBLY_PATH.is_file()
+
+    routes_violations = scan_directory_prefix_violations(
+        ROUTES_ROOT, forbidden_prefixes=ROUTES_FORBIDDEN_PREFIXES
+    )
+    cli_violations = scan_directory_prefix_violations(
+        CLI_ROOT, forbidden_prefixes=CLI_FORBIDDEN_PREFIXES
+    )
+    runtime_violations = scan_directory_prefix_violations(
+        RUNTIME_ROOT, forbidden_prefixes=RUNTIME_FORBIDDEN_PREFIXES
+    )
+    assembly_violations = scan_directory_prefix_violations(
+        ASSEMBLY_PATH, forbidden_prefixes=ASSEMBLY_FORBIDDEN_PREFIXES
+    )
+
+    assert routes_violations == [], "路由层越层导入违例：\n" + "\n".join(routes_violations)
+    assert cli_violations == [], "命令行层越层导入违例：\n" + "\n".join(cli_violations)
+    assert runtime_violations == [], "运行时层越层导入违例：\n" + "\n".join(runtime_violations)
+    assert assembly_violations == [], "装配层越层导入违例：\n" + "\n".join(assembly_violations)
+
+
+def test_rule9_modules_forbid_vision_private_symbols_and_macos_adapter() -> None:
+    """规则 9：非视觉层生产代码严禁跨层导入 `backend.vision` 私有模块/符号，且 `engine/modules/` 严禁导入 `backend.vision.macos`。"""
+    assert MODULES_ROOT.is_dir()
+
+    private_vision_violations: list[str] = []
+    for py_path in sorted(BACKEND_ROOT.rglob("*.py")):
+        rel = py_path.relative_to(REPO_ROOT).as_posix()
+        if rel.startswith("backend/vision/"):
+            continue
+        private_vision_violations.extend(
+            find_private_layer_import_violations(
+                py_path.read_text(encoding="utf-8"),
+                module_name=_module_name_for_path(py_path),
+                layer_prefix="backend.vision",
+                is_package_init=(py_path.name == "__init__.py"),
+                filename=rel,
             )
-    assert violations == [], "存储层/配置契约层反向导入执行引擎违例：\n" + "\n".join(violations)
+        )
+    assert private_vision_violations == [], (
+        "非视觉层禁止跨层导入 backend.vision 私有模块或私有符号：\n"
+        + "\n".join(private_vision_violations)
+    )
+
+    macos_violations = scan_directory_prefix_violations(
+        MODULES_ROOT,
+        forbidden_prefixes=("backend.vision.macos",),
+    )
+    assert macos_violations == [], (
+        "业务模块层禁止直接导入具体平台视觉适配 backend.vision.macos：\n"
+        + "\n".join(macos_violations)
+    )
 
 
 def test_rule7_production_code_zero_mock_engine_imports_and_duty_driver_no_basic_import() -> None:
@@ -723,25 +887,13 @@ def test_ticket_357_single_source_seams_and_layer_relocations() -> None:
 def test_rule3_shared_layer_zero_reverse_imports_and_acyclic_dag() -> None:
     """规则 3：`backend/engine/shared/` 零反向导入上层/业务模块，且内部严格 DAG 无环。"""
     assert SHARED_ROOT.is_dir()
-    py_files = sorted(SHARED_ROOT.rglob("*.py"))
-    assert len(py_files) >= 10
+    shared_sources = load_package_sources(SHARED_ROOT)
+    assert len(shared_sources) >= 10
 
-    violations: list[str] = []
-    shared_sources: dict[str, tuple[str, bool]] = {}
-    for py_path in py_files:
-        src = py_path.read_text(encoding="utf-8")
-        mod_name = _module_name_for_path(py_path)
-        is_init = py_path.name == "__init__.py"
-        shared_sources[mod_name] = (src, is_init)
-        violations.extend(
-            find_prefix_import_violations(
-                src,
-                module_name=mod_name,
-                forbidden_prefixes=SHARED_FORBIDDEN_PREFIXES,
-                is_package_init=is_init,
-                filename=py_path.relative_to(REPO_ROOT).as_posix(),
-            )
-        )
+    violations = scan_directory_prefix_violations(
+        SHARED_ROOT,
+        forbidden_prefixes=SHARED_FORBIDDEN_PREFIXES,
+    )
     assert violations == [], "共享基础层反向导入违例：\n" + "\n".join(violations)
 
     cycles = find_shared_import_cycles(shared_sources)
@@ -752,7 +904,7 @@ def test_rule3_shared_layer_zero_reverse_imports_and_acyclic_dag() -> None:
 
 
 def test_rule4_cross_domain_modules_forbid_private_module_and_symbol_imports() -> None:
-    """规则 4：跨业务域禁止导入任何 `_private` 模块或 `_private` 符号，且禁止导入 `modules/_*`。"""
+    """规则 4：跨业务域禁止一切平级直连（无论公开或私有模块/符号），且禁止导入 `modules/_*`。"""
     assert MODULES_ROOT.is_dir()
     py_files = sorted(MODULES_ROOT.rglob("*.py"))
     assert len(py_files) >= 40
@@ -767,7 +919,7 @@ def test_rule4_cross_domain_modules_forbid_private_module_and_symbol_imports() -
                 filename=py_path.relative_to(REPO_ROOT).as_posix(),
             )
         )
-    assert violations == [], "跨业务域私有导入违例：\n" + "\n".join(violations)
+    assert violations == [], "跨业务域平级直连或私有导入违例：\n" + "\n".join(violations)
 
 
 def test_rule5_top_level_pure_domain_planners_forbid_modules_imports() -> None:
@@ -811,22 +963,10 @@ def test_retired_legacy_parasitic_modules_deleted_and_zero_repo_imports() -> Non
         + "\n".join(still_present)
     )
 
-    residual_imports: list[str] = []
-    for scan_root in (REPO_ROOT / "backend", REPO_ROOT / "tests"):
-        for py_path in sorted(scan_root.rglob("*.py")):
-            rel = py_path.relative_to(REPO_ROOT).as_posix()
-            mod_name = _module_name_for_path(py_path)
-            is_init = py_path.name == "__init__.py"
-            for lineno, _scope, target, sym in _iter_import_records(
-                py_path.read_text(encoding="utf-8"),
-                module_name=mod_name,
-                is_package_init=is_init,
-                filename=rel,
-            ):
-                candidate = f"{target}.{sym}" if (sym and sym != "*") else target
-                if target in RETIRED_LEGACY_MODULE_NAMES or candidate in RETIRED_LEGACY_MODULE_NAMES:
-                    detail = f"from {target} import {sym}" if sym else f"import {target}"
-                    residual_imports.append(f"{rel}:{lineno}: {detail}")
+    residual_imports = find_retired_module_import_violations(
+        (REPO_ROOT / "backend", REPO_ROOT / "tests"),
+        retired_module_names=RETIRED_LEGACY_MODULE_NAMES,
+    )
 
     assert residual_imports == [], (
         "全仓仍残留对已退场旧寄生模块的导入引用：\n" + "\n".join(residual_imports)
@@ -925,6 +1065,11 @@ def test_three_module_loop_retired_and_real_engine_zero_hardcoded_wakeups() -> N
     runtime_py_files = sorted(RUNTIME_ROOT.rglob("*.py"))
     assert len(runtime_py_files) >= 5
 
+    dynamic_forbidden_literals = build_dynamic_wakeup_forbidden_module_literals()
+    assert len(dynamic_forbidden_literals) >= 50, (
+        f"动态唤醒禁区应覆盖全部已注册模块与任务 ID，实际仅 {len(dynamic_forbidden_literals)} 项"
+    )
+
     wakeup_scan_targets = [ENGINE_ROOT / "real_engine.py", *runtime_py_files]
     engine_hits: list[str] = []
     for target_path in wakeup_scan_targets:
@@ -932,6 +1077,7 @@ def test_three_module_loop_retired_and_real_engine_zero_hardcoded_wakeups() -> N
             find_real_engine_hardcoded_wakeup_violations(
                 target_path.read_text(encoding="utf-8"),
                 filename=target_path.relative_to(REPO_ROOT).as_posix(),
+                forbidden_module_literals=dynamic_forbidden_literals,
             )
         )
     assert engine_hits == [], (

@@ -47,6 +47,10 @@ from backend.engine.core.scheduler_policy import (
     TaskSlot,
     resolve_configured_task_priorities,
 )
+from backend.engine.core.task_control import (
+    TaskControlConflictError,
+    resolve_trigger_task_target,
+)
 from backend.engine.core.time_window import format_shanghai_day
 from backend.engine.rewarded_ad_ledger import (
     extract_external_jump_fault,
@@ -1130,11 +1134,6 @@ class TaskScheduler:
         Returns:
             `(descriptor, cleared_degraded, already_queued)`
         """
-        from backend.engine.core.task_control import (
-            TaskControlConflictError,
-            resolve_trigger_task_target,
-        )
-
         tdesc = resolve_trigger_task_target(self._registry, task_id)
         slot = self._slots.get(tdesc.task_id)
         if slot is None:

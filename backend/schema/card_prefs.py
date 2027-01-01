@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
 from backend.schema.assets import load_capabilities_asset
+
+CapabilityStatus = Literal["mock", "connected", "partial", "unimplemented"]
 
 _CAPABILITIES_ASSET: dict[str, Any] = load_capabilities_asset()
 

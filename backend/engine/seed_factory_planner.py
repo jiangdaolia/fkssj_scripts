@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import TYPE_CHECKING, Collection, Literal, Mapping
+from typing import Collection, Literal, Mapping
 
 from backend.engine.factory_progress_ledger import DEFAULT_MIN_BATCH_DURATION_S
 from backend.engine.recipe_dag import (
@@ -32,11 +32,9 @@ from backend.engine.recipe_dag import (
     DEFAULT_NATIVE_STOCK_CAP,
     DEFAULT_RECIPE_CATALOG,
     RecipeNode,
+    SchedulingProjectionLike,
     strip_seed_suffix,
 )
-
-if TYPE_CHECKING:
-    from backend.engine.scheduling_projector import SchedulingProjection
 
 DEFAULT_SEED_FACTORY_QUEUE_CAPACITY = 6
 
@@ -143,7 +141,7 @@ class SeedFactoryPlan:
 
 
 def plan_seed_factory_three_tier(
-    projection: "SchedulingProjection",
+    projection: SchedulingProjectionLike,
     *,
     seed_inventory: Mapping[str, int] | None = None,
     seed_in_production: Mapping[str, int] | None = None,

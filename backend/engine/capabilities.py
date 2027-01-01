@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 from backend.schema.card_prefs import (
     DEFAULT_25_CARD_MODULES,
     EXCLUDED_LEGACY_CARD_NAMES,
     WORLD_9_SECTION_KEYS,
+    CapabilityStatus,
     sanitize_card_preferences,
 )
 from backend.schema.assets import (
@@ -25,8 +26,6 @@ from backend.schema.assets import (
 
 if TYPE_CHECKING:
     from backend.engine.protocol import ExecutionEngine
-
-CapabilityStatus = Literal["mock", "connected", "partial", "unimplemented"]
 
 
 @dataclass(frozen=True)

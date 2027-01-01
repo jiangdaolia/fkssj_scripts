@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Collection, Mapping, Sequence
+from typing import Any, Collection, Mapping, Protocol, Sequence
 
 from backend.schema.recipes import (
     CANONICAL_ARSENAL_ITEMS,
@@ -36,8 +36,15 @@ from backend.schema.recipes import (
     strip_seed_suffix,
 )
 
-if TYPE_CHECKING:
-    from backend.engine.scheduling_projector import SchedulingProjection
+class SchedulingProjectionLike(Protocol):
+    """配方 DAG 与选种厂规划器只读消费排产投影所需的最小结构协议（消除 recipe_dag/seed_factory_planner -> scheduling_projector 循环依赖）。"""
+
+    farm: Any
+    factory: Any
+    guild_recruitment: Any
+    resident: Any
+    native_stock_cap: int
+    dropped_demand_sources: Any
 
 DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS = 5
 
@@ -301,7 +308,7 @@ def _distribute_child_demand_by_source(
 
 
 def compute_idle_farm_crop_gaps(
-    projection: SchedulingProjection,
+    projection: SchedulingProjectionLike,
     recipes: Mapping[str, RecipeNode],
     remaining_inv: Mapping[str, int],
     remaining_in_prod: Mapping[str, int],
@@ -362,7 +369,7 @@ _compute_idle_farm_crop_gaps = compute_idle_farm_crop_gaps
 
 
 def compute_topological_net_gaps(
-    projection: SchedulingProjection,
+    projection: SchedulingProjectionLike,
     *,
     demands_by_source: Mapping[str, Mapping[str, int]],
     inventory: Mapping[str, int] | None = None,
@@ -732,7 +739,7 @@ def compute_topological_net_gaps(
 
 
 def plan_seed_factory_restock(
-    projection: SchedulingProjection,
+    projection: SchedulingProjectionLike,
     *,
     seed_inventory: Mapping[str, int] | None = None,
     seed_in_production: Mapping[str, int] | None = None,
@@ -780,7 +787,7 @@ def plan_seed_factory_restock(
 
 
 def plan_arsenal_factory_restock(
-    projection: SchedulingProjection,
+    projection: SchedulingProjectionLike,
     *,
     inventory: Mapping[str, int] | None = None,
     in_production: Mapping[str, int] | None = None,

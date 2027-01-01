@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,13 +35,22 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.modules.hero._hero_growth_policy import (
+    HERO_GROWTH_MODULE_ID,
+    HERO_STARUP_COOLDOWN_KEY,
+    HERO_STARUP_RECHECK_COOLDOWN_S,
+    HERO_STARUP_TASK_ID,
+    HERO_STARUP_WEEKLY_ALIGNED_KEY,
     evaluate_sunday_hero_settled_eligibility,
     execute_sunday_hero_cultivation_for_task,
+    get_hero_whitelist,
+    is_hero_starup_enabled,
     persist_hero_paid_recruit_cooldown_bridge,
+    persist_hero_starup_cooldown,
+    read_hero_starup_next_due_ms,
+    read_hero_starup_weekly_aligned_due_ms,
     resolve_hero_growth_due_ms,
 )
 from backend.engine.modules.hero.sunday_cultivation import (
-    HERO_GROWTH_LEDGER_MODULE_ID,
     read_sunday_hero_daily_state,
     run_hero_starup_pass,
 )
@@ -65,76 +74,10 @@ from backend.engine.shared.vision_io import (
 from backend.engine.shared.weekly_policy import (
     evaluate_weekly_gating,
     format_weekly_score_display,
-    persist_module_cooldowns,
-    read_module_cooldown_ms,
     weekly_implemented_config_paths,
     weekly_watched_config_paths,
 )
 from backend.vision.ports import CapturedFrame
-
-HERO_GROWTH_MODULE_ID: str = HERO_GROWTH_LEDGER_MODULE_ID
-HERO_STARUP_TASK_ID: str = "hero.growth:star_up"
-HERO_STARUP_COOLDOWN_KEY: str = "star_up_next_due_at"
-HERO_STARUP_WEEKLY_ALIGNED_KEY: str = "star_up_weekly_aligned_due_at"
-HERO_STARUP_RECHECK_COOLDOWN_S: int = 1800
-
-
-def _extract_desired(cfg_or_view: Any) -> Mapping[str, Any]:
-    if isinstance(cfg_or_view, Mapping):
-        return cfg_or_view
-    desired = getattr(cfg_or_view, "desired_config", None)
-    return desired if isinstance(desired, Mapping) else {}
-
-
-def is_hero_starup_enabled(cfg_or_view: Any) -> bool:
-    """校验「英雄 › 自动升星」开关 `hero.starUp`。"""
-    desired = _extract_desired(cfg_or_view)
-    hero_cfg = desired.get("hero")
-    return isinstance(hero_cfg, Mapping) and bool(hero_cfg.get("starUp", False))
-
-
-def get_hero_whitelist(cfg_or_view: Any) -> tuple[str, ...]:
-    """读取 `hero.heroes` 白名单（空元组表示默认对全部满足专属碎片条件的英雄放行）。"""
-    desired = _extract_desired(cfg_or_view)
-    hero_cfg = desired.get("hero")
-    if not isinstance(hero_cfg, Mapping):
-        return ()
-    raw = hero_cfg.get("heroes")
-    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        return tuple(str(x).strip() for x in raw if str(x).strip())
-    return ()
-
-
-def read_hero_starup_next_due_ms(runtime_state: Mapping[str, Any] | None) -> int | None:
-    """读取英雄自动升星持久化冷却到期时间戳（ms）。"""
-    return read_module_cooldown_ms(
-        runtime_state, HERO_GROWTH_MODULE_ID, HERO_STARUP_COOLDOWN_KEY
-    )
-
-
-def read_hero_starup_weekly_aligned_due_ms(
-    runtime_state: Mapping[str, Any] | None,
-) -> int | None:
-    """读取由周活动门控对齐写入的英雄自动升星冷却标记时间戳（ms）。"""
-    return read_module_cooldown_ms(
-        runtime_state, HERO_GROWTH_MODULE_ID, HERO_STARUP_WEEKLY_ALIGNED_KEY
-    )
-
-
-async def persist_hero_starup_cooldown(
-    ctx: TaskExecutionContext,
-    *,
-    next_due_at_ms: int,
-    weekly_aligned_due_at_ms: int | None = None,
-) -> None:
-    """将英雄自动升星下次唤醒时间戳持久化写入 `runtime_state` 与底层存储。"""
-    updates: dict[str, int] = {
-        HERO_STARUP_COOLDOWN_KEY: int(next_due_at_ms),
-        HERO_STARUP_WEEKLY_ALIGNED_KEY: (
-            int(weekly_aligned_due_at_ms) if weekly_aligned_due_at_ms is not None else 0
-        ),
-    }
-    await persist_module_cooldowns(ctx, HERO_GROWTH_MODULE_ID, updates)
 
 
 @dataclass(frozen=True)
