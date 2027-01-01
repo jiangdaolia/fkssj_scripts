@@ -318,7 +318,7 @@ afterEach(() => {
 
 describe('configDisplayDomain 纯展示翻译与兼容折叠', () => {
   it('将需求来源、词典组与子目录键翻译为纯中文且不带英文后缀', () => {
-    expect(formatDemandSourceLabel('trade', DEFAULT_SEED_CATALOG)).toBe('贸易港口/货船')
+    expect(formatDemandSourceLabel('trade', DEFAULT_SEED_CATALOG)).toBe('贸易订单')
     expect(formatDemandSourceLabel('guild', DEFAULT_SEED_CATALOG)).toBe('联盟募兵')
     expect(formatDemandSourceLabel('resident', DEFAULT_SEED_CATALOG)).toBe('居民订单')
 
@@ -450,7 +450,7 @@ describe('控制台前端代码对象清理与高级 JSON 默认折叠回归 (#2
     expect(text).toContain('P1')
     expect(text).toContain('P2')
     expect(text).toContain('P3')
-    expect(text).toContain('联动需求优先级：贸易港口/货船')
+    expect(text).toContain('联动需求优先级：贸易订单')
     expect(text).toContain('联动需求优先级：联盟募兵')
     expect(text).toContain('已移出需求优先级 · 仅按表礼让消费')
 

@@ -7,8 +7,8 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from backend.catalog.provider import CatalogProvider
 from backend.engine.lifecycle import notify_account_config_updated_if_started
+from backend.routes.deps import get_assets, get_catalog, get_engines, get_store
 from backend.schema.assets import StaticAssetBundle
 from backend.schema.normalizer import ConfigValidationError
 from backend.schema.share_codec import (
@@ -60,18 +60,6 @@ class BatchPatchExecutePayload(BatchPatchPreviewPayload):
     note: str = Field(default="", max_length=200)
 
 
-def _get_store(request: Request) -> StateStore:
-    return request.app.state.store
-
-
-def _get_assets(request: Request) -> StaticAssetBundle:
-    return request.app.state.assets
-
-
-def _get_catalog(request: Request) -> CatalogProvider:
-    return request.app.state.catalog
-
-
 def _resolve_import_source(
     *,
     share_text: str | None,
@@ -121,9 +109,9 @@ def _resolve_import_source(
 async def post_console_share_export(
     payload: ShareExportPayload, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
-    assets = _get_assets(request)
-    catalog_data = _get_catalog(request).get_catalog()
+    store = get_store(request)
+    assets = get_assets(request)
+    catalog_data = get_catalog(request).get_catalog()
 
     if payload.desiredConfig is not None:
         source_cfg = payload.desiredConfig
@@ -157,9 +145,9 @@ async def post_console_share_export(
 async def post_console_share_preview(
     payload: SharePreviewPayload, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
-    assets = _get_assets(request)
-    catalog_data = _get_catalog(request).get_catalog()
+    store = get_store(request)
+    assets = get_assets(request)
+    catalog_data = get_catalog(request).get_catalog()
 
     if payload.currentConfig is not None:
         target_cfg = payload.currentConfig
@@ -207,9 +195,9 @@ async def post_console_share_preview(
 async def post_console_batch_patch_preview(
     payload: BatchPatchPreviewPayload, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
-    assets = _get_assets(request)
-    catalog_data = _get_catalog(request).get_catalog()
+    store = get_store(request)
+    assets = get_assets(request)
+    catalog_data = get_catalog(request).get_catalog()
 
     try:
         parsed, scoped, stripped, ignored, source_label = _resolve_import_source(
@@ -315,9 +303,9 @@ async def post_console_batch_patch_preview(
 async def post_console_batch_patch(
     payload: BatchPatchExecutePayload, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
-    assets = _get_assets(request)
-    catalog_data = _get_catalog(request).get_catalog()
+    store = get_store(request)
+    assets = get_assets(request)
+    catalog_data = get_catalog(request).get_catalog()
 
     try:
         parsed, scoped, stripped, ignored, source_label = _resolve_import_source(
@@ -421,7 +409,7 @@ async def post_console_batch_patch(
             continue
 
         notified_engine, notify_warning = await notify_account_config_updated_if_started(
-            request.app.state.engines,
+            get_engines(request),
             saved,
             suppress_errors=True,
         )

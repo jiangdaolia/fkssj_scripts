@@ -943,28 +943,77 @@ async def test_cooling_sleep_hot_reload_preserves_sleep_unless_exiting_hosting_w
     await engine.stop(aid)
 
 
-def test_editors_and_fallback_task_priorities_cover_all_registered_non_bootstrap_groups() -> None:
-    """防漂移守卫：editors.json 与 _FALLBACK_DEFAULT_GROUPS 必须 100% 覆盖注册表全部非 bootstrap 任务组。"""
+def test_editors_task_priorities_is_single_sot_and_matches_registry_entries_and_order() -> None:
+    """防漂移守卫：删除硬编码回退表后，editors.json 与 ModuleRegistry 全部任务条目、折叠别名与默认顺序 100% 一致。"""
+    import backend.schema.task_priorities as tp_mod
     from backend.engine.core.contracts import TaskRole
     from backend.engine.core.registry import build_default_module_registry
     from backend.schema.assets import load_static_asset_bundle
-    from backend.schema.task_priorities import load_task_priorities_spec
+    from backend.schema.task_priorities import TASK_PRIORITY_TIERS, load_task_priorities_spec
 
+    # 1. 硬编码默认任务组回退表必须彻底删除
+    assert not hasattr(tp_mod, "_FALLBACK_DEFAULT_GROUPS")
+    assert not hasattr(tp_mod, "_FALLBACK_BOOTSTRAP_IDS")
+    assert not hasattr(tp_mod, "_FALLBACK_COLLAPSED_ALIASES")
+
+    assets = load_static_asset_bundle()
+    spec_from_editors = load_task_priorities_spec(assets.editors)
+    spec_from_default = load_task_priorities_spec()
+    assert spec_from_default == spec_from_editors
+
+    # 显式传入缺失 basic.taskPriorities 的编辑器资产必须报错，绝不静默回退
+    with pytest.raises(RuntimeError, match="basic.taskPriorities"):
+        load_task_priorities_spec({"editors": []})
+
+    # 2. 对比 ModuleRegistry 全部 42 个已注册任务
     reg = build_default_module_registry()
-    registry_groups: dict[str, str] = {}
+    reg_bootstrap_ids = {t.task_id for t in reg.bootstrap_tasks()}
+    assert spec_from_editors.bootstrap_task_ids == reg_bootstrap_ids
+
+    registry_groups: dict[str, list[Any]] = {}
+    registry_aliases: dict[str, str] = {}
     for unit in reg.all_task_units():
         desc = unit.descriptor
         if desc.role is TaskRole.BOOTSTRAP:
             continue
         gid = desc.priority_group or desc.task_id
-        registry_groups.setdefault(gid, desc.default_tier.value)
-
-    assets = load_static_asset_bundle()
-    spec_from_editors = load_task_priorities_spec(assets.editors)
-    spec_from_fallback = load_task_priorities_spec(None)
+        registry_groups.setdefault(gid, []).append(desc)
+        if desc.priority_group and desc.priority_group != desc.task_id:
+            registry_aliases[desc.task_id] = desc.priority_group
 
     assert set(spec_from_editors.meta_by_group.keys()) == set(registry_groups.keys())
-    assert set(spec_from_fallback.meta_by_group.keys()) == set(registry_groups.keys())
-    for gid, expected_tier in registry_groups.items():
-        assert spec_from_editors.meta_by_group[gid].default_tier == expected_tier
-        assert spec_from_fallback.meta_by_group[gid].default_tier == expected_tier
+    assert dict(spec_from_editors.collapsed_aliases) == registry_aliases
+
+    tp_editor_entry = next(
+        item for item in assets.editors["editors"] if item.get("path") == "basic.taskPriorities"
+    )
+    raw_groups_by_id = {g["id"]: g for g in tp_editor_entry["defaultGroups"]}
+
+    for gid, task_descs in registry_groups.items():
+        meta = spec_from_editors.meta_by_group[gid]
+        first_desc = task_descs[0]
+        assert meta.default_tier == first_desc.default_tier.value
+        assert meta.demand_source == (first_desc.demand_source or None)
+        if len(task_descs) == 1:
+            assert meta.default_order == first_desc.default_order, (
+                f"任务 {gid} 默认顺位不一致: editors={meta.default_order} vs registry={first_desc.default_order}"
+            )
+        else:
+            raw_collapsed = raw_groups_by_id[gid].get("collapsedTaskIds", [])
+            assert set(raw_collapsed) == {d.task_id for d in task_descs}, (
+                f"折叠组 {gid} collapsedTaskIds 不一致: editors={raw_collapsed} vs registry={[d.task_id for d in task_descs]}"
+            )
+
+    # 3. P0..P3 四个档位内的默认分组排序与 ModuleRegistry 100% 一致
+    for tier in TASK_PRIORITY_TIERS:
+        editors_order = [g.group_id for g in spec_from_editors.default_groups if g.default_tier == tier]
+        registry_tier_groups = [
+            (min(d.default_order for d in descs), gid)
+            for gid, descs in registry_groups.items()
+            if descs[0].default_tier.value == tier
+        ]
+        registry_order = [gid for _, gid in sorted(registry_tier_groups)]
+        assert editors_order == registry_order, (
+            f"档位 {tier} 默认顺序漂移:\n  editors ={editors_order}\n  registry={registry_order}"
+        )
+

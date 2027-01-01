@@ -8,8 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from backend.engine.protocol import ExecutionEngine
-from backend.store.database import StateStore
+from backend.routes.deps import get_engines, get_store
 
 router = APIRouter(prefix="/api/console/redeem-codes", tags=["redeem-codes"])
 
@@ -61,12 +60,8 @@ class UpdateRedeemCodePayload(BaseModel):
     reactivate: bool = False
 
 
-def _get_store(request: Request) -> StateStore:
-    return request.app.state.store
-
-
 async def _notify_engines_redeem_updated(request: Request) -> None:
-    engines: dict[str, ExecutionEngine] = request.app.state.engines
+    engines = get_engines(request)
     seen_ids: set[int] = set()
     for engine in engines.values():
         obj_id = id(engine)
@@ -78,7 +73,7 @@ async def _notify_engines_redeem_updated(request: Request) -> None:
 
 @router.get("")
 async def list_redeem_codes(request: Request) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     return {
         "code": 200,
         "success": True,
@@ -90,7 +85,7 @@ async def list_redeem_codes(request: Request) -> dict[str, Any]:
 async def batch_register_redeem_codes(
     payload: BatchRegisterRedeemCodesPayload, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     result = store.batch_register_redeem_codes(
         payload.extract_tokens(),
         note=payload.note,
@@ -117,7 +112,7 @@ async def batch_register_redeem_codes(
 async def update_redeem_code(
     code_id: int, payload: UpdateRedeemCodePayload, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     updated = store.update_redeem_code(
         code_id,
         note=payload.note,
@@ -148,7 +143,7 @@ async def update_redeem_code(
 async def retry_redeem_code_for_account(
     code_id: int, account_id: int, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     try:
         updated = store.retry_account_redeem_code(code_id, account_id)
     except KeyError as exc:
@@ -175,7 +170,7 @@ async def retry_redeem_code_for_account(
 
 @router.delete("/{code_id}")
 async def delete_redeem_code(code_id: int, request: Request) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     deleted = store.delete_redeem_code(code_id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"游戏兑换码 #{code_id} 不存在")

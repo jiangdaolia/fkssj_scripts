@@ -1,51 +1,24 @@
-"""25 类默认日志卡片模块权威清单、9 个世界子面板定义与卡片偏好清洗规则。"""
+"""25 类默认日志卡片模块权威清单、9 个世界子面板定义与卡片偏好清洗规则。
+
+全部静态元数据统一从单一真值源 `backend/assets/capabilities.json` 派生。
+"""
 
 from __future__ import annotations
 
 from typing import Any, Mapping
 
-DEFAULT_25_CARD_MODULES: tuple[str, ...] = (
-    "登录与连接",
-    "资源",
-    "世界",
-    "聊天",
-    "活动",
-    "海商王",
-    "联盟商船",
-    "工厂",
-    "农田",
-    "居民需求",
-    "联盟",
-    "建筑",
-    "贸易港口",
-    "博物馆探宝",
-    "闯关",
-    "装备厂",
-    "海兽",
-    "英雄",
-    "藏品",
-    "试炼副本",
-    "福利",
-    "钻石统计",
-    "竞技场",
-    "积分赛",
-    "远征副本",
-)
+from backend.schema.assets import load_capabilities_asset
 
-WORLD_9_SECTION_KEYS: tuple[tuple[str, str], ...] = (
-    ("fleet", "舰队"),
-    ("reports", "战报奖励"),
-    ("cargo", "搁浅的货轮"),
-    ("chipMine", "硅矿"),
-    ("boss", "世界 BOSS"),
-    ("pirate", "海盗"),
-    ("radar", "联盟情报"),
-    ("resField", "资源地"),
-    ("cityWar", "城战"),
+_CAPABILITIES_ASSET: dict[str, Any] = load_capabilities_asset()
+
+DEFAULT_25_CARD_MODULES: tuple[str, ...] = tuple(_CAPABILITIES_ASSET["defaultLogCardOrder"])
+
+WORLD_9_SECTION_KEYS: tuple[tuple[str, str], ...] = tuple(
+    (str(item["key"]), str(item["name"])) for item in _CAPABILITIES_ASSET["worldSections"]
 )
 
 EXCLUDED_LEGACY_CARD_NAMES: frozenset[str] = frozenset(
-    {"全部", "城战", "硅矿", "远古邪龟", "走江踏浪"}
+    _CAPABILITIES_ASSET["excludedLegacyCardNames"]
 )
 
 

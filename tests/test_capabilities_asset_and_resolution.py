@@ -366,3 +366,120 @@ def test_module_descriptor_infers_target_card_from_capabilities_asset_without_pr
     # 未列入 compositeLogCards["资源"] 的任意 island.gather.* 键不得因前缀特判被误归属至「资源」
     assert ModuleDescriptor(module_id="island.gather.enhance").target_card == ""
     assert ModuleDescriptor(module_id="island.gather.unknown_probe").target_card == ""
+
+
+def test_capabilities_asset_declares_all_registered_tasks_25_cards_demand_labels_and_redline() -> None:
+    """capabilities.json 作为单一真相源完整覆盖 42 任务卡片映射、25 卡清单与别称、规范需求源文案及零钻石红线。"""
+    from backend.engine.capabilities import (
+        DEFAULT_25_CARD_MODULES,
+        DEMAND_SOURCE_LABELS,
+        EXCLUDED_LEGACY_CARD_NAMES,
+        WORLD_9_SECTION_KEYS,
+        ZERO_DIAMOND_REDLINE_EXACT_PATHS,
+        is_zero_diamond_redline_field,
+        resolve_task_log_card,
+    )
+    from backend.engine.core.registry import build_default_module_registry
+
+    bundle = load_static_asset_bundle()
+    caps = bundle.capabilities
+    reg = build_default_module_registry()
+
+    # 1. 全量 42 个已注册任务到日志卡片精确映射 + 前缀映射一致
+    registered_tasks = reg.all_tasks()
+    assert len(registered_tasks) >= 42
+    task_to_card = caps["taskToLogCard"]
+    for tdesc in registered_tasks:
+        mod = reg.module_for_task(tdesc.task_id)
+        assert mod is not None
+        expected_card = mod.descriptor.target_card
+        assert expected_card in caps["logCards"]
+        assert task_to_card.get(tdesc.task_id) == expected_card, (
+            f"任务 {tdesc.task_id} 应映射到卡片 {expected_card!r}，实际 {task_to_card.get(tdesc.task_id)!r}"
+        )
+        assert resolve_task_log_card(tdesc.task_id) == expected_card
+
+    # 折叠组与新子任务前缀兜底也能正确定位
+    assert resolve_task_log_card("island.cargo") == "贸易港口"
+    assert resolve_task_log_card("hero.adRecruit:claim") == "福利"
+    assert resolve_task_log_card("antique.adRecruit:claim") == "福利"
+    assert resolve_task_log_card("battle.trial.adSweep:claim") == "福利"
+    assert resolve_task_log_card("battle.stage.adAfk:claim") == "福利"
+    assert resolve_task_log_card("world.radar") == "世界"
+    assert resolve_task_log_card("cityWar.core:battle") == "世界"
+    assert resolve_task_log_card("island.homeland:workshop") == "建筑"
+
+    # 2. 25 卡清单、短标签、别称、淘汰旧卡名与 9 世界子面板单一真相源一致
+    proj_cards = tuple(m["name"] for m in bundle.module_projections["modules"])
+    assert tuple(caps["defaultLogCardOrder"]) == DEFAULT_25_CARD_MODULES == proj_cards
+    assert len(caps["cardShortLabels"]) == 25
+    assert set(caps["cardShortLabels"].keys()) == set(DEFAULT_25_CARD_MODULES)
+    assert caps["logCardDisplayAliases"]["不差钱商人"] == "活动"
+    assert caps["logCardDisplayAliases"]["博物馆"] == "博物馆探宝"
+    assert set(caps["logCardDisplayAliases"].values()).issubset(set(DEFAULT_25_CARD_MODULES))
+    assert frozenset(caps["excludedLegacyCardNames"]) == EXCLUDED_LEGACY_CARD_NAMES
+    proj_world = tuple((w["key"], w["name"]) for w in bundle.module_projections["worldSections"])
+    cap_world = tuple((w["key"], w["name"]) for w in caps["worldSections"])
+    assert cap_world == WORLD_9_SECTION_KEYS == proj_world
+
+    # 3. 需求源规范展示名严格对齐 GLOSSARY.md（生产建筑、贸易订单），且与离线种子词典 100% 一致
+    labels = caps["demandSourceLabels"]
+    assert labels == DEMAND_SOURCE_LABELS
+    assert labels["trade"] == "贸易订单"
+    assert labels["factory"] == "生产建筑"
+    assert labels["farm"] == "农田补种"
+    for group_key in ("demandSources", "farmDemandSources"):
+        seed_opts = bundle.seed_catalog["options"][group_key]
+        seed_by_val = {item["value"]: item["label"] for item in seed_opts}
+        assert seed_by_val["trade"] == "贸易订单"
+        assert seed_by_val["factory"] == "生产建筑"
+        for key, label in seed_by_val.items():
+            assert label == labels[key], f"{group_key}.{key}: seed={label!r} vs capabilities={labels[key]!r}"
+
+    # 4. 零钻石/零付费红线字段清单单一真相源
+    redline = caps["zeroDiamondRedline"]
+    assert frozenset(redline["exactPaths"]) == ZERO_DIAMOND_REDLINE_EXACT_PATHS
+    assert len(ZERO_DIAMOND_REDLINE_EXACT_PATHS) == 12
+    assert is_zero_diamond_redline_field("island.dailyGold.enabled") is True
+    assert is_zero_diamond_redline_field("world.weekOrder.buyMissing") is True
+    assert is_zero_diamond_redline_field("battle.trial.heroExp.rubySweep") is True
+    assert is_zero_diamond_redline_field("battle.arena.buyTickets") is True
+    assert is_zero_diamond_redline_field("island.diamond.keep") is True
+    assert is_zero_diamond_redline_field("battle.trial.sweep") is False
+    assert is_zero_diamond_redline_field("island.building.collect") is False
+
+
+def test_validate_capabilities_asset_rejects_invalid_extended_registries() -> None:
+    """validate_capabilities_asset 必须拦截缺失或指向未知卡片/路径的扩展静态表。"""
+    import copy
+    import pytest
+
+    from backend.schema.assets import validate_capabilities_asset
+
+    bundle = load_static_asset_bundle()
+    base = copy.deepcopy(bundle.capabilities)
+
+    # 缺少 taskToLogCard 必须失败
+    no_tasks = copy.deepcopy(base)
+    no_tasks.pop("taskToLogCard")
+    with pytest.raises(RuntimeError, match="taskToLogCard"):
+        validate_capabilities_asset(no_tasks)
+
+    # taskToLogCard 指向未知日志卡片必须失败
+    bad_task_card = copy.deepcopy(base)
+    bad_task_card["taskToLogCard"]["demo:task"] = "不存在的卡片"
+    with pytest.raises(RuntimeError, match="未知日志卡片"):
+        validate_capabilities_asset(bad_task_card)
+
+    # 缺少 demandSourceLabels 中的需求源必须失败
+    bad_labels = copy.deepcopy(base)
+    bad_labels["demandSourceLabels"].pop("trade")
+    with pytest.raises(RuntimeError, match="demandSourceLabels"):
+        validate_capabilities_asset(bad_labels)
+
+    # 缺少 zeroDiamondRedline 必须失败
+    no_redline = copy.deepcopy(base)
+    no_redline.pop("zeroDiamondRedline")
+    with pytest.raises(RuntimeError, match="zeroDiamondRedline"):
+        validate_capabilities_asset(no_redline)
+

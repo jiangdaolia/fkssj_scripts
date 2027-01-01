@@ -2,26 +2,29 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from backend.catalog.provider import CatalogProvider
 from backend.engine.capabilities import (
     extract_engine_implemented_config_paths,
     resolve_account_capabilities,
 )
 from backend.engine.lifecycle import notify_account_config_updated_if_started
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.schema.assets import StaticAssetBundle
+from backend.routes.deps import (
+    get_assets,
+    get_catalog,
+    get_engines,
+    get_optional_engines,
+    get_store,
+)
 from backend.schema.normalizer import (
     ConfigValidationError,
     normalize_desired_config,
     validate_and_finalize_desired_config,
 )
-from backend.store.database import StateStore
 
 router = APIRouter(tags=["desired-config"])
 
@@ -41,21 +44,9 @@ class RollbackAccountConfigPayload(BaseModel):
     note: str = Field(default="", max_length=200)
 
 
-def _get_store(request: Request) -> StateStore:
-    return request.app.state.store
-
-
-def _get_assets(request: Request) -> StaticAssetBundle:
-    return request.app.state.assets
-
-
-def _get_catalog(request: Request) -> CatalogProvider:
-    return request.app.state.catalog
-
-
 @router.get("/api/game-config/schema")
 async def get_game_config_schema(request: Request) -> dict[str, Any]:
-    assets = _get_assets(request)
+    assets = get_assets(request)
     return {
         "code": 200,
         "success": True,
@@ -69,7 +60,7 @@ async def get_game_config_options(
     accountId: int | None = Query(default=None),
 ) -> dict[str, Any]:
     _ = accountId
-    catalog = _get_catalog(request)
+    catalog = get_catalog(request)
     return {
         "code": 200,
         "success": True,
@@ -81,8 +72,8 @@ async def get_game_config_options(
 async def get_game_account_capabilities(
     account_id: int, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
-    assets = _get_assets(request)
+    store = get_store(request)
+    assets = get_assets(request)
     account = store.get_account(account_id)
     if account is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
@@ -90,8 +81,8 @@ async def get_game_account_capabilities(
     engine_type = str(account["engineBinding"].get("engineType", "mock"))
     raw_caps = store.get_engine_capabilities(engine_type)
     implemented_paths: frozenset[str] | None = None
-    engines = getattr(request.app.state, "engines", None)
-    if engine_type != "mock" and isinstance(engines, Mapping):
+    engines = get_optional_engines(request)
+    if engine_type != "mock" and engines is not None:
         implemented_paths = extract_engine_implemented_config_paths(engines.get(engine_type))
     resolved = resolve_account_capabilities(
         assets,
@@ -111,7 +102,7 @@ async def get_game_account_scheduling_projection(
     account_id: int, request: Request
 ) -> dict[str, Any]:
     """返回单个角色当前的只读内部排产裁剪投影（纯直读状态仓投射或离线只读推算，绝不修改持久化期望配置）。"""
-    store = _get_store(request)
+    store = get_store(request)
     account = store.get_account(account_id)
     cfg = store.get_account_config(account_id)
     if account is None or cfg is None:
@@ -158,9 +149,9 @@ async def get_game_account_scheduling_projection(
 async def put_game_account_config(
     account_id: int, payload: SaveAccountConfigPayload, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
-    assets = _get_assets(request)
-    catalog_data = _get_catalog(request).get_catalog()
+    store = get_store(request)
+    assets = get_assets(request)
+    catalog_data = get_catalog(request).get_catalog()
 
     current = store.get_account_config(account_id)
     if current is None:
@@ -188,7 +179,7 @@ async def put_game_account_config(
     if saved is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
 
-    await notify_account_config_updated_if_started(request.app.state.engines, saved)
+    await notify_account_config_updated_if_started(get_engines(request), saved)
 
     return {
         "code": 200,
@@ -207,7 +198,7 @@ async def put_game_account_config(
 async def get_game_account_config_revision_detail(
     account_id: int, revision: int, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     if store.get_account(account_id) is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
     detail = store.get_config_revision_detail(account_id, revision)
@@ -227,9 +218,9 @@ async def get_game_account_config_revision_detail(
 async def rollback_game_account_config(
     account_id: int, payload: RollbackAccountConfigPayload, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
-    assets = _get_assets(request)
-    catalog_data = _get_catalog(request).get_catalog()
+    store = get_store(request)
+    assets = get_assets(request)
+    catalog_data = get_catalog(request).get_catalog()
 
     if store.get_account(account_id) is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
@@ -259,7 +250,7 @@ async def rollback_game_account_config(
     if saved is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
 
-    await notify_account_config_updated_if_started(request.app.state.engines, saved)
+    await notify_account_config_updated_if_started(get_engines(request), saved)
 
     return {
         "code": 200,

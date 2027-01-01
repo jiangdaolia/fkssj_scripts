@@ -4326,7 +4326,7 @@
     "demandSources": [
       {
         "value": "trade",
-        "label": "贸易港口/货船"
+        "label": "贸易订单"
       },
       {
         "value": "museum",
@@ -4370,7 +4370,7 @@
       },
       {
         "value": "factory",
-        "label": "工厂补料"
+        "label": "生产建筑"
       }
     ],
     "rewardMatchModes": [
@@ -6175,7 +6175,7 @@
     "farmDemandSources": [
       {
         "value": "trade",
-        "label": "贸易港口/货船"
+        "label": "贸易订单"
       },
       {
         "value": "museum",
@@ -6219,7 +6219,7 @@
       },
       {
         "value": "factory",
-        "label": "工厂补料"
+        "label": "生产建筑"
       }
     ],
     "farmPlantModes": [
