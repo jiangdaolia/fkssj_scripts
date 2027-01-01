@@ -33,11 +33,10 @@ from backend.engine.core import (
     TaskState,
     WaitingReason,
 )
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.layout import (
     FLEET_SELECT_SAFE_CLOSE_PT,
     RADAR_CLAIM_BADGE_ROI,
     RADAR_RED_BACK_PT,
-    RADAR_REWARD_DISMISS_PT,
     RADAR_SHORTCUT_PT,
     fleet_select_checkbox_pt,
     fleet_select_row_top,
@@ -54,6 +53,7 @@ from backend.engine.modules.world.radar import (
 )
 from backend.engine.modules.world.radar.vision import (
     ICON_BITMAPS,
+    RADAR_REWARD_DISMISS_PT,
     RadarPinState,
     RadarQuality,
 )

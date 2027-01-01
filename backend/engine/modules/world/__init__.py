@@ -6,22 +6,22 @@
   选队防误耗双保险出征、未标定安全降级的挖矿召回扩展口、诚实舰队快照投影。
 """
 
-from backend.engine.modules.world.fleet_service import DispatchOutcome, RecallAssessment, WorldFleetService
-from backend.engine.modules.world.fleet_solver import (
+from backend.engine.shared.world_fleet.fleet_service import DispatchOutcome, RecallAssessment, WorldFleetService
+from backend.engine.shared.world_fleet.fleet_solver import (
     DispatchKind,
     DispatchMission,
     DispatchPlan,
     FleetState,
     PrecheckVerdict,
 )
-from backend.engine.modules.world.fleet_state import (
+from backend.engine.shared.world_fleet.fleet_state import (
     CheckboxState,
     FleetSelectRow,
     FleetSelectSnapshot,
     FleetSlot,
     WorldFleetStatus,
 )
-from backend.engine.modules.world.navigator import PinSelection, RadarEntry, WithdrawReport, WorldNavigator
+from backend.engine.shared.world_fleet.navigator import PinSelection, RadarEntry, WithdrawReport, WorldNavigator
 from backend.engine.modules.world.radar import (
     WORLD_RADAR_MODULE_ID,
     WORLD_RADAR_TASK_ID,

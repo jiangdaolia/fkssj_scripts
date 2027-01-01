@@ -25,7 +25,7 @@ from backend.engine.shared.time_utils import (
     next_shanghai_midnight_ms as _shared_next_shanghai_midnight_ms,
 )
 from backend.engine.shared.vision_io import ocr_roi
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.layout import (
     FLEET_MAX_DURABILITY_MAX as FLEET_MAX_DURABILITY_MAX,
     FLEET_MAX_DURABILITY_MIN as FLEET_MAX_DURABILITY_MIN,
 )

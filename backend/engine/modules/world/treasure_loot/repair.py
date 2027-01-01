@@ -33,14 +33,14 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.shared.time_utils import live_now_ms, shanghai_hour_key
 from backend.engine.modules.world.treasure_loot.card import WORLD_CARD_NAME
-from backend.engine.modules.world.fleet_repair import (
+from backend.engine.shared.world_fleet.fleet_repair import (
     close_world_fleet_detail_if_open,
     persist_world_module_cooldowns,
     read_busy_fleet_countdowns,
     repair_world_fleets_on_map,
 )
-from backend.engine.modules.world.fleet_service import WorldFleetService
-from backend.engine.modules.world.navigator import WorldNavigator
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.navigator import WorldNavigator
 from backend.engine.modules.world.treasure_loot.vision import (
     DEFAULT_FLEET_MAX_DURABILITY,
     FLEET_MAX_DURABILITY_MAX,

@@ -24,8 +24,8 @@ from backend.engine.core.contracts import (
     WakeupQueryView,
     WithdrawReason,
 )
-from backend.engine.modules.world.fleet_service import WorldFleetService
-from backend.engine.modules.world.navigator import RadarEntry, WorldNavigator
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.navigator import RadarEntry, WorldNavigator
 from backend.engine.modules.world.radar.card import build_radar_card
 from backend.engine.modules.world.radar.cruise import (
     finalize_radar_schedule,

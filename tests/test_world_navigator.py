@@ -10,13 +10,13 @@ import cv2
 import numpy as np
 import pytest
 
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.layout import (
     RADAR_CLAIM_BADGE_ROI,
     RADAR_RED_BACK_PT,
     RADAR_SHORTCUT_PT,
     WORLD_RETURN_TO_BASE_PT,
 )
-from backend.engine.modules.world.navigator import WorldNavigator
+from backend.engine.shared.world_fleet.navigator import WorldNavigator
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OperationInterruptedError
 from backend.vision.templates import VisionTemplateStore

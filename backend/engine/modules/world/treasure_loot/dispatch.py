@@ -9,16 +9,16 @@ from typing import Any
 from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
-from backend.engine.modules.world.fleet_repair import (
+from backend.engine.shared.world_fleet.fleet_repair import (
     read_busy_fleet_countdowns,
     repair_fleets_in_select_modal,
 )
-from backend.engine.modules.world.fleet_service import (
+from backend.engine.shared.world_fleet.fleet_service import (
     CheckboxState,
     WorldFleetService,
 )
-from backend.engine.modules.world.fleet_solver import FleetState
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.fleet_solver import FleetState
+from backend.engine.shared.world_fleet.layout import (
     FLEET_SELECT_DEPART_PT,
     FLEET_SELECT_SAFE_CLOSE_PT,
     fleet_select_checkbox_pt,

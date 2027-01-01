@@ -14,7 +14,7 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
 )
-from backend.engine.modules.world.fleet_repair import persist_world_module_cooldowns
+from backend.engine.shared.world_fleet.fleet_repair import persist_world_module_cooldowns
 from backend.engine.modules.world.treasure_loot.card import (
     LOOT_RUNTIME_SNAPSHOT_KEY,
     WORLD_CARD_NAME,

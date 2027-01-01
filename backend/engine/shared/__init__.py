@@ -22,6 +22,7 @@ from backend.engine.shared import (
     time_utils,
     vision_io,
     weekly_policy,
+    world_fleet,
 )
 from backend.engine.shared.card_builder import CardBuilder
 
@@ -38,4 +39,5 @@ __all__ = [
     "time_utils",
     "vision_io",
     "weekly_policy",
+    "world_fleet",
 ]
