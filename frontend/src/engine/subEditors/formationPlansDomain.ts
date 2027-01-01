@@ -1,4 +1,5 @@
 import type { CatalogPayload } from '../../types/desiredConfig'
+import { deepClone } from '../../utils/shared'
 import { getByPath, setByPath } from '../schemaEngine'
 
 export const FORMATION_BOARD_WIDTH = 6 // x ∈ [0..5]
@@ -64,10 +65,6 @@ export interface FormationCatalogContext {
   petOptions: FormationPetOption[]
   currentTeams: RuntimeCurrentTeamItem[]
   hasRuntimeSnapshot: boolean
-}
-
-function cloneJson<T>(val: T): T {
-  return JSON.parse(JSON.stringify(val)) as T
 }
 
 function sameCoord(a: BoardCoord, b: BoardCoord): boolean {
@@ -252,7 +249,7 @@ export function switchPresetPreservingSlotOrder(
   fromPreset: FormationPresetDef | undefined,
   toPreset: FormationPresetDef
 ): FormationPlanItem {
-  const next = cloneJson(plan)
+  const next = deepClone(plan)
   const targetByIndex = new Map<number, BoardCoord>()
   for (const s of toPreset.slots) {
     targetByIndex.set(s.index, { ...s.pos })
@@ -298,9 +295,9 @@ export function assignOrSwapHeroAtSlot(
   maxHeroes = DEFAULT_MAX_HEROES
 ): FormationPlanItem {
   const cleanHeroId = String(targetHeroId ?? '').trim()
-  if (!cleanHeroId) return cloneJson(plan)
+  if (!cleanHeroId) return deepClone(plan)
 
-  const next = cloneJson(plan)
+  const next = deepClone(plan)
   const hps = next.formation.heroPositions
   const targetSlotIdx = hps.findIndex((hp) => sameCoord(hp.pos, slotPos))
   const existingHeroIdx = hps.findIndex((hp) => String(hp.heroId) === cleanHeroId)
@@ -341,7 +338,7 @@ export function removeHeroAtSlot(
   plan: FormationPlanItem,
   slotPos: BoardCoord
 ): { ok: boolean; plan: FormationPlanItem; error?: string } {
-  const next = cloneJson(plan)
+  const next = deepClone(plan)
   const idx = next.formation.heroPositions.findIndex((hp) => sameCoord(hp.pos, slotPos))
   if (idx < 0) return { ok: true, plan: next }
   if (next.formation.heroPositions.length <= 1) {
@@ -356,7 +353,7 @@ export function removeHeroAtSlot(
 }
 
 export function setFormationPetUid(plan: FormationPlanItem, petUid: string): FormationPlanItem {
-  const next = cloneJson(plan)
+  const next = deepClone(plan)
   const trimmed = String(petUid ?? '').trim()
   next.formation.petUid = trimmed || '0'
   return next
@@ -369,7 +366,7 @@ export function importCurrentTeamToDraft(
   customName?: string
 ): { ok: boolean; plan?: FormationPlanItem; error?: string } {
   const existing: FormationPlanItem[] = Array.isArray(getByPath(draftConfig, 'battle.formationPlans'))
-    ? cloneJson(getByPath(draftConfig, 'battle.formationPlans'))
+    ? deepClone(getByPath(draftConfig, 'battle.formationPlans'))
     : []
   if (existing.length >= MAX_FORMATION_PLANS) {
     return { ok: false, error: '队伍阵型最多只能保存 10 套方案' }
@@ -410,7 +407,7 @@ export function deleteFormationPlanWithCascade(
   planId: string
 ): void {
   const existing: FormationPlanItem[] = Array.isArray(getByPath(draftConfig, 'battle.formationPlans'))
-    ? cloneJson(getByPath(draftConfig, 'battle.formationPlans'))
+    ? deepClone(getByPath(draftConfig, 'battle.formationPlans'))
     : []
   const nextPlans = existing.filter((p) => String(p.id) !== String(planId))
   setByPath(draftConfig, 'battle.formationPlans', nextPlans)

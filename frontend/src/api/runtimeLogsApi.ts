@@ -1,4 +1,4 @@
-import type { CapabilityStatus, EngineType } from '../types/console'
+import type { AccountCapabilitiesPayload } from '../types/desiredConfig'
 import type {
   CardPreferences,
   EvtHistoryDirection,
@@ -6,9 +6,11 @@ import type {
   EvtStatePayload,
   WaveLogsResponse,
 } from '../types/logDrawer'
+import { fetchAccountCapabilities } from './accountCapabilitiesApi'
 import { CursorExpiredError, parseJsonOrThrow } from './httpClient'
 
 export { CursorExpiredError }
+export type { AccountCapabilitiesPayload }
 
 export interface GetEvtStateParams {
   id: number
@@ -31,13 +33,6 @@ export interface GetWaveLogsParams {
   cursor?: string | null
   module?: string | null
   issuesOnly?: boolean
-}
-
-export interface AccountCapabilitiesPayload {
-  accountId?: number
-  engineType: EngineType
-  capabilities: Record<string, CapabilityStatus>
-  logCards?: Record<string, CapabilityStatus>
 }
 
 export function createRuntimeLogsApi(fetcher: typeof fetch = globalThis.fetch) {
@@ -103,18 +98,7 @@ export function createRuntimeLogsApi(fetcher: typeof fetch = globalThis.fetch) {
     },
 
     async getCapabilities(accountId: number): Promise<AccountCapabilitiesPayload> {
-      const resp = await fetcher(`/api/game-accounts/${accountId}/capabilities`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      })
-      const raw = await parseJsonOrThrow<Record<string, any>>(resp)
-      const cards = (raw.logCards ?? raw.capabilities ?? {}) as Record<string, CapabilityStatus>
-      return {
-        accountId: raw.accountId ?? accountId,
-        engineType: (raw.engineType ?? 'mock') as EngineType,
-        capabilities: cards,
-        logCards: cards,
-      }
+      return fetchAccountCapabilities(accountId, fetcher)
     },
 
     async getCardPrefs(accountId: number): Promise<CardPreferences> {
@@ -138,6 +122,23 @@ export function createRuntimeLogsApi(fetcher: typeof fetch = globalThis.fetch) {
 
 export type RuntimeLogsApi = ReturnType<typeof createRuntimeLogsApi>
 
+async function fetchCursorPageWithGoneFallback<TParams extends { cursor?: string | null }, TResp>(
+  fetchPage: (params: TParams) => Promise<TResp>,
+  params: TParams,
+  buildFallbackParams: (params: TParams) => TParams
+): Promise<{ response: TResp; resetByGone: boolean }> {
+  try {
+    const response = await fetchPage(params)
+    return { response, resetByGone: false }
+  } catch (err) {
+    if (err instanceof CursorExpiredError && params.cursor) {
+      const freshResponse = await fetchPage(buildFallbackParams(params))
+      return { response: freshResponse, resetByGone: true }
+    }
+    throw err
+  }
+}
+
 /**
  * 执行游标分页或增量历史查询；当遇到 HTTP 410 Gone（跨 epoch 或已被 72h/10000 条 GC 清理）时，
  * 自动剥离失效游标并回退拉取最新头页（direction='older' 无 cursor）。
@@ -146,43 +147,33 @@ export async function fetchEvtHistoryWithGoneFallback(
   api: Pick<RuntimeLogsApi, 'getEvtHistory'>,
   params: GetEvtHistoryParams
 ): Promise<{ response: EvtHistoryResponse; resetByGone: boolean }> {
-  try {
-    const response = await api.getEvtHistory(params)
-    return { response, resetByGone: false }
-  } catch (err) {
-    if (err instanceof CursorExpiredError && params.cursor) {
-      const freshResponse = await api.getEvtHistory({
-        id: params.id,
-        direction: 'older',
-        limit: params.limit ?? 200,
-        module: params.module ?? null,
-      })
-      return { response: freshResponse, resetByGone: true }
-    }
-    throw err
-  }
+  return fetchCursorPageWithGoneFallback(
+    (p) => api.getEvtHistory(p),
+    params,
+    (p) => ({
+      id: p.id,
+      direction: 'older' as const,
+      limit: p.limit ?? 200,
+      module: p.module ?? null,
+    })
+  )
 }
 
 export async function fetchWaveLogsWithGoneFallback(
   api: Pick<RuntimeLogsApi, 'getWaveLogs'>,
   params: GetWaveLogsParams
 ): Promise<{ response: WaveLogsResponse; resetByGone: boolean }> {
-  try {
-    const response = await api.getWaveLogs(params)
-    return { response, resetByGone: false }
-  } catch (err) {
-    if (err instanceof CursorExpiredError && params.cursor) {
-      const freshResponse = await api.getWaveLogs({
-        id: params.id,
-        direction: 'older',
-        limit: params.limit ?? 50,
-        module: params.module ?? null,
-        issuesOnly: params.issuesOnly ?? false,
-      })
-      return { response: freshResponse, resetByGone: true }
-    }
-    throw err
-  }
+  return fetchCursorPageWithGoneFallback(
+    (p) => api.getWaveLogs(p),
+    params,
+    (p) => ({
+      id: p.id,
+      direction: 'older' as const,
+      limit: p.limit ?? 50,
+      module: p.module ?? null,
+      issuesOnly: p.issuesOnly ?? false,
+    })
+  )
 }
 
 export const runtimeLogsApi = createRuntimeLogsApi()

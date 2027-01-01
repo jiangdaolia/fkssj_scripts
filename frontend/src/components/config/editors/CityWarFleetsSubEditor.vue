@@ -15,6 +15,7 @@ import {
   upgradeLegacyFleetOrders,
 } from '../../../engine/subEditors/cityWarFleetsDomain'
 import type { CatalogPayload, UnknownCatalogRef } from '../../../types/desiredConfig'
+import { deepClone } from '../../../utils/shared'
 import UnknownCatalogRefPills from '../UnknownCatalogRefPills.vue'
 
 const props = defineProps<{
@@ -74,7 +75,7 @@ function buildCityOptionsWithUnknowns(selectedIds: number[] | undefined) {
 
 function writeOrders(nextOrders: CityWarOrderItem[]) {
   const cleaned = nextOrders.map((o) => sanitizeCityWarOrder(o))
-  setByPath(props.config, `${fleetPath.value}.orders`, JSON.parse(JSON.stringify(cleaned)))
+  setByPath(props.config, `${fleetPath.value}.orders`, deepClone(cleaned))
   emit('change')
 }
 
@@ -96,7 +97,7 @@ function handleAddOrder() {
 }
 
 function handlePatchOrder(idx: number, patch: Partial<CityWarOrderItem>) {
-  const next = JSON.parse(JSON.stringify(ordersList.value)) as CityWarOrderItem[]
+  const next = deepClone(ordersList.value)
   next[idx] = sanitizeCityWarOrder({ ...next[idx], ...patch })
   writeOrders(next)
 }
@@ -119,7 +120,7 @@ function handleAppendCustomCityId(
 }
 
 function handleMoveOrder(idx: number, delta: -1 | 1) {
-  const next = JSON.parse(JSON.stringify(ordersList.value)) as CityWarOrderItem[]
+  const next = deepClone(ordersList.value)
   const target = idx + delta
   if (target < 0 || target >= next.length) return
   const [moved] = next.splice(idx, 1)
@@ -128,7 +129,7 @@ function handleMoveOrder(idx: number, delta: -1 | 1) {
 }
 
 function handleRemoveOrder(idx: number) {
-  const next = JSON.parse(JSON.stringify(ordersList.value)) as CityWarOrderItem[]
+  const next = deepClone(ordersList.value)
   next.splice(idx, 1)
   writeOrders(next)
 }
