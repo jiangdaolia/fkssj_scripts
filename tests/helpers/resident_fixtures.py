@@ -20,7 +20,7 @@ from typing import Any, Literal, Sequence
 
 import numpy as np
 
-from backend.engine.modules.island._resident_vision import (
+from backend.engine.modules.island.resident.vision import (
     RESIDENT_COOLDOWN_HINT_ROI,
     RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI,
     RESIDENT_COOLDOWN_TIMER_ROI,

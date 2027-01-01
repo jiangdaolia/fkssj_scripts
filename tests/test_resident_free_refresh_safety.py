@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from backend.engine.modules.island._resident_vision import (
+from backend.engine.modules.island.resident.vision import (
     RESIDENT_COOLDOWN_HINT_ROI,
     RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI,
     RESIDENT_COOLDOWN_TIMER_ROI,
@@ -233,11 +233,11 @@ def test_resident_free_refresh_rejects_clean_hud_cooldown_paid_ad_and_popup_fram
 
 def test_resident_free_refresh_and_popup_detector_share_025_threshold_no_blind_spot() -> None:
     """浮层黄色购买按钮占比处于 [0.25, 0.40) 时，浮层检测与免费刷新安全门禁统一拒签，零盲区。"""
-    from backend.engine.modules.island._resident_item_learner import (
+    from backend.engine.modules.island.resident.item_learner import (
         RESIDENT_POPUP_BUY_ORANGE_THRESHOLD,
         is_resident_item_popup_open,
     )
-    from backend.engine.modules.island._resident_vision import (
+    from backend.engine.modules.island.resident.vision import (
         RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI,
     )
 

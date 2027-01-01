@@ -18,7 +18,7 @@ from backend.engine.core.demand_table import ModuleDemandTable
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.runner import StandaloneTaskRunner
-from backend.engine.modules.island._resident_vision import (
+from backend.engine.modules.island.resident.vision import (
     RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI,
     RESIDENT_MILESTONE_BAG_ROI,
     RESIDENT_REFRESH_BTN_ROI,
@@ -737,8 +737,8 @@ def test_resident_item_match_ccoeff_guard_rejects_blank_lavender_false_positive(
 
 def test_resident_threshold_zero_crop_metal_filters_and_card_refreshed_state() -> None:
     """纯契约校验：`stockThreshold=0` 够交即提交、跳过农作物/跳过金属厂触发免费刷新，卡片区分已交付/冷却中/已刷新。"""
-    from backend.engine.modules.island._resident_card import build_resident_card
-    from backend.engine.modules.island._resident_vision import ResidentOrderSnapshot
+    from backend.engine.modules.island.resident.card import build_resident_card
+    from backend.engine.modules.island.resident.vision import ResidentOrderSnapshot
     from backend.engine.modules.island.resident import _evaluate_order_snapshot
     from backend.engine.pipeline_types import ResidentFulfillmentResult, ResidentOrderRecord
 
@@ -1562,7 +1562,7 @@ async def test_resident_final_reward_pending_persists_across_restart_config_relo
     """终奖待领标记 `final_reward_pending_day` 持久化入 SQLite：跨重启保留、配置热更不抹除、跨自然日自动失效、领完后清理。"""
     from backend.engine.core.contracts import EligibilityView, FinishScope
     from backend.engine.mock_engine import format_shanghai_day
-    from backend.engine.modules.island._resident_card import (
+    from backend.engine.modules.island.resident.card import (
         RESIDENT_FINAL_REWARD_PENDING_DAY_KEY,
         is_resident_final_reward_pending,
     )
@@ -2555,7 +2555,7 @@ async def test_resident_generic_unreachable_tab_fallback_prunes_without_spin_and
     2. 点击 tab 2 有背景抖动（MAD >= 2.0）但 active_tab 仍停留原槽时，连续失败 2 次即剪枝；
     3. `scan_all_slots_cooldown_before_exit` 直接遇到未切到的槽位时，严禁把原槽倒计时错写给目标槽。
     """
-    from backend.engine.modules.island._resident_ops import scan_all_slots_cooldown_before_exit
+    from backend.engine.modules.island.resident.ops import scan_all_slots_cooldown_before_exit
 
     store = VisionTemplateStore()
     f_hud = synthesize_clean_hud_frame(store)
