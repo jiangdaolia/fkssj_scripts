@@ -45,7 +45,11 @@ from backend.engine.core.contracts import (
     TaskRole,
     TaskState,
     WaitingReason,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
+    normalize_wakeup_candidate,
+    select_earliest_wakeup,
 )
 from backend.engine.core.demand_table import (
     DemandTableEntry,
@@ -201,6 +205,8 @@ __all__ = [
     "TaskState",
     "TaskStepRecord",
     "WaitingReason",
+    "WakeupCandidate",
+    "WakeupQueryView",
     "WindowLockHandle",
     "WindowLockProbe",
     "WindowOccupancyConflictError",
@@ -215,6 +221,7 @@ __all__ = [
     "default_window_lock_path",
     "detect_changed_task_targets",
     "judge_task_draft",
+    "normalize_wakeup_candidate",
     "probe_sqlite_active_vision_session",
     "resolve_active_demand_rows",
     "resolve_clear_degradation_target",
@@ -226,4 +233,5 @@ __all__ = [
     "resolve_pause_target",
     "resolve_paused_task_ids",
     "resolve_trigger_task_target",
+    "select_earliest_wakeup",
 ]
