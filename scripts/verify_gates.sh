@@ -54,8 +54,9 @@ uv sync --frozen "${UV_SYNC_EXTRA_ARGS[@]}" --offline 2>/dev/null || uv sync --f
 echo "[gates] 4/5 ruff check (backend + tests)"
 uv run ruff check backend tests
 
-echo "[gates] 5/5 pytest (backend, parallel)"
-uv run pytest -n auto --dist loadscope &
+PYTEST_WORKERS="${PYTEST_WORKERS:-4}"
+echo "[gates] 5/5 pytest (backend, parallel, workers=${PYTEST_WORKERS})"
+uv run pytest -n "$PYTEST_WORKERS" --dist loadscope &
 ACTIVE_CHILD_PID=$!
 wait "$ACTIVE_CHILD_PID"
 ACTIVE_CHILD_PID=""
