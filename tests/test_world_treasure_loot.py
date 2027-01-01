@@ -3182,3 +3182,84 @@ def test_treasure_loot_open_list_retry_uses_dynamic_ocr_btn_pt_and_logs_on_failu
     )
 
 
+def test_treasure_loot_enters_and_clicks_bottom_list_button_when_banners_occlude_overview() -> (
+    None
+):
+    """横幅遮挡总览页顶部标题及余船计数时，须凭底部「货轮列表」验真进场、不误判无船跳过，并首击直接命中该按钮坐标进入列表出征。"""
+    from backend.engine.core.contracts import WithdrawReason
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_MEGA_REMAIN_ROI,
+        LOOT_MEDIUM_REMAIN_ROI,
+        LOOT_OPEN_LIST_BTN_ROI,
+        LOOT_OVERVIEW_CLOSE_PT,
+        LOOT_OVERVIEW_TITLE_ROI,
+        LOOT_REFRESH_TIMER_ROI,
+        LOOT_SMALL_REMAIN_ROI,
+    )
+
+    unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
+    orig_ocr = h.bundle.ports.vision.ocr_roi
+    orig_click = h.bundle.ports.input_driver.click
+    open_clicks: list[tuple[float, float, str]] = []
+    rx1, ry1, _rx2, _ry2 = LOOT_OPEN_LIST_BTN_ROI
+
+    occluded_rois = {
+        LOOT_OVERVIEW_TITLE_ROI,
+        LOOT_REFRESH_TIMER_ROI,
+        LOOT_MEGA_REMAIN_ROI,
+        LOOT_MEDIUM_REMAIN_ROI,
+        LOOT_SMALL_REMAIN_ROI,
+    }
+
+    def _banner_occluded_overview_ocr(
+        frame_bgr: np.ndarray,
+        roi: tuple[int, int, int, int],
+        **kwargs: Any,
+    ) -> list[OcrLine]:
+        if state["screen"] == "overview":
+            if roi == LOOT_OPEN_LIST_BTN_ROI:
+                return [
+                    OcrLine(
+                        text="货轮列表",
+                        confidence=0.99,
+                        bbox=(90, 58, 270, 98),
+                    )
+                ]
+            if roi in occluded_rois:
+                return [OcrLine(text="全服公告横幅遮挡", confidence=0.95)]
+        return orig_ocr(frame_bgr, roi, **kwargs)
+
+    def _track_click(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        if label.startswith("treasure_loot:open_list"):
+            open_clicks.append((x, y, label))
+        return orig_click(x, y, **kwargs)
+
+    h.bundle.ports.vision.ocr_roi = _banner_occluded_overview_ocr  # type: ignore[method-assign]
+    h.bundle.ports.input_driver.click = _track_click  # type: ignore[method-assign]
+
+    rep = asyncio.run(h.runner.run_task_unit(unit, h.ctx))
+    assert len(open_clicks) == 1
+    assert open_clicks[0] == (rx1 + 180.0, ry1 + 78.0, "treasure_loot:open_list")
+    assert state["dispatched"] is True
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+
+    # 撤退时若总览页标题同样被横幅遮挡，仍须凭底部「货轮列表」识别总览页并点击右上角红 X
+    state["screen"] = "overview"
+    close_clicks: list[tuple[float, float, str]] = []
+
+    def _track_withdraw_click(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        if label.startswith("treasure_loot:withdraw_close_overview_"):
+            close_clicks.append((x, y, label))
+        return orig_click(x, y, **kwargs)
+
+    h.bundle.ports.input_driver.click = _track_withdraw_click  # type: ignore[method-assign]
+    asyncio.run(unit.withdraw(h.ctx, reason=WithdrawReason.COMPLETED))
+    assert len(close_clicks) == 1
+    assert close_clicks[0][:2] == LOOT_OVERVIEW_CLOSE_PT
+    assert state["screen"] == "hud"
+
+
+

@@ -627,6 +627,10 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     ports.clock.sleep_interruptible(settle)
                 post_frame = capture_frame(ctx)
                 ov = observe_treasure_loot_overview(ctx, post_frame)
+                if not ov.is_overview_panel and settle > 0.0:
+                    ports.clock.sleep_interruptible(0.5)
+                    post_frame = capture_frame(ctx)
+                    ov = observe_treasure_loot_overview(ctx, post_frame)
                 if ov.is_overview_panel:
                     ctx.set_module_output(_ENTRY_OVERVIEW_KEY, ov)
                     return EntryVerificationResult.ok()
@@ -791,16 +795,25 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             p for p in enabled_plans if p.participation_mode == "always"
         ]
         wanted_levels = {lv for p in eligible_by_daily for lv in p.levels}
-        has_wanted_stock = (
-            (LOOT_LEVEL_SMALL in wanted_levels and (overview.small_remaining or 0) > 0)
-            or (
-                LOOT_LEVEL_MEDIUM in wanted_levels
-                and (overview.medium_remaining or 0) > 0
-            )
-            or (
-                (LOOT_LEVEL_MEGA1 in wanted_levels or LOOT_LEVEL_MEGA2 in wanted_levels)
-                and (overview.mega_remaining or 0) > 0
-            )
+        wanted_remaining_values: list[int | None] = []
+        if LOOT_LEVEL_SMALL in wanted_levels:
+            wanted_remaining_values.append(overview.small_remaining)
+        if LOOT_LEVEL_MEDIUM in wanted_levels:
+            wanted_remaining_values.append(overview.medium_remaining)
+        if LOOT_LEVEL_MEGA1 in wanted_levels or LOOT_LEVEL_MEGA2 in wanted_levels:
+            wanted_remaining_values.append(overview.mega_remaining)
+        # 仅当所选档位全部明确读出剩余=0 时才判定无船跳过；若受横幅遮挡读数缺失（None），仍点「货轮列表」入页核验
+        has_known_wanted_stock = any(
+            rem is not None and rem > 0 for rem in wanted_remaining_values
+        )
+        has_unknown_wanted_stock = bool(wanted_remaining_values) and any(
+            rem is None for rem in wanted_remaining_values
+        )
+        has_wanted_stock = has_known_wanted_stock or has_unknown_wanted_stock
+        confirmed_wanted_stock_empty = (
+            bool(wanted_remaining_values)
+            and not has_known_wanted_stock
+            and not has_unknown_wanted_stock
         )
 
         scan_outcome = _LootScanOutcome()
@@ -827,8 +840,12 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 skipped_reason="所选档位当前无剩余货轮，等待下次刷新"
             )
         else:
-            # 2. 打开「货轮列表」（支持动画延迟复采与首击被吞补点一次）并尝试派遣
-            list_obs = self._open_loot_list_with_retry(ctx, settle=settle)
+            # 2. 打开「货轮列表」（优先直点底部 OCR 定位到的「货轮列表」按钮，支持动画延迟复采与首击被吞补点）并尝试派遣
+            list_obs = self._open_loot_list_with_retry(
+                ctx,
+                settle=settle,
+                preferred_btn_pt=overview.open_list_btn_pt,
+            )
             if not list_obs.is_list_panel:
                 scan_outcome = _LootScanOutcome(
                     skipped_reason="点击「货轮列表」后未验真列表弹窗",
@@ -968,7 +985,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
             )
         elif (
             eligible_by_daily
-            and not has_wanted_stock
+            and confirmed_wanted_stock_empty
             and is_treasure_loot_repair_enabled(ctx)
         ):
             cur_hour_key = shanghai_hour_key(finish_now_ms)
@@ -1110,13 +1127,19 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         ctx: TaskExecutionContext,
         *,
         settle: float,
+        preferred_btn_pt: tuple[float, float] | None = None,
     ) -> TreasureLootListObservation:
-        """点击「货轮列表」并正向验真；若动画略慢则复采一帧，若首击被吞仍停在总览弹窗则动态定位按钮补点一次并留证诊断。"""
+        """点击底部「货轮列表」按钮并正向验真；优先点击动态定位到的按钮中心，若动画略慢则复采一帧，首击被吞仍停总览时补点一次并留证诊断。"""
         self._last_list_frame: CapturedFrame | None = None
+        first_pt = (
+            preferred_btn_pt
+            if preferred_btn_pt is not None
+            else LOOT_OPEN_LIST_BTN_PT
+        )
         safe_click(
             ctx,
-            LOOT_OPEN_LIST_BTN_PT[0],
-            LOOT_OPEN_LIST_BTN_PT[1],
+            first_pt[0],
+            first_pt[1],
             label="treasure_loot:open_list",
             settle_s=settle,
         )
@@ -1138,7 +1161,11 @@ class WorldTreasureLootTask(BaseAutonomousTask):
         ov_after = observe_treasure_loot_overview(ctx, frame)
         retry_pt: tuple[float, float] | None = None
         if ov_after.is_overview_panel:
-            dyn_pt = locate_open_list_button_pt(ctx, frame)
+            dyn_pt = (
+                ov_after.open_list_btn_pt
+                if ov_after.open_list_btn_pt is not None
+                else locate_open_list_button_pt(ctx, frame)
+            )
             retry_pt = dyn_pt if dyn_pt is not None else LOOT_OPEN_LIST_BTN_PT
             safe_click(
                 ctx,

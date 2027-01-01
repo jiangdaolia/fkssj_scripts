@@ -76,7 +76,12 @@ class _PreRecordedOcrVision:
                     OcrLine(
                         text=str(item["text"]),
                         confidence=float(item.get("conf", 1.0)),
-                        bbox=(int(x1 - rx1), int(y1 - ry1), int(x2 - x1), int(y2 - y1)),
+                        bbox=(
+                            int(x1 - rx1),
+                            int(y1 - ry1),
+                            int(x2 - rx1),
+                            int(y2 - ry1),
+                        ),
                     )
                 )
         return out
@@ -791,6 +796,76 @@ def test_observe_treasure_loot_list_survives_marquee_banner_covering_title() -> 
         )
     )
     assert locate_open_list_button_pt(ctx_btn_oob, frame) is None
+
+
+def test_observe_treasure_loot_overview_verified_by_bottom_list_button_under_banners() -> (
+    None
+):
+    """实机回归：横幅遮挡总览页顶部标题及中上部区域时，只要底部「货轮列表」按钮可见即可验真进入总览页并返回安全点击坐标。"""
+    from backend.engine.modules.world.treasure_loot_vision import (
+        LOOT_OPEN_LIST_BTN_ROI,
+        LOOT_OPEN_LIST_BTN_SAFE_BOUNDS,
+    )
+
+    frame = CapturedFrame(
+        frame_bgr=np.zeros((1674, 894, 3), dtype=np.uint8),
+        timestamp_s=1.0,
+        frame_id="overview_covered_by_banners",
+    )
+
+    # 1. 顶部标题与中上部余船数全部被全服/活动横幅遮挡，仅底部「货轮列表」按钮清晰可见
+    banner_over_overview_items: list[dict[str, Any]] = [
+        {"text": "全服公告：恭喜玩家获得史诗奖励", "bbox": [70, 180, 620, 235], "conf": 1.0},
+        {"text": "限时特惠横幅", "bbox": [120, 355, 500, 405], "conf": 1.0},
+        {"text": "联盟战报提示", "bbox": [180, 650, 700, 1030], "conf": 1.0},
+        {"text": "货轮列表", "bbox": [338, 1443, 525, 1494], "conf": 0.99},
+    ]
+    ctx_ov_banner = SimpleNamespace(
+        ports=SimpleNamespace(vision=_PreRecordedOcrVision(banner_over_overview_items))
+    )
+    ov = observe_treasure_loot_overview(ctx_ov_banner, frame)
+    assert ov.is_overview_panel is True
+    assert ov.mega_remaining is None
+    assert ov.medium_remaining is None
+    assert ov.small_remaining is None
+    assert ov.open_list_btn_pt is not None
+    sx1, sy1, sx2, sy2 = LOOT_OPEN_LIST_BTN_SAFE_BOUNDS
+    assert sx1 <= ov.open_list_btn_pt[0] <= sx2
+    assert sy1 <= ov.open_list_btn_pt[1] <= sy2
+    assert ov.open_list_btn_pt == (431.5, 1468.5)
+
+    # 2. 排他守卫：列表弹窗盖在总览上且顶部标题被横幅压住时，即使底部漏出「货轮列表」文字也严禁误判为总览页
+    leaked_list_items: list[dict[str, Any]] = [
+        {"text": "恭喜玩家成功占领万吨货轮", "bbox": [240, 305, 650, 355], "conf": 1.0},
+        {"text": "万吨货轮1", "bbox": [255, 406, 452, 448], "conf": 1.0},
+        {"text": "前往", "bbox": [709, 431, 775, 467], "conf": 1.0},
+        {"text": "占领舰队:2", "bbox": [296, 464, 454, 497], "conf": 1.0},
+        {"text": "货轮列表", "bbox": [338, 1443, 525, 1494], "conf": 0.99},
+    ]
+    ctx_list_leaked = SimpleNamespace(
+        ports=SimpleNamespace(vision=_PreRecordedOcrVision(leaked_list_items))
+    )
+    assert observe_treasure_loot_overview(ctx_list_leaked, frame).is_overview_panel is False
+    assert observe_treasure_loot_list(ctx_list_leaked, frame).is_list_panel is True
+
+    # 3. 真实夹具 10_treasure_loot_panel.ocr.json 去除 y<1400（模拟横幅全盖上半屏）后仍须命中总览页
+    fixture_dir = _find_loot_fixture_dir()
+    if fixture_dir is not None and (fixture_dir / "10_treasure_loot_panel.ocr.json").is_file():
+        raw_items = json.loads(
+            (fixture_dir / "10_treasure_loot_panel.ocr.json").read_text(encoding="utf-8")
+        )
+        bottom_only = [
+            it
+            for it in raw_items
+            if isinstance(it.get("bbox"), list) and len(it["bbox"]) == 4 and it["bbox"][1] >= LOOT_OPEN_LIST_BTN_ROI[1]
+        ]
+        ctx_fixture_bottom = SimpleNamespace(
+            ports=SimpleNamespace(vision=_PreRecordedOcrVision(bottom_only))
+        )
+        ov_fix = observe_treasure_loot_overview(ctx_fixture_bottom, frame)
+        assert ov_fix.is_overview_panel is True
+        assert ov_fix.open_list_btn_pt == (431.5, 1468.5)
+
 
 
 

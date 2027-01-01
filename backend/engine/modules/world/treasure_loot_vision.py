@@ -160,6 +160,7 @@ class TreasureLootOverview:
     medium_remaining: int | None = None
     small_remaining: int | None = None
     daily_rewards_remaining: int | None = None
+    open_list_btn_pt: tuple[float, float] | None = None
     raw_texts: tuple[str, ...] = ()
 
     @property
@@ -645,11 +646,11 @@ def _has_loot_list_structural_rows(
     return False
 
 
-def locate_open_list_button_pt(
+def _observe_open_list_button(
     ctx: TaskExecutionContext,
     frame: CapturedFrame,
-) -> tuple[float, float] | None:
-    """动态 OCR 定位总览弹窗底部「货轮列表」按钮文字中心（仅在安全盒内返回，否则返回 None）。"""
+) -> tuple[bool, tuple[float, float] | None, tuple[OcrLine, ...]]:
+    """检测总览弹窗底部「货轮列表」按钮，返回 `(是否命中, 安全盒内中心点或None, 原始OCR行)`。"""
     btn_lines = ocr_roi(
         ctx,
         frame,
@@ -658,18 +659,29 @@ def locate_open_list_button_pt(
     )
     rx1, ry1, _rx2, _ry2 = LOOT_OPEN_LIST_BTN_ROI
     sx1, sy1, sx2, sy2 = LOOT_OPEN_LIST_BTN_SAFE_BOUNDS
+    matched = False
+    btn_pt: tuple[float, float] | None = None
     for ln in btn_lines:
         compact = re.sub(r"\s+", "", str(ln.text or ""))
         if "货轮列表" not in compact:
             continue
+        matched = True
         bx1, by1, bx2, by2 = ln.bbox
-        if bx2 <= bx1 or by2 <= by1:
-            continue
-        cx = float(rx1) + (float(bx1) + float(bx2)) / 2.0
-        cy = float(ry1) + (float(by1) + float(by2)) / 2.0
-        if sx1 <= cx <= sx2 and sy1 <= cy <= sy2:
-            return (cx, cy)
-    return None
+        if bx2 > bx1 and by2 > by1:
+            cx = float(rx1) + (float(bx1) + float(bx2)) / 2.0
+            cy = float(ry1) + (float(by1) + float(by2)) / 2.0
+            if sx1 <= cx <= sx2 and sy1 <= cy <= sy2:
+                btn_pt = (cx, cy)
+                break
+    return matched, btn_pt, tuple(btn_lines)
+
+
+def locate_open_list_button_pt(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+) -> tuple[float, float] | None:
+    """动态 OCR 定位总览弹窗底部「货轮列表」按钮文字中心（仅在安全盒内返回，否则返回 None）。"""
+    return _observe_open_list_button(ctx, frame)[1]
 
 
 def _parse_loot_list_rows(
@@ -727,11 +739,11 @@ def observe_treasure_loot_overview(
     ctx: TaskExecutionContext,
     frame: CapturedFrame,
 ) -> TreasureLootOverview:
-    """解析「搁浅的货轮」总览弹窗：刷新倒计时、三档剩余数与今日可领奖次数。"""
-    title_lines = ocr_roi(
-        ctx, frame, LOOT_OVERVIEW_TITLE_ROI, roi_name="loot_overview_title"
-    )
-    title_text = " ".join(ln.text for ln in title_lines)
+    """解析「搁浅的货轮」总览弹窗：刷新倒计时、三档剩余数与今日可领奖次数。
+
+    底部「货轮列表」按钮位于横幅遮挡区之外，作为主验真锚点并同时返回安全盒内点击坐标；
+    顶部标题「搁浅的货轮」作为兜底锚点。命中任一锚点且通过「货轮列表」弹窗排他守卫即验真进入总览页。
+    """
     list_title_lines = ocr_roi(
         ctx, frame, LOOT_LIST_TITLE_ROI, roi_name="loot_list_title_guard"
     )
@@ -742,14 +754,27 @@ def observe_treasure_loot_overview(
         return TreasureLootOverview(
             is_overview_panel=False, raw_texts=(list_title_text,)
         )
-    if "搁浅的货轮" not in title_text and not (
-        "搁浅" in title_text and "货轮" in title_text
-    ):
+
+    open_btn_matched, open_btn_pt, open_btn_lines = _observe_open_list_button(
+        ctx, frame
+    )
+    title_lines: Sequence[OcrLine] = ()
+    title_matched = False
+    if not open_btn_matched:
+        title_lines = ocr_roi(
+            ctx, frame, LOOT_OVERVIEW_TITLE_ROI, roi_name="loot_overview_title"
+        )
+        title_text = " ".join(ln.text for ln in title_lines)
+        title_matched = "搁浅的货轮" in title_text or (
+            "搁浅" in title_text and "货轮" in title_text
+        )
+
+    if not open_btn_matched and not title_matched:
         return TreasureLootOverview(
             is_overview_panel=False,
-            raw_texts=tuple(ln.text for ln in title_lines),
+            raw_texts=tuple(ln.text for ln in (*open_btn_lines, *title_lines)),
         )
-    # 抗全服横幅排他守卫：列表弹窗盖在总览上且标题被横幅压住时，不得因背后露出「搁浅的货轮」误判为仍在总览页
+    # 抗全服横幅排他守卫：列表弹窗盖在总览上且标题被横幅压住时，不得因背后露出总览元素误判为仍在总览页
     if _has_loot_list_go_button_column(ctx, frame) and _has_loot_list_structural_rows(
         ctx, frame
     ):
@@ -784,10 +809,12 @@ def observe_treasure_loot_overview(
         medium_remaining=_extract_int_by_regex(med_lines, _REMAIN_NUM_RE),
         small_remaining=_extract_int_by_regex(small_lines, _REMAIN_NUM_RE),
         daily_rewards_remaining=_extract_int_by_regex(daily_lines, _DAILY_REWARD_RE),
+        open_list_btn_pt=open_btn_pt,
         raw_texts=tuple(
             ln.text
             for ln in (
                 *title_lines,
+                *open_btn_lines,
                 *timer_lines,
                 *mega_lines,
                 *med_lines,
