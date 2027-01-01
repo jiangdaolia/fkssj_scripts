@@ -12,12 +12,12 @@ from pathlib import Path
 import pytest
 
 from backend.engine.core.contracts import EntryVerificationResult
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.layout import (
     RADAR_RED_BACK_PT,
     RADAR_SHORTCUT_PT,
     WORLD_RETURN_TO_BASE_PT,
 )
-from backend.engine.modules.world.navigator import WorldNavigator
+from backend.engine.shared.world_fleet.navigator import WorldNavigator
 from backend.vision.ports import OperationInterruptedError
 from backend.vision.world_safety import (
     FLEET_DETAIL_DIM_BELOW_PT,

@@ -20,12 +20,12 @@ from backend.engine.modules.world.treasure_loot.card import (
     WORLD_CARD_NAME,
     build_treasure_loot_card,
 )
-from backend.engine.modules.world.fleet_service import (
+from backend.engine.shared.world_fleet.fleet_service import (
     CheckboxState,
     WorldFleetService,
 )
-from backend.engine.modules.world.fleet_solver import FleetState
-from backend.engine.modules.world.fleet_state import (
+from backend.engine.shared.world_fleet.fleet_solver import FleetState
+from backend.engine.shared.world_fleet.fleet_state import (
     FleetSelectRow,
     FleetSelectSnapshot,
 )
@@ -615,7 +615,7 @@ def test_treasure_loot_withdraw_returns_to_base_via_anchor_when_ocr_drops_char()
 ):
     """实机回归：世界大地图右下角「基地」OCR 漏字为「地」或空时，须凭 hud_return_to_base 模板锚点直接点回基地。"""
     from backend.engine.core.contracts import WithdrawReason
-    from backend.engine.modules.world.layout import WORLD_RETURN_TO_BASE_PT
+    from backend.engine.shared.world_fleet.layout import WORLD_RETURN_TO_BASE_PT
     from backend.vision.ports import OcrLine
 
     unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
@@ -666,7 +666,7 @@ def test_treasure_loot_withdraw_returns_to_base_via_anchor_when_ocr_drops_char()
 def test_treasure_loot_withdraw_dismisses_target_popup_before_returning_to_base() -> None:
     """实机回归：世界大地图上叠加货轮详情弹窗时，withdraw 须自内向外先关详情再点回基地。"""
     from backend.engine.core.contracts import WithdrawReason
-    from backend.engine.modules.world.layout import WORLD_RETURN_TO_BASE_PT
+    from backend.engine.shared.world_fleet.layout import WORLD_RETURN_TO_BASE_PT
     from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_MODAL_SAFE_DISMISS_PT,
     )
@@ -1085,7 +1085,7 @@ def test_treasure_loot_dispatch_uses_world_fleet_bar_march_countdown_for_repeat_
     None
 ):
     """实机改进：出征后零弹窗调用真实 WorldFleetService.read_world_status 读大地图舰队单程倒计时 T，按 2*T+5s 唤醒补刀并落事件。"""
-    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.shared.world_fleet.fleet_state import FleetSlot, WorldFleetStatus
 
     assert hasattr(WorldFleetService, "read_world_status")
     unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
@@ -1197,11 +1197,11 @@ def test_treasure_loot_repair_task_repairs_idle_and_waits_for_marching_fleet() -
     """实机回归：货轮后修船通过 read_world_status 跳过返航舰队并按倒计时补修，且跨整点补修按原始触发小时记完成不污染新整点。"""
     from datetime import datetime
     from backend.engine.mock_engine import SHANGHAI_TZ
-    from backend.engine.modules.world.fleet_repair import (
+    from backend.engine.shared.world_fleet.fleet_repair import (
         FLEET_DETAIL_REPAIR_SAFE_PT,
         FLEET_DETAIL_SAFE_DISMISS_PT,
     )
-    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.shared.world_fleet.fleet_state import FleetSlot, WorldFleetStatus
     from backend.engine.modules.world.treasure_loot.repair import (
         WorldTreasureLootRepairTask,
         shanghai_hour_key,
@@ -1601,7 +1601,7 @@ def test_treasure_loot_repair_contract_matrix_6_invariants(case_id: str) -> None
 def test_estimate_fleet_select_durability_ratio_on_live_fixture_and_synthetic() -> None:
     """实机标定回归：选队弹窗每行船下耐久血条比例解析精准，纯黑合成帧保守返回 None 绝不假阳性。"""
     import cv2
-    from backend.engine.modules.world.fleet_service import (
+    from backend.engine.shared.world_fleet.fleet_service import (
         estimate_fleet_select_durability_ratio,
     )
     from tests.helpers.world_radar_fixtures import resolve_world_radar_fixture_root
@@ -1624,11 +1624,11 @@ def test_estimate_fleet_select_durability_ratio_on_live_fixture_and_synthetic() 
 
 def test_treasure_loot_midrun_threshold_splits_healthy_dispatch_and_damaged_repair() -> None:
     """实机需求：按 world.fleet.repairThresholds=[2100,2100,2100]（84%）过滤残血舰队；健康队照常出征，残血队经位掩码精准中途修船、持久化满耐久且不误修健康空闲队、不写 done_hour。"""
-    from backend.engine.modules.world.fleet_repair import (
+    from backend.engine.shared.world_fleet.fleet_repair import (
         FLEET_DETAIL_REPAIR_SAFE_PT,
         FLEET_DETAIL_SAFE_DISMISS_PT,
     )
-    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.shared.world_fleet.fleet_state import FleetSlot, WorldFleetStatus
     from backend.engine.modules.world.treasure_loot.repair import (
         WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
         WorldTreasureLootRepairTask,
@@ -1795,7 +1795,7 @@ def test_treasure_loot_repair_never_wakes_on_loot_next_and_waits_for_garrisoned_
     None
 ):
     """实机回归（14:01/14:14 现场）：未武装时 repair 绝不借用 loot_next 误醒；清空后遇交战舰队或详情未验真须等待补修不误写 done_hour。"""
-    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.shared.world_fleet.fleet_state import FleetSlot, WorldFleetStatus
     from backend.engine.modules.world.treasure_loot.repair import (
         WorldTreasureLootRepairTask,
     )
@@ -1879,7 +1879,7 @@ def test_treasure_loot_repair_never_wakes_on_loot_next_and_waits_for_garrisoned_
 def test_fleet_repair_safe_pt_never_hits_forbidden_zone_under_jitter() -> None:
     """实机回归（15:08 现场）：大世界修船蓝钮安全点收紧 safe_radius_px=2.0 后，在完整拟人抖动下 100% 落入蓝钮且 0 命中禁区。"""
     import random
-    from backend.engine.modules.world.fleet_repair import (
+    from backend.engine.shared.world_fleet.fleet_repair import (
         FLEET_DETAIL_REPAIR_SAFE_PT,
         FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX,
         repair_world_fleets_on_map,
@@ -1934,7 +1934,7 @@ def test_fleet_repair_safe_pt_never_hits_forbidden_zone_under_jitter() -> None:
 
 def test_treasure_loot_battle_polls_every_5s_on_world_map_until_return_countdown() -> None:
     """实机优化：多舰队混合态（一队打仗、一队行军）须进入大地图原位 5s 快查，且部分槽位漏识时不提前退出，全员进返航后精准卡点。"""
-    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.shared.world_fleet.fleet_state import FleetSlot, WorldFleetStatus
     from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_BATTLE_POLL_INTERVAL_S,
     )
@@ -2047,7 +2047,7 @@ def test_treasure_loot_battle_polls_every_5s_on_world_map_until_return_countdown
 
 def test_treasure_loot_battle_poll_wakes_promptly_on_idle_and_propagates_hard_interrupt() -> None:
     """原位 5s 快查期间舰队归港转 IDLE 时按防活锁最小退避（2s）唤醒，且硬中断在底栏读数期间原样穿透绝不被吞。"""
-    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.shared.world_fleet.fleet_state import FleetSlot, WorldFleetStatus
     from backend.engine.modules.world.treasure_loot.vision import LOOT_IDLE_RECHECK_MIN_S
     from backend.vision.ports import OperationInterruptedError
 
@@ -2146,7 +2146,7 @@ def test_treasure_loot_dispatch_event_includes_observed_durability_pcts() -> Non
 def test_fleet_repair_uses_left_arrow_to_switch_fleets_without_reopening_detail() -> None:
     """实机提速：多队维修从最大编号舰队点开一次详情后，复用零黑名单左侧 `<` 箭头倒序连切 3->2->1（含跳过中间非目标队与异常回退兜底）。"""
     import random
-    from backend.engine.modules.world.fleet_repair import (
+    from backend.engine.shared.world_fleet.fleet_repair import (
         FLEET_DETAIL_PREV_FLEET_PT,
         FLEET_DETAIL_REPAIR_SAFE_PT,
         FLEET_DETAIL_SAFE_DISMISS_PT,

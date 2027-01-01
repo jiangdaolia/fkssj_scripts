@@ -21,7 +21,7 @@ from backend.engine.modules.city_war.layout import (
     CITY_WAR_SHORTCUT_ICON_DY,
 )
 from backend.engine.shared.vision_io import WorldOcrLine
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.layout import (
     FLEET_SELECT_MAX_ROWS,
     FLEET_SELECT_ROW_HEIGHT,
     WORLD_FLEET_BAR_SLOT0_X,

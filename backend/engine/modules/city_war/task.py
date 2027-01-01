@@ -91,15 +91,15 @@ from backend.engine.shared.vision_io import (
     safe_click_pt,
     sleep_interruptible,
 )
-from backend.engine.modules.world.fleet_service import WorldFleetService
-from backend.engine.modules.world.fleet_state import CheckboxState
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.fleet_state import CheckboxState
+from backend.engine.shared.world_fleet.layout import (
     FLEET_SELECT_SAFE_CLOSE_PT,
     WORLD_FLEET_BAR_ROI,
     fleet_select_checkbox_pt,
 )
-from backend.engine.modules.world.navigator import WorldNavigator
-from backend.engine.modules.world.radar.vision import is_reward_overlay
+from backend.engine.shared.world_fleet.navigator import WorldNavigator
+from backend.engine.shared.world_fleet.overlays import is_reward_overlay
 from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
 from backend.vision.ports import CapturedFrame
 from backend.vision.world_safety import WORLD_POPUP_SCAN_ROI

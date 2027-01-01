@@ -11,8 +11,8 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
 )
-from backend.engine.modules.world.fleet_service import WorldFleetService
-from backend.engine.modules.world.fleet_state import WorldFleetStatus
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.fleet_state import WorldFleetStatus
 from backend.engine.modules.world.radar.vision import (
     LevelProgress,
     RadarEventType,

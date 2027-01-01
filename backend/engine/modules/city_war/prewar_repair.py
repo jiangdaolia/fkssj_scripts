@@ -34,7 +34,7 @@ from backend.engine.modules.city_war.loop_logic import (
     next_prewar_repair_window_start_ms,
     resolve_enabled_fleet_indices,
 )
-from backend.engine.modules.world.fleet_repair import (
+from backend.engine.shared.world_fleet.fleet_repair import (
     FLEET_DETAIL_REPAIR_SAFE_PT,
     FLEET_DETAIL_SAFE_DISMISS_PT,
     WORLD_FLEET_PORTRAIT_PTS,
@@ -42,7 +42,7 @@ from backend.engine.modules.world.fleet_repair import (
     close_world_fleet_detail_if_open,
     repair_world_fleets_on_map,
 )
-from backend.engine.modules.world.navigator import WorldNavigator
+from backend.engine.shared.world_fleet.navigator import WorldNavigator
 
 CITY_WAR_PREWAR_REPAIR_TASK_ID = "cityWar.core:prewar_repair"
 CITY_WAR_MODULE_ID = "cityWar.core"

@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.layout import (
     FLEET_SELECT_ROW0_TOP,
     FLEET_SELECT_ROW_HEIGHT,
     FLEET_SELECT_ROW_PITCH,

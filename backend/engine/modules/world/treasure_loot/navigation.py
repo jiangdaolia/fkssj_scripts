@@ -7,7 +7,7 @@ from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import EntryVerificationResult
-from backend.engine.modules.world.layout import WORLD_RETURN_TO_BASE_PT
+from backend.engine.shared.world_fleet.layout import WORLD_RETURN_TO_BASE_PT
 from backend.engine.modules.world.treasure_loot.state import (
     ENTRY_OUTSIDE_HOURS_KEY,
     ENTRY_OVERVIEW_KEY,

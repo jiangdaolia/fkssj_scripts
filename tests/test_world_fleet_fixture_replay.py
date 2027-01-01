@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import pytest
 
-from backend.engine.modules.world.fleet_service import WorldFleetService
-from backend.engine.modules.world.fleet_solver import FleetState
-from backend.engine.modules.world.fleet_state import CheckboxState
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.fleet_solver import FleetState
+from backend.engine.shared.world_fleet.fleet_state import CheckboxState
 from tests.helpers.world_radar_fixtures import load_world_radar_frames, requires_world_radar_fixtures
 from tests.helpers.world_screen_sim import WorldTestRig, build_world_rig
 
@@ -121,8 +121,8 @@ def test_opening_fleet_select_overwrites_epoch_cache_without_opening_fleet_detai
 # 选队防误耗双保险出征（实机帧拓扑回放）
 # ---------------------------------------------------------------------------
 
-from backend.engine.modules.world.fleet_solver import DispatchKind, DispatchMission  # noqa: E402
-from backend.engine.modules.world.layout import (  # noqa: E402
+from backend.engine.shared.world_fleet.fleet_solver import DispatchKind, DispatchMission  # noqa: E402
+from backend.engine.shared.world_fleet.layout import (  # noqa: E402
     FLEET_SELECT_SAFE_CLOSE_PT,
     fleet_select_checkbox_pt,
 )

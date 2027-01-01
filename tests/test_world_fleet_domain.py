@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import pytest
 
-from backend.engine.modules.world.fleet_ocr import (
+from backend.engine.shared.world_fleet.fleet_ocr import (
     parse_coarse_gasoline,
     parse_fleet_power,
     parse_gasoline_ratio,
 )
-from backend.engine.modules.world.fleet_solver import (
+from backend.engine.shared.world_fleet.fleet_solver import (
     DispatchKind,
     DispatchMission,
     FleetCandidate,
@@ -21,7 +21,7 @@ from backend.engine.modules.world.fleet_solver import (
     precheck_dispatch,
     solve_dispatch,
 )
-from backend.engine.modules.world.fleet_state import (
+from backend.engine.shared.world_fleet.fleet_state import (
     CheckboxState,
     FleetIntelCache,
     FleetSelectRow,
