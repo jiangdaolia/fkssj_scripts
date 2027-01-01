@@ -13,7 +13,7 @@ from typing import Any, Mapping
 import cv2
 import numpy as np
 
-from backend.vision.macos.runtime import load_macos_framework
+from backend.vision.macos.runtime import MacOSFrameworkLoader
 from backend.vision.ports import OcrLine
 
 LOCKED_RECOGNITION_LANGUAGES: tuple[str, ...] = ("zh-Hans", "en-US")
@@ -33,27 +33,10 @@ class AppleVisionOcrBackend:
     ) -> None:
         self._language_correction = bool(language_correction)
         self._upscale_small_roi_on_empty = bool(upscale_small_roi_on_empty)
-        self._injected: dict[str, Any] = dict(frameworks) if frameworks is not None else {}
-        self._loaded: dict[str, Any] = {}
-        self._quartz_initialized = False
-
-    def _fw(self, name: str) -> Any:
-        if name in self._injected:
-            mod = self._injected[name]
-        elif name in self._loaded:
-            mod = self._loaded[name]
-        else:
-            mod = load_macos_framework(name)
-            self._loaded[name] = mod
-        if name == "Quartz" and not self._quartz_initialized:
-            # 触发 CoreGraphics 窗口服务器懒初始化，避开独立 Python 进程中的 CGS_REQUIRE_INIT 断言
-            if hasattr(mod, "CGMainDisplayID"):
-                mod.CGMainDisplayID()
-            self._quartz_initialized = True
-        return mod
+        self._frameworks = MacOSFrameworkLoader(frameworks)
 
     def _bgr_to_cgimage(self, bgr: np.ndarray) -> tuple[Any, bytes]:
-        quartz = self._fw("Quartz")
+        quartz = self._frameworks.quartz()
         rgba = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGBA)
         rgba = np.ascontiguousarray(rgba)
         h, w = rgba.shape[:2]
@@ -84,7 +67,7 @@ class AppleVisionOcrBackend:
         target_w: int,
         target_h: int,
     ) -> list[OcrLine]:
-        vision = self._fw("Vision")
+        vision = self._frameworks.get("Vision")
         cg_img, _keepalive = self._bgr_to_cgimage(bgr)
 
         request = vision.VNRecognizeTextRequest.alloc().init()

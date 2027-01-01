@@ -9,7 +9,11 @@ from __future__ import annotations
 import time
 from typing import Any, Callable, Mapping
 
-from backend.vision.macos.runtime import SCRIPT_EVENT_USER_DATA_TAG, load_macos_framework
+from backend.vision.macos.runtime import (
+    MacOSFrameworkLoader,
+    post_signed_cg_event,
+    post_signed_mouse_event,
+)
 from backend.vision.ports import (
     InterruptCheck,
     OperationInterruptedError,
@@ -98,9 +102,7 @@ class MacOSInputDriver:
     ) -> None:
         self._geometry_provider = geometry_provider
         self._clock = clock
-        self._injected: dict[str, Any] = dict(frameworks) if frameworks is not None else {}
-        self._loaded: dict[str, Any] = {}
-        self._quartz_initialized = False
+        self._frameworks = MacOSFrameworkLoader(frameworks)
         self._click_settle_s = max(0.0, float(click_settle_s))
         self._click_hold_s = max(0.0, float(click_hold_s))
         self._drag_settle_s = max(0.0, float(drag_settle_s))
@@ -112,18 +114,7 @@ class MacOSInputDriver:
         self._interrupt_check = interrupt_check
 
     def _quartz(self) -> Any:
-        if "Quartz" in self._injected:
-            mod = self._injected["Quartz"]
-        elif "Quartz" in self._loaded:
-            mod = self._loaded["Quartz"]
-        else:
-            mod = load_macos_framework("Quartz")
-            self._loaded["Quartz"] = mod
-        if not self._quartz_initialized:
-            if hasattr(mod, "CGMainDisplayID"):
-                mod.CGMainDisplayID()
-            self._quartz_initialized = True
-        return mod
+        return self._frameworks.quartz()
 
     def _sleep(self, duration_s: float) -> None:
         if duration_s <= 0.0:
@@ -153,19 +144,12 @@ class MacOSInputDriver:
         return geom.ref_px_to_screen_pt(float(x_ref), float(y_ref))
 
     def _tag_and_post(self, event: Any) -> None:
-        q = self._quartz()
-        if hasattr(q, "CGEventSetIntegerValueField") and hasattr(q, "kCGEventSourceUserData"):
-            q.CGEventSetIntegerValueField(
-                event, q.kCGEventSourceUserData, SCRIPT_EVENT_USER_DATA_TAG
-            )
-        q.CGEventPost(q.kCGHIDEventTap, event)
+        post_signed_cg_event(self._quartz(), event)
 
     def _post_mouse_screen(self, event_type: int, x_pt: float, y_pt: float) -> None:
         q = self._quartz()
-        pt = q.CGPointMake(float(x_pt), float(y_pt))
-        ev = q.CGEventCreateMouseEvent(None, event_type, pt, q.kCGMouseButtonLeft)
         self._last_screen_pt = (float(x_pt), float(y_pt))
-        self._tag_and_post(ev)
+        post_signed_mouse_event(q, event_type, x_pt, y_pt)
 
     def click(
         self,

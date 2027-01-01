@@ -24,8 +24,7 @@ from backend.vision.primitives import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
-    from backend.vision.pipeline import OpenCVVisionPipeline
-    from backend.vision.ports import OcrLine
+    from backend.vision.ports import OcrLine, VisionSafetyHost
 
 # 博物馆「组建小队」时长单选强上下文证明 ROI 与圆钮坐标（894×1674 基准，实机 10_form_team_modal.png 标定）
 MUSEUM_FORM_TEAM_TITLE_ROI: tuple[int, int, int, int] = (240, 265, 650, 385)
@@ -48,7 +47,7 @@ MUSEUM_DURATION_PAID_KEYWORDS: tuple[str, ...] = (
 class MuseumSafetyVerifier:
     """博物馆「组建小队」时长单选强上下文验真协作者（显式组合于 `pipeline.museum_safety`）。"""
 
-    def __init__(self, pipeline: OpenCVVisionPipeline) -> None:
+    def __init__(self, pipeline: VisionSafetyHost) -> None:
         self._pipeline = pipeline
 
     def issue_form_team_duration_proof(

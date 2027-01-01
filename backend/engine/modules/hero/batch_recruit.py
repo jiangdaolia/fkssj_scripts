@@ -24,6 +24,8 @@ from backend.engine.core.contracts import (
 from backend.engine.modules.hero._hero_growth_policy import (
     evaluate_sunday_hero_settled_eligibility,
     execute_sunday_hero_cultivation_for_task,
+    is_hero_starup_enabled,
+    persist_hero_starup_cooldown,
 )
 from backend.engine.modules.hero.sunday_cultivation import read_sunday_hero_daily_state
 from backend.engine.shared.recruit import (
@@ -157,11 +159,6 @@ class HeroBatchRecruitTask(BaseBatchRecruitTask):
             return await super().execute(ctx, entry=entry, session=session)
 
         # 周日英雄活动窗口放行：调用共享周日英雄培育编排 helper（严守 hero.starUp 开关）
-        from backend.engine.modules.hero.star_up import (
-            is_hero_starup_enabled,
-            persist_hero_starup_cooldown,
-        )
-
         ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
         init_frame = (
             ps["recruit_frame"]

@@ -30,7 +30,7 @@ from backend.vision.primitives import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
-    from backend.vision.pipeline import OpenCVVisionPipeline
+    from backend.vision.ports import VisionSafetyHost
 
 _ASSETS_VISION_ROOT = Path(__file__).resolve().parents[1] / "assets" / "vision"
 
@@ -207,7 +207,7 @@ class RightColumnEntryVerifier:
 
     def __init__(
         self,
-        pipeline: OpenCVVisionPipeline,
+        pipeline: VisionSafetyHost,
         *,
         specs: dict[str, RightColumnEntrySpec] | None = None,
     ) -> None:

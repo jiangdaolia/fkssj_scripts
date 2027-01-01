@@ -36,8 +36,7 @@ from backend.vision.primitives import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
-    from backend.vision.pipeline import OpenCVVisionPipeline
-    from backend.vision.ports import OcrLine
+    from backend.vision.ports import OcrLine, VisionSafetyHost
 
 # ---------------------------------------------------------------------------
 # 工坊正交锚点与模态检测 ROI（894×1674 基准，实测对齐 ADR-0032）
@@ -240,7 +239,7 @@ def build_static_homeland_hazards(
 class HomelandSafetyVerifier:
     """显式组合于 `pipeline.homeland_safety` 的家园工坊强上下文视觉验证与禁区公告板协作者。"""
 
-    def __init__(self, pipeline: OpenCVVisionPipeline) -> None:
+    def __init__(self, pipeline: VisionSafetyHost) -> None:
         self._pipeline = pipeline
         self._recent_homeland_ver_cache: list[
             tuple[np.ndarray, tuple[object, ...], HomelandWorkshopVerification]
