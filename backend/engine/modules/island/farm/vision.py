@@ -16,8 +16,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 import math
 import re
 
@@ -30,8 +31,12 @@ from backend.engine.farm_replant_planner import (
 )
 from backend.engine.recipe_dag import (
     CANONICAL_CROP_ORDER,
+    strip_seed_suffix,
 )
+from backend.engine.shared.time_utils import parse_duration_seconds
 from backend.vision.ports import OcrLine
+
+from .layout import FARM_MAX_VALID_MATURE_REMAINING_S
 
 # ---------------------------------------------------------------------------
 # 1. 装备厂视口复位后的农田居中平移与安全几何（894×1674 基准坐标系）
@@ -973,7 +978,176 @@ def has_farm_seed_plant_tray(frame_bgr: np.ndarray | None) -> bool:
     return True
 
 
+
+# 基准 894×1674 坐标系种子袋与选中空地落点（同源派生）
+FARM_SEED_BAG_PTS: dict[str, tuple[float, float]] = {
+    crop: seed_tray_slot_position(crop)[:2] for crop in CANONICAL_CROP_ORDER
+}
+FARM_PLOT_TARGET_PTS: tuple[tuple[float, float], ...] = (
+    FARM_PLANT_SELECTED_PLOT_DROP_PTS
+)
+
+
+def parse_topleft_crop_bar(lines: list[OcrLine]) -> dict[str, int]:
+    """解析点开农田后左上角头像下方自动切换的农作物库存栏（按行槽位映射到 canonical 顺序）。"""
+    counts, _full_flags = parse_topleft_crop_bar_with_full_flags(None, lines)
+    return counts
+
+
+def _extract_farm_plant_ocr_snapshot(
+    parsed: Mapping[str, Any],
+    seed_item: str,
+) -> tuple[int | None, int | None, bool]:
+    """提取农田播种前后对比所需的 3 路 OCR 观测状态（种子余量、空地数、种植提示态）。"""
+    seed_ocr = parsed.get("seed_stock", {}).get(seed_item)
+    empty_ocr = (
+        int(parsed["empty_plots"]) if parsed.get("empty_m") is not None else None
+    )
+    is_plant_prompt = bool(parsed.get("is_live_plant_prompt", False))
+    return seed_ocr, empty_ocr, is_plant_prompt
+
+
+def _filter_pre_probe_locked_points(
+    hud_frame_bgr: np.ndarray | None,
+    probe_pts: Sequence[tuple[float, float]],
+) -> tuple[list[tuple[int, tuple[float, float]]], int]:
+    """在探查前按未解锁田块静态特征（资源消耗胶囊 + 半透明灰蓝本体）过滤明显未解锁田。"""
+    if hud_frame_bgr is None or hud_frame_bgr.ndim != 3 or hud_frame_bgr.size == 0:
+        return [(idx, pt) for idx, pt in enumerate(probe_pts)], 0
+
+    fh, fw = hud_frame_bgr.shape[:2]
+    body_flags: list[bool] = []
+    capsule_flags: list[bool] = []
+    for pt in probe_pts:
+        body_flags.append(is_locked_farm_plot_body(hud_frame_bgr, pt))
+        cx, cy = int(round(pt[0])), int(round(pt[1]))
+        cap_roi = (max(0, cx - 70), max(0, cy - 90), min(fw, cx + 70), min(fh, cy + 20))
+        capsule_flags.append(has_locked_plot_cost_capsules(hud_frame_bgr, cap_roi))
+
+    # 若纯单色合成测试帧导致全部点同时命中低饱和度，则仅依据高置信度资源胶囊过滤，避免误杀全点
+    all_body_locked = all(body_flags) and not any(capsule_flags)
+    candidates: list[tuple[int, tuple[float, float]]] = []
+    skipped = 0
+    for idx, pt in enumerate(probe_pts):
+        is_locked = capsule_flags[idx] or (body_flags[idx] and not all_body_locked)
+        if is_locked:
+            skipped += 1
+        else:
+            candidates.append((idx, pt))
+    return candidates, skipped
+
+
+def _is_acceptable_replant_panel(parsed: Mapping[str, Any]) -> bool:
+    """判定当前农田面板是否为空耕地可播种态（排除生长中加速态与仅收割态）。"""
+    if parsed.get("is_locked_plot_panel") or parsed.get("is_growing_plot_panel"):
+        return False
+    if parsed.get("is_live_plant_prompt"):
+        return True
+    if parsed.get("empty_m") is not None and int(parsed.get("empty_plots", 0)) > 0:
+        return True
+    if (
+        parsed.get("verified")
+        and parsed.get("seed_stock")
+        and not parsed.get("is_live_harvest_prompt")
+    ):
+        return True
+    return False
+
+
+def _parse_growing_plot_info(header_text: str) -> tuple[str, int]:
+    """从生长中田块面板标题（如 `胡萝卜 49分26秒 加速`）提取作物名与剩余生长秒数。"""
+    txt = str(header_text or "").strip()
+    crop_found = ""
+    for c_name in CANONICAL_CROP_ORDER:
+        if c_name in txt:
+            crop_found = c_name
+            break
+    rem_s = parse_duration_seconds(txt) if txt else 0
+    if rem_s > FARM_MAX_VALID_MATURE_REMAINING_S:
+        rem_s = 0
+    return crop_found, max(0, int(rem_s))
+
+
+def _are_all_unlocked_crops_physically_full(
+    crop_stock: Mapping[str, int],
+    crop_full_flags: Mapping[str, bool],
+    *,
+    dynamic_crop_cap: int,
+    unlocked_seeds: Collection[str] | None = None,
+) -> bool:
+    """判定全部已解锁农作物是否均已物理满仓（红条满仓 或 物理库存 >= 动态满仓上限）。"""
+    observed_crops: set[str] = {
+        str(k).strip() for k in crop_stock.keys() if str(k).strip()
+    } | {str(k).strip() for k in crop_full_flags.keys() if str(k).strip()}
+    if not observed_crops:
+        return False
+
+    if unlocked_seeds:
+        unlocked_crops = {
+            strip_seed_suffix(s) for s in unlocked_seeds if str(s).strip()
+        }
+        if unlocked_crops and not unlocked_crops.issubset(observed_crops):
+            return False
+        check_crops = unlocked_crops | observed_crops
+    else:
+        check_crops = observed_crops
+
+    return bool(check_crops) and all(
+        judge_crop_full(
+            crop_name,
+            crop_owned=int(crop_stock.get(crop_name, 0)),
+            red_bar_full=crop_full_flags,
+            crop_cap=dynamic_crop_cap,
+        )
+        for crop_name in check_crops
+    )
+
+
+def _any_crop_full_blocking_harvest(
+    crop_stock: Mapping[str, int],
+    crop_full_flags: Mapping[str, bool],
+    farm_plots: Mapping[str, Any],
+    dynamic_crop_cap: int,
+) -> bool:
+    """判定熟田收割零增量是否由农作物满仓引起（红条满仓或达动态上限，静默容错不误降级）。"""
+    if any(bool(v) for v in crop_full_flags.values()):
+        return True
+    planted_crops: set[str] = set()
+    if isinstance(farm_plots, Mapping):
+        for entry in farm_plots.values():
+            if isinstance(entry, Mapping):
+                cname = str(entry.get("crop", "") or "").strip()
+                if cname:
+                    planted_crops.add(cname)
+    check_crops = planted_crops if planted_crops else set(crop_stock.keys())
+    for crop_name in check_crops:
+        if crop_name in crop_stock and judge_crop_full(
+            crop_name,
+            crop_owned=int(crop_stock.get(crop_name, 0)),
+            red_bar_full=crop_full_flags,
+            crop_cap=dynamic_crop_cap,
+        ):
+            return True
+    return False
+
 __all__ = [
+    "FARM_MAX_COLUMNS",
+    "FARM_NEIGHBOR_NE_PT",
+    "FARM_NEIGHBOR_NW_PT",
+    "FARM_NEIGHBOR_SW_PT",
+    "FARM_PLOT1_ANCHOR_PT",
+    "FARM_PLOTS_PER_COLUMN",
+    "FARM_PLOT_TARGET_PTS",
+    "FARM_POST_PLANT_NEIGHBOR_PROBE_PTS",
+    "FARM_SEED_BAG_PTS",
+    "_any_crop_full_blocking_harvest",
+    "_are_all_unlocked_crops_physically_full",
+    "_extract_farm_plant_ocr_snapshot",
+    "_filter_pre_probe_locked_points",
+    "_is_acceptable_replant_panel",
+    "_parse_growing_plot_info",
+    "is_growing_plot_text",
+    "parse_topleft_crop_bar",
     "CROP_BAR_ROW0_BY2",
     "CROP_BAR_ROW_STEP_Y",
     "CropBarRow",

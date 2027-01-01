@@ -840,18 +840,20 @@ def test_standards2_seed_factory_produce_honors_no_change_limit_hit() -> None:
 
 
 def test_standards2_farm_and_seed_factory_are_fully_decoupled() -> None:
-    """_seed_factory.py 已彻底移除，farm.py 零导入选种厂或兄弟工厂模块。"""
+    """_seed_factory.py 已彻底移除，farm/ 子包零导入选种厂或兄弟工厂模块。"""
     assert not Path("backend/engine/modules/island/_seed_factory.py").exists()
-    farm_src = Path("backend/engine/modules/island/farm.py").read_text(encoding="utf-8")
-    tree = ast.parse(farm_src)
+    farm_dir = Path("backend/engine/modules/island/farm")
+    assert farm_dir.is_dir()
     forbidden: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module in (
-            "backend.engine.modules.island._seed_factory",
-            "backend.engine.modules.island.factory",
-        ):
-            forbidden.append(node.module)
-    assert forbidden == [], f"检测到 farm.py 违规导入工厂/选种厂模块: {forbidden}"
+    for farm_py in sorted(farm_dir.rglob("*.py")):
+        tree = ast.parse(farm_py.read_text(encoding="utf-8"), filename=str(farm_py))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module in (
+                "backend.engine.modules.island._seed_factory",
+                "backend.engine.modules.island.factory",
+            ):
+                forbidden.append(f"{farm_py.name}:{node.module}")
+    assert forbidden == [], f"检测到 farm/ 违规导入工厂/选种厂模块: {forbidden}"
 
 
 # ===========================================================================

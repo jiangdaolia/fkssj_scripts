@@ -546,8 +546,7 @@ def test_ast_guard_farm_and_gather_decoupled_from_legacy_ledger_requests_and_res
     """静态 AST 守护：确保 farm.py 与 gather/* 不再出现旧资源请求、waiting_resource、预留与缺口读写。"""
     repo_root = Path(__file__).resolve().parents[1]
 
-    farm_path = repo_root / "backend/engine/modules/island/farm.py"
-    farm_tree = ast.parse(farm_path.read_text(encoding="utf-8"))
+    farm_dir = repo_root / "backend/engine/modules/island/farm"
     farm_forbidden_attrs = {
         "submit_resource_request",
         "revoke_resource_request",
@@ -557,12 +556,15 @@ def test_ast_guard_farm_and_gather_decoupled_from_legacy_ledger_requests_and_res
         "total_reserved",
         "farm_crop_gaps",
     }
-    farm_hits = [
-        node.attr
-        for node in ast.walk(farm_tree)
-        if isinstance(node, ast.Attribute) and node.attr in farm_forbidden_attrs
-    ]
-    assert farm_hits == [], f"farm.py 残留旧账本/阻塞调用: {farm_hits}"
+    farm_hits: list[str] = []
+    for farm_py in sorted(farm_dir.rglob("*.py")):
+        farm_tree = ast.parse(farm_py.read_text(encoding="utf-8"))
+        farm_hits.extend(
+            f"{farm_py.name}:{node.attr}"
+            for node in ast.walk(farm_tree)
+            if isinstance(node, ast.Attribute) and node.attr in farm_forbidden_attrs
+        )
+    assert farm_hits == [], f"farm/ 残留旧账本/阻塞调用: {farm_hits}"
 
     gather_dir = repo_root / "backend/engine/modules/island/gather"
     gather_forbidden_names = {
