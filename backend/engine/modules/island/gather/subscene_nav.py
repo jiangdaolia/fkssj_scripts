@@ -792,8 +792,16 @@ async def exit_gather_subscene_to_clean_hud(
         exit_settle_s=exit_settle_s,
     )
 
+    verify_on_return = True
+    getter = getattr(ctx, "get_module_param", None)
+    if callable(getter):
+        raw_verify = getter("island.gather.verify_hud_on_return")
+        if raw_verify is not None:
+            verify_on_return = bool(raw_verify)
+    elif hasattr(ctx, "verify_hud_on_gather_return"):
+        verify_on_return = bool(getattr(ctx, "verify_hud_on_gather_return"))
     clean_hud_frame: CapturedFrame
-    if ctx.verify_hud_on_gather_return and ctx.safety is not None:
+    if verify_on_return and ctx.safety is not None:
         hud_ok, breaker = await ctx.safety.resolve_connectivity_and_hud(
             desired_config=ctx.desired_config,
             in_go_get_context=in_go_get_context,

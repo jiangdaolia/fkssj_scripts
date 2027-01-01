@@ -874,7 +874,7 @@ async def test_post_factory_gather_refreshes_hud_and_only_enters_subscenes_below
         scheduler_config=RealSchedulerConfig.for_single_module_loop(
             startup_delay_s=0.0,
             resume_delay_s=0.0,
-            gather_poll_interval_s=0.01,
+            module_params={"island.gather.poll_interval_s": 0.01},
         ),
         display_sleep_guard=NoopDisplaySleepGuard(),
     )

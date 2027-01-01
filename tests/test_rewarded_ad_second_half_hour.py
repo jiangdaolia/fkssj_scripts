@@ -196,7 +196,7 @@ async def test_recheck_and_ledger_cooldowns_align_to_second_half_hour() -> None:
             day_key="2026-12-27",
             now_ms=t_1450 + 5_000,
             desired_config=cfg,
-            rewarded_ad_ledger=ledger,
+            module_services={"welfare.rewarded_ad.ledger": ledger},
         )
     )
     assert elig_15m.status is TaskEligibilityStatus.WAITING_SCHEDULE
@@ -215,7 +215,7 @@ async def test_recheck_and_ledger_cooldowns_align_to_second_half_hour() -> None:
             day_key="2026-12-27",
             now_ms=t_1440 + 5_000,
             desired_config=cfg,
-            rewarded_ad_ledger=ledger_pool,
+            module_services={"welfare.rewarded_ad.ledger": ledger_pool},
         )
     )
     assert elig_pool.status is TaskEligibilityStatus.WAITING_SCHEDULE
@@ -231,7 +231,7 @@ async def test_recheck_and_ledger_cooldowns_align_to_second_half_hour() -> None:
             day_key="2026-12-27",
             now_ms=t_1435 + 1_000,
             desired_config=cfg,
-            rewarded_ad_ledger=ledger_keep,
+            module_services={"welfare.rewarded_ad.ledger": ledger_keep},
         )
     )
     assert elig_keep.wake_at_ms == t_1435 + AD_UNAVAILABLE_TASK_COOLDOWN_MS
@@ -300,7 +300,7 @@ async def test_ad_shop_stops_before_next_ad_when_crossing_into_first_half_hour_a
     ctx = TaskExecutionContext.standalone(
         ports=bundle.ports,
         desired_config=cfg,
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-cross-hour"),
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-cross-hour")},
     )
     draft = await WelfareAdShopClaimTask(player_factory=lambda _c: _ClockAdvancingPlayer()).execute(
         ctx,
@@ -343,7 +343,7 @@ async def test_ad_shop_stops_before_next_ad_when_crossing_into_first_half_hour_a
     ctx_m = TaskExecutionContext.standalone(
         ports=bundle_m.ports,
         desired_config=cfg_single,
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-manual-fh"),
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-manual-fh")},
     )
     ctx_m.set_output(SCHEDULER_MANUAL_TRIGGER_OUTPUT_KEY, True)
     draft_m = await WelfareAdShopClaimTask(player_factory=lambda _c: _ManualPlayer()).execute(
@@ -397,7 +397,7 @@ async def test_scheduler_schedules_all_five_rewarded_ads_for_half_past_hour() ->
     ctx = TaskExecutionContext.standalone(
         desired_config=_all_ads_enabled_config(),
         clock_fn=lambda: now_box[0],
-        rewarded_ad_ledger=sched.rewarded_ad_ledger,
+        module_services={"welfare.rewarded_ad.ledger": sched.rewarded_ad_ledger},
     )
     await sched.refresh_eligibility(ctx)
 

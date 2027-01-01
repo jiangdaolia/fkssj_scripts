@@ -229,12 +229,6 @@ def _sync_calibration_outputs(
     ctx.set_output("island.basic", stage0_out)
     ctx.set_output("island.basic:calibration", calibration)
 
-    legacy = ctx.as_legacy_cycle_context()
-    if legacy is not None:
-        legacy.day_key = day_key
-        if daily_ledger is not None:
-            legacy.daily_ledger = dict(daily_ledger)
-
 
 class IslandBasicCalibrationTask(BaseAutonomousTask):
     """每日固定减时校准一等自治任务单元（`island.basic:calibration`，ADR-0014）。"""
@@ -676,6 +670,23 @@ class IslandBasicModule(BaseGameplayModule):
 
     def fact_providers(self) -> tuple[HudBaselineFactProvider, ...]:
         return (HudBaselineFactProvider(),)
+
+    def build_role_card_contribution(self, ctx: CycleContext) -> dict[str, Any]:
+        tb = None
+        if ctx.fact_store is not None and hasattr(ctx.fact_store, "get_value"):
+            tb = ctx.fact_store.get_value(FACT_HUD_TOP_BAR)
+        if tb is None:
+            basic_out = ctx.get_module_output("island.basic")
+            if basic_out is not None and hasattr(basic_out, "top_bar"):
+                tb = getattr(basic_out, "top_bar", None)
+        if tb is None:
+            tb = ctx.get_module_output(FACT_HUD_TOP_BAR)
+        return {
+            "level": int(tb.level) if (tb is not None and tb.level is not None) else 0,
+            "powerText": (tb.power_text if (tb and tb.power_text) else "--"),
+            "diamondText": (tb.diamond_text if (tb and tb.diamond_text) else "--"),
+            "goldText": (tb.gold_text if (tb and tb.gold_text) else "--"),
+        }
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()

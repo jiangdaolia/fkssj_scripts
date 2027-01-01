@@ -426,7 +426,7 @@ def test_treasure_loot_persist_state_against_real_engine_sink(tmp_path: Path) ->
     )
 
     card = build_treasure_loot_card(
-        ctx.as_legacy_cycle_context(),
+        ctx,
         module_id=WORLD_TREASURE_LOOT_MODULE_ID,
         result=None,
         enabled=True,
@@ -1378,7 +1378,9 @@ def test_treasure_loot_default_tier_is_p0_and_manual_trigger_preempts_same_tier(
                 _DummyTask("dummy.preempt:p2", PriorityTier.P2),
             )
 
-    reg = ModuleRegistry([_DummyMod()])
+    from backend.engine.modules.city_war.task import CityWarModule
+
+    reg = ModuleRegistry([_DummyMod(), CityWarModule()])
     now_ms = int(datetime(2026, 12, 27, 13, 15, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
     cw_cfg = {
         "world": {

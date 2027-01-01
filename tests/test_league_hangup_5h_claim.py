@@ -58,26 +58,7 @@ from backend.engine.core.contracts import (
     select_earliest_wakeup,
 )
 from backend.engine.core.loop_policy import (
-    ANTIQUE_CORE_ALLOWED_MODULE_IDS,
-    ARENA_ALLOWED_MODULE_IDS,
-    BUILDING_BUBBLES_ALLOWED_TASK_IDS,
-    CITY_WAR_ALLOWED_MODULE_IDS,
-    CORE_ECONOMY_ALLOWED_MODULE_IDS,
-    DAILY_TASKS_ALLOWED_TASK_IDS,
-    EQUIP_ALLOWED_MODULE_IDS,
-    FLOATER_ALLOWED_MODULE_IDS,
-    FREE_RECRUIT_ALLOWED_MODULE_IDS,
-    HERO_GROWTH_ALLOWED_MODULE_IDS,
-    HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
-    MUSEUM_ALLOWED_MODULE_IDS,
-    ORDER_MODULES_ALLOWED_MODULE_IDS,
-    PET_BREED_ALLOWED_MODULE_IDS,
-    RADAR_ALLOWED_MODULE_IDS,
-    REWARDED_AD_ALLOWED_MODULE_IDS,
-    STAGE_AFK_ALLOWED_TASK_IDS,
-    TREASURE_LOOT_ALLOWED_MODULE_IDS,
-    TRIAL_ALLOWED_MODULE_IDS,
     build_single_module_loop_policy,
 )
 from backend.store.database import StateStore
@@ -477,40 +458,20 @@ def test_app_default_single_module_policy_allows_battle_league_and_marks_partial
     assert isinstance(real_eng, RealExecutionEngine)
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
-    assert policy.allowed_module_ids == (
-        *CORE_ECONOMY_ALLOWED_MODULE_IDS,
-        *REWARDED_AD_ALLOWED_MODULE_IDS,
-        *MUSEUM_ALLOWED_MODULE_IDS,
-        *EQUIP_ALLOWED_MODULE_IDS,
-        *PET_BREED_ALLOWED_MODULE_IDS,
-        *TREASURE_LOOT_ALLOWED_MODULE_IDS,
-        *FREE_RECRUIT_ALLOWED_MODULE_IDS,
-        *ANTIQUE_CORE_ALLOWED_MODULE_IDS,
-        *HERO_GROWTH_ALLOWED_MODULE_IDS,
-        *LEAGUE_ALLOWED_MODULE_IDS,
-        *ARENA_ALLOWED_MODULE_IDS,
-        *HOMELAND_ALLOWED_MODULE_IDS,
-        *RADAR_ALLOWED_MODULE_IDS,
-        *FLOATER_ALLOWED_MODULE_IDS,
-        *CITY_WAR_ALLOWED_MODULE_IDS,
-        *TRIAL_ALLOWED_MODULE_IDS,
-        *ORDER_MODULES_ALLOWED_MODULE_IDS,
-    )
-    assert policy.allowed_task_ids == (
-        *STAGE_AFK_ALLOWED_TASK_IDS,
-        *DAILY_TASKS_ALLOWED_TASK_IDS,
-        *BUILDING_BUBBLES_ALLOWED_TASK_IDS,
-    )
+    assert policy.allowed_module_ids == ()
+    assert policy.allowed_task_ids == ()
     assert policy.is_task_allowed(LEAGUE_MODULE_ID, LEAGUE_HANGUP_TASK_ID) is True
+    assert policy.is_task_allowed("island.building", "island.building:collector") is False
 
     reg = build_default_module_registry()
     assert LEAGUE_MODULE_ID in reg
     assert real_eng.get_capabilities()[LEAGUE_MODULE_ID] == "partial"
 
-    pure_cfg = RealSchedulerConfig.for_single_module_loop()
+    pure_cfg = RealSchedulerConfig.for_single_module_loop(
+        excluded_module_ids=(LEAGUE_MODULE_ID,)
+    )
     assert pure_cfg.cycle_loop_policy is not None
-    assert pure_cfg.cycle_loop_policy.allowed_module_ids == CORE_ECONOMY_ALLOWED_MODULE_IDS
-    assert LEAGUE_MODULE_ID not in pure_cfg.cycle_loop_policy.allowed_module_ids
+    assert pure_cfg.cycle_loop_policy.is_module_allowed(LEAGUE_MODULE_ID) is False
 
 
 @pytest.mark.parametrize(
@@ -810,7 +771,7 @@ def test_real_engine_league_wakeup_respects_policy_paused_and_degraded(tmp_path:
     sink = EngineSink(store_db)
     eng_allowed = RealExecutionEngine(
         sink=sink,
-        scheduler_config=RealSchedulerConfig.for_single_module_loop(include_league=True),
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(),
     )
     ctx_on = CycleContext(
         account_id=account_id,
@@ -873,7 +834,9 @@ def test_real_engine_league_wakeup_respects_policy_paused_and_degraded(tmp_path:
 
     eng_pure = RealExecutionEngine(
         sink=EngineSink(store_db),
-        scheduler_config=RealSchedulerConfig.for_single_module_loop(include_league=False),
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(
+            excluded_module_ids=(LEAGUE_MODULE_ID,)
+        ),
     )
     assert _collect_hangup_wake(eng_pure, _FakeSession(ctx_on)) is None
 

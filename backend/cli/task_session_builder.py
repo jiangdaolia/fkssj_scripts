@@ -546,9 +546,13 @@ class StandaloneTaskSessionBuilder:
         from backend.engine.factory_progress_bridge import (
             build_factory_progress_consumer,
             init_factory_progress_store,
+            set_factory_progress_store,
         )
         from backend.engine.protocol import EngineSink
-        from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
+        from backend.engine.rewarded_ad_ledger import (
+            REWARDED_AD_LEDGER_SERVICE_KEY,
+            RewardedAdSessionLedger,
+        )
         from backend.engine.safety_runtime import SafetyRuntime
         from backend.engine.scheduling_projector import project_scheduling_config
         from backend.vision.artifacts import (
@@ -665,7 +669,9 @@ class StandaloneTaskSessionBuilder:
                 pending_redeem_codes=pending_codes,
                 clock_fn=lambda: int(active_ports.clock.now_ms()),
                 window_title=window_title,
-                rewarded_ad_ledger=rewarded_ad_ledger,
+                module_services={
+                    REWARDED_AD_LEDGER_SERVICE_KEY: rewarded_ad_ledger,
+                },
             )
 
             factory_progress_store = init_factory_progress_store(
@@ -678,7 +684,7 @@ class StandaloneTaskSessionBuilder:
                     and not self._config.dry_run
                 ),
             )
-            task_ctx.factory_progress_store = factory_progress_store
+            set_factory_progress_store(task_ctx, factory_progress_store)
             ledger.bind_factory_progress_consumer(build_factory_progress_consumer(task_ctx))
 
             runner = StandaloneTaskRunner(registry=active_registry)

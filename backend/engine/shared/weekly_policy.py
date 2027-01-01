@@ -746,14 +746,6 @@ async def persist_module_daily_state(
             )
             ctx.day_key = day_key
             ctx.daily_ledger = refreshed
-            legacy = (
-                ctx.as_legacy_cycle_context()
-                if hasattr(ctx, "as_legacy_cycle_context")
-                else None
-            )
-            if legacy is not None:
-                legacy.day_key = day_key
-                legacy.daily_ledger = dict(refreshed)
             return
 
     if hasattr(ctx, "update_module_daily_state"):
@@ -1147,14 +1139,6 @@ async def persist_module_cooldowns(
     mod_cds[module_id] = cur_mod_cd
     updated_rt["moduleCooldowns"] = mod_cds
     ctx.runtime_state = updated_rt
-
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
 
     if hasattr(ctx, "update_module_cooldowns"):
         sink = getattr(ctx, "sink", None)

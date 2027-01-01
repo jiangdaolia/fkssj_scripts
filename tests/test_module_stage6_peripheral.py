@@ -164,7 +164,7 @@ async def _run_flat_guarded_round(
             ),
             registered_module_ids=registry.module_ids,
         )
-        ctx.floater_scan_frames = floater_scan_frames
+        ctx.set_module_param("island.floater.scan_frames", floater_scan_frames)
         ctx.ledger = ledger
         await sched.hydrate(ctx)
         steps = await sched.drain_until_quiescent(ctx)

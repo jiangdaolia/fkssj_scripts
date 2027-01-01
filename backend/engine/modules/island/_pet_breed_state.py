@@ -370,14 +370,6 @@ async def persist_pet_breed_state(
             )
             ctx.day_key = today
             ctx.daily_ledger = refreshed_ledger
-            legacy_for_ledger = (
-                ctx.as_legacy_cycle_context()
-                if hasattr(ctx, "as_legacy_cycle_context")
-                else None
-            )
-            if legacy_for_ledger is not None:
-                legacy_for_ledger.day_key = today
-                legacy_for_ledger.daily_ledger = dict(refreshed_ledger)
         else:
             ledger = dict(getattr(ctx, "daily_ledger", None) or {})
             ledger["dayKey"] = today

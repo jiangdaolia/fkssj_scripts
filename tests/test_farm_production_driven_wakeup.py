@@ -89,7 +89,7 @@ def test_combined_shortest_wakeup_picks_min_of_factory_and_farm() -> None:
             runtime_state=rt,
         )
         if factory_ms is not None:
-            ctx.factory_progress_state = AccountFactoryProgressState(
+            ctx.set_module_service("island.factory.progress_state", AccountFactoryProgressState(
                 account_id=1,
                 daily=FactoryDailyCalibration(day_key="2026-12-22"),
                 dynamic=FactoryDynamicProgress(
@@ -105,14 +105,18 @@ def test_combined_shortest_wakeup_picks_min_of_factory_and_farm() -> None:
                         )
                     },
                 ),
-            )
+            ))
         view = WakeupQueryView.from_context(
             ctx,
             now_ms=now,
             cycle_loop_policy=shortest_policy,
             independent_module_loops=False,
             anchor_stage_completed_at_ms=anchor_done_ms,
-            farm_stage_completed_at_ms=farm_done_ms,
+            task_completed_at_ms=(
+                {"island.farm:replant": farm_done_ms}
+                if farm_done_ms is not None
+                else {}
+            ),
         )
         winner = select_earliest_wakeup(
             [factory_mod.resolve_next_wakeup(view), farm_mod.resolve_next_wakeup(view)]
@@ -352,7 +356,7 @@ def test_real_engine_quiescent_cooldown_honors_farm_earliest_mature(tmp_path: Pa
         modular_ctx=ctx,
         scheduler=None,
         anchor_stage_completed_at_ms=now - 5_000,
-        farm_stage_completed_at_ms=now - 10_000,
+        task_completed_at_ms={"island.farm:replant": now - 10_000},
     )
 
     _tier, _wmin, _wmax, _treg, wake_at, _wkind = engine._compute_quiescent_cooldown_window(
@@ -453,7 +457,7 @@ def test_real_engine_decouples_farm_cycle_from_factory_5min_floor(tmp_path: Path
         modular_ctx=ctx,
         scheduler=None,
         anchor_stage_completed_at_ms=t0 + 240_000,
-        farm_stage_completed_at_ms=t0 + 240_000,
+        task_completed_at_ms={"island.farm:replant": t0 + 240_000},
     )
     _tier, _wmin, _wmax, _treg, wake_at, _wkind = engine._compute_quiescent_cooldown_window(
         session, now_ms=t0 + 240_000  # type: ignore[arg-type]

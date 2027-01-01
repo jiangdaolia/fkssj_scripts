@@ -45,6 +45,7 @@ from backend.engine.rewarded_ad_ledger import (
     WAVE_AD_BUDGET_EXHAUSTED_REASON,
     RewardedAdSessionLedger,
     extract_rewarded_ad_config,
+    get_rewarded_ad_ledger,
 )
 from backend.engine.shared.rewarded_ad import (
     build_guarded_rewarded_ad_card,
@@ -403,7 +404,7 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
         return RewardedAdPlayerService(require_ports(ctx))
 
     def _get_ledger(self, ctx: TaskExecutionContext) -> RewardedAdSessionLedger | None:
-        ledger = getattr(ctx, "rewarded_ad_ledger", None)
+        ledger = get_rewarded_ad_ledger(ctx)
         return ledger if isinstance(ledger, RewardedAdSessionLedger) else None
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:

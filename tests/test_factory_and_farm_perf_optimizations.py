@@ -342,12 +342,12 @@ def test_produce_warm_pass_through_skips_slot1_drain_and_uses_fine_tail_drain() 
         },
         last_full_calibration_ms=now_ms - 60_000,
     )
-    harness.ctx.factory_progress_state = AccountFactoryProgressState(
+    harness.ctx.set_module_service("island.factory.progress_state", AccountFactoryProgressState(
         account_id=harness.ctx.account_id,
         daily=daily,
         dynamic=dyn,
         permanent=FactoryPermanentCalibration(permanent_instant_items={"淡水", "木板"}),
-    )
+    ))
 
     clock = harness.bundle.clock
     equip_frame = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(72, 72, 72))

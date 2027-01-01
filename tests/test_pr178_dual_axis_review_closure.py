@@ -285,7 +285,7 @@ async def test_spec3_executor_failed_timeout_zero_click_withdraw_then_exit_gate_
     ctx = TaskExecutionContext.standalone(
         ports=bundle.ports,
         desired_config=cfg,
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-e2e-timeout"),
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-e2e-timeout")},
     )
     report = await TaskPipelineExecutor().run_task_unit(mod.task_units()[0], ctx)
     assert report.outcome.status is TaskOutcomeStatus.DEGRADED
@@ -491,8 +491,8 @@ async def test_spec6_non_sparse_task_priorities_fair_rotation_and_cross_tier_pre
             )
 
         def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
-            if view.rewarded_ad_ledger is not None:
-                blk = view.rewarded_ad_ledger.check_task_eligibility(
+            if view.get_module_service("welfare.rewarded_ad.ledger") is not None:
+                blk = view.get_module_service("welfare.rewarded_ad.ledger").check_task_eligibility(
                     self.descriptor.task_id,
                     now_ms=view.now_ms,
                     desired_config=view.desired_config,
@@ -572,7 +572,7 @@ async def test_spec6_non_sparse_task_priorities_fair_rotation_and_cross_tier_pre
         now_ms_override=now_holder["ms"],
         registered_module_ids=reg.module_ids,
     )
-    ctx.rewarded_ad_ledger = ad_ledger
+    ctx.set_module_service("welfare.rewarded_ad.ledger", ad_ledger)
 
     sched = TaskScheduler(
         registry=reg,
@@ -830,7 +830,7 @@ def test_standards_all_5_ad_tasks_min_cooldown_and_guarded_build_card() -> None:
             "battle.trial.adSweep": {"nextDueAt": earlier_due_ms},
             "battle.stage.adAfk": {"nextDueAt": earlier_due_ms},
         },
-        rewarded_ad_ledger=ad_ledger,
+        module_services={"welfare.rewarded_ad.ledger": ad_ledger},
     )
     for unit in (BattleTrialAdSweepTask(), BattleStageAdAfkClaimTask()):
         elig = unit.evaluate_eligibility(view)

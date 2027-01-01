@@ -592,7 +592,7 @@ def test_island_farm_resolve_next_wakeup_matches_legacy_all_modes() -> None:
             now_ms=now_ms,
             cycle_loop_policy=shortest_policy,
             independent_module_loops=False,
-            farm_stage_completed_at_ms=stage_done,
+            task_completed_at_ms={"island.farm:replant": stage_done},
         )
     )
     assert cand_due is not None
@@ -672,7 +672,7 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
 
     # 1. 默认分支（policy=None）：过滤禁用建筑（别名规范化）与降级建筑，且不截断 45 分钟唤醒
     ctx = _make_ctx(now_ms=now_ms, desired_config=cfg_on)
-    ctx.factory_progress_state = _make_factory_state(
+    ctx.set_module_service("island.factory.progress_state", _make_factory_state(
         now_ms=now_ms,
         buildings={
             "服装作坊": BuildingQueueState(
@@ -694,7 +694,7 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
                 next_claim_at_ms=now_ms + 45 * 60_000,
             ),
         },
-    )
+    ))
     legacy_def = resolve_bridge_factory_claim_ms(
         ctx,
         now_ms=now_ms,
@@ -756,7 +756,7 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
         ),
     ):
         ctx_bad = _make_ctx(now_ms=now_ms, desired_config=cfg_on)
-        ctx_bad.factory_progress_state = state_bad
+        ctx_bad.set_module_service("island.factory.progress_state", state_bad)
         assert resolve_bridge_factory_claim_ms(ctx_bad, now_ms=now_ms) is None
         assert mod.resolve_next_wakeup(
             WakeupQueryView.from_context(ctx_bad, now_ms=now_ms, independent_module_loops=False)
@@ -788,7 +788,7 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
     )
     t_now_4m = now_ms + 240_000
     ctx_floor = _make_ctx(now_ms=t_now_4m, desired_config=cfg_on)
-    ctx_floor.factory_progress_state = _make_factory_state(
+    ctx_floor.set_module_service("island.factory.progress_state", _make_factory_state(
         now_ms=now_ms,
         min_next_visit_at_ms=now_ms + 300_000,
         buildings={
@@ -799,7 +799,7 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
                 next_claim_at_ms=now_ms + 210_000,
             )
         },
-    )
+    ))
     legacy_floor = resolve_bridge_factory_claim_ms(ctx_floor, now_ms=t_now_4m)
     cand_floor = mod.resolve_next_wakeup(
         WakeupQueryView.from_context(
@@ -817,7 +817,7 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
     # 5. use_shortest_production_wakeup=True：采补阶段期间刚到期 -> factory_due_now + allow_immediate=True
     anchor_done = now_ms - 60_000
     ctx_imm = _make_ctx(now_ms=now_ms, desired_config=cfg_on)
-    ctx_imm.factory_progress_state = _make_factory_state(
+    ctx_imm.set_module_service("island.factory.progress_state", _make_factory_state(
         now_ms=anchor_done,
         buildings={
             "材料厂": BuildingQueueState(
@@ -827,7 +827,7 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
                 next_claim_at_ms=now_ms - 30_000,
             )
         },
-    )
+    ))
     assert resolve_bridge_factory_claim_ms(ctx_imm, now_ms=anchor_done) == now_ms - 30_000
     cand_imm = mod.resolve_next_wakeup(
         WakeupQueryView.from_context(
@@ -870,7 +870,7 @@ def test_island_factory_resolve_next_wakeup_matches_legacy_all_modes() -> None:
 
     # 7. 关闭 / 暂停 / 降级 / 策略白名单阻断 -> None
     ctx_off = _make_ctx(now_ms=now_ms, desired_config=cfg_off)
-    ctx_off.factory_progress_state = ctx.factory_progress_state
+    ctx_off.set_module_service("island.factory.progress_state", ctx.get_module_service("island.factory.progress_state"))
     assert mod.resolve_next_wakeup(WakeupQueryView.from_context(ctx_off, now_ms=now_ms)) is None
     assert mod.resolve_next_wakeup(
         WakeupQueryView.from_context(ctx, now_ms=now_ms, paused_task_ids=("island.factory:produce",))
@@ -934,7 +934,7 @@ def test_all_eight_island_modules_aggregate_min_and_farm_output_precedence() -> 
         },
     }
     ctx = _make_ctx(now_ms=now_ms, desired_config=cfg, runtime_state=rt)
-    ctx.factory_progress_state = _make_factory_state(
+    ctx.set_module_service("island.factory.progress_state", _make_factory_state(
         now_ms=now_ms,
         buildings={
             "材料厂": BuildingQueueState(
@@ -944,7 +944,7 @@ def test_all_eight_island_modules_aggregate_min_and_farm_output_precedence() -> 
                 next_claim_at_ms=now_ms + 240_000,
             )
         },
-    )
+    ))
     modules = (
         IslandFactoryModule(),
         IslandFarmModule(),

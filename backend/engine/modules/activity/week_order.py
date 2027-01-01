@@ -177,13 +177,6 @@ def _save_runtime_snapshot(
     updated_rt = dict(ctx.runtime_state)
     updated_rt[WEEK_ORDER_RUNTIME_SNAPSHOT_KEY] = result.to_snapshot_dict()
     ctx.runtime_state = updated_rt
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
 
 
 async def _persist_week_order_cooldown(
@@ -218,13 +211,6 @@ async def _persist_week_order_cooldown(
 
     updated_rt[WEEK_ORDER_RUNTIME_SNAPSHOT_KEY] = result.to_snapshot_dict()
     ctx.runtime_state = updated_rt
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
 
 
 def _submit_settle_s(ctx: TaskExecutionContext) -> float:

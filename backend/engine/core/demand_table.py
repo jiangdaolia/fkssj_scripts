@@ -1134,18 +1134,10 @@ def compute_factory_deducted_demands(
 
 
 def resolve_demand_table(ctx: Any) -> ModuleDemandTable | None:
-    """统一解析当前会话的纯被动 `ModuleDemandTable`（兼容 `TaskExecutionContext` 与 `CycleContext`）。"""
+    """统一解析当前会话的纯被动 `ModuleDemandTable`。"""
     if ctx is None:
         return None
-    table = getattr(ctx, "demand_table", None)
-    if table is not None:
-        return table
-    as_legacy = getattr(ctx, "as_legacy_cycle_context", None)
-    if callable(as_legacy):
-        legacy = as_legacy()
-        if legacy is not None:
-            return getattr(legacy, "demand_table", None)
-    return None
+    return getattr(ctx, "demand_table", None)
 
 
 def resolve_paused_task_ids(ctx: Any) -> tuple[str, ...]:
@@ -1153,31 +1145,22 @@ def resolve_paused_task_ids(ctx: Any) -> tuple[str, ...]:
     if ctx is None:
         return ()
     found: set[str] = set()
-
-    def _collect(source_ctx: Any) -> None:
-        rt = getattr(source_ctx, "runtime_state", None)
-        if isinstance(rt, Mapping):
-            raw_paused = rt.get("pausedTasks")
-            if isinstance(raw_paused, (list, tuple, set, frozenset)):
-                for item in raw_paused:
-                    clean = str(item or "").strip()
-                    if clean:
-                        found.add(clean)
-        get_out = getattr(source_ctx, "get_output", None)
-        if callable(get_out):
-            sched_paused = get_out(SCHEDULER_PAUSED_TASK_IDS_OUTPUT_KEY)
-            if isinstance(sched_paused, (list, tuple, set, frozenset)):
-                for item in sched_paused:
-                    clean = str(item or "").strip()
-                    if clean:
-                        found.add(clean)
-
-    _collect(ctx)
-    as_legacy = getattr(ctx, "as_legacy_cycle_context", None)
-    if callable(as_legacy):
-        legacy = as_legacy()
-        if legacy is not None and legacy is not ctx:
-            _collect(legacy)
+    rt = getattr(ctx, "runtime_state", None)
+    if isinstance(rt, Mapping):
+        raw_paused = rt.get("pausedTasks")
+        if isinstance(raw_paused, (list, tuple, set, frozenset)):
+            for item in raw_paused:
+                clean = str(item or "").strip()
+                if clean:
+                    found.add(clean)
+    get_out = getattr(ctx, "get_output", None)
+    if callable(get_out):
+        sched_paused = get_out(SCHEDULER_PAUSED_TASK_IDS_OUTPUT_KEY)
+        if isinstance(sched_paused, (list, tuple, set, frozenset)):
+            for item in sched_paused:
+                clean = str(item or "").strip()
+                if clean:
+                    found.add(clean)
     return tuple(sorted(found))
 
 

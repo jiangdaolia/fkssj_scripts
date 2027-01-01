@@ -48,7 +48,11 @@ from backend.engine.core.scheduler_policy import (
     resolve_configured_task_priorities,
 )
 from backend.engine.core.time_window import format_shanghai_day
-from backend.engine.rewarded_ad_ledger import extract_external_jump_fault
+from backend.engine.rewarded_ad_ledger import (
+    extract_external_jump_fault,
+    get_rewarded_ad_ledger,
+    set_rewarded_ad_ledger,
+)
 from backend.engine.safety_runtime import (
     CircuitBreakerReport,
     CircuitBreakerTrippedError,
@@ -332,8 +336,8 @@ class TaskScheduler:
 
     def _sync_policy_to_context(self, ctx: CycleContext) -> None:
         policy = self._cycle_loop_policy
-        if policy is not None and hasattr(ctx, "gather_trigger_ratio_threshold"):
-            ctx.gather_trigger_ratio_threshold = policy.gather_trigger_ratio_threshold
+        if policy is not None and getattr(policy, "module_params", None):
+            ctx.update_module_params(policy.module_params)
 
     def bind_fact_store(self, fact_store: FactStore) -> None:
         self._fact_store = fact_store
@@ -454,9 +458,11 @@ class TaskScheduler:
         elif self._fact_store is not ctx.fact_store and isinstance(ctx.fact_store, FactStore):
             self.bind_fact_store(ctx.fact_store)
         if self._rewarded_ad_ledger is not None:
-            ctx.rewarded_ad_ledger = self._rewarded_ad_ledger
-        elif ctx.rewarded_ad_ledger is not None:
-            self.bind_rewarded_ad_ledger(ctx.rewarded_ad_ledger)
+            set_rewarded_ad_ledger(ctx, self._rewarded_ad_ledger)
+        else:
+            ctx_ad_ledger = get_rewarded_ad_ledger(ctx)
+            if ctx_ad_ledger is not None:
+                self.bind_rewarded_ad_ledger(ctx_ad_ledger)
         self._sync_demand_table_to_context(ctx)
 
         self._last_desired_config = ctx.desired_config
@@ -656,9 +662,7 @@ class TaskScheduler:
         ctx: CycleContext | None = None,
     ) -> None:
         self._fact_store.invalidate_for_day(new_day_key)
-        ad_ledger = self._rewarded_ad_ledger or (
-            ctx.rewarded_ad_ledger if ctx is not None else None
-        )
+        ad_ledger = self._rewarded_ad_ledger or get_rewarded_ad_ledger(ctx)
         if ad_ledger is not None and callable(getattr(ad_ledger, "reset_for_day", None)):
             ad_ledger.reset_for_day(new_day_key)
         if ctx is not None:
@@ -667,6 +671,7 @@ class TaskScheduler:
         if demand_table is not None:
             demand_table.clear_all()
             demand_table.ensure_day_key(new_day_key)
+        cleared_degraded_ids: list[str] = []
         for slot in self._slots.values():
             changed_to_ready = False
             if slot.finish_scope is FinishScope.DAILY and slot.finished_day_key != new_day_key:
@@ -677,12 +682,15 @@ class TaskScheduler:
                 slot.degraded = False
                 slot.degraded_reason = ""
                 slot.degraded_day_key = ""
+                cleared_degraded_ids.append(slot.descriptor.task_id)
                 changed_to_ready = True
             if changed_to_ready:
                 st, _ = self._derive_slot_state(slot, now_ms)
                 if st is TaskState.READY:
                     slot.ready_since_ms = now_ms
                     slot.ready_seq = self._next_ready_seq()
+        if ctx is not None and cleared_degraded_ids:
+            self._registry.notify_task_degradation_cleared(ctx, cleared_degraded_ids)
 
     def on_wake_tick(
         self,
@@ -703,9 +711,7 @@ class TaskScheduler:
         if is_regular_wake:
             self._coordinator.reset_baseline_observed()
             self._fact_store.invalidate_scope(FactScope.WAVE)
-            ad_ledger = self._rewarded_ad_ledger or (
-                ctx.rewarded_ad_ledger if ctx is not None else None
-            )
+            ad_ledger = self._rewarded_ad_ledger or get_rewarded_ad_ledger(ctx)
             if ad_ledger is not None and callable(getattr(ad_ledger, "reset_wave_budget", None)):
                 ad_ledger.reset_wave_budget()
             independent = self._is_independent_loop_mode()
@@ -756,9 +762,7 @@ class TaskScheduler:
         excluded = {str(tid).strip() for tid in executed_task_ids if str(tid).strip()}
         self._coordinator.reset_baseline_observed()
         self._fact_store.invalidate_scope(FactScope.WAVE)
-        ad_ledger = self._rewarded_ad_ledger or (
-            ctx.rewarded_ad_ledger if ctx is not None else None
-        )
+        ad_ledger = self._rewarded_ad_ledger or get_rewarded_ad_ledger(ctx)
         if ad_ledger is not None and callable(getattr(ad_ledger, "reset_wave_budget", None)):
             ad_ledger.reset_wave_budget()
         independent = self._is_independent_loop_mode()
@@ -1078,6 +1082,8 @@ class TaskScheduler:
                     slot.ready_seq = self._next_ready_seq()
             if was_deg:
                 cleared.append(tdesc.task_id)
+        if ctx is not None and cleared:
+            self._registry.notify_task_degradation_cleared(ctx, cleared)
         self._sync_fact_dependencies(ts)
         return tuple(cleared)
 
@@ -1149,6 +1155,7 @@ class TaskScheduler:
         if slot.degraded or (ctx is not None and ctx.degradation.is_task_degraded(tdesc.task_id)):
             if ctx is not None:
                 ctx.degradation.clear_task_degraded(tdesc.task_id)
+                self._registry.notify_task_degradation_cleared(ctx, (tdesc.task_id,))
             slot.degraded = False
             slot.degraded_reason = ""
             slot.degraded_day_key = ""
@@ -1202,9 +1209,7 @@ class TaskScheduler:
 
         self._coordinator.reset_baseline_observed()
         self._fact_store.invalidate_scope(FactScope.WAVE)
-        ad_ledger = self._rewarded_ad_ledger or (
-            ctx.rewarded_ad_ledger if ctx is not None else None
-        )
+        ad_ledger = self._rewarded_ad_ledger or get_rewarded_ad_ledger(ctx)
         if ad_ledger is not None and callable(getattr(ad_ledger, "reset_wave_budget", None)):
             ad_ledger.reset_wave_budget()
 
@@ -1226,6 +1231,7 @@ class TaskScheduler:
         if slot.degraded:
             if ctx is not None:
                 ctx.degradation.clear_task_degraded(clean_id)
+                self._registry.notify_task_degradation_cleared(ctx, (clean_id,))
             slot.degraded = False
             slot.degraded_reason = ""
             slot.degraded_day_key = ""
@@ -1249,8 +1255,8 @@ class TaskScheduler:
                 return slot
         return None
 
-    def _is_suppressed_by_city_war(self, task_id: str, now_ms: int) -> bool:
-        return self._policy.is_suppressed_by_city_war(task_id, now_ms)
+    def _is_suppressed_by_exclusive_window(self, task_id: str, now_ms: int) -> bool:
+        return self._policy.is_suppressed_by_exclusive_window(task_id, now_ms)
 
     def _ready_schedulable_slots(self, now_ms: int) -> list[_TaskSlot]:
         self._activate_due_schedules(now_ms)
@@ -1804,8 +1810,8 @@ class TaskScheduler:
             ctx.ledger = self._ledger
         if ctx.fact_store is None:
             ctx.fact_store = self._fact_store
-        if self._rewarded_ad_ledger is not None and ctx.rewarded_ad_ledger is None:
-            ctx.rewarded_ad_ledger = self._rewarded_ad_ledger
+        if self._rewarded_ad_ledger is not None and get_rewarded_ad_ledger(ctx) is None:
+            set_rewarded_ad_ledger(ctx, self._rewarded_ad_ledger)
         self._sync_demand_table_to_context(ctx)
         self._sync_policy_to_context(ctx)
 

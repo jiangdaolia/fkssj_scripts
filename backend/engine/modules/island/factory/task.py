@@ -29,6 +29,9 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.factory_progress_bridge import (
+    get_factory_progress_state,
+    get_factory_progress_store,
+    invalidate_factory_progress_on_human_yield,
     resolve_earliest_factory_claim_ms as _resolve_bridge_factory_claim_ms,
     resolve_factory_progress_state,
 )
@@ -225,11 +228,11 @@ class FactoryProduceTask(BaseAutonomousTask):
                     degraded_buildings=degraded_buildings,
                 )
 
-        f_state = getattr(ctx, "factory_progress_state", None) if ctx is not None else None
+        f_state = get_factory_progress_state(ctx) if ctx is not None else None
         if (
             f_state is None
             and ctx is not None
-            and getattr(ctx, "factory_progress_store", None) is not None
+            and get_factory_progress_store(ctx) is not None
         ):
             f_state = resolve_factory_progress_state(ctx)
         f_dyn = getattr(f_state, "dynamic", None) if f_state is not None else None
@@ -506,6 +509,10 @@ class IslandFactoryModule(BaseGameplayModule):
     def fact_providers(self) -> tuple[HudBaselineFactProvider, ...]:
         return (HudBaselineFactProvider(),)
 
+    def on_human_yield(
+        self, ctx: CycleContext, *, reason: str = "human_yield"
+    ) -> None:
+        invalidate_factory_progress_on_human_yield(ctx, reason=reason)
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         return build_factory_card(ctx)

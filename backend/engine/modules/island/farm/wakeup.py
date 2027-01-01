@@ -766,6 +766,7 @@ def resolve_farm_next_wakeup(
     is_shortest_mode = bool(
         policy is not None and policy.use_shortest_production_wakeup
     )
+    farm_completed_at_ms = view.get_task_completed_at_ms(task_id)
     mature_ms = resolve_earliest_farm_mature_ms(
         view,
         runtime_state=rt_map,
@@ -774,12 +775,12 @@ def resolve_farm_next_wakeup(
     if (
         is_shortest_mode
         and mature_ms is None
-        and view.farm_stage_completed_at_ms is not None
+        and farm_completed_at_ms is not None
     ):
         mature_ms = resolve_earliest_farm_mature_ms(
             view,
             runtime_state=rt_map,
-            now_ms=int(view.farm_stage_completed_at_ms),
+            now_ms=int(farm_completed_at_ms),
         )
     farm_target_ms = compute_farm_wakeup_at_ms(mature_ms)
     if farm_target_ms is None:
@@ -794,8 +795,8 @@ def resolve_farm_next_wakeup(
         )
     if (
         is_shortest_mode
-        and view.farm_stage_completed_at_ms is not None
-        and farm_target_ms > int(view.farm_stage_completed_at_ms)
+        and farm_completed_at_ms is not None
+        and farm_target_ms > int(farm_completed_at_ms)
     ):
         return WakeupCandidate(
             wake_at_ms=now_i,

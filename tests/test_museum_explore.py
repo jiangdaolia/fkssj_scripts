@@ -776,7 +776,9 @@ async def test_museum_explore_runs_after_single_module_loop_and_respects_cooldow
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
 
-    assert policy.allowed_module_ids == (
+    assert policy.allowed_module_ids == ()
+    assert policy.is_module_allowed(MUSEUM_MODULE_ID) is True
+    for expected_mod in (
         *CORE_ECONOMY_ALLOWED_MODULE_IDS,
         *REWARDED_AD_ALLOWED_MODULE_IDS,
         *MUSEUM_ALLOWED_MODULE_IDS,
@@ -794,7 +796,8 @@ async def test_museum_explore_runs_after_single_module_loop_and_respects_cooldow
         *CITY_WAR_ALLOWED_MODULE_IDS,
         *TRIAL_ALLOWED_MODULE_IDS,
         *ORDER_MODULES_ALLOWED_MODULE_IDS,
-    )
+    ):
+        assert policy.is_module_allowed(expected_mod) is True
 
     # 默认注册表与能力投影已点亮 island.museum（partial：实现自动探宝派遣，不含工厂需求源）
     reg = build_default_module_registry()
@@ -802,12 +805,12 @@ async def test_museum_explore_runs_after_single_module_loop_and_respects_cooldow
     caps = real_eng.get_capabilities()
     assert caps[MUSEUM_MODULE_ID] == "partial"
 
-    # 独立策略测试：未显式传入 include_museum 时严格维持纯净基础经济白名单
-    pure_cfg = RealSchedulerConfig.for_single_module_loop()
-    assert pure_cfg.cycle_loop_policy is not None
-    assert (
-        pure_cfg.cycle_loop_policy.allowed_module_ids == CORE_ECONOMY_ALLOWED_MODULE_IDS
+    # 显式排除或子集限制仍可精确屏蔽 island.museum
+    pure_cfg = RealSchedulerConfig.for_single_module_loop(
+        excluded_module_ids=(MUSEUM_MODULE_ID,)
     )
+    assert pure_cfg.cycle_loop_policy is not None
+    assert pure_cfg.cycle_loop_policy.is_module_allowed(MUSEUM_MODULE_ID) is False
 
 
 @pytest.mark.asyncio

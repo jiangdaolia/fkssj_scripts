@@ -877,8 +877,20 @@ class EligibilityView:
     module_cooldowns: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
     facts: Mapping[str, FactRecord] = field(default_factory=dict)
     epoch: str = ""
-    rewarded_ad_ledger: Any = None
-    gather_trigger_ratio_threshold: float | None = None
+    module_params: Mapping[str, Any] = field(default_factory=dict)
+    module_services: Mapping[str, Any] = field(default_factory=dict)
+
+    def get_module_param(self, key: str, default: Any = None) -> Any:
+        clean = str(key or "").strip()
+        if not clean:
+            return default
+        return self.module_params.get(clean, default)
+
+    def get_module_service(self, key: str, default: Any = None) -> Any:
+        clean = str(key or "").strip()
+        if not clean:
+            return default
+        return self.module_services.get(clean, default)
 
     def get_config_slice(self, *keys: str, default: Any = None) -> Any:
         cur: Any = self.desired_config
@@ -957,6 +969,21 @@ class EligibilityView:
                 for k, rec in fact_store.items():
                     if isinstance(rec, FactRecord):
                         facts_map[str(k)] = rec
+        merged_params: dict[str, Any] = {}
+        tuning = getattr(ctx, "tuning", None)
+        if tuning is not None:
+            raw_tuning_params = getattr(tuning, "module_params", None)
+            if isinstance(raw_tuning_params, Mapping):
+                merged_params.update(copy.deepcopy(dict(raw_tuning_params)))
+        raw_ctx_params = getattr(ctx, "module_params", None)
+        if isinstance(raw_ctx_params, Mapping):
+            merged_params.update(copy.deepcopy(dict(raw_ctx_params)))
+        raw_ctx_services = getattr(ctx, "module_services", None)
+        services_map: dict[str, Any] = (
+            {str(k): v for k, v in raw_ctx_services.items() if v is not None}
+            if isinstance(raw_ctx_services, Mapping)
+            else {}
+        )
         return cls(
             account_id=int(getattr(ctx, "account_id", 0)),
             day_key=str(getattr(ctx, "day_key", "")),
@@ -974,8 +1001,8 @@ class EligibilityView:
             module_cooldowns=mod_cds,
             facts=facts_map,
             epoch=str(getattr(ctx, "epoch", "")),
-            rewarded_ad_ledger=getattr(ctx, "rewarded_ad_ledger", None),
-            gather_trigger_ratio_threshold=getattr(ctx, "gather_trigger_ratio_threshold", None),
+            module_params=merged_params,
+            module_services=services_map,
         )
 
 
@@ -987,6 +1014,51 @@ def _normalize_str_frozenset(raw: Iterable[Any] | None) -> frozenset[str]:
     else:
         items = raw
     return frozenset(str(x).strip() for x in items if str(x or "").strip())
+
+
+@dataclass(frozen=True)
+class ExclusiveWindowSpec:
+    """玩法模块在指定时刻声明的独占执行时间窗（替代内核硬编码城战独占判定，ADR-0040）。"""
+
+    owner_module_id: str
+    window_end_ms: int
+    allowed_module_ids: frozenset[str] = field(default_factory=frozenset)
+    allowed_task_ids: frozenset[str] = field(default_factory=frozenset)
+    block_periodic_reload: bool = True
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        clean_owner = str(self.owner_module_id or "").strip()
+        if not clean_owner:
+            raise ValueError("ExclusiveWindowSpec.owner_module_id 不能为空")
+        object.__setattr__(self, "owner_module_id", clean_owner)
+        object.__setattr__(self, "window_end_ms", int(self.window_end_ms))
+        object.__setattr__(
+            self,
+            "allowed_module_ids",
+            _normalize_str_frozenset(self.allowed_module_ids),
+        )
+        object.__setattr__(
+            self,
+            "allowed_task_ids",
+            _normalize_str_frozenset(self.allowed_task_ids),
+        )
+        object.__setattr__(
+            self, "block_periodic_reload", bool(self.block_periodic_reload)
+        )
+        object.__setattr__(self, "reason", str(self.reason or "").strip())
+
+    def allows_task(self, module_id: str, task_id: str) -> bool:
+        clean_mod = str(module_id or "").strip()
+        clean_tid = str(task_id or "").strip()
+        if clean_mod and (
+            clean_mod == self.owner_module_id
+            or clean_mod in self.allowed_module_ids
+        ):
+            return True
+        if clean_tid and clean_tid in self.allowed_task_ids:
+            return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -1090,7 +1162,7 @@ class WakeupQueryView:
     degraded_buildings: frozenset[str] = frozenset()
     independent_module_loops: bool = False
     anchor_stage_completed_at_ms: int | None = None
-    farm_stage_completed_at_ms: int | None = None
+    task_completed_at_ms: Mapping[str, int] = field(default_factory=dict)
     fallback_cooldown_s: float = 300.0
 
     def __post_init__(self) -> None:
@@ -1212,6 +1284,15 @@ class WakeupQueryView:
         clean_name = str(building_name or "").strip()
         return bool(clean_name) and clean_name in self.degraded_buildings
 
+    def get_task_completed_at_ms(self, task_id: str) -> int | None:
+        clean_tid = str(task_id or "").strip()
+        if not clean_tid:
+            return None
+        val = self.task_completed_at_ms.get(clean_tid)
+        if val is None or isinstance(val, bool):
+            return None
+        return int(val)
+
     @classmethod
     def from_context(
         cls,
@@ -1228,7 +1309,7 @@ class WakeupQueryView:
         degraded_buildings: Iterable[str] = (),
         independent_module_loops: bool = False,
         anchor_stage_completed_at_ms: int | None = None,
-        farm_stage_completed_at_ms: int | None = None,
+        task_completed_at_ms: Mapping[str, int] | None = None,
         fallback_cooldown_s: float = 300.0,
     ) -> WakeupQueryView:
         if now_ms is not None:
@@ -1306,7 +1387,11 @@ class WakeupQueryView:
             degraded_buildings=frozenset(degraded_bldgs),
             independent_module_loops=independent_module_loops,
             anchor_stage_completed_at_ms=anchor_stage_completed_at_ms,
-            farm_stage_completed_at_ms=farm_stage_completed_at_ms,
+            task_completed_at_ms={
+                str(k).strip(): int(v)
+                for k, v in (task_completed_at_ms or {}).items()
+                if str(k).strip() and v is not None and not isinstance(v, bool)
+            },
             fallback_cooldown_s=fallback_cooldown_s,
         )
 
@@ -1860,6 +1945,11 @@ class AutonomousTaskUnit(Protocol):
         view: WakeupQueryView,
     ) -> WakeupCandidate | None: ...
 
+    def on_degradation_cleared(
+        self,
+        ctx: TaskExecutionContext,
+    ) -> None: ...
+
     async def enter(
         self,
         ctx: TaskExecutionContext,
@@ -1912,6 +2002,14 @@ class BaseAutonomousTask:
     ) -> WakeupCandidate | None:
         """只读查询本调度任务下一次最早唤醒时刻（默认返回 None，严禁窗口或状态写入副作用）。"""
         _ = view
+        return None
+
+    def on_degradation_cleared(
+        self,
+        ctx: TaskExecutionContext,
+    ) -> None:
+        """任务局部降级解除时的业务内存清理钩子（默认 no-op，按需覆写如重置连续失败计数）。"""
+        _ = ctx
         return None
 
     async def enter(
@@ -1974,10 +2072,35 @@ class GameplayModule(Protocol):
 
     def build_card(self, ctx: CycleContext) -> CardContribution | None: ...
 
+    def build_role_card_contribution(
+        self,
+        ctx: CycleContext,
+    ) -> Mapping[str, Any] | None: ...
+
+    def on_human_yield(
+        self,
+        ctx: CycleContext,
+        *,
+        reason: str = "human_yield",
+    ) -> None: ...
+
+    def on_task_degradation_cleared(
+        self,
+        ctx: CycleContext,
+        *,
+        task_id: str,
+    ) -> None: ...
+
     def resolve_next_wakeup(
         self,
         view: WakeupQueryView,
     ) -> WakeupCandidate | None: ...
+
+    def resolve_exclusive_window(
+        self,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+    ) -> ExclusiveWindowSpec | None: ...
 
 
 class BaseGameplayModule:
@@ -2011,8 +2134,53 @@ class BaseGameplayModule:
         _ = (ctx, clear_ephemeral_schedules)
         return None
 
+    def on_human_yield(
+        self,
+        ctx: CycleContext,
+        *,
+        reason: str = "human_yield",
+    ) -> None:
+        """人工退让或引擎重启清场钩子（默认 no-op，模块可按需覆写以失效动态进度缓存）。"""
+        _ = (ctx, reason)
+        return None
+
+    def on_task_degradation_cleared(
+        self,
+        ctx: CycleContext,
+        *,
+        task_id: str,
+    ) -> None:
+        """任务局部降级恢复清理钩子：默认委托给匹配 `task_id` 的自治任务单元 `on_degradation_cleared(ctx)`。"""
+        clean_tid = str(task_id or "").strip()
+        if not clean_tid:
+            return None
+        for unit in self.task_units():
+            if unit.descriptor.task_id == clean_tid:
+                hook = getattr(unit, "on_degradation_cleared", None)
+                if callable(hook):
+                    hook(ctx)
+                break
+        return None
+
     def build_card(self, ctx: CycleContext) -> CardContribution | None:
         _ = ctx
+        return None
+
+    def build_role_card_contribution(
+        self,
+        ctx: CycleContext,
+    ) -> Mapping[str, Any] | None:
+        """向全局角色卡（`role_card`）贡献本玩法域摘要字段的标准钩子（默认 None）。"""
+        _ = ctx
+        return None
+
+    def resolve_exclusive_window(
+        self,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+    ) -> ExclusiveWindowSpec | None:
+        """只读声明本模块在 `now_ms` 时刻是否处于独占执行时间窗（默认 None）。"""
+        _ = (desired_config, now_ms)
         return None
 
     def resolve_next_wakeup(
@@ -2043,10 +2211,12 @@ class BaseGameplayModule:
 
 @dataclass(frozen=True)
 class CycleLoopPolicy:
-    """通用受控循环调度策略：声明允许运行的模块白名单、单模块独立循环分组、后置条件触发与轮间唤醒策略。"""
+    """通用受控循环调度策略：声明模块全量/排除集或显式白名单、单模块独立循环分组、后置条件触发与轮间唤醒策略。"""
 
     allowed_module_ids: tuple[str, ...] = ()
     allowed_task_ids: tuple[str, ...] = ()
+    excluded_module_ids: tuple[str, ...] = ()
+    excluded_task_ids: tuple[str, ...] = ()
     ordered_task_stages: tuple[tuple[str, ...], ...] = ()
     fallback_cooldown_s: float = 300.0
     use_shortest_production_wakeup: bool = False
@@ -2057,19 +2227,28 @@ class CycleLoopPolicy:
     independent_loop_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
     post_completion_triggers: tuple[tuple[str, tuple[str, ...]], ...] = ()
     post_completion_invalidate_facts: tuple[str, ...] = ()
-    gather_trigger_ratio_threshold: float | None = None
+    module_params: Mapping[str, Any] = field(default_factory=dict)
 
     def is_module_allowed(self, module_id: str) -> bool:
+        clean_mod = str(module_id or "").strip()
+        if clean_mod and clean_mod in self.excluded_module_ids:
+            return False
         if not self.allowed_module_ids and not self.allowed_task_ids:
             return True
-        return str(module_id or "").strip() in self.allowed_module_ids
+        return clean_mod in self.allowed_module_ids
 
     def is_task_allowed(self, module_id: str, task_id: str) -> bool:
+        clean_mod = str(module_id or "").strip()
+        clean_tid = str(task_id or "").strip()
+        if clean_tid and clean_tid in self.excluded_task_ids:
+            return False
+        if clean_mod and clean_mod in self.excluded_module_ids:
+            return False
         if not self.allowed_module_ids and not self.allowed_task_ids:
             return True
-        if self.allowed_module_ids and str(module_id or "").strip() in self.allowed_module_ids:
+        if self.allowed_module_ids and clean_mod in self.allowed_module_ids:
             return True
-        if self.allowed_task_ids and str(task_id or "").strip() in self.allowed_task_ids:
+        if self.allowed_task_ids and clean_tid in self.allowed_task_ids:
             return True
         return False
 
@@ -2143,6 +2322,7 @@ __all__ = [
     "DemandSwitchResolver",
     "EligibilityView",
     "EntryVerificationResult",
+    "ExclusiveWindowSpec",
     "FactProvision",
     "FactRecord",
     "FactRequirement",

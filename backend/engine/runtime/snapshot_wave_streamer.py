@@ -25,6 +25,7 @@ from backend.engine.core import (
 )
 from backend.engine.core.time_window import format_shanghai_day
 from backend.engine.protocol import EngineSink
+from backend.engine.rewarded_ad_ledger import set_rewarded_ad_ledger
 from backend.engine.runtime.session import RealAccountSession
 from backend.engine.scheduling_projector import SchedulingProjection
 from backend.engine.wave_log_tracker import WaveLogTracker
@@ -235,8 +236,9 @@ class SnapshotWaveStreamer:
                 ledger=session.ledger,
                 demand_table=session.demand_table,
                 fact_store=session.fact_store,
-                rewarded_ad_ledger=session.rewarded_ad_ledger,
             )
+            if session.rewarded_ad_ledger is not None:
+                set_rewarded_ad_ledger(ctx, session.rewarded_ad_ledger)
             session.modular_ctx = ctx
         else:
             ctx.epoch = session.epoch
@@ -250,7 +252,7 @@ class SnapshotWaveStreamer:
                 ctx.demand_table = session.demand_table
             if session.rewarded_ad_ledger is not None:
                 session.rewarded_ad_ledger.ensure_epoch(session.epoch)
-                ctx.rewarded_ad_ledger = session.rewarded_ad_ledger
+                set_rewarded_ad_ledger(ctx, session.rewarded_ad_ledger)
             ctx.refresh_snapshot_view(
                 now_ms=now_ms,
                 run_status=session.run_status,

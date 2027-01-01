@@ -509,24 +509,16 @@ def sync_daily_ledger_to_ctx(
     ctx: AnyExecutionContext,
     updated: Mapping[str, Any],
 ) -> None:
-    """同步最新当日台账字典至当前执行上下文（若包装自 CycleContext 则同步更新镜像）。"""
-    snapshot = dict(updated)
-    ctx.daily_ledger = snapshot
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None and legacy is not ctx:
-        legacy.daily_ledger = dict(snapshot)
+    """同步最新当日台账字典至当前执行上下文。"""
+    ctx.daily_ledger = dict(updated)
 
 
 def sync_runtime_state_to_ctx(
     ctx: AnyExecutionContext,
     updated: Mapping[str, Any],
 ) -> None:
-    """同步最新跨轮运行态字典至当前执行上下文（若包装自 CycleContext 则同步更新镜像）。"""
-    snapshot = dict(updated)
-    ctx.runtime_state = snapshot
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None and legacy is not ctx:
-        legacy.runtime_state = dict(snapshot)
+    """同步最新跨轮运行态字典至当前执行上下文。"""
+    ctx.runtime_state = dict(updated)
 
 
 def pause_instant_craft(ctx: AnyExecutionContext) -> None:

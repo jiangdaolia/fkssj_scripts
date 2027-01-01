@@ -25,8 +25,6 @@ from backend.engine.core.contracts import (
 from backend.engine.core.loop_policy import DEFAULT_LOOP_FALLBACK_COOLDOWN_S
 from backend.engine.runtime.session import RealAccountSession, RealSchedulerConfig
 
-_FACTORY_PRODUCE_TASK_ID = "island.factory:produce"
-
 
 class WakeupAggregator:
     """运行期无环唤醒汇聚协作者（零硬编码玩法名，统一调用模块标准 `resolve_next_wakeup` 契约）。"""
@@ -164,8 +162,8 @@ class WakeupAggregator:
             anchor_stage_completed_at_ms=getattr(
                 session, "anchor_stage_completed_at_ms", None
             ),
-            farm_stage_completed_at_ms=getattr(
-                session, "farm_stage_completed_at_ms", None
+            task_completed_at_ms=dict(
+                getattr(session, "task_completed_at_ms", None) or {}
             ),
             fallback_cooldown_s=fallback_s,
         )
@@ -356,7 +354,7 @@ class WakeupAggregator:
             )
 
         production_candidates = [
-            int(cand.wake_at_ms)
+            cand
             for cand in self.collect_registered_module_wakeups(
                 session,
                 now_ms=now_ms,
@@ -364,17 +362,15 @@ class WakeupAggregator:
             )
             if cand.participates_in_default_quiescent
         ]
-        earliest_production_due = (
-            min(production_candidates) if production_candidates else None
-        )
-        if earliest_production_due is not None:
+        earliest_production_cand = select_earliest_wakeup(production_candidates)
+        if earliest_production_cand is not None:
             floor_ms = now_ms + int(
                 round(max(1.0, float(cfg.factory_wakeup_min_cooldown_s)) * 1000.0)
             )
-            target_regular = max(floor_ms, earliest_production_due)
+            target_regular = max(floor_ms, int(earliest_production_cand.wake_at_ms))
             higher_due = (
                 session.scheduler.earliest_higher_priority_schedule_wake_ms(
-                    reference_task_id=_FACTORY_PRODUCE_TASK_ID,
+                    reference_task_id=earliest_production_cand.task_id,
                     now_ms=now_ms,
                     include_p0=False,
                     fallback_tier=PriorityTier.P2,

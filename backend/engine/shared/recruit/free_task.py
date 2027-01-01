@@ -314,10 +314,6 @@ async def persist_free_recruit_cooldown(
     updated_rt["moduleCooldowns"] = mod_cds
     ctx.runtime_state = updated_rt
 
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
-
     if hasattr(ctx, "update_module_cooldowns"):
         if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
             await ctx.update_module_cooldowns(

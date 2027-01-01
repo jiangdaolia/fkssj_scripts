@@ -375,7 +375,7 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
         ports=bundle.ports,
     )
     ctx.post_click_settle_s = 0.0
-    ctx.ship_depart_settle_s = 0.5
+    ctx.set_module_param("island.cargo.ship_depart_settle_s", 0.5)
     ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(stock={"烤鱼": 2, "酒精": 1, "海藻酒": 0})
     scheduler = TaskScheduler(registry=reg, ledger=ledger, clock_fn=bundle.clock.now_ms)
@@ -2063,7 +2063,7 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
         ports=bundle_rest.ports,
     )
     ctx_rest.post_click_settle_s = 0.0
-    ctx_rest.ship_depart_settle_s = 0.0
+    ctx_rest.set_module_param("island.cargo.ship_depart_settle_s", 0.0)
 
     ledger_rest = SharedResourceLedger()
     ledger_rest.set_inventory_snapshot(

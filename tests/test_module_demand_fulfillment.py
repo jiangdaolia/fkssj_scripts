@@ -164,7 +164,7 @@ async def _run_flat_guarded_cycle(
             now_ms=now_ms,
             registered_module_ids=registry.module_ids,
         )
-        ctx.ship_depart_settle_s = ship_depart_settle_s
+        ctx.set_module_param("island.cargo.ship_depart_settle_s", ship_depart_settle_s)
         ctx.ledger = ledger
         await scheduler.hydrate(ctx)
         steps = await scheduler.drain_until_quiescent(ctx)
@@ -1882,8 +1882,8 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
         enable_background_loop=False,
         scheduler_config=RealSchedulerConfig(
             startup_delay_s=0.0,
-            ship_depart_settle_s=0.0,
             post_click_settle_s=0.01,
+            module_params={"island.cargo.ship_depart_settle_s": 0.0},
         ),
     )
     app.state.engines["wechat_vision"] = real_engine

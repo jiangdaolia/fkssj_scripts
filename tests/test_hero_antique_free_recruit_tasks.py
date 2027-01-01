@@ -750,8 +750,8 @@ def test_registry_capabilities_and_scheduler_wakeup_integration() -> None:
     assert "antique" in parsed_caps["cardAliases"]["藏品"]
     assert "antique.recruit" in parsed_caps["cardAliases"]["藏品"]
 
-    # 默认单模块循环配置放行开关
-    sched_cfg = RealSchedulerConfig.for_single_module_loop(include_free_recruit=True)
+    # 默认单模块循环配置声明式放行
+    sched_cfg = RealSchedulerConfig.for_single_module_loop()
     assert sched_cfg.cycle_loop_policy is not None
     for mid in FREE_RECRUIT_ALLOWED_MODULE_IDS:
         assert sched_cfg.cycle_loop_policy.is_module_allowed(mid)

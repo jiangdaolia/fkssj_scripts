@@ -295,7 +295,7 @@ def _build_stage_afk_env(
     ctx = TaskExecutionContext.standalone(
         ports=bundle.ports,
         desired_config=cfg,
-        rewarded_ad_ledger=ledger,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
     return mod, (bundle, ctx, ledger), state
 
@@ -691,7 +691,7 @@ async def test_stage_afk_enter_retries_popup_animation_and_accepts_ocr_jitter_ti
                 }
             }
         },
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-stage-anim-jitter"),
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-stage-anim-jitter")},
     )
     report = await TaskPipelineExecutor().run_task_unit(
         BattleStageAdAfkModule().task_units()[0], ctx

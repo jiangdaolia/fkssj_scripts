@@ -529,7 +529,7 @@ def test_friday_window_desc_forging_score_ledger_cutoff_restart_and_card_project
 
     # 卡片投影明确展示周活动门控态与「估算积分」
     card = build_equip_card(
-        ctx2.as_legacy_cycle_context() or ctx2,
+        ctx2,
         module_id=EQUIP_MODULE_ID,
         result=None,
         enabled=True,

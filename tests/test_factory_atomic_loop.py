@@ -997,8 +997,8 @@ async def test_full_scheduler_downstream_hard_consumers_pull_single_atomic_produ
     cycle_ctx.post_click_settle_s = 0.0
     cycle_ctx.fact_store = harness.ctx.fact_store
     cycle_ctx.ledger = harness.ledger
-    cycle_ctx.factory_progress_state = resolve_factory_progress_state(harness.ctx)
-    fp = cycle_ctx.factory_progress_state
+    cycle_ctx.set_module_service("island.factory.progress_state", resolve_factory_progress_state(harness.ctx))
+    fp = cycle_ctx.get_module_service("island.factory.progress_state")
     fp.permanent.permanent_instant_items.add("布匹")
     fp.daily.day_key = cycle_ctx.day_key
     fp.daily.non_instant_calibrated_day_key = cycle_ctx.day_key

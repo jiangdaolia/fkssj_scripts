@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from backend.engine.core.contracts import CycleLoopPolicy
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
@@ -14,6 +15,13 @@ from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 DEFAULT_LOOP_FALLBACK_COOLDOWN_S: float = 300.0
 DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD: float = (
     0.80  # 工厂后置基础原料采补占比触发门槛（严格 < 80%）
+)
+GATHER_TRIGGER_RATIO_THRESHOLD_PARAM_KEY: str = "island.gather.trigger_ratio_threshold"
+
+# 声明式全量装配默认排除集（排除硬编码坐标的资源收集器及非默认放行的每日校准建账任务）
+DEFAULT_EXCLUDED_TASK_IDS: tuple[str, ...] = (
+    "island.basic:calibration",
+    "island.building:collector",
 )
 
 # 基地核心经济基础白名单（农作物 + 生产建筑 + 工厂后置三类基础原料补采）
@@ -141,30 +149,69 @@ FACTORY_ANCHOR_STAGE_INDEX: int = 0
 def build_single_module_loop_policy(
     *,
     fallback_cooldown_s: float = DEFAULT_LOOP_FALLBACK_COOLDOWN_S,
+    allowed_module_ids: Sequence[str] | None = None,
+    allowed_task_ids: Sequence[str] = (),
+    excluded_module_ids: Sequence[str] = (),
+    excluded_task_ids: Sequence[str] = DEFAULT_EXCLUDED_TASK_IDS,
     extra_allowed_module_ids: Sequence[str] = (),
     extra_allowed_task_ids: Sequence[str] = (),
+    module_params: Mapping[str, Any] | None = None,
     gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
     independent_module_loops: bool = True,
 ) -> CycleLoopPolicy:
-    """构造单模块独立循环策略（农场独立循环 + 工厂独立循环 + 工厂后置 `< 80%` 低水位补采，ADR-0024 / ADR-0025）。
+    """构造单模块独立循环声明式策略（ADR-0024 / ADR-0025 / ADR-0040）。
 
-    `extra_allowed_module_ids` / `extra_allowed_task_ids` 为空时严格保持基础经济模块白名单；若显式传入附加模块或任务
-    （例如 `REWARDED_AD_ALLOWED_MODULE_IDS`、`MUSEUM_ALLOWED_MODULE_IDS`、`STAGE_AFK_ALLOWED_TASK_IDS`），
-    这些单元同样作为各自独立的定时/每日任务运行。
+    - 默认声明式全量/排除集模式：不传 `allowed_module_ids` / `extra_allowed_*` 时，
+      `allowed_module_ids=()` 自动放行 `ModuleRegistry` 中全部已注册玩法模块（含未来新增模块），
+      仅屏蔽 `excluded_module_ids` 与 `excluded_task_ids`（默认排除 `DEFAULT_EXCLUDED_TASK_IDS`）；
+    - 显式白名单子集模式：传入 `allowed_module_ids`（或历史 `extra_allowed_*`）时仅放行指定子集。
     """
-    allowed: list[str] = list(CORE_ECONOMY_ALLOWED_MODULE_IDS)
+    resolved_allowed_mods: list[str] = []
+    resolved_allowed_tasks: list[str] = []
+    if allowed_module_ids is not None or allowed_task_ids:
+        for raw_id in allowed_module_ids or ():
+            clean_id = str(raw_id or "").strip()
+            if clean_id and clean_id not in resolved_allowed_mods:
+                resolved_allowed_mods.append(clean_id)
+        for raw_tid in allowed_task_ids:
+            clean_tid = str(raw_tid or "").strip()
+            if clean_tid and clean_tid not in resolved_allowed_tasks:
+                resolved_allowed_tasks.append(clean_tid)
+    elif extra_allowed_module_ids or extra_allowed_task_ids:
+        resolved_allowed_mods.extend(CORE_ECONOMY_ALLOWED_MODULE_IDS)
+
     for raw_id in extra_allowed_module_ids:
         clean_id = str(raw_id or "").strip()
-        if clean_id and clean_id not in allowed:
-            allowed.append(clean_id)
-    allowed_tasks: list[str] = []
+        if clean_id and clean_id not in resolved_allowed_mods:
+            resolved_allowed_mods.append(clean_id)
     for raw_tid in extra_allowed_task_ids:
         clean_tid = str(raw_tid or "").strip()
-        if clean_tid and clean_tid not in allowed_tasks:
-            allowed_tasks.append(clean_tid)
+        if clean_tid and clean_tid not in resolved_allowed_tasks:
+            resolved_allowed_tasks.append(clean_tid)
+
+    resolved_excluded_mods = tuple(
+        dict.fromkeys(str(m or "").strip() for m in excluded_module_ids if str(m or "").strip())
+    )
+    resolved_excluded_tasks = tuple(
+        dict.fromkeys(str(t or "").strip() for t in excluded_task_ids if str(t or "").strip())
+    )
+
+    merged_params: dict[str, Any] = {}
+    if gather_trigger_ratio_threshold is not None:
+        merged_params[GATHER_TRIGGER_RATIO_THRESHOLD_PARAM_KEY] = float(
+            gather_trigger_ratio_threshold
+        )
+    if module_params:
+        for k, v in module_params.items():
+            clean_k = str(k or "").strip()
+            if clean_k:
+                merged_params[clean_k] = v
+
     return CycleLoopPolicy(
-        allowed_module_ids=tuple(allowed),
-        allowed_task_ids=tuple(allowed_tasks),
+        allowed_module_ids=tuple(resolved_allowed_mods),
+        allowed_task_ids=tuple(resolved_allowed_tasks),
+        excluded_module_ids=resolved_excluded_mods,
+        excluded_task_ids=resolved_excluded_tasks,
         ordered_task_stages=CORE_ECONOMY_ORDERED_STAGES,
         fallback_cooldown_s=max(1.0, float(fallback_cooldown_s)),
         use_shortest_production_wakeup=True,
@@ -181,7 +228,7 @@ def build_single_module_loop_policy(
         post_completion_invalidate_facts=(
             (FACT_HUD_BASIC_MATERIALS,) if independent_module_loops else ()
         ),
-        gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
+        module_params=merged_params,
     )
 
 
@@ -194,6 +241,7 @@ __all__ = [
     "CORE_ECONOMY_ORDERED_STAGES",
     "CORE_ECONOMY_WITH_REWARDED_AD_ALLOWED_MODULE_IDS",
     "DAILY_TASKS_ALLOWED_TASK_IDS",
+    "DEFAULT_EXCLUDED_TASK_IDS",
     "DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD",
     "DEFAULT_LOOP_FALLBACK_COOLDOWN_S",
     "EQUIP_ALLOWED_MODULE_IDS",

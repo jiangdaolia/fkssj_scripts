@@ -630,7 +630,7 @@ def test_equip_registry_single_module_loop_and_wake_resolver() -> None:
     assert reg.get(EQUIP_MODULE_ID) is not None
     assert reg.get_task(EQUIP_FORGE_TASK_ID) is not None
 
-    cfg = RealSchedulerConfig.for_single_module_loop(include_equip=True)
+    cfg = RealSchedulerConfig.for_single_module_loop()
     assert cfg.cycle_loop_policy is not None
     assert cfg.cycle_loop_policy.is_module_allowed(EQUIP_MODULE_ID)
 

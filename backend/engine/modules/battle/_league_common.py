@@ -344,9 +344,6 @@ async def persist_league_cooldowns(
     updated_rt["cooldowns"] = cooldowns
     updated_rt["moduleCooldowns"] = mod_cds
     ctx.runtime_state = updated_rt
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
 
     if hasattr(ctx, "update_module_cooldowns"):
         if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
@@ -358,8 +355,6 @@ async def persist_league_cooldowns(
                     flat_after[f"{module_id}:{key}"] = val
                 rt_after["cooldowns"] = flat_after
                 ctx.runtime_state = rt_after
-                if legacy is not None:
-                    legacy.runtime_state = dict(rt_after)
 
 
 # ---------------------------------------------------------------------------

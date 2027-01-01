@@ -35,10 +35,7 @@ from backend.engine.core.scheduler_policy import (
     TaskSlot,
     derive_slot_state,
 )
-from backend.engine.core.time_window import (
-    current_city_war_window_end_ms,
-    format_shanghai_day,
-)
+from backend.engine.core.time_window import format_shanghai_day
 
 _FACT_BLOCK_REASON_LABELS: dict[str, str] = {
     "fact_provider_disabled": "提供者未开启",
@@ -332,15 +329,16 @@ class FactWakeupCoordinator:
         *,
         activate_due_fn: Callable[[int], None] | None = None,
     ) -> list[TaskSlot]:
-        """返回当前就绪的 BOOTSTRAP 槽位（城战独占窗内禁止启动任何非城战建账）。"""
-        if self._policy.is_city_war_exclusive_active(now_ms):
-            return []
+        """返回当前就绪的 BOOTSTRAP 槽位（活跃独占时间窗内禁止启动被压制的建账任务）。"""
         if activate_due_fn is not None:
             activate_due_fn(now_ms)
         ready = [
             slot
             for slot in slots.values()
             if slot.descriptor.role is TaskRole.BOOTSTRAP
+            and not self._policy.is_suppressed_by_exclusive_window(
+                slot.descriptor.task_id, now_ms
+            )
             and self.derive_slot_state(slot, now_ms)[0] is TaskState.READY
         ]
         ready.sort(
@@ -501,12 +499,13 @@ class FactWakeupCoordinator:
     ) -> int | None:
         """返回全部活跃非 BOOTSTRAP `waiting_schedule` 槽位（含单模块独立循环与定时冷却）的最早唤醒时刻。"""
         ts = int(now_ms)
-        cw_exclusive = self._policy.is_city_war_exclusive_active(ts)
         earliest: int | None = None
         for slot in slots.values():
             if slot.descriptor.role is TaskRole.BOOTSTRAP:
                 continue
-            if cw_exclusive and not slot.descriptor.task_id.startswith("cityWar."):
+            if self._policy.is_suppressed_by_exclusive_window(
+                slot.descriptor.task_id, ts
+            ):
                 continue
             if slot.manual_paused or slot.degraded or slot.is_running:
                 continue
@@ -519,10 +518,10 @@ class FactWakeupCoordinator:
             cand = max(ts, int(slot.wake_at_ms)) if include_due else int(slot.wake_at_ms)
             if earliest is None or cand < earliest:
                 earliest = cand
-        if cw_exclusive:
-            end_ms = current_city_war_window_end_ms(ts)
-            if earliest is None or end_ms < earliest:
-                earliest = end_ms
+        exclusive_end_ms = self._policy.earliest_exclusive_window_end_ms(ts)
+        if exclusive_end_ms is not None:
+            if earliest is None or exclusive_end_ms < earliest:
+                earliest = exclusive_end_ms
         return earliest
 
     def would_have_ready_after_guard_recovery(

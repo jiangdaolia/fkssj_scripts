@@ -128,8 +128,7 @@ def _make_ctx(
         safety=safety,
         sink=sink,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=gather_poll_interval_s,
-        gather_max_dwell_s=gather_max_dwell_s,
+        module_params={"island.gather.poll_interval_s": gather_poll_interval_s, "island.gather.max_dwell_s": gather_max_dwell_s},
     )
     if gatherable_net_gaps:
         ctx.set_output("_test_seed_gaps", dict(gatherable_net_gaps))

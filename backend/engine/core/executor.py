@@ -654,11 +654,7 @@ class TaskPipelineExecutor:
         desc = unit.descriptor
         task_id = desc.task_id
         mod_id = task_id.split(":", 1)[0]
-        task_ctx = (
-            ctx
-            if isinstance(ctx, TaskExecutionContext)
-            else TaskExecutionContext.from_cycle_context(ctx, module_id=mod_id)
-        )
+        task_ctx = ctx.to_task_context(module_id=mod_id) if hasattr(ctx, "to_task_context") else ctx
         prev_task_id = task_ctx.current_task_id
         prev_peers = task_ctx.active_panel_peers
         prev_dry_run = task_ctx.dry_run

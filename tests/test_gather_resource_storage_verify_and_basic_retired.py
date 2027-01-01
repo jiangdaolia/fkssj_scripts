@@ -160,7 +160,7 @@ async def test_193_gather_step1_storage_modal_vetoes_false_low_bar_and_syncs_all
         {m: 4200 for m in LIVE_BASIC_MATERIAL_ORDER},
         epoch=harness.ctx.epoch,
     )
-    harness.ctx.gather_trigger_ratio_threshold = 0.80
+    harness.ctx.set_module_param("island.gather.trigger_ratio_threshold", 0.80)
 
     def _ocr(_roi: Any, fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
         if roi_name == "basic_materials_bar":
@@ -242,7 +242,7 @@ async def test_193_gather_step1_storage_modal_proceeds_with_crisp_before_owned_w
         {m: 4200 for m in LIVE_BASIC_MATERIAL_ORDER},
         epoch=harness.ctx.epoch,
     )
-    harness.ctx.gather_trigger_ratio_threshold = 0.80
+    harness.ctx.set_module_param("island.gather.trigger_ratio_threshold", 0.80)
 
     phase = {"state": "hud_before", "salvage_caps": 0}
     orig_click = harness.bundle.raw_input.click
@@ -365,7 +365,7 @@ async def test_145_fresh_session_gather_opens_resource_storage_only_once_without
     # 故意不预填 material_cap_cache，模拟新会话首次读到无上限纯数字左栏
     assert harness.ctx.material_cap_cache.get_caps(epoch=harness.ctx.epoch) == {}
     assert harness.ctx.material_cap_cache.is_probed(epoch=harness.ctx.epoch) is False
-    harness.ctx.gather_trigger_ratio_threshold = 0.80
+    harness.ctx.set_module_param("island.gather.trigger_ratio_threshold", 0.80)
 
     phase = {"state": "hud_before", "salvage_caps": 0}
     orig_click = harness.bundle.raw_input.click

@@ -966,6 +966,23 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             ),
         )
 
+        def build_role_card_contribution(self, ctx: CycleContext) -> dict[str, Any]:
+            if ctx.fact_store is None:
+                return {}
+            top_bar = ctx.fact_store.get_value(FACT_HUD_TOP_BAR)
+            if top_bar is None:
+                return {}
+            out: dict[str, Any] = {}
+            if getattr(top_bar, "level", None) is not None:
+                out["level"] = int(top_bar.level)
+            if getattr(top_bar, "power_text", None):
+                out["powerText"] = str(top_bar.power_text)
+            if getattr(top_bar, "diamond_text", None):
+                out["diamondText"] = str(top_bar.diamond_text)
+            if getattr(top_bar, "gold_text", None):
+                out["goldText"] = str(top_bar.gold_text)
+            return out
+
         def build_card(self, ctx: CycleContext) -> CardContribution:
             return CardContribution(
                 card_name="登录与连接",

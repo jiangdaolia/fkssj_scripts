@@ -544,7 +544,7 @@ async def test_scheduler_wave_budget_reset_on_regular_wake_and_p0_isolation(
             )
 
         def evaluate_eligibility(self, view: Any) -> TaskEligibility:
-            ledger = view.rewarded_ad_ledger
+            ledger = view.get_module_service("welfare.rewarded_ad.ledger")
             if ledger is not None:
                 blocked = ledger.check_task_eligibility(
                     self.descriptor.task_id,
@@ -563,7 +563,7 @@ async def test_scheduler_wave_budget_reset_on_regular_wake_and_p0_isolation(
             session: Any = None,
         ) -> TaskExecutionDraft:
             _ = (entry, session)
-            ledger = ctx.rewarded_ad_ledger
+            ledger = ctx.get_module_service("welfare.rewarded_ad.ledger")
             assert ledger is not None
             if ledger.is_wave_budget_exhausted(ctx.desired_config):
                 ledger.mark_yielded_for_budget(self.descriptor.task_id)
@@ -604,7 +604,7 @@ async def test_scheduler_wave_budget_reset_on_regular_wake_and_p0_isolation(
     )
     ctx = _make_cycle_ctx(tmp_path, clock, reg)
     ctx.desired_config["welfare"]["rewardedAd"] = {"enabled": True, "maxPerWake": 2}
-    ctx.rewarded_ad_ledger = ad_ledger
+    ctx.set_module_service("welfare.rewarded_ad.ledger", ad_ledger)
 
     sched = TaskScheduler(registry=reg, clock_fn=clock, rewarded_ad_ledger=ad_ledger)
     await sched.hydrate(ctx)
@@ -709,7 +709,7 @@ def test_rewarded_ad_welfare_card_section_and_composite_assembly(tmp_path: Path)
     reg = ModuleRegistry([_FakeAdModule("welfare.adShop"), _FakeAdModule("hero.adRecruit")])
     ctx = _make_cycle_ctx(tmp_path, clock, reg)
     ctx.desired_config["welfare"]["rewardedAd"] = {"enabled": True, "maxPerWake": 2}
-    ctx.rewarded_ad_ledger = ad_ledger
+    ctx.set_module_service("welfare.rewarded_ad.ledger", ad_ledger)
     ctx.degradation.mark_task_degraded(
         "antique.adRecruit:claim",
         module_id="antique.adRecruit",
@@ -941,7 +941,7 @@ def test_cli_run_task_max_ads_parsing_exemption_and_external_jump_exit_code(
             session: Any = None,
         ) -> TaskExecutionDraft:
             _ = (entry, session)
-            ledger = ctx.rewarded_ad_ledger
+            ledger = ctx.get_module_service("welfare.rewarded_ad.ledger")
             assert ledger is not None
             probe_cfg = {"welfare": {"rewardedAd": {"enabled": True, "maxPerWake": 2}}}
             observed_limits.append(

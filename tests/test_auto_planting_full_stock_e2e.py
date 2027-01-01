@@ -1023,8 +1023,8 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
             quiescent_cooldown_min_s=300.0,
             quiescent_cooldown_max_s=600.0,
             startup_delay_s=0.0,
-            ship_depart_settle_s=0.0,
             post_click_settle_s=0.0,
+            module_params={"island.cargo.ship_depart_settle_s": 0.0},
         ),
     )
     app.state.engines["wechat_vision"] = real_engine

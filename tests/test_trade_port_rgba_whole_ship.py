@@ -494,7 +494,7 @@ async def test_trade_port_plan_b_submits_whole_ship_when_all_ready_and_no_confli
         start_wall_ms=_shanghai_ms(2026, 12, 31, 12, 10),
     )
     harness.ctx.post_click_settle_s = 0.0
-    harness.ctx.ship_depart_settle_s = 0.0
+    harness.ctx.set_module_param("island.cargo.ship_depart_settle_s", 0.0)
     harness.ledger.set_inventory_snapshot(
         stock={"躺椅": 10, "吊灯": 8, "预制板": 6, "晾衣架": 5}
     )
@@ -794,7 +794,7 @@ async def test_trade_port_plan_b_waits_out_mid_animation_checkmarks_for_full_dep
         start_wall_ms=_shanghai_ms(2026, 12, 31, 13, 52),
     )
     harness.ctx.post_click_settle_s = 0.0
-    harness.ctx.ship_depart_settle_s = 0.01  # 开启发船落稳等待复核分支
+    harness.ctx.set_module_param("island.cargo.ship_depart_settle_s", 0.01)  # 开启发船落稳等待复核分支
     harness.ledger.set_inventory_snapshot(
         stock={"鱼胶": 10, "渔夫帽": 10, "刺身拼盘": 10, "马克杯": 10}
     )

@@ -948,6 +948,32 @@ def build_rewarded_ad_card_section(
     }
 
 
+REWARDED_AD_LEDGER_SERVICE_KEY: str = "welfare.rewarded_ad.ledger"
+
+
+def get_rewarded_ad_ledger(source: Any) -> RewardedAdSessionLedger | Any | None:
+    """从核心上下文或 EligibilityView 的命名空间 `module_services` 读取会话级激励广告账本。"""
+    if source is None:
+        return None
+    getter = getattr(source, "get_module_service", None)
+    if callable(getter):
+        svc = getter(REWARDED_AD_LEDGER_SERVICE_KEY)
+        if svc is not None:
+            return svc
+    return getattr(source, "rewarded_ad_ledger", None)
+
+
+def set_rewarded_ad_ledger(ctx: Any, ledger: Any) -> None:
+    """将会话级激励广告账本写入核心上下文命名空间 `module_services`。"""
+    if ctx is None:
+        return
+    setter = getattr(ctx, "set_module_service", None)
+    if callable(setter):
+        setter(REWARDED_AD_LEDGER_SERVICE_KEY, ledger)
+        return
+    setattr(ctx, "rewarded_ad_ledger", ledger)
+
+
 def build_rewarded_ad_card_contribution(
     ctx: Any,
     *,
@@ -955,7 +981,7 @@ def build_rewarded_ad_card_contribution(
 ) -> CardContribution:
     """为任意激励广告细粒度模块构建原生合并至「福利」卡片的 `CardContribution`。"""
     now_ms = int(ctx.now_ms()) if callable(getattr(ctx, "now_ms", None)) else 0
-    ad_ledger = getattr(ctx, "rewarded_ad_ledger", None)
+    ad_ledger = get_rewarded_ad_ledger(ctx)
     desired_cfg = getattr(ctx, "desired_config", None)
     daily_ledger = getattr(ctx, "daily_ledger", None)
     runtime_state = getattr(ctx, "runtime_state", None)
@@ -1056,6 +1082,7 @@ __all__ = [
     "AdOutcomeDecision",
     "ExternalJumpFaultInfo",
     "REWARDED_AD_DEFAULT_DAILY_LIMITS",
+    "REWARDED_AD_LEDGER_SERVICE_KEY",
     "REWARDED_AD_MODULE_IDS",
     "REWARDED_AD_MODULE_TO_TASK",
     "REWARDED_AD_TASK_DISPLAY_NAMES",
@@ -1074,8 +1101,10 @@ __all__ = [
     "build_rewarded_ad_card_section",
     "extract_external_jump_fault",
     "extract_rewarded_ad_config",
+    "get_rewarded_ad_ledger",
     "is_ad_external_jump_exception",
     "normalize_ad_status",
     "read_ad_recheck_due_at_ms",
     "resolve_ad_external_jump_fault_code",
+    "set_rewarded_ad_ledger",
 ]

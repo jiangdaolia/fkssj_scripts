@@ -38,8 +38,8 @@ def test_resolve_effective_crafted_instant_items_unions_context_and_permanent_st
         account_id=7,
         desired_config=cfg,
         projection=proj,
-        factory_progress_store=store_empty,
         daily_ledger={"observedInstantItems": ["木板", "小麦", "木材", "不存在的物资"]},
+        module_services={"island.factory.progress_store": store_empty},
     )
     resolved_empty = resolve_effective_crafted_instant_items(ctx_empty)
     assert resolved_empty == frozenset({"木板"})
@@ -72,7 +72,7 @@ def test_resolve_effective_crafted_instant_items_unions_context_and_permanent_st
         daily_ledger={},
         runtime_state={},
         ledger=ledger,
-        factory_progress_store=store,
+        module_services={"island.factory.progress_store": store},
     )
     task_ctx = cycle_ctx.to_task_context(module_id="island.resident")
 
@@ -115,7 +115,7 @@ def test_evaluate_order_snapshot_instant_exemptions_and_instant_shortage_wait(
         account_id=1,
         desired_config=cfg,
         projection=proj,
-        factory_progress_store=store,
+        module_services={"island.factory.progress_store": store},
     )
     res_cfg = proj.resident
 
@@ -502,7 +502,7 @@ def _build_resident_e2e_harness(
         ports=bundle.ports,
         ledger=SharedResourceLedger(),
         demand_table=demand_table,
-        factory_progress_store=fp_store,
+        module_services={"island.factory.progress_store": fp_store},
     )
     ctx.post_click_settle_s = 0.0
     return state, mod, reg, ctx, bundle, db_store, audit_path, store

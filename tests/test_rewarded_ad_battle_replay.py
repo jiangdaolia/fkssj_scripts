@@ -256,7 +256,7 @@ async def test_end_to_end_real_frames_12_13_trial_ad_sweep_and_14_15_16_stage_af
     ctx_t = TaskExecutionContext.standalone(
         ports=b_trial.ports,
         desired_config={"welfare": {"rewardedAd": {"enabled": True, "trialSweep": {"enabled": True}}}},
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-replay-trial"),
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-replay-trial")},
     )
     rep_t = await TaskPipelineExecutor().run_task_unit(BattleTrialAdSweepModule().task_units()[0], ctx_t)
     assert rep_t.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
@@ -364,7 +364,7 @@ async def test_end_to_end_real_frames_12_13_trial_ad_sweep_and_14_15_16_stage_af
     ctx_s = TaskExecutionContext.standalone(
         ports=b_stage.ports,
         desired_config={"welfare": {"rewardedAd": {"enabled": True, "stageAfkBonus": {"enabled": True}}}},
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-replay-stage"),
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-replay-stage")},
     )
     rep_s = await TaskPipelineExecutor().run_task_unit(BattleStageAdAfkModule().task_units()[0], ctx_s)
     assert rep_s.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE

@@ -58,6 +58,7 @@ from .wakeup import (
     _format_farm_wait_summary,
     _persist_farm_cooldowns,
     compute_farm_independent_wake_at_ms,
+    invalidate_farm_progress_on_human_yield,
     resolve_earliest_farm_mature_ms,
     resolve_farm_next_wakeup,
     resolve_stored_farm_wake_at_ms,
@@ -556,6 +557,11 @@ class IslandFarmModule(BaseGameplayModule):
 
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return self._units
+
+    def on_human_yield(
+        self, ctx: CycleContext, *, reason: str = "human_yield"
+    ) -> None:
+        invalidate_farm_progress_on_human_yield(ctx, reason=reason)
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         return build_farm_card(ctx, module_id=self.descriptor.module_id)
