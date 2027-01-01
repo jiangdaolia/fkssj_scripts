@@ -7,12 +7,9 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 
 from backend.catalog.provider import CatalogOverrideValidationError, CatalogProvider
+from backend.routes.deps import get_catalog
 
 router = APIRouter(prefix="/api/console", tags=["catalog-overrides"])
-
-
-def _get_catalog(request: Request) -> CatalogProvider:
-    return request.app.state.catalog
 
 
 def _build_overrides_response(catalog: CatalogProvider) -> dict[str, Any]:
@@ -38,7 +35,7 @@ def _build_overrides_response(catalog: CatalogProvider) -> dict[str, Any]:
 
 @router.get("/options-overrides")
 async def get_options_overrides(request: Request) -> dict[str, Any]:
-    catalog = _get_catalog(request)
+    catalog = get_catalog(request)
     return {
         "code": 200,
         "success": True,
@@ -50,7 +47,7 @@ async def get_options_overrides(request: Request) -> dict[str, Any]:
 async def put_options_overrides(
     payload: dict[str, Any], request: Request
 ) -> dict[str, Any]:
-    catalog = _get_catalog(request)
+    catalog = get_catalog(request)
     raw_doc = (
         payload["overrides"]
         if "overrides" in payload
@@ -74,7 +71,7 @@ async def put_options_overrides(
 async def patch_options_overrides(
     payload: dict[str, Any], request: Request
 ) -> dict[str, Any]:
-    catalog = _get_catalog(request)
+    catalog = get_catalog(request)
     try:
         catalog.patch_overrides(payload)
     except CatalogOverrideValidationError as exc:

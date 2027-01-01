@@ -164,6 +164,97 @@ def test_cli_scan_factory_crops_core_icon_into_override_dir_and_reloads_store(
     assert "--overwrite" in dup_out
 
 
+def test_cli_scan_factory_reuses_authoritative_title_roi_and_writes_manifest_atomically(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """scan-factory 复用业务侧权威 FACTORY_TITLE_ROI，并以临时文件原子替换写入 manifest.yaml（异常时零破坏且无残留 tmp）。"""
+    import os
+    import yaml
+
+    from backend.cli import scan_factory as cli_scan_factory
+    from backend.engine.modules.island.factory import FACTORY_TITLE_ROI as BUSINESS_TITLE_ROI
+
+    # 1. 与生产建筑业务模块共享同一权威标定区域对象
+    assert cli_scan_factory.FACTORY_TITLE_ROI is BUSINESS_TITLE_ROI
+    assert cli_scan_factory.FACTORY_TITLE_ROI == (200, 710, 700, 795)
+
+    # 2. 正常写入首批模板「木板」
+    factory_path = tmp_path / "factory_panel.png"
+    cv2.imwrite(str(factory_path), _synthesize_factory_panel_frame())
+    override_dir = tmp_path / "ov_atomic"
+
+    replace_calls: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def _spy_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        replace_calls.append((Path(src), Path(dst)))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(cli_scan_factory.os, "replace", _spy_replace)
+    rc1 = cli_main(
+        [
+            "scan-factory",
+            "--frame",
+            str(factory_path),
+            "--item-name",
+            "木板",
+            "--override-dir",
+            str(override_dir),
+            "--json",
+        ]
+    )
+    assert rc1 == 0, capsys.readouterr().out
+    manifest_path = override_dir / "items" / "manifest.yaml"
+    assert manifest_path.is_file()
+    assert any(dst == manifest_path and src != manifest_path for src, dst in replace_calls)
+    before_text = manifest_path.read_text(encoding="utf-8")
+    assert "木板" in yaml.safe_load(before_text)["items"]
+
+    # 3. 模拟原子替换阶段异常：原 manifest.yaml 内容纹丝不动且不遗留 .tmp 临时文件
+    def _fail_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        raise OSError("simulated atomic replace failure")
+
+    monkeypatch.setattr(cli_scan_factory.os, "replace", _fail_replace)
+    with pytest.raises(OSError, match="simulated atomic replace failure"):
+        cli_main(
+            [
+                "scan-factory",
+                "--frame",
+                str(factory_path),
+                "--item-name",
+                "布匹",
+                "--override-dir",
+                str(override_dir),
+                "--json",
+            ]
+        )
+    assert manifest_path.read_text(encoding="utf-8") == before_text
+    leftover_tmps = list((override_dir / "items").glob("*.tmp"))
+    assert leftover_tmps == []
+
+    # 4. 恢复后写入「布匹」：新旧条目完整保留且无残留临时文件
+    monkeypatch.setattr(cli_scan_factory.os, "replace", _spy_replace)
+    rc2 = cli_main(
+        [
+            "scan-factory",
+            "--frame",
+            str(factory_path),
+            "--item-name",
+            "布匹",
+            "--override-dir",
+            str(override_dir),
+            "--overwrite",
+            "--json",
+        ]
+    )
+    assert rc2 == 0, capsys.readouterr().out
+    final_data = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    assert set(final_data["items"].keys()) == {"木板", "布匹"}
+    assert list((override_dir / "items").glob("*.tmp")) == []
+
+
 def test_cli_capture_fixture_redacts_privacy_and_replays_in_offline_harness(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
