@@ -10,7 +10,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import datetime
+import random
 import re
 from typing import Any
 
@@ -24,6 +25,7 @@ from backend.engine.core.time_window import (
     is_in_second_half_hour,
     is_within_hosting_window,
     next_hosting_window_open_ms,
+    next_shanghai_midnight_ms,
     parse_hhmm_to_minutes,
 )
 from backend.vision.ports import OcrLine
@@ -74,11 +76,43 @@ def shanghai_hour_key(now_ms: int) -> int:
     return int(dt.strftime("%Y%m%d%H"))
 
 
-def next_shanghai_midnight_ms(now_ms: int, *, buffer_ms: int = 0) -> int:
-    """计算下一个北京时间 00:00:00（可选叠加正/零毫秒缓冲 `buffer_ms`）的时间戳。"""
-    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
-    next_day = (dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return int(next_day.timestamp() * 1000) + int(buffer_ms)
+def sample_jittered_cooldown_ms(
+    rng_or_ctx: Any,
+    base_ms: int,
+    *,
+    jitter_ratio: float = 0.20,
+) -> int:
+    """按 `base_ms * [1 - jitter_ratio, 1 + jitter_ratio]` 均匀采样抖动冷却毫秒数。"""
+    base_i = max(0, int(base_ms))
+    ratio = max(0.0, float(jitter_ratio))
+    if ratio == 0.0:
+        return base_i
+    rng = getattr(rng_or_ctx, "rng", rng_or_ctx)
+    if rng is None or not callable(getattr(rng, "uniform", None)):
+        rng = random
+    factor = float(rng.uniform(1.0 - ratio, 1.0 + ratio))
+    return int(round(base_i * factor))
+
+
+def sample_positive_jitter_wake_ms(
+    base_ms: int,
+    rng_or_ctx: Any = None,
+    *,
+    min_jitter_ms: int = 0,
+    max_jitter_ms: int = 0,
+) -> int:
+    """在 `base_ms` 之后叠加严格非负 `[min_jitter_ms, max_jitter_ms]` 随机正向抖动唤醒时刻。"""
+    base_i = int(base_ms)
+    lo = max(0, int(min_jitter_ms))
+    hi = max(lo, int(max_jitter_ms))
+    if hi == lo:
+        return base_i + lo
+    rng = getattr(rng_or_ctx, "rng", rng_or_ctx)
+    if rng is None or not callable(getattr(rng, "uniform", None)):
+        rng = random
+    raw = float(rng.uniform(float(lo), float(hi)))
+    jitter_ms = max(lo, min(hi, int(round(raw))))
+    return base_i + jitter_ms
 
 
 def format_shanghai_hhmm(ts_ms: int | None) -> str:
@@ -111,43 +145,123 @@ def format_duration_hhmmss(remaining_s: int | None) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
-def parse_duration_seconds_optional(text: str) -> int | None:
-    """解析中文或冒号格式时长文本为秒数；未命中任何合法时长片段时返回 None（区分 `00:00` -> `0` 与不可读 -> `None`）。"""
+_OCR_LETTER_TO_DIGIT = str.maketrans(
+    {
+        "O": "0",
+        "o": "0",
+        "Q": "0",
+        "D": "0",
+        "l": "1",
+        "I": "1",
+        "|": "1",
+        "S": "5",
+        "s": "5",
+        "B": "8",
+    }
+)
+
+_HMS_COLON_RE = re.compile(
+    r"(?<!\d)(\d{1,3})(?:\s*[:：]\s*(\d{2})\s*[:：.\s]\s*|\s+(\d{2})\s*[:：]\s*)(\d{2})(?!\d)"
+)
+_HMS_DOT_RE = re.compile(
+    r"(?<!\d)(\d{1,3})(?:\s*[:：.]\s*(\d{2})\s*[:：.\s]\s*|\s+(\d{2})\s*[:：.]\s*)(\d{2})(?!\d)"
+)
+_HMS_OCR_RE = re.compile(
+    r"(?<![0-9A-Za-z])([0-9OoQDlI|SsB]{1,3})"
+    r"(?:\s*[:：.]\s*([0-9OoQDlI|SsB]{2})\s*[:：.\s]\s*|\s+([0-9OoQDlI|SsB]{2})\s*[:：.]\s*)"
+    r"([0-9OoQDlI|SsB]{2})(?![0-9A-Za-z])"
+)
+_MMSS_COLON_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)")
+_MMSS_OCR_RE = re.compile(
+    r"(?<![0-9A-Za-z])([0-9OoQDlI|SsB]{1,2})\s*[:：.]\s*([0-9OoQDlI|SsB]{2})(?![0-9A-Za-z])"
+)
+
+
+def parse_duration_seconds_detail(
+    text: str | None,
+    *,
+    allow_days: bool = False,
+    allow_mmss: bool = True,
+    allow_cn_units: bool = True,
+    allow_en_units: bool = True,
+    allow_dot_sep: bool = False,
+    allow_ocr_letter_digits: bool = False,
+    max_hours: int | None = None,
+) -> tuple[int | None, bool]:
+    """统一解析倒计时/时长文本，返回 `(秒数或 None, 是否包含秒级精度)`。
+
+    - 支持 `HH:MM:SS`（含全角冒号、OCR 丢冒号空格、可选 `.` 误读及 `O/l/I/S/B` 字母容错）；
+    - 支持 `MM:SS` 与中文/英文单位（`天`、`小时/时/h`、`分钟/分/m`、`秒钟/秒/s`）；
+    - 当仅含天/小时/分钟不含秒时返回 `has_seconds=False`，供排程侧按需补足截断误差。
+    """
     cleaned = str(text or "").strip()
     if not cleaned:
-        return None
+        return None, True
 
-    # 优先匹配 HH:MM:SS（兼容全角冒号与实机 OCR 任一冒号丢为空格，如 `00:10 24` / `02 28:20`）
-    hms_match = re.search(
-        r"(?<!\d)(\d{1,2})(?:\s*[:：]\s*(\d{2})\s*[:：.\s]\s*|\s+(\d{2})\s*[:：]\s*)(\d{2})(?!\d)",
-        cleaned,
+    hms_pattern = (
+        _HMS_OCR_RE
+        if allow_ocr_letter_digits
+        else (_HMS_DOT_RE if allow_dot_sep else _HMS_COLON_RE)
     )
-    if hms_match:
-        g1 = int(hms_match.group(1))
-        g2 = int(hms_match.group(2) if hms_match.group(2) is not None else hms_match.group(3))
-        g3 = int(hms_match.group(4))
-        if g2 < 60 and g3 < 60:
-            return g1 * 3600 + g2 * 60 + g3
+    hms_match = hms_pattern.search(cleaned)
+    if hms_match is not None:
+        raw_h = hms_match.group(1)
+        raw_m = hms_match.group(2) if hms_match.group(2) is not None else hms_match.group(3)
+        raw_s = hms_match.group(4)
+        if allow_ocr_letter_digits:
+            raw_h = raw_h.translate(_OCR_LETTER_TO_DIGIT)
+            raw_m = raw_m.translate(_OCR_LETTER_TO_DIGIT)
+            raw_s = raw_s.translate(_OCR_LETTER_TO_DIGIT)
+        g1, g2, g3 = int(raw_h), int(raw_m), int(raw_s)
+        if g2 < 60 and g3 < 60 and (max_hours is None or g1 <= int(max_hours)):
+            return g1 * 3600 + g2 * 60 + g3, True
+        return None, True
 
-    mmss_match = re.search(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)", cleaned)
-    if mmss_match:
-        g1 = int(mmss_match.group(1))
-        g2 = int(mmss_match.group(2))
-        if g2 < 60:
-            return g1 * 60 + g2
+    if allow_mmss:
+        mmss_pattern = _MMSS_OCR_RE if allow_ocr_letter_digits else _MMSS_COLON_RE
+        mmss_match = mmss_pattern.search(cleaned)
+        if mmss_match is not None:
+            raw_m = mmss_match.group(1)
+            raw_s = mmss_match.group(2)
+            if allow_ocr_letter_digits:
+                raw_m = raw_m.translate(_OCR_LETTER_TO_DIGIT)
+                raw_s = raw_s.translate(_OCR_LETTER_TO_DIGIT)
+            g1, g2 = int(raw_m), int(raw_s)
+            if g2 < 60:
+                return g1 * 60 + g2, True
 
-    total = 0
-    matched_any = False
-    for hr_m in re.finditer(r"(\d+)\s*(?:小时|时|h)", cleaned, flags=re.IGNORECASE):
-        total += int(hr_m.group(1)) * 3600
-        matched_any = True
-    for min_m in re.finditer(r"(\d+)\s*(?:分钟|分|m(?!s))", cleaned, flags=re.IGNORECASE):
-        total += int(min_m.group(1)) * 60
-        matched_any = True
-    for sec_m in re.finditer(r"(\d+)\s*(?:秒钟|秒|s)", cleaned, flags=re.IGNORECASE):
-        total += int(sec_m.group(1))
-        matched_any = True
-    return total if matched_any else None
+    if allow_cn_units or allow_en_units:
+        total = 0
+        matched_any = False
+        has_seconds = False
+        if allow_days:
+            day_pat = r"(\d+)\s*(?:天|d)" if allow_en_units else r"(\d+)\s*天"
+            for day_m in re.finditer(day_pat, cleaned, flags=re.IGNORECASE):
+                total += int(day_m.group(1)) * 86400
+                matched_any = True
+        hr_pat = r"(\d+)\s*(?:小时|小時|时|時|h)" if allow_en_units else r"(\d+)\s*(?:小时|小時|时|時)"
+        for hr_m in re.finditer(hr_pat, cleaned, flags=re.IGNORECASE):
+            total += int(hr_m.group(1)) * 3600
+            matched_any = True
+        min_pat = r"(\d+)\s*(?:分钟|分鐘|分|m(?!s))" if allow_en_units else r"(\d+)\s*(?:分钟|分鐘|分)"
+        for min_m in re.finditer(min_pat, cleaned, flags=re.IGNORECASE):
+            total += int(min_m.group(1)) * 60
+            matched_any = True
+        sec_pat = r"(\d+)\s*(?:秒钟|秒|s)" if allow_en_units else r"(\d+)\s*(?:秒钟|秒)"
+        for sec_m in re.finditer(sec_pat, cleaned, flags=re.IGNORECASE):
+            total += int(sec_m.group(1))
+            matched_any = True
+            has_seconds = True
+        if matched_any:
+            return total, has_seconds
+
+    return None, True
+
+
+def parse_duration_seconds_optional(text: str) -> int | None:
+    """解析中文或冒号格式时长文本为秒数；未命中任何合法时长片段时返回 None（区分 `00:00` -> `0` 与不可读 -> `None`）。"""
+    parsed, _ = parse_duration_seconds_detail(text)
+    return parsed
 
 
 def parse_duration_seconds(text: str) -> int:
@@ -201,9 +315,12 @@ __all__ = [
     "next_shanghai_midnight_ms",
     "normalize_shanghai_day_token",
     "parse_duration_seconds",
+    "parse_duration_seconds_detail",
     "parse_duration_seconds_optional",
     "parse_hhmm_to_minutes",
     "parse_named_counts",
+    "sample_jittered_cooldown_ms",
+    "sample_positive_jitter_wake_ms",
     "shanghai_hour_key",
     "today_shanghai_str",
 ]

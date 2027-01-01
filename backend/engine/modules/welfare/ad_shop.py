@@ -47,6 +47,8 @@ from backend.engine.rewarded_ad_ledger import (
     extract_rewarded_ad_config,
     get_rewarded_ad_ledger,
 )
+from backend.engine.shared.module_state import persist_module_daily_state
+from backend.engine.shared.navigation import withdraw_via_red_back_to_clean_hud
 from backend.engine.shared.rewarded_ad import (
     build_guarded_rewarded_ad_card,
     build_non_success_ad_draft,
@@ -57,7 +59,6 @@ from backend.engine.shared.rewarded_ad import (
     persist_ad_recheck_due_at_ms,
     read_ad_recheck_due_at_ms,
     resolve_ad_player_outcome,
-    sync_module_daily_state_mem,
 )
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
@@ -968,10 +969,9 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
                     module_id=self._module_id,
                     next_due_at_ms=next_recheck_ms,
                 )
-                if ctx.sink is not None:
-                    await ctx.update_module_daily_state(self._module_id, daily_patch)
-                else:
-                    sync_module_daily_state_mem(ctx, self._module_id, daily_patch)
+                await persist_module_daily_state(
+                    ctx, self._module_id, daily_patch, now_ms=end_now_ms
+                )
 
             return TaskExecutionDraft.waiting_schedule(
                 next_recheck_ms,
@@ -1023,20 +1023,11 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        if ctx.ports is None:
-            return
         wait_s = _settle_s(ctx)
-        for step_idx in range(4):
-            raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            if _is_clean_hud(ctx, frame):
-                return
-            # 严禁在广告顶栏/原生挽留弹窗在场时盲点 RED_BACK_PT(75, 1565)，零点击交由 HudGate 收敛
-            if is_still_in_rewarded_ad(ctx, frame):
-                return
-            # 若撤退时恰好停留在贸易港口复位面板，先通过 VerifiedAnchorProof("trade_close_x") 关窗
+
+        def _handle_trade_reset_modal(frame: CapturedFrame, step_idx: int) -> bool:
             if _match_anchor(ctx, frame, "trade_close_x"):
-                closed = click_verified_modal_control(
+                return click_verified_modal_control(
                     ctx,
                     frame,
                     anchor_name="trade_close_x",
@@ -1046,16 +1037,20 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
                     safe_radius_px=4.0,
                     settle_s=wait_s,
                 )
-                if closed:
-                    continue
-            safe_click(
-                ctx,
-                RED_BACK_PT[0],
-                RED_BACK_PT[1],
-                label=f"welfare:adShop:withdraw_back_{step_idx}",
-                safe_radius_px=4.0,
-                settle_s=wait_s,
-            )
+            return False
+
+        # 严禁在广告顶栏/原生挽留弹窗在场时盲点 RED_BACK_PT(75, 1565)，零点击交由 HudGate 收敛
+        withdraw_via_red_back_to_clean_hud(
+            ctx,
+            label_prefix="welfare:adShop:withdraw",
+            max_steps=4,
+            back_pt=RED_BACK_PT,
+            safe_radius_px=4.0,
+            settle_s=wait_s,
+            before_click_hook=lambda frame, _idx: is_still_in_rewarded_ad(ctx, frame),
+            on_non_clean_frame=_handle_trade_reset_modal,
+            verify_final_frame=False,
+        )
 
 
 class WelfareAdShopModule(BaseGameplayModule):

@@ -15,13 +15,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import EntryVerificationResult
+from backend.engine.shared.navigation import withdraw_via_red_back_to_clean_hud
 from backend.engine.shared.rewarded_ad import is_still_in_rewarded_ad
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
@@ -286,16 +287,9 @@ def withdraw_from_trial_panel(
     guard_rewarded_ad: bool = False,
 ) -> None:
     """幂等规范撤退：可选先探测残留广告零点击让权，再消解残留恭喜获得浮层并点左下红返回回干净 HUD。"""
-    if ctx.ports is None:
-        return
     wait_s = post_click_settle_s(ctx)
-    for step_idx in range(3):
-        raise_if_interrupted(ctx)
-        frame = capture_frame(ctx)
-        if is_clean_hud_frame(ctx, frame):
-            return
-        if guard_rewarded_ad and is_still_in_rewarded_ad(ctx, frame):
-            return
+
+    def _dismiss_congrats(frame: Any, step_idx: int) -> bool:
         congrats_lines = ocr_roi(
             ctx, frame, TRIAL_CONGRATS_ROI, roi_name="trial_congrats_overlay"
         )
@@ -311,14 +305,27 @@ def withdraw_from_trial_panel(
                 safe_radius_px=6.0,
                 settle_s=wait_s,
             )
-            continue
-        safe_click(
-            ctx,
-            RED_BACK_PT[0],
-            RED_BACK_PT[1],
-            label=f"{label_prefix}:exit_{step_idx}" if step_idx > 0 else f"{label_prefix}:exit",
-            settle_s=wait_s,
-        )
+            return True
+        return False
+
+    withdraw_via_red_back_to_clean_hud(
+        ctx,
+        label_prefix=label_prefix,
+        max_steps=3,
+        back_pt=RED_BACK_PT,
+        safe_radius_px=None,
+        settle_s=wait_s,
+        before_click_hook=(
+            (lambda frame, _idx: is_still_in_rewarded_ad(ctx, frame))
+            if guard_rewarded_ad
+            else None
+        ),
+        on_non_clean_frame=_dismiss_congrats,
+        label_fn=lambda step_idx: (
+            f"{label_prefix}:exit_{step_idx}" if step_idx > 0 else f"{label_prefix}:exit"
+        ),
+        verify_final_frame=False,
+    )
 
 
 __all__ = [

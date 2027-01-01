@@ -9,14 +9,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
 import numpy as np
 
+from backend.engine.core.time_window import SHANGHAI_TZ
 from backend.vision.calibration import REF_CANVAS_H, REF_CANVAS_W, REF_TITLE_H
 from backend.vision.ports import WindowGeometry
 
-_SHANGHAI_TZ = timezone(timedelta(hours=8))
+_SHANGHAI_TZ = SHANGHAI_TZ
 
 # 长时在线预防性重载默认策略：每 6 小时一次，避开每小时前半小时（:00–:29，防撞整点刷新高峰）
 DEFAULT_PERIODIC_RELOAD_INTERVAL_S: float = 6.0 * 3600.0

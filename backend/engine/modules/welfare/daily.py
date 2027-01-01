@@ -50,6 +50,8 @@ from backend.engine.pipeline_types import (
     RedeemCodeAttempt,
     RedeemCodesResult,
 )
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.navigation import withdraw_via_red_back_to_clean_hud
 from backend.engine.shared.stage_afk import (
     FIVE_HOUR_BASE_MS,
     FIVE_HOUR_JITTER_RATIO,
@@ -741,21 +743,18 @@ class WelfareEveningTasksTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        if ctx.ports is None:
-            return
-        wait_s = _settle_s(ctx)
-        for step_idx in range(3):
-            raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            if _is_clean_hud(ctx, frame):
-                return
-            safe_click(
-                ctx,
-                TASK_RED_BACK_PT[0],
-                TASK_RED_BACK_PT[1],
-                label=f"stage6:tasks:exit_{step_idx}" if step_idx > 0 else "stage6:tasks:exit",
-                settle_s=wait_s,
-            )
+        withdraw_via_red_back_to_clean_hud(
+            ctx,
+            label_prefix="stage6:tasks",
+            max_steps=3,
+            back_pt=TASK_RED_BACK_PT,
+            safe_radius_px=None,
+            settle_s=_settle_s(ctx),
+            label_fn=lambda step_idx: (
+                f"stage6:tasks:exit_{step_idx}" if step_idx > 0 else "stage6:tasks:exit"
+            ),
+            verify_final_frame=False,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1459,21 +1458,18 @@ class WelfareRedeemCodesTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        if ctx.ports is None:
-            return
-        wait_s = _settle_s(ctx)
-        for step_idx in range(3):
-            raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            if _is_clean_hud(ctx, frame):
-                return
-            safe_click(
-                ctx,
-                RED_BACK_PT[0],
-                RED_BACK_PT[1],
-                label=f"stage6:redeem:exit_{step_idx}" if step_idx > 0 else "stage6:redeem:exit",
-                settle_s=wait_s,
-            )
+        withdraw_via_red_back_to_clean_hud(
+            ctx,
+            label_prefix="stage6:redeem",
+            max_steps=3,
+            back_pt=RED_BACK_PT,
+            safe_radius_px=None,
+            settle_s=_settle_s(ctx),
+            label_fn=lambda step_idx: (
+                f"stage6:redeem:exit_{step_idx}" if step_idx > 0 else "stage6:redeem:exit"
+            ),
+            verify_final_frame=False,
+        )
 
 
 class WelfareDailyModule(BaseGameplayModule):
@@ -1642,35 +1638,35 @@ class WelfareDailyModule(BaseGameplayModule):
             else ("success" if total_claimed_count > 0 else "info")
         )
 
-        return CardContribution(
-            card_name="福利",
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            timeline=True,
-            latest={
-                "ts": now_ms,
-                "status": latest_status,
-                "title": (
+        return (
+            CardBuilder("福利", module_id=self.descriptor.module_id, updated_at=now_ms)
+            .with_timeline(True)
+            .latest(
+                latest_status,
+                (
                     f"福利与兑换码巡检完成（本轮入账 {total_claimed_count} 项）"
                     if observed
                     else "免费奖励与游戏兑换码子模块已接入"
                 ),
-                "desc": " · ".join(desc_parts),
-            },
-            header_stats=header_stats,
-            overview={
-                "schemaVersion": 1,
-                "kind": "welfare",
-                "todayTotals": {
-                    "day": format_shanghai_day(now_ms),
-                    "updatedAt": now_ms,
-                    "count": total_claimed_count,
-                    "observed": observed,
-                    "items": claimed_items,
-                },
-            },
-            kv_list=kv_list,
-            tables=tables,
+                " · ".join(desc_parts),
+            )
+            .set_header_stats(header_stats)
+            .set_overview(
+                {
+                    "schemaVersion": 1,
+                    "kind": "welfare",
+                    "todayTotals": {
+                        "day": format_shanghai_day(now_ms),
+                        "updatedAt": now_ms,
+                        "count": total_claimed_count,
+                        "observed": observed,
+                        "items": claimed_items,
+                    },
+                }
+            )
+            .set_kv_list(kv_list)
+            .set_tables(tables)
+            .build()
         )
 
 

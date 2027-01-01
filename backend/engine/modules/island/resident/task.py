@@ -53,6 +53,7 @@ from backend.engine.shared.fulfillment import (
 from backend.engine.modules.island._wakeup_helpers import (
     resolve_module_cooldown_due_ms,
 )
+from backend.engine.shared.navigation import withdraw_via_red_back_to_clean_hud
 from backend.engine.shared.vision_io import RED_BACK_PT
 from .card import (
     RESIDENT_COOLDOWN_KEY,
@@ -849,14 +850,9 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        if ctx.ports is None:
-            return
         wait_s = _settle_s(ctx)
-        for step_idx in range(3):
-            raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            if _is_clean_hud(ctx, frame):
-                return
+
+        def _handle_inner_modal(frame: CapturedFrame, step_idx: int) -> bool:
             if is_resident_item_popup_open(frame.frame_bgr):
                 dismiss_resident_item_popup(
                     ctx,
@@ -864,22 +860,28 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                     label_prefix=f"task:resident:withdraw_item_popup_{step_idx}",
                     wait_s=wait_s,
                 )
-                continue
+                return True
             if dismiss_shortage_modal_if_present(
                 ctx, frame, label=f"task:resident:withdraw_shortage_{step_idx}"
             ):
-                continue
-            safe_click(
-                ctx,
-                RED_BACK_PT[0],
-                RED_BACK_PT[1],
-                label=(
-                    f"task:resident:close_plaza_{step_idx}"
-                    if step_idx > 0
-                    else "task:resident:close_plaza"
-                ),
-                settle_s=wait_s,
-            )
+                return True
+            return False
+
+        withdraw_via_red_back_to_clean_hud(
+            ctx,
+            label_prefix="task:resident",
+            max_steps=3,
+            back_pt=RED_BACK_PT,
+            safe_radius_px=None,
+            settle_s=wait_s,
+            on_non_clean_frame=_handle_inner_modal,
+            label_fn=lambda step_idx: (
+                f"task:resident:close_plaza_{step_idx}"
+                if step_idx > 0
+                else "task:resident:close_plaza"
+            ),
+            verify_final_frame=False,
+        )
 
 
 class IslandResidentModule(BaseGameplayModule):

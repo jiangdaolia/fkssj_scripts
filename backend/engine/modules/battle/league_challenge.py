@@ -69,6 +69,7 @@ from backend.engine.shared.time_utils import (
     format_shanghai_day,
     format_shanghai_day_int,
     format_shanghai_hhmmss,
+    sample_jittered_cooldown_ms,
 )
 from backend.engine.shared.vision_io import (
     capture_frame,
@@ -418,11 +419,9 @@ def compute_league_challenge_effective_due_ms(
 
 
 def _sample_9h_cooldown_ms(ctx: TaskExecutionContext | CycleContext) -> int:
-    factor = ctx.rng.uniform(
-        1.0 - LEAGUE_NINE_HOUR_JITTER_RATIO,
-        1.0 + LEAGUE_NINE_HOUR_JITTER_RATIO,
+    return sample_jittered_cooldown_ms(
+        ctx, LEAGUE_NINE_HOUR_BASE_MS, jitter_ratio=LEAGUE_NINE_HOUR_JITTER_RATIO
     )
-    return int(round(LEAGUE_NINE_HOUR_BASE_MS * factor))
 
 
 # ---------------------------------------------------------------------------

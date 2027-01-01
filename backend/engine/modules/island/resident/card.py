@@ -7,12 +7,17 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import CardContribution
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.module_state import (
+    persist_module_cooldowns,
+    read_module_cooldown_day_token,
+    read_module_cooldown_ms,
+)
 from backend.engine.shared.time_utils import (
     format_shanghai_hhmmss,
     normalize_shanghai_day_token,
 )
 from backend.engine.shared.vision_io import sync_runtime_state_to_ctx
-from backend.engine.shared.weekly_policy import read_module_cooldown_ms
 from backend.engine.pipeline_types import ResidentFulfillmentResult, ResidentOrderRecord
 from backend.engine.scheduling_projector import (
     DEFAULT_RESIDENT_NATIVE_DAILY_CAP,
@@ -69,23 +74,11 @@ def is_resident_final_reward_pending(
     if not clean_day:
         return False
 
-    cooldowns = runtime_state.get("cooldowns")
-    if isinstance(cooldowns, Mapping):
-        stored = normalize_shanghai_day_token(
-            cooldowns.get(f"{module_id}:{RESIDENT_FINAL_REWARD_PENDING_DAY_KEY}")
-        )
-        if stored == clean_day:
-            return True
-
-    mod_cds = runtime_state.get("moduleCooldowns")
-    if isinstance(mod_cds, Mapping):
-        mod_bucket = mod_cds.get(module_id)
-        if isinstance(mod_bucket, Mapping):
-            stored = normalize_shanghai_day_token(
-                mod_bucket.get(RESIDENT_FINAL_REWARD_PENDING_DAY_KEY)
-            )
-            if stored == clean_day:
-                return True
+    stored = read_module_cooldown_day_token(
+        runtime_state, module_id, RESIDENT_FINAL_REWARD_PENDING_DAY_KEY
+    )
+    if stored == clean_day:
+        return True
 
     snap = runtime_state.get(RESIDENT_RUNTIME_SNAPSHOT_KEY)
     if isinstance(snap, Mapping):
@@ -130,48 +123,26 @@ async def persist_resident_final_reward_pending_day(
 ) -> None:
     """将当日 40/40 终奖待领标记以正整数 `YYYYMMDD` 持久化写入 `cooldowns_json` 并同步运行态快照。"""
     day_int = _encode_day_key_int(day_key) if day_key else None
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(
-                module_id,
-                {RESIDENT_FINAL_REWARD_PENDING_DAY_KEY: day_int},
-            )
-
-    namespaced_key = f"{module_id}:{RESIDENT_FINAL_REWARD_PENDING_DAY_KEY}"
-    rt = dict(ctx.runtime_state) if isinstance(ctx.runtime_state, Mapping) else {}
-    cooldowns = dict(rt.get("cooldowns") or {})
-    mod_cds = dict(rt.get("moduleCooldowns") or {})
-    mod_bucket = (
-        dict(mod_cds.get(module_id) or {})
-        if isinstance(mod_cds.get(module_id), Mapping)
-        else {}
-    )
+    rt = ctx.runtime_state if isinstance(ctx.runtime_state, Mapping) else {}
     snap = (
         dict(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY))
         if isinstance(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY), Mapping)
         else {}
     )
-
     if day_int is not None and day_key:
-        cooldowns[namespaced_key] = day_int
-        mod_bucket[RESIDENT_FINAL_REWARD_PENDING_DAY_KEY] = day_int
         snap["finalRewardPendingDay"] = str(day_key)
     else:
-        cooldowns.pop(namespaced_key, None)
-        mod_bucket.pop(RESIDENT_FINAL_REWARD_PENDING_DAY_KEY, None)
         snap.pop("finalRewardPendingDay", None)
-
     if stage_progress is not None:
         snap["stageProgress"] = [int(stage_progress[0]), int(stage_progress[1])]
 
-    rt["cooldowns"] = cooldowns
-    mod_cds[module_id] = mod_bucket
-    rt["moduleCooldowns"] = mod_cds
-    if snap:
-        rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = snap
-    else:
-        rt.pop(RESIDENT_RUNTIME_SNAPSHOT_KEY, None)
-    sync_runtime_state_to_ctx(ctx, rt)
+    await persist_module_cooldowns(
+        ctx,
+        module_id,
+        {RESIDENT_FINAL_REWARD_PENDING_DAY_KEY: day_int},
+        runtime_extras={RESIDENT_RUNTIME_SNAPSHOT_KEY: snap} if snap else None,
+        remove_runtime_keys=() if snap else (RESIDENT_RUNTIME_SNAPSHOT_KEY,),
+    )
 
 
 async def persist_resident_cooldown(
@@ -185,25 +156,7 @@ async def persist_resident_cooldown(
 ) -> None:
     """将居民订单多等待源取最小后的持久化唤醒时间写入 `cooldowns_json` 并同步运行时快照。"""
     due_i = int(next_due_at_ms)
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(
-                module_id,
-                {RESIDENT_COOLDOWN_KEY: due_i},
-            )
-
-    namespaced_key = f"{module_id}:{RESIDENT_COOLDOWN_KEY}"
-    rt = dict(ctx.runtime_state) if isinstance(ctx.runtime_state, Mapping) else {}
-    cooldowns = dict(rt.get("cooldowns") or {})
-    cooldowns[namespaced_key] = due_i
-    rt["cooldowns"] = cooldowns
-
-    mod_cds = dict(rt.get("moduleCooldowns") or {})
-    mod_bucket = dict(mod_cds.get(module_id) or {})
-    mod_bucket[RESIDENT_COOLDOWN_KEY] = due_i
-    mod_cds[module_id] = mod_bucket
-    rt["moduleCooldowns"] = mod_cds
-
+    rt = ctx.runtime_state if isinstance(ctx.runtime_state, Mapping) else {}
     prev_snap = (
         rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY)
         if isinstance(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY), Mapping)
@@ -224,8 +177,13 @@ async def persist_resident_cooldown(
         snap_payload["stageProgress"] = prev_snap["stageProgress"]
     if prev_snap.get("finalRewardPendingDay"):
         snap_payload["finalRewardPendingDay"] = prev_snap["finalRewardPendingDay"]
-    rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = snap_payload
-    sync_runtime_state_to_ctx(ctx, rt)
+
+    await persist_module_cooldowns(
+        ctx,
+        module_id,
+        {RESIDENT_COOLDOWN_KEY: due_i},
+        runtime_extras={RESIDENT_RUNTIME_SNAPSHOT_KEY: snap_payload},
+    )
 
 
 async def clear_resident_persisted_cooldown(
@@ -239,28 +197,8 @@ async def clear_resident_persisted_cooldown(
     patch: dict[str, int | None] = {RESIDENT_COOLDOWN_KEY: None}
     if clear_final_reward_pending:
         patch[RESIDENT_FINAL_REWARD_PENDING_DAY_KEY] = None
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(module_id, patch)
 
-    namespaced_key = f"{module_id}:{RESIDENT_COOLDOWN_KEY}"
-    pending_ns_key = f"{module_id}:{RESIDENT_FINAL_REWARD_PENDING_DAY_KEY}"
-    rt = dict(ctx.runtime_state) if isinstance(ctx.runtime_state, Mapping) else {}
-    cooldowns = dict(rt.get("cooldowns") or {})
-    cooldowns.pop(namespaced_key, None)
-    if clear_final_reward_pending:
-        cooldowns.pop(pending_ns_key, None)
-    rt["cooldowns"] = cooldowns
-
-    mod_cds = dict(rt.get("moduleCooldowns") or {})
-    if isinstance(mod_cds.get(module_id), Mapping):
-        mod_bucket = dict(mod_cds[module_id])
-        mod_bucket.pop(RESIDENT_COOLDOWN_KEY, None)
-        if clear_final_reward_pending:
-            mod_bucket.pop(RESIDENT_FINAL_REWARD_PENDING_DAY_KEY, None)
-        mod_cds[module_id] = mod_bucket
-        rt["moduleCooldowns"] = mod_cds
-
+    rt = ctx.runtime_state if isinstance(ctx.runtime_state, Mapping) else {}
     prev_snap = (
         dict(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY))
         if isinstance(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY), Mapping)
@@ -276,11 +214,14 @@ async def clear_resident_persisted_cooldown(
             int(keep_stage_progress[0]),
             int(keep_stage_progress[1]),
         ]
-    if prev_snap:
-        rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = prev_snap
-    else:
-        rt.pop(RESIDENT_RUNTIME_SNAPSHOT_KEY, None)
-    sync_runtime_state_to_ctx(ctx, rt)
+
+    await persist_module_cooldowns(
+        ctx,
+        module_id,
+        patch,
+        runtime_extras={RESIDENT_RUNTIME_SNAPSHOT_KEY: prev_snap} if prev_snap else None,
+        remove_runtime_keys=() if prev_snap else (RESIDENT_RUNTIME_SNAPSHOT_KEY,),
+    )
 
 
 def _format_order_entry(rec: ResidentOrderRecord) -> dict[str, Any]:
@@ -444,52 +385,44 @@ def build_resident_card(
     else:
         title = "居民订单未开启"
 
-    return CardContribution(
-        card_name="居民需求",
-        module_id=module_id,
-        updated_at=now_ms,
-        latest={
-            "ts": now_ms,
-            "status": (
+    return (
+        CardBuilder("居民需求", module_id=module_id, updated_at=now_ms)
+        .latest(
+            (
                 "success"
                 if (submitted_now > 0 or refreshed_now > 0 or milestones_now > 0 or daily_finished)
                 else ("running" if res_cfg.enabled else "waiting")
             ),
-            "title": title,
-            "desc": threshold_text,
-        },
-        header_stats=[
+            title,
+            threshold_text,
+        )
+        .add_header_stat(
+            "今日已交",
+            f"{today_done}/{effective_daily_cap}",
+            color="green" if today_done > 0 else "blue",
+        )
+        .add_header_stat("本轮交付", f"{submitted_now} 单")
+        .add_header_stat(
+            "阶段进度",
+            stage_progress_str,
+            color=(
+                "green"
+                if (stage_progress is not None and stage_progress[0] >= stage_progress[1])
+                else "blue"
+            ),
+        )
+        .add_header_stat("保留阈值", f">={thresh}" if thresh > 0 else "不限")
+        .add_header_stat("下次唤醒", next_wake_str)
+        .set_overview(
             {
-                "label": "今日已交",
-                "value": f"{today_done}/{effective_daily_cap}",
-                "color": "green" if today_done > 0 else "blue",
-            },
-            {"label": "本轮交付", "value": f"{submitted_now} 单"},
-            {
-                "label": "阶段进度",
-                "value": stage_progress_str,
-                "color": (
-                    "green"
-                    if (stage_progress is not None and stage_progress[0] >= stage_progress[1])
-                    else "blue"
-                ),
-            },
-            {
-                "label": "保留阈值",
-                "value": f">={thresh}" if thresh > 0 else "不限",
-            },
-            {
-                "label": "下次唤醒",
-                "value": next_wake_str,
-            },
-        ],
-        overview={
-            "schemaVersion": 1,
-            "kind": "resident",
-            "serverTime": now_ms // 1000,
-            "orders": orders_payload,
-        },
-        kv_list=kv_list,
+                "schemaVersion": 1,
+                "kind": "resident",
+                "serverTime": now_ms // 1000,
+                "orders": orders_payload,
+            }
+        )
+        .set_kv_list(kv_list)
+        .build()
     )
 
 

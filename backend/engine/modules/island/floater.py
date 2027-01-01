@@ -42,6 +42,7 @@ from backend.engine.core.time_window import (
     SECOND_HALF_HOUR_WINDOW_REASON,
     align_to_second_half_hour_ms,
 )
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.shared.time_utils import format_shanghai_hhmmss
 from backend.engine.modules.island._floater_patrol import run_sea_patrol_salvage
 from backend.engine.modules.island._wakeup_helpers import extract_positive_int
@@ -518,35 +519,29 @@ class IslandFloaterModule(BaseGameplayModule):
                 )
 
         statuses = _resolve_material_statuses(ctx)
-        return CardContribution(
-            card_name="资源",
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": latest_status,
-                "title": latest_title,
-                "desc": latest_desc,
-            },
-            header_stats=[
-                *build_resource_card_base_header_stats(ctx, include_floater_fallback=False),
-                {"label": "漂浮物", "value": floater_label},
-            ],
-            kv_list=[
-                {
-                    "label": "外海漂浮物冷却",
-                    "value": (
-                        f"上次 {format_shanghai_hhmmss(last_scanned)} · 下次巡海 {format_shanghai_hhmmss(next_due)}"
-                        if (last_scanned and next_due)
-                        else (
-                            f"下次巡海 {format_shanghai_hhmmss(next_due)}"
-                            if next_due
-                            else floater_label
-                        )
-                    ),
-                }
-            ],
-            grid=build_basic_material_grid(statuses),
+        return (
+            CardBuilder("资源", module_id=self.descriptor.module_id, updated_at=now_ms)
+            .latest(latest_status, latest_title, latest_desc)
+            .set_header_stats(
+                [
+                    *build_resource_card_base_header_stats(ctx, include_floater_fallback=False),
+                    {"label": "漂浮物", "value": floater_label},
+                ]
+            )
+            .add_kv(
+                "外海漂浮物冷却",
+                (
+                    f"上次 {format_shanghai_hhmmss(last_scanned)} · 下次巡海 {format_shanghai_hhmmss(next_due)}"
+                    if (last_scanned and next_due)
+                    else (
+                        f"下次巡海 {format_shanghai_hhmmss(next_due)}"
+                        if next_due
+                        else floater_label
+                    )
+                ),
+            )
+            .set_grid(build_basic_material_grid(statuses))
+            .build()
         )
 
 

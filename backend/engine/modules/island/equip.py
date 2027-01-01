@@ -54,7 +54,6 @@ from backend.engine.shared.weekly_policy import (
     evaluate_weekly_gating,
     format_weekly_score_display,
     get_equip_quality_score,
-    read_module_cooldown_ms,
     record_weekly_estimated_score,
     weekly_implemented_config_paths,
     weekly_watched_config_paths,
@@ -98,6 +97,11 @@ from backend.engine.modules.island._equip_vision import (
     update_slots_from_obs,
 )
 from backend.engine.modules.island._supply_helpers import _STAGE1_CAMERA_RESET_KEY
+from backend.engine.shared.module_state import (
+    persist_module_cooldowns,
+    persist_module_daily_state,
+    read_module_cooldown_ms,
+)
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     capture_frame,
@@ -106,7 +110,6 @@ from backend.engine.shared.vision_io import (
     raise_if_interrupted,
     safe_click,
     sleep_interruptible,
-    sync_runtime_state_to_ctx,
 )
 from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
 from backend.vision.ports import CapturedFrame
@@ -180,36 +183,23 @@ async def _persist_equip_state(
         int(weekly_aligned_due_at) if weekly_aligned_due_at is not None else None
     )
 
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(
-                module_id,
-                {
-                    EQUIP_COOLDOWN_KEY: int(next_due_at_ms),
-                    EQUIP_WEEKLY_ALIGNED_COOLDOWN_KEY: (
-                        int(weekly_aligned_due_at)
-                        if weekly_aligned_due_at is not None
-                        else None
-                    ),
-                },
-            )
-
-    namespaced_key = f"{module_id}:{EQUIP_COOLDOWN_KEY}"
-    aligned_key = f"{module_id}:{EQUIP_WEEKLY_ALIGNED_COOLDOWN_KEY}"
-    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
-    cooldowns[namespaced_key] = int(next_due_at_ms)
-    if weekly_aligned_due_at is not None:
-        cooldowns[aligned_key] = int(weekly_aligned_due_at)
-    else:
-        cooldowns.pop(aligned_key, None)
-    updated_rt = dict(ctx.runtime_state)
-    updated_rt["cooldowns"] = cooldowns
-    updated_rt[EQUIP_RUNTIME_SNAPSHOT_KEY] = snap_dict
-    sync_runtime_state_to_ctx(ctx, updated_rt)
+    await persist_module_cooldowns(
+        ctx,
+        module_id,
+        {
+            EQUIP_COOLDOWN_KEY: int(next_due_at_ms),
+            EQUIP_WEEKLY_ALIGNED_COOLDOWN_KEY: (
+                int(weekly_aligned_due_at)
+                if weekly_aligned_due_at is not None
+                else None
+            ),
+        },
+        runtime_extras={EQUIP_RUNTIME_SNAPSHOT_KEY: snap_dict},
+    )
 
     if ctx.sink is not None and hasattr(ctx.sink, "update_module_daily_state"):
-        await ctx.sink.update_module_daily_state(
-            ctx.account_id,
+        await persist_module_daily_state(
+            ctx,
             module_id,
             {
                 "lastForgedType": snap_dict.get("lastForgedType"),

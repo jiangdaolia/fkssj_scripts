@@ -33,6 +33,10 @@ from backend.engine.modules.hero._star_up_vision import (
     is_hero_in_whitelist,
     probe_hero_starup_detail,
 )
+from backend.engine.shared.module_state import (
+    persist_module_daily_state,
+    read_module_daily_state,
+)
 from backend.engine.shared.recruit import (
     HERO_MAIN_RECRUIT_BTN_ROI,
     HERO_RECRUIT_ENTER_SAFE_PT,
@@ -59,9 +63,7 @@ from backend.engine.shared.weekly_policy import (
     WEEKLY_DEFAULT_TIER_LADDER,
     WeeklyGatingDecision,
     get_hero_starup_score,
-    persist_module_daily_state,
     plan_weekly_tiered_target,
-    read_module_daily_state,
     read_weekly_score_record,
     record_weekly_estimated_score,
 )

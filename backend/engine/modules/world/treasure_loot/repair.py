@@ -31,6 +31,7 @@ from backend.engine.core.contracts import (
     WakeupQueryView,
     WithdrawReason,
 )
+from backend.engine.shared.module_state import read_module_cooldown_ms
 from backend.engine.shared.time_utils import live_now_ms, shanghai_hour_key
 from backend.engine.modules.world.treasure_loot.card import WORLD_CARD_NAME
 from backend.engine.shared.world_fleet.fleet_repair import (
@@ -146,19 +147,7 @@ def read_loot_repair_int_cooldown(
     module_id: str,
     key: str,
 ) -> int | None:
-    if not isinstance(runtime_state, Mapping):
-        return None
-    cooldowns = runtime_state.get("cooldowns")
-    if not isinstance(cooldowns, Mapping):
-        return None
-    raw = cooldowns.get(f"{module_id}:{key}")
-    if isinstance(raw, bool) or raw is None:
-        return None
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if val > 0 else None
+    return read_module_cooldown_ms(runtime_state, module_id, key)
 
 
 class WorldTreasureLootRepairTask(BaseAutonomousTask):

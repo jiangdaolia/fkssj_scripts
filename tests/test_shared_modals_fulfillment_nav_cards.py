@@ -296,6 +296,47 @@ def test_navigation_red_back_withdraw_and_dismiss_loops() -> None:
     assert labels == ["equip:withdraw_dismiss_1", "equip:withdraw_red_back_2"]
 
 
+def test_navigation_red_back_supports_non_clean_handler_label_fn_and_initial_frame() -> None:
+    handled_steps: list[tuple[str, int]] = []
+
+    def _handle_inner_modal(frame: CapturedFrame, step_idx: int) -> bool:
+        if frame.frame_id == "inner_modal":
+            handled_steps.append((frame.frame_id, step_idx))
+            return True
+        return False
+
+    ctx_layered = _make_vision_ctx(
+        frames=[_dummy_frame("inner_modal"), _dummy_frame("panel"), _dummy_frame("hud")],
+        clean_hud_seq=[False, False, True],
+        red_back_seq=[False, True, False],
+    )
+    reached, last_frame = navigation.withdraw_via_red_back_to_clean_hud(
+        ctx_layered,  # type: ignore[arg-type]
+        label_prefix="guild",
+        max_steps=4,
+        on_non_clean_frame=_handle_inner_modal,
+        label_fn=lambda idx: f"guild:exit_{idx}" if idx > 0 else "guild:exit",
+        verify_final_frame=False,
+    )
+    assert reached is True
+    assert last_frame is not None and last_frame.frame_id == "hud"
+    assert handled_steps == [("inner_modal", 0)]
+    assert ctx_layered.ports.input_driver.click.call_count == 1
+    assert ctx_layered.ports.input_driver.click.call_args.kwargs["label"] == "guild:exit_1"
+
+    # initial_frame already clean -> zero capture_frame & zero clicks
+    ctx_init_clean = _make_vision_ctx(clean_hud_seq=[True], red_back_seq=[False])
+    init_frame = _dummy_frame("already_clean")
+    reached_init, out_frame = navigation.dismiss_and_withdraw_to_clean_hud(
+        ctx_init_clean,  # type: ignore[arg-type]
+        label_prefix="bldg",
+        initial_frame=init_frame,
+    )
+    assert reached_init is True
+    assert out_frame is init_frame
+    ctx_init_clean.ports.input_driver.click.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # card_builder seams
 # ---------------------------------------------------------------------------
@@ -345,6 +386,27 @@ def test_card_builder_supports_raw_layout_and_custom_alert_text_key() -> None:
     assert card.raw_layout == raw_layout
     assert card.raw_layout is not raw_layout  # deep-copied
     assert card.alert == {"level": "warning", "text": "家园工坊：局部降级"}
+
+
+def test_card_builder_supports_batch_setters_and_overview_kind() -> None:
+    now_ms = _ts_ms(2026, 12, 27, 14, 0, 0)
+    card = (
+        card_builder.CardBuilder("联盟", module_id="guild.order", updated_at=now_ms)
+        .set_latest({"ts": now_ms, "status": "running", "title": "联盟募兵", "desc": "运行中"})
+        .set_overview_kind("guild")
+        .set_header_stats([{"label": "今日募兵", "value": "1/5"}])
+        .set_kv_list([{"label": "状态", "value": "进行中"}])
+        .set_sections([{"title": "联盟募兵", "status": "running"}])
+        .set_tables([{"title": "明细", "rows": []}])
+        .set_alert_dict({"level": "info", "message": "提示"})
+        .build()
+    )
+    assert card.overview_kind == "guild"
+    assert card.header_stats == [{"label": "今日募兵", "value": "1/5"}]
+    assert card.kv_list == [{"label": "状态", "value": "进行中"}]
+    assert card.sections == [{"title": "联盟募兵", "status": "running"}]
+    assert card.tables == [{"title": "明细", "rows": []}]
+    assert card.alert == {"level": "info", "message": "提示"}
 
 
 def test_business_domain_card_builders_reuse_shared_card_builder() -> None:

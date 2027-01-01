@@ -27,6 +27,7 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.modules.island.gather.materials import (
     RESOURCE_STORAGE_CLOSE_X_PT,
     RESOURCE_STORAGE_TITLE_ROI,
@@ -903,19 +904,13 @@ class BaseActiveGatherModule(BaseGameplayModule):
         ]
 
         statuses = get_basic_material_statuses(ctx)
-        return CardContribution(
-            card_name="资源",
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            header_stats=header_stats,
-            kv_list=kv_list,
-            grid=build_basic_material_grid(statuses),
-            latest={
-                "ts": now_ms,
-                "status": latest_status,
-                "title": latest_title,
-                "desc": latest_desc,
-            },
+        return (
+            CardBuilder("资源", module_id=self.descriptor.module_id, updated_at=now_ms)
+            .set_header_stats(header_stats)
+            .set_kv_list(kv_list)
+            .set_grid(build_basic_material_grid(statuses))
+            .latest(latest_status, latest_title, latest_desc)
+            .build()
         )
 
 

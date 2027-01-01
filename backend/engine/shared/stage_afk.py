@@ -10,14 +10,20 @@ import re
 from typing import TypeVar
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
-from backend.engine.shared.navigation import STAGE_BOTTOM_TAB_PT
+from backend.engine.shared.navigation import (
+    STAGE_BOTTOM_TAB_PT,
+    withdraw_via_red_back_to_clean_hud,
+)
 from backend.engine.shared.rewarded_ad import is_still_in_rewarded_ad
+from backend.engine.shared.time_utils import (
+    parse_duration_seconds_detail,
+    sample_jittered_cooldown_ms,
+)
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     SAFE_MODAL_DISMISS_PT,
     capture_frame,
     click_verified_modal_control,
-    is_clean_hud_frame,
     match_ui_anchor,
     ocr_roi,
     post_click_settle_s,
@@ -58,8 +64,9 @@ _TIMER_HMS_SPACE_RE = re.compile(
 
 def sample_5h_cooldown_ms(ctx: TaskExecutionContext | CycleContext) -> int:
     """按 5 小时 ±20%（4h~6h）均匀采样挂机宝箱冷却毫秒数。"""
-    factor = ctx.rng.uniform(1.0 - FIVE_HOUR_JITTER_RATIO, 1.0 + FIVE_HOUR_JITTER_RATIO)
-    return int(round(FIVE_HOUR_BASE_MS * factor))
+    return sample_jittered_cooldown_ms(
+        ctx, FIVE_HOUR_BASE_MS, jitter_ratio=FIVE_HOUR_JITTER_RATIO
+    )
 
 
 def parse_hangup_timer_seconds(ocr_text: str) -> int | None:
@@ -67,18 +74,21 @@ def parse_hangup_timer_seconds(ocr_text: str) -> int | None:
     clean = str(ocr_text or "").strip()
     if not clean:
         return None
-    m = _TIMER_HMS_RE.search(clean)
-    if m is not None:
-        hours = int(m.group(1))
-        minutes = int(m.group(2) if m.group(2) is not None else m.group(3))
-        seconds = int(m.group(4))
-    else:
-        m_space = _TIMER_HMS_SPACE_RE.search(clean)
-        if m_space is None:
-            return None
-        hours = int(m_space.group(1))
-        minutes = int(m_space.group(2))
-        seconds = int(m_space.group(3))
+    parsed, _ = parse_duration_seconds_detail(
+        clean,
+        allow_mmss=False,
+        allow_cn_units=False,
+        allow_en_units=False,
+        allow_dot_sep=True,
+    )
+    if parsed is not None:
+        return parsed
+    m_space = _TIMER_HMS_SPACE_RE.search(clean)
+    if m_space is None:
+        return None
+    hours = int(m_space.group(1))
+    minutes = int(m_space.group(2))
+    seconds = int(m_space.group(3))
     if minutes >= 60 or seconds >= 60:
         return None
     return hours * 3600 + minutes * 60 + seconds
@@ -137,18 +147,9 @@ def withdraw_from_stage_hangup_modal(
     max_steps: int = 4,
 ) -> None:
     """主线闯关挂机弹窗幂等规范撤退至干净主界面。"""
-    if ctx.ports is None:
-        return
     wait_s = post_click_settle_s(ctx)
-    steps = max(1, int(max_steps))
-    for step_idx in range(steps):
-        raise_if_interrupted(ctx)
-        live_frame = capture_frame(ctx)
-        if is_clean_hud_frame(ctx, live_frame):
-            return
-        if abort_if_in_rewarded_ad and is_still_in_rewarded_ad(ctx, live_frame):
-            return
 
+    def _handle_hangup_overlay(live_frame: CapturedFrame, step_idx: int) -> bool:
         if match_ui_anchor(ctx, live_frame, "hangup_close_x"):
             allow_close = True
             if require_title_for_close:
@@ -171,7 +172,7 @@ def withdraw_from_stage_hangup_modal(
                     settle_s=wait_s,
                 )
                 if closed:
-                    continue
+                    return True
 
         ov_lines = ocr_roi(
             ctx,
@@ -189,15 +190,25 @@ def withdraw_from_stage_hangup_modal(
                 safe_radius_px=4.0,
                 settle_s=wait_s,
             )
-            continue
+            return True
+        return False
 
-        safe_click(
-            ctx,
-            RED_BACK_PT[0],
-            RED_BACK_PT[1],
-            label=exit_label_fn(step_idx),
-            settle_s=wait_s,
-        )
+    withdraw_via_red_back_to_clean_hud(
+        ctx,
+        label_prefix="stage_hangup",
+        max_steps=max_steps,
+        back_pt=RED_BACK_PT,
+        safe_radius_px=None,
+        settle_s=wait_s,
+        before_click_hook=(
+            (lambda live_frame, _idx: is_still_in_rewarded_ad(ctx, live_frame))
+            if abort_if_in_rewarded_ad
+            else None
+        ),
+        on_non_clean_frame=_handle_hangup_overlay,
+        label_fn=exit_label_fn,
+        verify_final_frame=False,
+    )
 
 
 __all__ = [

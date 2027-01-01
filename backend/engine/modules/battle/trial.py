@@ -38,6 +38,7 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.shared.time_utils import format_shanghai_day
 from backend.engine.modules.battle._trial_layout import (
     CHALLENGE_BOTTOM_TAB_PT,
@@ -615,33 +616,20 @@ class BattleTrialModule(BaseGameplayModule):
         status = "success" if (total_sweeps > 0 or all_exhausted) else "info"
         desc = "仅执行零钻石免费扫荡，严禁触碰付费或广告按钮。"
 
-        return CardContribution(
-            card_name="试炼副本",
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": status,
-                "title": title,
-                "desc": desc,
-            },
-            header_stats=[
-                {
-                    "label": "本轮扫荡",
-                    "value": f"{total_sweeps} 次",
-                    "color": "green" if (total_sweeps > 0 or all_exhausted) else "blue",
-                },
-                {
-                    "label": "免费次数",
-                    "value": "今日已清" if all_exhausted else "待检/有余量",
-                },
-                {"label": "付费门禁", "value": "零钻石纯免费"},
-            ],
-            grid={"columns": 3, "items": grid_items},
-            kv_list=[
-                {"label": "日清日期键", "value": format_shanghai_day(now_ms)},
-                {"label": "安全红线", "value": "严禁触碰钻石扫荡与广告激励按钮"},
-            ],
+        return (
+            CardBuilder("试炼副本", module_id=self.descriptor.module_id, updated_at=now_ms)
+            .latest(status, title, desc)
+            .add_header_stat(
+                "本轮扫荡",
+                f"{total_sweeps} 次",
+                color="green" if (total_sweeps > 0 or all_exhausted) else "blue",
+            )
+            .add_header_stat("免费次数", "今日已清" if all_exhausted else "待检/有余量")
+            .add_header_stat("付费门禁", "零钻石纯免费")
+            .set_grid({"columns": 3, "items": grid_items})
+            .add_kv("日清日期键", format_shanghai_day(now_ms))
+            .add_kv("安全红线", "严禁触碰钻石扫荡与广告激励按钮")
+            .build()
         )
 
 
