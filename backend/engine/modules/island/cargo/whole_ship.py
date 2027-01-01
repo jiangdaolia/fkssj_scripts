@@ -23,7 +23,7 @@ import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence, TaskExecutionDraft
-from backend.engine.modules.island._cargo_vision import (
+from .vision import (
     TRADE_CRATE_CARD_DISMISS_PT,
     TRADE_CRATE_DETAIL_ROI,
     TRADE_CRATE_XS,

@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
-from backend.engine.modules.island._resident_vision import (
+from .vision import (
     RESIDENT_ITEM_INSPECT_CLICK_RADIUS_PX,
     RESIDENT_ITEM_INSPECT_CLICK_Y,
     RESIDENT_ITEM_POPUP_BUY_ORANGE_THRESHOLD,

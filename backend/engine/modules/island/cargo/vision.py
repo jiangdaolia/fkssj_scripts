@@ -73,7 +73,7 @@ TRADE_BERTH_SPECS: tuple[
 )
 
 _CRATE_CHECKED_TEMPLATE_PATH: Path = (
-    Path(__file__).resolve().parents[3]
+    Path(__file__).resolve().parents[4]
     / "assets"
     / "vision"
     / "ui_anchors"

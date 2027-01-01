@@ -1,8 +1,8 @@
 """居民订单透明底 RGBA 跨底色识图与未知物品一次性安全点查自学习回归测试（ADR-0038 / #328）。
 
 测试接缝：
-1. `backend.engine.modules.island._resident_vision` 透明底 RGBA 跨底色匹配与防误匹配守卫；
-2. `backend.engine.modules.island._resident_item_learner` 浅灰白底去底、浮层识别/中文名校验、
+1. `backend.engine.modules.island.resident.vision` 透明底 RGBA 跨底色匹配与防误匹配守卫；
+2. `backend.engine.modules.island.resident.item_learner` 浅灰白底去底、浮层识别/中文名校验、
    未知裁图去重留存与零付费点击围栏；
 3. `backend.engine.modules.island._factory_icon_learner` 生产建筑高清绿底覆盖升级 `resident` 来源模板；
 4. `IslandResidentModule` 端到端任务主接缝（挂载隔离临时覆盖目录，串联真实 `StateStore`、
@@ -19,12 +19,12 @@ import cv2
 import numpy as np
 import pytest
 
-from backend.engine.modules.island._resident_item_learner import (
+from backend.engine.modules.island.resident.item_learner import (
     extract_resident_slot_rgba,
     is_resident_item_popup_open,
     parse_resident_popup_item_name,
 )
-from backend.engine.modules.island._resident_vision import (
+from backend.engine.modules.island.resident.vision import (
     RESIDENT_ICON_CY,
     RESIDENT_ITEM_XS_BY_COUNT,
     RESIDENT_RGBA_MIN_MARGIN,
@@ -310,7 +310,7 @@ def _make_resident_card_frame_with_custom_items(
     with_popup: bool = False,
 ) -> np.ndarray:
     """构造居民广场实机浅灰白底 (255, 208, 199) 卡片帧，支持已知模板与未知自定义图案及浮层。"""
-    from backend.engine.modules.island._resident_vision import (
+    from backend.engine.modules.island.resident.vision import (
         RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI,
         RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI,
         RESIDENT_ITEM_POPUP_FRAME_ROI,
@@ -376,7 +376,7 @@ def _make_resident_card_frame_with_custom_items(
 
 
 def _assert_clicks_avoid_popup_hazards(clicks: list[Any]) -> None:
-    from backend.engine.modules.island._resident_vision import (
+    from backend.engine.modules.island.resident.vision import (
         RESIDENT_ITEM_POPUP_BOTTOM_HAZARD_ROI,
         RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI,
         RESIDENT_ITEM_POPUP_GOTO_AVOID_ROI,
@@ -408,7 +408,7 @@ async def _run_resident_e2e_self_learn_scenario(
     from backend.engine.core.ledger import SharedResourceLedger
     from backend.engine.core.registry import ModuleRegistry
     from backend.engine.core.runner import StandaloneTaskRunner
-    from backend.engine.modules.island._resident_vision import (
+    from backend.engine.modules.island.resident.vision import (
         RESIDENT_ITEM_INSPECT_CLICK_Y,
         RESIDENT_ITEM_POPUP_DISMISS_PT,
     )
@@ -845,10 +845,10 @@ async def test_resident_unknown_item_learn_failure_and_missing_popup_degrade_to_
     # dry_run=True 下严格禁止将未知图标裁图落盘到待核查目录（直调自学习接缝与端到端均零污染）
     dry_unknown_dir = tmp_path / "unknown_items_dry_run"
     monkeypatch.setattr(shared_modals_mod, "_UNKNOWN_ITEM_ARTIFACT_DIR", dry_unknown_dir)
-    from backend.engine.modules.island._resident_item_learner import (
+    from backend.engine.modules.island.resident.item_learner import (
         learn_unknown_resident_items,
     )
-    from backend.engine.modules.island._resident_vision import ResidentOrderSnapshot
+    from backend.engine.modules.island.resident.vision import ResidentOrderSnapshot
     from backend.vision.ports import CapturedFrame
     from backend.vision.testing import build_offline_platform_ports
 
