@@ -219,6 +219,14 @@ export function deriveAccountCapabilitiesFromModules(
     realModules[modId] = normalizedDeclared[modId] ?? defaultRealStatus
     modules[modId] = engineType === 'mock' ? 'mock' : realModules[modId]
   }
+  if (engineType !== 'mock') {
+    for (const [key, st] of Object.entries(normalizedDeclared)) {
+      if (!(key in modules)) {
+        realModules[key] = st
+        modules[key] = st
+      }
+    }
+  }
 
   const explicitPathSet =
     implementedConfigPaths != null
