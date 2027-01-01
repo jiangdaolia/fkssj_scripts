@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from backend.vision.calibration import DEFAULT_CALIBRATION, crop_ref
-from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
+from backend.vision.primitives import CONGRATS_SAFE_BLANK_PT
 from backend.vision.ports import (
     CapturedFrame,
     ForbiddenClickError,

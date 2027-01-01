@@ -28,6 +28,7 @@ from backend.vision.ports import (
 
 SHORTAGE_MODAL_TITLE_ROI: tuple[int, int, int, int] = (290, 390, 605, 470)
 RED_BACK_BUTTON_ROI: tuple[int, int, int, int] = (20, 1515, 130, 1615)
+CONGRATS_SAFE_BLANK_PT: tuple[float, float] = (560.0, 1545.0)
 
 # 标准红返回 HSV 双区间（H∈[0,12]∪[165,180]）与严格纯红区间（H∈[0,7]∪[168,180]，排斥橙色奖励卡误触发）
 _RED_BACK_HSV_LO1: tuple[int, int, int] = (0, 110, 110)
@@ -404,6 +405,7 @@ def sleep_clock_interruptible(
 
 __all__ = [
     "AbsOcrLine",
+    "CONGRATS_SAFE_BLANK_PT",
     "CORE_PAID_KEYWORDS",
     "DIAMOND_BUY_KEYWORDS",
     "DIAMOND_FEATURE_KEYWORDS",

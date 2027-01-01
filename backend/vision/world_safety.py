@@ -48,7 +48,7 @@ from backend.vision.primitives import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
-    from backend.vision.pipeline import OpenCVVisionPipeline
+    from backend.vision.ports import VisionSafetyHost
 
 # ---------------------------------------------------------------------------
 # ROI（894×1674 基准，实测自 world_radar_probe_85/86）
@@ -249,7 +249,7 @@ def _best_component(
 class WorldSafetyVerifier:
     """显式组合于 `pipeline.world_safety` 的世界/海图安全上下文判定与强上下文证明签发协作者。"""
 
-    def __init__(self, pipeline: OpenCVVisionPipeline) -> None:
+    def __init__(self, pipeline: VisionSafetyHost) -> None:
         self._pipeline = pipeline
 
     # ------------------------------------------------------------------

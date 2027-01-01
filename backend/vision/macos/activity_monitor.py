@@ -16,10 +16,10 @@ from typing import Any, Callable, Mapping
 
 from backend.vision.macos.runtime import (
     SCRIPT_EVENT_USER_DATA_TAG,
-    load_macos_framework,
+    MacOSFrameworkLoader,
     resolve_frontmost_app,
 )
-from backend.vision.macos.window_session import TARGET_WECHAT_OWNERS
+from backend.vision.macos.window_geometry import TARGET_WECHAT_OWNERS
 from backend.vision.ports import ActivityEvent, RuntimeClock, WindowGeometry
 
 KEYCODE_Q: int = 12
@@ -40,8 +40,7 @@ class MacOSHumanActivityMonitor:
     ) -> None:
         self._window_locator = window_locator
         self._clock = clock
-        self._injected: dict[str, Any] = dict(frameworks) if frameworks is not None else {}
-        self._loaded: dict[str, Any] = {}
+        self._frameworks = MacOSFrameworkLoader(frameworks)
         self._target_owners = target_owners
         self._frontmost_probe = frontmost_probe
 
@@ -59,13 +58,6 @@ class MacOSHumanActivityMonitor:
         self._start_error: str | None = None
         self._started: bool = False
 
-    def _fw(self, name: str) -> Any:
-        if name in self._injected:
-            return self._injected[name]
-        if name not in self._loaded:
-            self._loaded[name] = load_macos_framework(name)
-        return self._loaded[name]
-
     def _now(self, now_s: float | None = None) -> float:
         if now_s is not None:
             return float(now_s)
@@ -79,7 +71,7 @@ class MacOSHumanActivityMonitor:
             self._start_error = None
 
         # 确保 Quartz 可用
-        self._fw("Quartz")
+        self._frameworks.get("Quartz", init_quartz=False)
         self._thread = threading.Thread(
             target=self._run_event_tap_loop,
             name="fkssj-cg-activity-tap",
@@ -103,7 +95,7 @@ class MacOSHumanActivityMonitor:
 
         if tap is not None or run_loop is not None:
             try:
-                q = self._fw("Quartz")
+                q = self._frameworks.get("Quartz", init_quartz=False)
                 if tap is not None and hasattr(q, "CGEventTapEnable"):
                     q.CGEventTapEnable(tap, False)
                 if run_loop is not None and hasattr(q, "CFRunLoopStop"):
@@ -112,7 +104,7 @@ class MacOSHumanActivityMonitor:
                 pass
 
     def _run_event_tap_loop(self) -> None:
-        q = self._fw("Quartz")
+        q = self._frameworks.get("Quartz", init_quartz=False)
         mask = (
             q.CGEventMaskBit(q.kCGEventKeyDown)
             | q.CGEventMaskBit(q.kCGEventLeftMouseDown)
@@ -151,7 +143,7 @@ class MacOSHumanActivityMonitor:
 
     def process_cg_event(self, ev_type: int, event: Any) -> Any:
         """处理单个 CGEventTap 回调事件：急停优先吞键、双保险脚本事件过滤与人类活动记时。"""
-        q = self._fw("Quartz")
+        q = self._frameworks.get("Quartz", init_quartz=False)
 
         if ev_type in (q.kCGEventTapDisabledByTimeout, q.kCGEventTapDisabledByUserInput):
             if self._tap is not None and hasattr(q, "CGEventTapEnable"):
@@ -298,8 +290,8 @@ class MacOSHumanActivityMonitor:
 
     def _frontmost_app_info(self) -> tuple[str | None, int | None]:
         return resolve_frontmost_app(
-            self._injected,
-            framework_loader=self._fw,
+            self._frameworks.injected,
+            framework_loader=lambda name: self._frameworks.get(name, init_quartz=False),
             frontmost_probe=self._frontmost_probe,
         )
 
@@ -311,7 +303,7 @@ class MacOSHumanActivityMonitor:
         return self._is_foreground_for_geometry(self._window_locator())
 
     def is_screen_locked(self) -> bool:
-        q = self._fw("Quartz")
+        q = self._frameworks.get("Quartz", init_quartz=False)
         session = q.CGSessionCopyCurrentDictionary()
         if not session:
             return False
