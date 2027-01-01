@@ -2472,8 +2472,8 @@ async def test_museum_explore_writes_and_clears_shared_demand_table_on_shortage(
     None
 ):
     """博物馆参与共享需求表排队：物资不足时触发缺货弹窗写表（demand_source='museum'），高优阻止贸易抢料。"""
-    from backend.engine.core.demand_table import (
-        ModuleDemandTable,
+    from backend.engine.core.demand_table import ModuleDemandTable
+    from backend.engine.demand_deduction_planner import (
         compute_higher_priority_forbidden_items,
     )
 

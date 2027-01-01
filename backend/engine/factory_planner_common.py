@@ -17,9 +17,9 @@ from fractions import Fraction
 from types import MappingProxyType
 from typing import Collection, Literal, Mapping, Sequence
 
-from backend.engine.core.demand_table import (
+from backend.engine.core.demand_table import OrderedDemandRow
+from backend.engine.demand_deduction_planner import (
     HigherPriorityForbiddenCache,
-    OrderedDemandRow,
     PriorityDeductedDemandPlan,
     compute_factory_deducted_demands,
     compute_higher_priority_forbidden_items,

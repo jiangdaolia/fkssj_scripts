@@ -783,8 +783,8 @@ async def test_e2e_scenario2_module_demand_table_decoupled_loop_yielding_cleanup
     """
     import copy
 
-    from backend.engine.core.demand_table import (
-        ModuleDemandTable,
+    from backend.engine.core.demand_table import ModuleDemandTable
+    from backend.engine.demand_deduction_planner import (
         compute_higher_priority_forbidden_items,
         compute_priority_deducted_demands,
     )

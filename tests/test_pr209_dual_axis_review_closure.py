@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from backend.engine.core import demand_table as demand_table_mod
+from backend.engine import demand_deduction_planner as demand_planner_mod
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
     BaseAutonomousTask,
@@ -812,12 +812,12 @@ def test_smell_higher_priority_forbidden_cache_evaluates_lazily_once_per_rank() 
             demands={"面包": 3},
         ),
     )
-    cache_cls = getattr(demand_table_mod, "HigherPriorityForbiddenCache")
+    cache_cls = getattr(demand_planner_mod, "HigherPriorityForbiddenCache")
     cache = cache_cls(rows, recipes=DEFAULT_RECIPE_CATALOG)
     with patch.object(
-        demand_table_mod,
+        demand_planner_mod,
         "compute_higher_priority_forbidden_items",
-        wraps=demand_table_mod.compute_higher_priority_forbidden_items,
+        wraps=demand_planner_mod.compute_higher_priority_forbidden_items,
     ) as spy:
         first = cache.for_rank(1)
         second = cache.for_rank(1)

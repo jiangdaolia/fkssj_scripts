@@ -309,7 +309,7 @@ class _ContractClothFactoryModule(BaseGameplayModule):
         return TaskEligibility.runnable()
 
     async def _exec_produce(self, ctx: CycleContext) -> TaskExecutionOutcome:
-        from backend.engine.core.demand_table import compute_priority_deducted_demands
+        from backend.engine.demand_deduction_planner import compute_priority_deducted_demands
 
         self.runs += 1
         assert ctx.ledger is not None
