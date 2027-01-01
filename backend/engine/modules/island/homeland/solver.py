@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from backend.engine.modules.island._homeland_chains import (
+from backend.engine.modules.island.homeland.chains import (
     HomelandChainCatalog,
     get_default_homeland_chains,
 )

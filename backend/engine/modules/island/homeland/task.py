@@ -1,16 +1,4 @@
-"""家园工坊自治调度模块骨架与 10 小时持久化周期（`island.homeland`，ADR-0032 / Issue #215）。
-
-职责边界：
-- 注册薄宿主 `IslandHomelandModule(module_id="island.homeland", capability_status="partial", target_card="建筑")`，
-  不声明 `demand_source`、不读写基地模块需求表，复用既有 `基地 › 家园` 23 字段期望配置与通用状态卡片通道；
-- 暴露一等自治调度任务 `island.homeland:workshop`（`TaskRole.STANDALONE`、`P3`、`CYCLE`、可抢占、离场型）；
-- 确定性进场：经 `_homeland_nav.enter_homeland_workshop` 完成五级跃迁与工坊双锚点（仓库 + 庇护所）正交验真，
-  并经 `homeland_workshop` 强上下文证明与 `LayerAHazardBoard` 隔离保护全流程；
-- 10 小时持久化固定周期：通过 `real_engine_runtime_state.cooldowns_json["island.homeland:workshop_next_due_at"]`
-  持久化 `completed_at_ms + 10h`，跨人工退让、手动暂停与进程重启严格保留；中途被打断或未完整收尾时严禁提前推进计时；
-- 为 `#218`（每日免费双账本与工坊奖励区取出）和 `#219`（批量连点、分层无冲突拖拽、自动交单与满盘死锁）
-  提供清晰的生命周期钩子边界（`run_daily_free_phase` / `run_workshop_batch_phase`）。
-"""
+"""家园工坊自治调度任务、配置解析与 10 小时持久化周期管理（`island.homeland.task`，ADR-0032）。"""
 
 from __future__ import annotations
 
@@ -18,17 +6,13 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import (
     ActionEvidence,
-    AutonomousTaskUnit,
     BaseAutonomousTask,
-    BaseGameplayModule,
-    CardContribution,
     EligibilityView,
     EntryVerificationResult,
     FinishScope,
-    ModuleDescriptor,
     PriorityTier,
     TaskDescriptor,
     TaskEligibility,
@@ -39,27 +23,29 @@ from backend.engine.core.contracts import (
     WakeupQueryView,
     WithdrawReason,
 )
-from backend.engine.shared.time_utils import format_shanghai_md_hhmm, live_now_ms
-from backend.engine.modules.island._homeland_batch import (
+from backend.engine.modules.island._wakeup_helpers import resolve_module_cooldown_due_ms
+from backend.engine.modules.island.homeland.batch import (
+    run_homeland_workshop_batch_phase,
+)
+from backend.engine.modules.island.homeland.batch_state import (
     HomelandBatchTimings,
     resolve_homeland_icon_store,
     resolve_homeland_override_dir,
-    run_homeland_workshop_batch_phase,
 )
-from backend.engine.modules.island._homeland_daily_free import run_homeland_daily_free_phase
-from backend.engine.modules.island._homeland_nav import (
+from backend.engine.modules.island.homeland.daily_free import (
+    run_homeland_daily_free_phase,
+)
+from backend.engine.modules.island.homeland.nav import (
     enter_homeland_workshop,
     withdraw_from_homeland_workshop,
 )
-from backend.engine.modules.island._homeland_safety import (
+from backend.engine.modules.island.homeland.safety import (
     HomelandPhaseOutcome,
     verify_workshop_frame,
 )
-from backend.engine.modules.island._homeland_templates import HomelandIconStore
-from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
-from backend.engine.modules.island._wakeup_helpers import (
-    resolve_module_cooldown_due_ms,
-)
+from backend.engine.modules.island.homeland.templates import HomelandIconStore
+from backend.engine.modules.island.homeland.web_cache import HomelandCobwebCache
+from backend.engine.shared.time_utils import format_shanghai_md_hhmm, live_now_ms
 from backend.engine.shared.vision_io import (
     capture_frame,
     raise_if_interrupted,
@@ -73,14 +59,17 @@ HOMELAND_TARGET_CARD: str = "建筑"
 HOMELAND_OUTPUT_KEY: str = "island.homeland:workshop"
 
 HOMELAND_WORKSHOP_COOLDOWN_KEY: str = "workshop_next_due_at"
-HOMELAND_WORKSHOP_COOLDOWN_FULL_KEY: str = f"{HOMELAND_MODULE_ID}:{HOMELAND_WORKSHOP_COOLDOWN_KEY}"
+HOMELAND_WORKSHOP_COOLDOWN_FULL_KEY: str = (
+    f"{HOMELAND_MODULE_ID}:{HOMELAND_WORKSHOP_COOLDOWN_KEY}"
+)
 HOMELAND_WORKSHOP_INTERVAL_HOURS: int = 10
 HOMELAND_WORKSHOP_INTERVAL_MS: int = HOMELAND_WORKSHOP_INTERVAL_HOURS * 3600 * 1000
 HOMELAND_WORKSHOP_WAKE_TARGET_STAMINA: int = 150
 HOMELAND_STAMINA_REGEN_MINUTES_PER_POINT: int = 4
-HOMELAND_STAMINA_REGEN_MS_PER_POINT: int = HOMELAND_STAMINA_REGEN_MINUTES_PER_POINT * 60 * 1000
+HOMELAND_STAMINA_REGEN_MS_PER_POINT: int = (
+    HOMELAND_STAMINA_REGEN_MINUTES_PER_POINT * 60 * 1000
+)
 HOMELAND_WORKSHOP_MIN_COOLDOWN_MS: int = 15 * 60 * 1000
-
 
 DEFAULT_HOMELAND_STAMINA_RESERVE: int = 10
 
@@ -138,7 +127,9 @@ def resolve_homeland_workshop_settings(cfg_source: Any) -> HomelandWorkshopSetti
         homeland_cfg = cfg_source.get_config_slice("island", "homeland")
     elif isinstance(cfg_source, Mapping):
         island_cfg = cfg_source.get("island")
-        homeland_cfg = island_cfg.get("homeland") if isinstance(island_cfg, Mapping) else None
+        homeland_cfg = (
+            island_cfg.get("homeland") if isinstance(island_cfg, Mapping) else None
+        )
     else:
         homeland_cfg = None
 
@@ -221,12 +212,7 @@ def compute_homeland_workshop_next_due_ms(
     min_cooldown_ms: int = HOMELAND_WORKSHOP_MIN_COOLDOWN_MS,
     interval_ms: int = HOMELAND_WORKSHOP_INTERVAL_MS,
 ) -> int:
-    """按收尾实测体力计算下次自然回体至目标值（默认 150 点，4 分钟/点）的持久化唤醒时间戳。
-
-    - 未读出体力（`latest_stamina is None`）或满盘死锁回退默认 `interval_ms`（10 小时 = 150×4min）；
-    - `0 <= latest_stamina < target_stamina`：`completed_at_ms + max(min_cooldown_ms, (target - cur) * 4min)`；
-    - `latest_stamina >= target_stamina`：采用 `min_cooldown_ms`（15 分钟）防高频空转。
-    """
+    """按收尾实测体力计算下次自然回体至目标值（默认 150 点，4 分钟/点）的持久化唤醒时间戳。"""
     if latest_stamina is None or isinstance(latest_stamina, bool):
         return int(completed_at_ms) + max(1, int(interval_ms))
     cur = max(0, int(latest_stamina))
@@ -421,7 +407,6 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         if not isinstance(cur_frame, CapturedFrame):
             cur_frame = capture_frame(ctx)
 
-        # 进入执行态前再次正交核验工坊双锚点并同步发布 Layer A 硬禁区公告板
         ver = verify_workshop_frame(ctx, cur_frame)
         if not ver.verified:
             reason = f"家园工坊执行前复核失配（reasons={','.join(ver.reasons)}）"
@@ -440,7 +425,7 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         merged_metrics: dict[str, Any] = {}
         summaries: list[str] = []
 
-        # 阶段 1：每日免费双账本与工坊奖励区取出（#218 钩子）
+        # 阶段 1：每日免费双账本与工坊奖励区取出
         if ctx.should_preempt():
             return self._build_preempted_draft(
                 ctx, settings=settings, evidences=evidences, metrics=merged_metrics
@@ -473,7 +458,7 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
                 completed_cleanly=False,
             )
 
-        # 阶段 2：工坊批量连点、分层无冲突拖拽与自动交单（#219 钩子）
+        # 阶段 2：工坊批量连点、分层无冲突拖拽与自动交单
         batch_out = await self.run_workshop_batch_phase(
             ctx, frame=cur_frame, settings=settings, session=panel_session
         )
@@ -504,7 +489,9 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
                 ),
             )
 
-        completed_cleanly = bool(daily_out.completed_cleanly and batch_out.completed_cleanly)
+        completed_cleanly = bool(
+            daily_out.completed_cleanly and batch_out.completed_cleanly
+        )
         return await self.finalize_workshop_cycle(
             ctx,
             settings=settings,
@@ -524,7 +511,6 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         metrics: Mapping[str, Any],
         made_progress: bool = False,
     ) -> TaskExecutionDraft:
-        # 中途被软抢占未完整收尾：严禁写入或推进 10 小时持久化冷却
         ctx.set_module_output(
             HOMELAND_OUTPUT_KEY,
             HomelandWorkshopResult(
@@ -553,8 +539,6 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         made_progress: bool = False,
         completed_cleanly: bool = False,
     ) -> TaskExecutionDraft:
-        # 满盘死锁合法退出（completed_cleanly=True）须写入 completed_at + 10h 并上报摘要告警；
-        # 中途可恢复异常（completed_cleanly=False）严禁提前推进 10 小时周期。
         now_ms = live_now_ms(ctx)
         next_due_ms: int | None = None
         if completed_cleanly:
@@ -703,157 +687,24 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         withdraw_from_homeland_workshop(ctx)
 
 
-class IslandHomelandModule(BaseGameplayModule):
-    """家园工坊玩法模块薄宿主（`island.homeland`，`capability_status="partial"`，复用既有「建筑」通用卡片通道）。"""
-
-    descriptor = ModuleDescriptor(
-        module_id=HOMELAND_MODULE_ID,
-        target_card=HOMELAND_TARGET_CARD,
-        domain="island",
-        priority=58,
-        demand_source=None,
-        establishes_reservation=False,
-        capability_status="partial",
-    )
-
-    def __init__(
-        self,
-        *,
-        workshop_task: IslandHomelandWorkshopTask | None = None,
-    ) -> None:
-        self._workshop_task = (
-            workshop_task
-            if workshop_task is not None
-            else IslandHomelandWorkshopTask(module_id=HOMELAND_MODULE_ID)
-        )
-        self.units: tuple[AutonomousTaskUnit, ...] = (self._workshop_task,)
-
-    @property
-    def workshop_task(self) -> IslandHomelandWorkshopTask:
-        return self._workshop_task
-
-    def build_card(self, ctx: CycleContext) -> CardContribution | None:
-        enabled = is_homeland_workshop_enabled(ctx)
-        raw_out = ctx.get_module_output(HOMELAND_OUTPUT_KEY)
-        result = raw_out if isinstance(raw_out, HomelandWorkshopResult) else None
-        if not enabled and result is None:
-            return None
-
-        now_ms = ctx.now_ms()
-        next_due_ms = (
-            result.next_due_at_ms
-            if result is not None and result.next_due_at_ms is not None
-            else read_homeland_workshop_next_due_ms(ctx.runtime_state, module_id=HOMELAND_MODULE_ID)
-        )
-        in_cooldown = next_due_ms is not None and now_ms < next_due_ms
-        if result is not None and result.degraded_reason:
-            status = "warning"
-            title = "家园工坊局部降级"
-            desc = result.degraded_reason
-            alert = {"level": "warning", "text": f"家园工坊：{result.degraded_reason}"}
-        elif result is not None and result.made_progress:
-            status = "success"
-            title = "家园工坊本轮已完成"
-            desc = result.summary or f"下次 10 小时周期：{format_shanghai_md_hhmm(next_due_ms)}"
-            alert = None
-        elif in_cooldown:
-            status = "waiting"
-            title = f"家园工坊休眠中（下次 {format_shanghai_md_hhmm(next_due_ms)}）"
-            desc = "固定 10 小时持久化周期冷却中，满 10 小时自动进场"
-            alert = None
-        else:
-            status = "info"
-            title = "家园工坊待巡检"
-            desc = (
-                result.summary
-                if result is not None and result.summary
-                else "已启用无钻家园工坊 10 小时固定周期自动化"
-            )
-            alert = None
-
-        metrics = dict(result.metrics) if result is not None else {}
-        kv_items = [
-            {"label": "家园工坊", "value": "局部降级" if alert else ("休眠冷却" if in_cooldown else "就绪")},
-            {
-                "label": "回体唤醒",
-                "value": f"满 {HOMELAND_WORKSHOP_WAKE_TARGET_STAMINA} 点（{HOMELAND_STAMINA_REGEN_MINUTES_PER_POINT} 分钟/点）",
-            },
-            {"label": "下次唤醒", "value": format_shanghai_md_hhmm(next_due_ms)},
-        ]
-        if "latestStamina" in metrics or "latestCoins" in metrics:
-            st_val = metrics.get("latestStamina")
-            cn_val = metrics.get("latestCoins")
-            kv_items.append(
-                {
-                    "label": "工坊体力",
-                    "value": "--" if st_val is None else str(st_val),
-                }
-            )
-            kv_items.append(
-                {
-                    "label": "家园币",
-                    "value": "--" if cn_val is None else str(cn_val),
-                }
-            )
-        if "ordersSubmitted" in metrics or "mergesCompleted" in metrics or "cobwebsUnlocked" in metrics:
-            kv_items.append(
-                {
-                    "label": "本轮统计",
-                    "value": (
-                        f"交单 {int(metrics.get('ordersSubmitted', 0))} / "
-                        f"合成 {int(metrics.get('mergesCompleted', 0))} / "
-                        f"解格 {int(metrics.get('cobwebsUnlocked', 0))}"
-                    ),
-                }
-            )
-        if "emptyCells" in metrics:
-            kv_items.append(
-                {
-                    "label": "盘面空位",
-                    "value": f"{int(metrics.get('emptyCells', 0))} 格",
-                }
-            )
-        return CardContribution(
-            card_name=HOMELAND_TARGET_CARD,
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            latest={"ts": now_ms, "status": status, "title": title, "desc": desc},
-            header_stats=[
-                {
-                    "label": "家园工坊",
-                    "value": format_shanghai_md_hhmm(next_due_ms) if in_cooldown else "待巡检",
-                    "color": "blue" if in_cooldown else "green",
-                }
-            ],
-            kv_list=kv_items,
-            sections=[
-                {
-                    "title": "家园工坊（10 小时周期）",
-                    "items": kv_items,
-                }
-            ],
-            alert=alert,
-        )
-
-
 __all__ = [
+    "DEFAULT_HOMELAND_STAMINA_RESERVE",
     "HOMELAND_MODULE_ID",
     "HOMELAND_OUTPUT_KEY",
+    "HOMELAND_STAMINA_REGEN_MINUTES_PER_POINT",
+    "HOMELAND_STAMINA_REGEN_MS_PER_POINT",
     "HOMELAND_TARGET_CARD",
     "HOMELAND_WORKSHOP_COOLDOWN_FULL_KEY",
     "HOMELAND_WORKSHOP_COOLDOWN_KEY",
-    "HOMELAND_STAMINA_REGEN_MINUTES_PER_POINT",
-    "HOMELAND_STAMINA_REGEN_MS_PER_POINT",
     "HOMELAND_WORKSHOP_INTERVAL_HOURS",
     "HOMELAND_WORKSHOP_INTERVAL_MS",
     "HOMELAND_WORKSHOP_MIN_COOLDOWN_MS",
-    "HOMELAND_WORKSHOP_WAKE_TARGET_STAMINA",
     "HOMELAND_WORKSHOP_TASK_ID",
+    "HOMELAND_WORKSHOP_WAKE_TARGET_STAMINA",
     "HomelandPhaseHook",
     "HomelandPhaseOutcome",
     "HomelandWorkshopResult",
     "HomelandWorkshopSettings",
-    "IslandHomelandModule",
     "IslandHomelandWorkshopTask",
     "compute_homeland_workshop_next_due_ms",
     "is_homeland_workshop_enabled",

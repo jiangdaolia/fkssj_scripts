@@ -7,14 +7,14 @@ import json
 
 import pytest
 
-from backend.engine.modules.island._homeland_chains import (
+from backend.engine.modules.island.homeland.chains import (
     DEFAULT_HOMELAND_CHAINS_PATH,
     HomelandChainsAssetError,
     get_default_homeland_chains,
     load_homeland_chains,
     validate_homeland_chains_asset,
 )
-from backend.engine.modules.island._homeland_solver import (
+from backend.engine.modules.island.homeland.solver import (
     DEFAULT_BURST_EMPTY_RESERVE,
     BoardCell,
     OrderItem,
