@@ -2190,3 +2190,588 @@ async def test_resident_shortage_modal_remediation_refresh_requires_transition_v
         r.skipped_reason == "shortage_modal_triggered_refresh_no_transition"
         for r in noop_out.records
     )
+
+
+@pytest.mark.asyncio
+async def test_resident_near_cap_39_of_40_single_slot_exits_immediately_without_tab_spin_or_ghost_cooldowns(
+    tmp_path: Path,
+) -> None:
+    """回归场景 1（39/40 单槽实机形态）：仅 tab 0 存在，刷新并读到倒计时后 0 次切签立即退出，不向 slot 1/2/3 写幽灵冷却。"""
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    start_ms = 1_765_660_000_000
+    existing_tabs = {0}
+    state: dict[str, Any] = {
+        "screen": "hud",
+        "active_tab": 0,
+        "tab_cooldown": {0: None},
+        "seq": 0,
+        "plaza_captures": 0,
+        "tab_switch_clicks": [],
+    }
+
+    bundle = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=store,
+        jitter_scale=0.0,
+        start_wall_ms=start_ms,
+        context_audit_sink=JsonlContextClickAuditLog(tmp_path / "audit_39_40.jsonl"),
+    )
+    orig_capture = bundle.window.capture_frame
+    orig_click = bundle.raw_input.click
+
+    def _capture() -> CapturedFrame:
+        base = orig_capture()
+        state["seq"] += 1
+        seq = state["seq"]
+        if state["screen"] == "hud":
+            return CapturedFrame(f_hud, base.timestamp_s, f"hud_{seq}", base.geometry, False)
+        state["plaza_captures"] += 1
+        t = state["active_tab"]
+        if state["tab_cooldown"].get(t) is not None:
+            img = _make_resident_frame(store, active_tab=t, btn_mode="cooldown")
+            return CapturedFrame(img, base.timestamp_s, f"cd_t{t}_{seq}", base.geometry, False)
+        img = _make_resident_frame(
+            store,
+            active_tab=t,
+            btn_mode="green",
+            slot_count=1,
+            item_names=("衣服",),
+        )
+        return CapturedFrame(img, base.timestamp_s, f"norm_t{t}_{seq}", base.geometry, False)
+
+    def _click(
+        x: float, y: float, *, safe_radius_px: float | None = None, label: str = ""
+    ) -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "resident:open_plaza" in label:
+            state["screen"] = "plaza"
+            state["active_tab"] = 0
+        elif "resident:select_tab_" in label or "resident:scan_cooldown_tab_" in label:
+            target = int(label.rsplit("_", 1)[-1])
+            state["tab_switch_clicks"].append((label, target))
+            if target in existing_tabs:
+                state["active_tab"] = target
+        elif "resident:free_refresh_tab_" in label:
+            t = state["active_tab"]
+            assert t == 0
+            state["tab_cooldown"][0] = "9分59秒"
+            state["active_tab"] = 0
+        elif "resident:close_plaza" in label:
+            state["screen"] = "hud"
+
+    bundle.window.capture_frame = _capture  # type: ignore[method-assign]
+    bundle.raw_input.click = _click  # type: ignore[method-assign]
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        if state["screen"] != "plaza":
+            return []
+        t = state["active_tab"]
+        if roi_name == "resident_plaza_title":
+            return [OcrLine("今日满足需求: 39/40", 0.99)]
+        cd_text = state["tab_cooldown"].get(t)
+        if cd_text is not None:
+            if roi_name == "resident_cooldown_hint":
+                return [OcrLine("正在与居民协商改变需求,倒计时:", 0.99)]
+            if roi_name == "resident_cooldown_timer":
+                return [OcrLine(cd_text, 0.99)]
+            if roi_name == "resident_cooldown_speedup":
+                return [OcrLine("立即完成", 0.99)]
+            return []
+        if roi_name == "resident_order_header":
+            return [OcrLine("居民需求", 0.99)]
+        if roi_name == "resident_refresh_label":
+            return [OcrLine("刷新", 0.99)]
+        if roi_name == "resident_cooldown_hint":
+            return [OcrLine("奖励:", 0.95)]
+        if roi_name == "resident_cooldown_timer":
+            return [OcrLine("居民需求", 0.95)]
+        if roi_name == "resident_cooldown_speedup":
+            return [OcrLine("满足TA", 0.99)]
+        if roi_name == "resident_fraction_row":
+            return [OcrLine("5/2", 0.99, bbox=(300, 18, 360, 46))]
+        return []
+
+    bundle.ocr._resolver = _ocr
+
+    mod = IslandResidentModule()
+    reg = ModuleRegistry([mod])
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["island"]["resident"]["enabled"] = True
+    cfg["island"]["resident"]["orderReward"] = False
+    cfg["island"]["resident"]["stockThreshold"] = 10
+
+    db_store = StateStore(tmp_path / "res_39_40.db")
+    acc = db_store.create_account(
+        nickname="39单槽回归测试号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="res-39-40",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    ctx = CycleContext.for_snapshot(
+        account_id=int(acc["id"]),
+        epoch="ep-39-40",
+        desired_config=cfg,
+        projection=project_scheduling_config(cfg, module_registry=reg),
+        sink=EngineSink(db_store),
+        ports=bundle.ports,
+        ledger=SharedResourceLedger(),
+        demand_table=ModuleDemandTable(),
+    )
+    ctx.post_click_settle_s = 0.0
+
+    rep = await StandaloneTaskRunner(registry=reg).run_task_unit(
+        mod.task_units()[0], ctx, no_deps=True
+    )
+    assert rep.ok is True
+    assert rep.pipeline_report is not None
+    outcome = rep.pipeline_report.outcome
+    assert outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert outcome.persistent_schedule is True
+    assert state["screen"] == "hud"
+
+    # 核心断言：0 次额外切签点击，绝不空转 160 轮（进场 + 刷新后 + 离场校验总抓帧 <= 4，非 160+）
+    assert state["tab_switch_clicks"] == []
+    assert state["plaza_captures"] <= 4
+
+    expected_slot0_refresh_ms = start_ms + 599_000
+    expected_wake_ms = start_ms + (599 + 10) * 1000
+    assert outcome.wake_at_ms == expected_wake_ms
+
+    mod_out = ctx.get_module_output("island.resident")
+    assert mod_out is not None
+    assert mod_out.refreshed_count == 1
+    assert mod_out.slot_refresh_at_ms == {0: expected_slot0_refresh_ms}
+    assert mod_out.next_due_at_ms == expected_wake_ms
+
+    rt_snap = ctx.runtime_state.get("residentCooldownSnapshot", {})
+    assert rt_snap.get("slotRefreshAt") == {"0": expected_slot0_refresh_ms}
+
+    card = mod.build_card(ctx)
+    cd_orders = {o["id"]: o["refreshAt"] for o in card.overview["orders"] if o["state"] == "cooldown"}
+    assert cd_orders == {"res_slot_0": expected_slot0_refresh_ms}
+    bundle.raw_input.assert_no_forbidden_clicks(store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_resident_near_cap_37_of_40_three_slots_never_spins_on_missing_tab3_or_fakes_slot3_cooldown(
+    tmp_path: Path,
+) -> None:
+    """回归场景 2（37/40 三槽形态）：仅 tab 0/1/2 存在，3 槽全部进入冷却后立即退出，绝不在 tab 3 空转或伪造 slot 3 冷却。"""
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    start_ms = 1_765_662_000_000
+    existing_tabs = {0, 1, 2}
+
+    async def _run_37_40_case(*, initial_cooldowns: dict[int, str | None], case_tag: str) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "screen": "hud",
+            "active_tab": 0,
+            "tab_cooldown": dict(initial_cooldowns),
+            "refresh_cooldowns": {0: "3分10秒", 1: "4分20秒", 2: "9分50秒"},
+            "seq": 0,
+            "plaza_captures": 0,
+            "tab3_clicks": 0,
+        }
+        bundle = build_offline_platform_ports(
+            frames=[("hud", f_hud)],
+            template_store=store,
+            jitter_scale=0.0,
+            start_wall_ms=start_ms,
+            context_audit_sink=JsonlContextClickAuditLog(tmp_path / f"audit_37_40_{case_tag}.jsonl"),
+        )
+        orig_capture = bundle.window.capture_frame
+        orig_click = bundle.raw_input.click
+
+        def _capture() -> CapturedFrame:
+            base = orig_capture()
+            state["seq"] += 1
+            seq = state["seq"]
+            if state["screen"] == "hud":
+                return CapturedFrame(f_hud, base.timestamp_s, f"hud_{seq}", base.geometry, False)
+            state["plaza_captures"] += 1
+            t = state["active_tab"]
+            if state["tab_cooldown"].get(t) is not None:
+                img = _make_resident_frame(store, active_tab=t, btn_mode="cooldown")
+                return CapturedFrame(img, base.timestamp_s, f"cd_t{t}_{seq}", base.geometry, False)
+            img = _make_resident_frame(
+                store,
+                active_tab=t,
+                btn_mode="green",
+                slot_count=1,
+                item_names=("衣服",),
+            )
+            return CapturedFrame(img, base.timestamp_s, f"norm_t{t}_{seq}", base.geometry, False)
+
+        def _click(
+            x: float, y: float, *, safe_radius_px: float | None = None, label: str = ""
+        ) -> None:
+            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+            if "resident:open_plaza" in label:
+                state["screen"] = "plaza"
+                state["active_tab"] = 0
+            elif "resident:select_tab_" in label or "resident:scan_cooldown_tab_" in label:
+                target = int(label.rsplit("_", 1)[-1])
+                if target == 3:
+                    state["tab3_clicks"] += 1
+                if target in existing_tabs:
+                    state["active_tab"] = target
+            elif "resident:free_refresh_tab_" in label:
+                t = state["active_tab"]
+                state["tab_cooldown"][t] = state["refresh_cooldowns"][t]
+                next_active = next(
+                    (idx for idx in (0, 1, 2) if state["tab_cooldown"].get(idx) is None),
+                    t,
+                )
+                state["active_tab"] = next_active
+            elif "resident:close_plaza" in label:
+                state["screen"] = "hud"
+
+        bundle.window.capture_frame = _capture  # type: ignore[method-assign]
+        bundle.raw_input.click = _click  # type: ignore[method-assign]
+
+        def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+            if state["screen"] != "plaza":
+                return []
+            t = state["active_tab"]
+            if roi_name == "resident_plaza_title":
+                return [OcrLine("今日满足需求: 37/40", 0.99)]
+            cd_text = state["tab_cooldown"].get(t)
+            if cd_text is not None:
+                if roi_name == "resident_cooldown_hint":
+                    return [OcrLine("正在与居民协商改变需求,倒计时:", 0.99)]
+                if roi_name == "resident_cooldown_timer":
+                    return [OcrLine(cd_text, 0.99)]
+                if roi_name == "resident_cooldown_speedup":
+                    return [OcrLine("立即完成", 0.99)]
+                return []
+            if roi_name == "resident_order_header":
+                return [OcrLine("居民需求", 0.99)]
+            if roi_name == "resident_refresh_label":
+                return [OcrLine("刷新", 0.99)]
+            if roi_name == "resident_cooldown_hint":
+                return [OcrLine("奖励:", 0.95)]
+            if roi_name == "resident_cooldown_timer":
+                return [OcrLine("居民需求", 0.95)]
+            if roi_name == "resident_cooldown_speedup":
+                return [OcrLine("满足TA", 0.99)]
+            if roi_name == "resident_fraction_row":
+                return [OcrLine("5/2", 0.99, bbox=(300, 18, 360, 46))]
+            return []
+
+        bundle.ocr._resolver = _ocr
+
+        mod = IslandResidentModule()
+        reg = ModuleRegistry([mod])
+        cfg = load_static_asset_bundle().clone_default_desired_config()
+        cfg["island"]["resident"]["enabled"] = True
+        cfg["island"]["resident"]["orderReward"] = False
+        cfg["island"]["resident"]["stockThreshold"] = 10
+
+        db_store = StateStore(tmp_path / f"res_37_40_{case_tag}.db")
+        acc = db_store.create_account(
+            nickname=f"37三槽回归_{case_tag}",
+            channel="wechat",
+            server_name="1区",
+            server_no="1",
+            account_code=f"res-37-{case_tag}",
+            sort_order=1,
+            engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+            default_desired_config=cfg,
+            default_card_prefs={},
+        )
+        ctx = CycleContext.for_snapshot(
+            account_id=int(acc["id"]),
+            epoch=f"ep-37-{case_tag}",
+            desired_config=cfg,
+            projection=project_scheduling_config(cfg, module_registry=reg),
+            sink=EngineSink(db_store),
+            ports=bundle.ports,
+            ledger=SharedResourceLedger(),
+            demand_table=ModuleDemandTable(),
+        )
+        ctx.post_click_settle_s = 0.0
+        rep = await StandaloneTaskRunner(registry=reg).run_task_unit(
+            mod.task_units()[0], ctx, no_deps=True
+        )
+        bundle.raw_input.assert_no_forbidden_clicks(store.calibration)
+        return {"rep": rep, "ctx": ctx, "state": state, "mod": mod}
+
+    expected_slots = {
+        0: start_ms + 190_000,
+        1: start_ms + 260_000,
+        2: start_ms + 590_000,
+    }
+    expected_wake = start_ms + (190 + 10) * 1000
+
+    # 子场景 A：tab 0/1 已冷却 + tab 2 刷新进入冷却 -> 3 槽均确认终态后立即短路退出，0 次点击 tab 3
+    case_a = await _run_37_40_case(
+        initial_cooldowns={0: "3分10秒", 1: "4分20秒", 2: None},
+        case_tag="short_circuit",
+    )
+    assert case_a["rep"].ok is True
+    assert case_a["rep"].pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert case_a["rep"].pipeline_report.outcome.wake_at_ms == expected_wake
+    assert case_a["state"]["tab3_clicks"] == 0
+    assert case_a["state"]["plaza_captures"] <= 10
+    out_a = case_a["ctx"].get_module_output("island.resident")
+    assert out_a is not None
+    assert out_a.slot_refresh_at_ms == expected_slots
+    assert 3 not in out_a.slot_refresh_at_ms
+    card_a = case_a["mod"].build_card(case_a["ctx"])
+    assert {o["id"] for o in card_a.overview["orders"] if o["state"] == "cooldown"} == {
+        "res_slot_0",
+        "res_slot_1",
+        "res_slot_2",
+    }
+
+    # 子场景 B：tab 0/1/2 连续免费刷新跳转 -> 至多试探 1 次 tab 3 即刻剪枝退出，绝不空转 160 轮或伪造 slot 3
+    case_b = await _run_37_40_case(
+        initial_cooldowns={0: None, 1: None, 2: None},
+        case_tag="chain_refresh",
+    )
+    assert case_b["rep"].ok is True
+    assert case_b["rep"].pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert case_b["rep"].pipeline_report.outcome.wake_at_ms == expected_wake
+    assert case_b["state"]["tab3_clicks"] <= 1
+    assert case_b["state"]["plaza_captures"] <= 10
+    out_b = case_b["ctx"].get_module_output("island.resident")
+    assert out_b is not None
+    assert out_b.slot_refresh_at_ms == expected_slots
+    assert 3 not in out_b.slot_refresh_at_ms
+
+
+@pytest.mark.asyncio
+async def test_resident_generic_unreachable_tab_fallback_prunes_without_spin_and_exit_scan_rejects_mismatched_tab(
+    tmp_path: Path,
+) -> None:
+    """回归场景 3（10/40 通用切签失败兜底 + 退出扫描切签落点校验）：
+    1. 点击 tab 2 无变化（MAD < 2.0）时立即剪枝，不空转 160 轮；
+    2. 点击 tab 2 有背景抖动（MAD >= 2.0）但 active_tab 仍停留原槽时，连续失败 2 次即剪枝；
+    3. `scan_all_slots_cooldown_before_exit` 直接遇到未切到的槽位时，严禁把原槽倒计时错写给目标槽。
+    """
+    from backend.engine.modules.island._resident_ops import scan_all_slots_cooldown_before_exit
+
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    start_ms = 1_765_665_000_000
+    existing_tabs = {0, 1, 3}
+
+    async def _run_generic_unreachable_case(*, jitter_bg_on_failed_switch: bool, tag: str) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "screen": "hud",
+            "active_tab": 0,
+            "tab_cooldown": {0: "3分00秒", 1: "4分00秒", 3: "2分00秒"},
+            "seq": 0,
+            "plaza_captures": 0,
+            "tab2_clicks": 0,
+            "bg_shift": 0,
+        }
+        bundle = build_offline_platform_ports(
+            frames=[("hud", f_hud)],
+            template_store=store,
+            jitter_scale=0.0,
+            start_wall_ms=start_ms,
+            context_audit_sink=JsonlContextClickAuditLog(tmp_path / f"audit_generic_{tag}.jsonl"),
+        )
+        orig_capture = bundle.window.capture_frame
+        orig_click = bundle.raw_input.click
+
+        def _capture() -> CapturedFrame:
+            base = orig_capture()
+            state["seq"] += 1
+            seq = state["seq"]
+            if state["screen"] == "hud":
+                return CapturedFrame(f_hud, base.timestamp_s, f"hud_{seq}", base.geometry, False)
+            state["plaza_captures"] += 1
+            t = state["active_tab"]
+            shift = state["bg_shift"]
+            bg = (72 + shift, 66 + shift, 78 + shift)
+            img = _make_resident_frame(store, active_tab=t, btn_mode="cooldown", bg_color=bg)
+            return CapturedFrame(img, base.timestamp_s, f"cd_t{t}_{seq}", base.geometry, False)
+
+        def _click(
+            x: float, y: float, *, safe_radius_px: float | None = None, label: str = ""
+        ) -> None:
+            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+            if "resident:open_plaza" in label:
+                state["screen"] = "plaza"
+                state["active_tab"] = 0
+            elif "resident:select_tab_" in label or "resident:scan_cooldown_tab_" in label:
+                target = int(label.rsplit("_", 1)[-1])
+                if target == 2:
+                    state["tab2_clicks"] += 1
+                    if jitter_bg_on_failed_switch:
+                        state["bg_shift"] = (state["bg_shift"] + 15) % 60
+                if target in existing_tabs:
+                    state["active_tab"] = target
+            elif "resident:close_plaza" in label:
+                state["screen"] = "hud"
+
+        bundle.window.capture_frame = _capture  # type: ignore[method-assign]
+        bundle.raw_input.click = _click  # type: ignore[method-assign]
+
+        def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+            if state["screen"] != "plaza":
+                return []
+            t = state["active_tab"]
+            if roi_name == "resident_plaza_title":
+                return [OcrLine("今日满足需求: 10/40", 0.99)]
+            cd_text = state["tab_cooldown"][t]
+            if roi_name == "resident_cooldown_hint":
+                return [OcrLine("正在与居民协商改变需求,倒计时:", 0.99)]
+            if roi_name == "resident_cooldown_timer":
+                return [OcrLine(cd_text, 0.99)]
+            if roi_name == "resident_cooldown_speedup":
+                return [OcrLine("立即完成", 0.99)]
+            return []
+
+        bundle.ocr._resolver = _ocr
+
+        mod = IslandResidentModule()
+        reg = ModuleRegistry([mod])
+        cfg = load_static_asset_bundle().clone_default_desired_config()
+        cfg["island"]["resident"]["enabled"] = True
+        cfg["island"]["resident"]["orderReward"] = False
+
+        db_store = StateStore(tmp_path / f"res_generic_{tag}.db")
+        acc = db_store.create_account(
+            nickname=f"通用切签兜底_{tag}",
+            channel="wechat",
+            server_name="1区",
+            server_no="1",
+            account_code=f"res-gen-{tag}",
+            sort_order=1,
+            engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+            default_desired_config=cfg,
+            default_card_prefs={},
+        )
+        ctx = CycleContext.for_snapshot(
+            account_id=int(acc["id"]),
+            epoch=f"ep-gen-{tag}",
+            desired_config=cfg,
+            projection=project_scheduling_config(cfg, module_registry=reg),
+            sink=EngineSink(db_store),
+            ports=bundle.ports,
+            ledger=SharedResourceLedger(),
+            demand_table=ModuleDemandTable(),
+        )
+        ctx.post_click_settle_s = 0.0
+        rep = await StandaloneTaskRunner(registry=reg).run_task_unit(
+            mod.task_units()[0], ctx, no_deps=True
+        )
+        return {"rep": rep, "ctx": ctx, "state": state}
+
+    expected_slots = {
+        0: start_ms + 180_000,
+        1: start_ms + 240_000,
+        3: start_ms + 120_000,
+    }
+    expected_wake = start_ms + (120 + 10) * 1000
+
+    # 3A: 静态无变化（MAD < 2.0）-> 点击 tab 2 仅 1 次即剪枝并继续扫完 tab 3
+    case_static = await _run_generic_unreachable_case(
+        jitter_bg_on_failed_switch=False, tag="static"
+    )
+    assert case_static["rep"].ok is True
+    assert case_static["rep"].pipeline_report.outcome.wake_at_ms == expected_wake
+    assert case_static["state"]["tab2_clicks"] == 1
+    assert case_static["state"]["plaza_captures"] <= 12
+    out_static = case_static["ctx"].get_module_output("island.resident")
+    assert out_static is not None
+    assert out_static.slot_refresh_at_ms == expected_slots
+    assert 2 not in out_static.slot_refresh_at_ms
+
+    # 3B: 背景抖动（MAD >= 2.0）但 active_tab 始终停留原槽 -> 连续失败 2 次即剪枝，绝不空转 160 轮
+    case_jitter = await _run_generic_unreachable_case(
+        jitter_bg_on_failed_switch=True, tag="jitter"
+    )
+    assert case_jitter["rep"].ok is True
+    assert case_jitter["rep"].pipeline_report.outcome.wake_at_ms == expected_wake
+    assert case_jitter["state"]["tab2_clicks"] == 2
+    assert case_jitter["state"]["plaza_captures"] <= 14
+    out_jitter = case_jitter["ctx"].get_module_output("island.resident")
+    assert out_jitter is not None
+    assert out_jitter.slot_refresh_at_ms == expected_slots
+    assert 2 not in out_jitter.slot_refresh_at_ms
+
+    # 3C: 直接验证 scan_all_slots_cooldown_before_exit 未传 unavailable_tabs 时，仍绝不将原槽倒计时错写给未切到的 tab 2
+    direct_state: dict[str, Any] = {
+        "active_tab": 0,
+        "tab_cooldown": {0: "3分00秒", 1: "4分00秒", 3: "2分00秒"},
+        "seq": 0,
+    }
+    direct_bundle = build_offline_platform_ports(
+        frames=[("t0", _make_resident_frame(store, active_tab=0, btn_mode="cooldown"))],
+        template_store=store,
+        jitter_scale=0.0,
+        start_wall_ms=start_ms,
+    )
+    d_orig_capture = direct_bundle.window.capture_frame
+    d_orig_click = direct_bundle.raw_input.click
+
+    def _d_capture() -> CapturedFrame:
+        base = d_orig_capture()
+        direct_state["seq"] += 1
+        t = direct_state["active_tab"]
+        img = _make_resident_frame(store, active_tab=t, btn_mode="cooldown")
+        return CapturedFrame(img, base.timestamp_s, f"d_t{t}_{direct_state['seq']}", base.geometry, False)
+
+    def _d_click(
+        x: float, y: float, *, safe_radius_px: float | None = None, label: str = ""
+    ) -> None:
+        d_orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "scan_cooldown_tab_" in label:
+            target = int(label.rsplit("_", 1)[-1])
+            if target in existing_tabs:
+                direct_state["active_tab"] = target
+
+    direct_bundle.window.capture_frame = _d_capture  # type: ignore[method-assign]
+    direct_bundle.raw_input.click = _d_click  # type: ignore[method-assign]
+
+    def _d_ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        t = direct_state["active_tab"]
+        cd_text = direct_state["tab_cooldown"][t]
+        if roi_name == "resident_cooldown_hint":
+            return [OcrLine("正在与居民协商改变需求,倒计时:", 0.99)]
+        if roi_name == "resident_cooldown_timer":
+            return [OcrLine(cd_text, 0.99)]
+        if roi_name == "resident_cooldown_speedup":
+            return [OcrLine("立即完成", 0.99)]
+        return []
+
+    direct_bundle.ocr._resolver = _d_ocr
+    direct_cfg = load_static_asset_bundle().clone_default_desired_config()
+    direct_reg = ModuleRegistry([IslandResidentModule()])
+    direct_ctx = CycleContext.for_snapshot(
+        account_id=99,
+        epoch="ep-direct-scan",
+        desired_config=direct_cfg,
+        projection=project_scheduling_config(direct_cfg, module_registry=direct_reg),
+        sink=None,  # type: ignore[arg-type]
+        ports=direct_bundle.ports,
+        daily_ledger={},
+        runtime_state={},
+        ledger=SharedResourceLedger(),
+        demand_table=ModuleDemandTable(),
+    )
+    direct_ctx.post_click_settle_s = 0.0
+    tab_final_records: dict[int, Any] = {}
+    wake_ms, slot_map, fallback_used = scan_all_slots_cooldown_before_exit(
+        direct_ctx,  # type: ignore[arg-type]
+        cur_tab=0,
+        current_frame=_d_capture(),
+        cached_snap=None,
+        wait_s=0.0,
+        tab_final_records=tab_final_records,
+    )
+    assert fallback_used is False
+    assert wake_ms == expected_wake
+    assert slot_map == expected_slots
+    assert 2 not in slot_map
+    assert 2 not in tab_final_records

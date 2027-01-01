@@ -752,6 +752,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             cached_snap=st.cached_snap,
             wait_s=st.wait_s,
             tab_final_records=st.tab_final_records,
+            unavailable_tabs=st.unavailable_tabs,
         )
         waiting_instant_slots = sorted(
             tab_idx

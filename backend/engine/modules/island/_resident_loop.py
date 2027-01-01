@@ -81,6 +81,26 @@ def is_resident_daily_cap_satisfied(
     return True
 
 
+def compute_remaining_native_slots(
+    *,
+    completed_today: int,
+    stage_progress: tuple[int, int] | None,
+) -> int | None:
+    """计算距游戏原生 40 单上限的剩余真实槽位上限；未临近（>= 4）或无法判定时返回 `None`。"""
+    if (
+        stage_progress is not None
+        and stage_progress[1] >= DEFAULT_RESIDENT_NATIVE_DAILY_CAP
+    ):
+        remaining = max(
+            0, int(stage_progress[1]) - max(int(stage_progress[0]), completed_today)
+        )
+    elif completed_today > DEFAULT_RESIDENT_NATIVE_DAILY_CAP - 4:
+        remaining = max(0, DEFAULT_RESIDENT_NATIVE_DAILY_CAP - completed_today)
+    else:
+        return None
+    return remaining if remaining < 4 else None
+
+
 @dataclass
 class ResidentVisitSession:
     """单次居民广场巡检的聚合可变状态（统一封装帧/活跃页签同步、结果构造与事件汇总）。"""
@@ -109,6 +129,8 @@ class ResidentVisitSession:
     refreshed_records: list[ResidentOrderRecord] = field(default_factory=list)
     tab_final_records: dict[int, ResidentOrderRecord] = field(default_factory=dict)
     dirty_tabs: set[int] = field(default_factory=lambda: {0, 1, 2, 3})
+    unavailable_tabs: set[int] = field(default_factory=set)
+    tab_switch_failures: dict[int, int] = field(default_factory=dict)
     cur_tab: int = 0
     last_tab_idx: int = 0
     tab_switched_needed: bool = False
@@ -132,6 +154,27 @@ class ResidentVisitSession:
             is_custom_lower_cap=self.is_custom_lower_cap,
             stage_progress=self.latest_progress,
         )
+
+    def prune_missing_native_slots_if_exhausted(self) -> bool:
+        """临近原生 40 单上限时，若已确认终态的真实槽位数已达剩余原生槽数，剪除其余不可能存在的脏槽。"""
+        remaining = compute_remaining_native_slots(
+            completed_today=self.completed_today,
+            stage_progress=self.latest_progress,
+        )
+        if remaining is None:
+            return False
+        terminal_tabs = {
+            tab_idx
+            for tab_idx, rec in self.tab_final_records.items()
+            if tab_idx not in self.dirty_tabs
+            and rec.state in ("cooldown", "waiting_instant")
+        }
+        if len(terminal_tabs) < remaining:
+            return False
+        if self.dirty_tabs:
+            self.unavailable_tabs.update(self.dirty_tabs)
+            self.dirty_tabs.clear()
+        return True
 
     def sync_frame(
         self,
@@ -235,10 +278,11 @@ async def apply_verified_free_refresh(
     skip_reason: str,
 ) -> bool:
     """统一执行正常/缺货补救免费刷新，正交验真、记证并无条件同步 `cur_tab`。"""
+    refreshed_tab = st.cur_tab
     outcome = await execute_verified_free_refresh(
         ctx,
         before_frame,
-        tab_idx=st.cur_tab,
+        tab_idx=refreshed_tab,
         before_sig=before_sig,
         compact_items=compact_items,
         skip_reason=skip_reason,
@@ -250,7 +294,7 @@ async def apply_verified_free_refresh(
     st.latest_progress = outcome.latest_progress
 
     if not outcome.clicked:
-        st.tab_final_records[st.cur_tab] = outcome.record
+        st.tab_final_records[refreshed_tab] = outcome.record
         return False
 
     if outcome.verified:
@@ -258,9 +302,37 @@ async def apply_verified_free_refresh(
         if outcome.evidence is not None:
             st.action_evidences.append(outcome.evidence)
         st.refreshed_records.append(outcome.record)
+        after_snap = outcome.after_snap
+        if (
+            after_snap is not None
+            and after_snap.in_cooldown
+            and (
+                after_snap.active_tab is None
+                or int(after_snap.active_tab) == refreshed_tab
+            )
+        ):
+            ts_now = live_now_ms(ctx)
+            ref_at = (
+                ts_now + int(after_snap.cooldown_remaining_s) * 1000
+                if after_snap.cooldown_remaining_s is not None
+                and after_snap.cooldown_remaining_s >= 0
+                else None
+            )
+            st.tab_final_records[refreshed_tab] = ResidentOrderRecord(
+                slot_index=refreshed_tab,
+                items=(),
+                submitted=False,
+                skipped_reason=(
+                    "refresh_cooldown"
+                    if ref_at is not None
+                    else "refresh_cooldown_unreadable"
+                ),
+                state="cooldown",
+                refresh_at_ms=ref_at,
+            )
     else:
         st.no_change_attempts += 1
-        st.tab_final_records[st.cur_tab] = outcome.record
+        st.tab_final_records[refreshed_tab] = outcome.record
 
     if outcome.next_frame is not None:
         st.sync_frame(outcome.next_frame, outcome.after_snap)
@@ -423,6 +495,7 @@ async def run_resident_slot_loop(
             or st.popup_stuck_abort
             or st.daily_cap_satisfied()
             or st.submitted_this_visit >= MAX_RESIDENT_SUBMISSIONS_PER_VISIT
+            or st.prune_missing_native_slots_if_exhausted()
         ):
             break
 
@@ -430,10 +503,14 @@ async def run_resident_slot_loop(
             st.cur_tab = min(st.dirty_tabs)
             st.tab_switched_needed = True
 
+        requested_tab: int | None = None
+        before_switch_frame: CapturedFrame | None = None
         if st.tab_switched_needed:
+            requested_tab = st.cur_tab
+            before_switch_frame = st.current_frame
             st.current_frame = select_resident_tab(
                 ctx,
-                st.cur_tab,
+                requested_tab,
                 label_prefix="task:resident:select_tab",
                 wait_s=st.wait_s,
             )
@@ -488,12 +565,32 @@ async def run_resident_slot_loop(
             st.sync_frame(st.current_frame, snap)
             break
 
+        if (
+            requested_tab is not None
+            and snap.active_tab is not None
+            and int(snap.active_tab) == requested_tab
+        ):
+            st.tab_switch_failures.pop(requested_tab, None)
+
         if snap.active_tab is not None and snap.active_tab != st.cur_tab:
+            if requested_tab is not None and int(snap.active_tab) != requested_tab:
+                failures = st.tab_switch_failures.get(requested_tab, 0) + 1
+                st.tab_switch_failures[requested_tab] = failures
+                switch_mad = (
+                    frame_mad(before_switch_frame.frame_bgr, st.current_frame.frame_bgr)
+                    if before_switch_frame is not None
+                    else float("inf")
+                )
+                if switch_mad < 2.0 or failures >= 2:
+                    st.dirty_tabs.discard(requested_tab)
+                    st.unavailable_tabs.add(requested_tab)
             st.cur_tab = int(snap.active_tab)
             if st.cur_tab in st.dirty_tabs:
                 st.last_tab_idx = st.cur_tab
             else:
-                st.tab_switched_needed = True
+                st.sync_frame(st.current_frame, snap)
+                if st.dirty_tabs:
+                    st.tab_switched_needed = True
                 continue
 
         if snap.in_cooldown:
@@ -605,6 +702,7 @@ __all__ = [
     "MAX_RESIDENT_SUBMISSIONS_PER_VISIT",
     "ResidentVisitSession",
     "apply_verified_free_refresh",
+    "compute_remaining_native_slots",
     "is_resident_daily_cap_satisfied",
     "run_resident_slot_loop",
     "submit_current_slot",

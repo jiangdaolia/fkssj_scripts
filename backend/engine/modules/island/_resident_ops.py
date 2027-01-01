@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from backend.engine.core.context import TaskExecutionContext
@@ -14,6 +15,7 @@ from backend.engine.modules.island._resident_vision import (
     RESIDENT_MILESTONE_BAG_PT,
     RESIDENT_TAB_PTS,
     ResidentOrderSnapshot,
+    detect_active_resident_tab,
     detect_resident_cooldown_slot,
     is_milestone_bag_claimable,
     parse_resident_progress_fraction,
@@ -326,18 +328,25 @@ def scan_all_slots_cooldown_before_exit(
     cached_snap: ResidentOrderSnapshot | None,
     wait_s: float,
     tab_final_records: dict[int, ResidentOrderRecord],
+    unavailable_tabs: Collection[int] = (),
 ) -> tuple[int, dict[int, int], bool]:
-    """退出居民广场前扫描非待秒产槽位冷却倒计时，并对多等待源取最小唤醒时刻 `min(...)`。
+    """退出居民广场前扫描非待秒产/可达槽位冷却倒计时，并对多等待源取最小唤醒时刻 `min(...)`。
 
-    - 已标记为 `waiting_instant` 的槽位跳过冷却倒计时扫描，保留原待秒产记录且绝不伪造 `refreshAt`；
-    - 对其余槽位读取冷却倒计时，汇总 `min(slot_refresh_at_ms) + 10s`；
+    - 已标记为 `waiting_instant` 或不可达（`unavailable_tabs`）的槽位跳过冷却倒计时扫描，严禁伪造 `refreshAt`；
+    - 切签后校验 `detect_active_resident_tab` 落点，若未切到目标槽位则跳过且严禁错位归属原槽倒计时；
+    - 对其余可达槽位读取冷却倒计时，汇总 `min(slot_refresh_at_ms) + 10s`；
     - 若存在任何 `waiting_instant` 槽位，纳入 `now_ms + RESIDENT_INSTANT_SHORTAGE_RECHECK_MS`（15 分钟）；
     - 最终唤醒时刻取所有可执行候选的 `min(...)`；若既无冷却倒计时又无待秒产槽位，回退默认重检间隔。
     """
     # 防御性以当前帧真实识别到的 active_tab 对齐起始槽位，杜绝陈旧 cur_tab 错位归属或漏扫
-    effective_cur_tab = (
+    detected_initial_tab = (
         int(cached_snap.active_tab)
         if cached_snap is not None and cached_snap.active_tab is not None
+        else detect_active_resident_tab(current_frame.frame_bgr)
+    )
+    effective_cur_tab = (
+        int(detected_initial_tab)
+        if detected_initial_tab is not None
         else int(cur_tab)
     )
     ordered_tabs = [effective_cur_tab] + [t for t in range(4) if t != effective_cur_tab]
@@ -346,7 +355,8 @@ def scan_all_slots_cooldown_before_exit(
         for tab_idx, rec in tab_final_records.items()
         if rec.state == "waiting_instant"
     }
-    tabs_to_scan = [t for t in ordered_tabs if t not in waiting_instant_tabs]
+    skip_tabs = waiting_instant_tabs | {int(t) for t in unavailable_tabs}
+    tabs_to_scan = [t for t in ordered_tabs if t not in skip_tabs]
     slot_refresh_at_ms: dict[int, int] = {}
     active_tab = effective_cur_tab
     frame_in_hand = current_frame
@@ -361,8 +371,12 @@ def scan_all_slots_cooldown_before_exit(
                 label_prefix="task:resident:scan_cooldown_tab",
                 wait_s=wait_s,
             )
-            active_tab = tab_idx
             snap_in_hand = None
+            detected_tab = detect_active_resident_tab(frame_in_hand.frame_bgr)
+            if detected_tab is not None and detected_tab != tab_idx:
+                active_tab = int(detected_tab)
+                continue
+            active_tab = tab_idx
 
         scan_ts = live_now_ms(ctx)
         rem_s: int | None = None
