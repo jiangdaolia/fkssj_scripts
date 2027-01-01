@@ -179,3 +179,68 @@ def test_floater_patrol_overlay_handler_resolves_choice_event_and_congrats() -> 
         "floater:dismiss_choice_event_congrats",
     ]
     bundle.raw_input.assert_no_forbidden_clicks(store.calibration)
+
+
+def test_choice_event_preferences_and_module_capability_wiring() -> None:
+    """偏好规则命中左侧按钮时优先选「建造居民房 / 让他离开」，其余事件安全二选一，且 island.choiceEvent 能力已点亮。"""
+    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.modules.island.choice_event import (
+        ISLAND_CHOICE_EVENT_MODULE_ID,
+        is_choice_event_enabled,
+    )
+
+    f_choice = _make_choice_event_frame()
+
+    # 1. 发现海上资源补给 -> 「建造居民房」位于左侧时优先选左侧
+    def _ocr_supply(_img: np.ndarray, _roi: tuple[int, int, int, int], rn: str) -> list[OcrLine]:
+        if rn == "choice_event_title":
+            return [OcrLine("发现海上资源补给", 0.98, (220, 30, 520, 80))]
+        if rn == "choice_event_left_btn":
+            return [OcrLine("建造居民房", 0.98, (40, 25, 240, 75))]
+        if rn == "choice_event_right_btn":
+            return [OcrLine("分发补给", 0.98, (60, 25, 230, 75))]
+        return []
+
+    det_supply = detect_resident_choice_event(f_choice, _ocr_supply)
+    assert det_supply is not None
+    assert det_supply.chosen_side == "left"
+    assert det_supply.chosen_text == "建造居民房"
+
+    # 2. 居民想要离开 -> 「让他离开」位于左侧时优先选左侧
+    def _ocr_leave_left(_img: np.ndarray, _roi: tuple[int, int, int, int], rn: str) -> list[OcrLine]:
+        if rn == "choice_event_title":
+            return [OcrLine("居民想要离开", 0.98, (230, 30, 500, 80))]
+        if rn == "choice_event_left_btn":
+            return [OcrLine("让他离开", 0.98, (50, 25, 220, 75))]
+        if rn == "choice_event_right_btn":
+            return [OcrLine("挽留他们", 0.98, (50, 25, 220, 75))]
+        return []
+
+    det_leave = detect_resident_choice_event(f_choice, _ocr_leave_left)
+    assert det_leave is not None
+    assert det_leave.chosen_side == "left"
+    assert det_leave.chosen_text == "让他离开"
+
+    # 3. 任意未知随机事件（无偏好命中）安全二选一
+    def _ocr_arbitrary(_img: np.ndarray, _roi: tuple[int, int, int, int], rn: str) -> list[OcrLine]:
+        if rn == "choice_event_title":
+            return [OcrLine("神秘海鸥来访", 0.96)]
+        if rn == "choice_event_left_btn":
+            return [OcrLine("驱赶海鸥", 0.96)]
+        if rn == "choice_event_right_btn":
+            return [OcrLine("投喂鱼干", 0.96)]
+        return []
+
+    det_any = detect_resident_choice_event(f_choice, _ocr_arbitrary)
+    assert det_any is not None
+    assert det_any.chosen_text == "投喂鱼干"
+
+    # 4. 模块注册与配置开关判定
+    reg = build_default_module_registry()
+    assert ISLAND_CHOICE_EVENT_MODULE_ID in reg
+    assert reg.derive_capabilities()[ISLAND_CHOICE_EVENT_MODULE_ID] == "connected"
+    assert "island.choiceEvent" in reg.derive_implemented_config_paths()
+    assert is_choice_event_enabled({"island": {"choiceEvent": True}}) is True
+    assert is_choice_event_enabled({"island": {"choiceEvent": False}}) is False
+    assert is_choice_event_enabled({}) is False
+

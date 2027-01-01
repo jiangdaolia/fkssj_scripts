@@ -1349,7 +1349,7 @@ async def test_registry_enforces_native_task_units_and_rejects_legacy_modules() 
 
     # 3. 全部已注册玩法模块 42/42 任务均已升级为原生 AutonomousTaskUnit，0 个旧适配器
     default_reg = build_default_module_registry()
-    assert len(default_reg) == 32
+    assert len(default_reg) == 33
     all_units = default_reg.all_task_units()
     assert len(all_units) == 42
     assert all(isinstance(u, AutonomousTaskUnit) for u in all_units)

@@ -59,6 +59,18 @@ CHOICE_EVENT_HAZARD_KEYWORDS: tuple[str, ...] = (
     "礼包",
 )
 
+# 按托管台「基地 › 随机事件」说明内置推荐偏好，其余所有随机事件安全二选一（默认右钮优先）
+CHOICE_EVENT_PREFERRED_BUTTON_RULES: tuple[
+    tuple[tuple[str, ...], tuple[str, ...]], ...
+] = (
+    (("海上资源补给", "资源补给"), ("建造居民房", "居民房")),
+    (("居民想要离开", "想要离开"), ("让他离开", "离开")),
+)
+CHOICE_EVENT_DIRECT_PREFERRED_BUTTONS: tuple[str, ...] = (
+    "建造居民房",
+    "让他离开",
+)
+
 OcrRoiCallable = Callable[[np.ndarray, tuple[int, int, int, int], str], Sequence[Any]]
 
 
@@ -171,6 +183,36 @@ def _resolve_button_center(
     return fallback_pt
 
 
+def _order_choice_candidates(
+    title_text: str,
+    left_candidate: tuple[str, str, tuple[float, float]],
+    right_candidate: tuple[str, str, tuple[float, float]],
+    *,
+    prefer_side: str = "right",
+) -> list[tuple[str, str, tuple[float, float]]]:
+    """按配置说明偏好排序左右两个选项；未命中偏好规则时按 `prefer_side` 兜底安全二选一。"""
+    left_text = left_candidate[1]
+    right_text = right_candidate[1]
+    for title_kws, btn_kws in CHOICE_EVENT_PREFERRED_BUTTON_RULES:
+        if any(tkw in title_text for tkw in title_kws):
+            left_hit = any(bkw in left_text for bkw in btn_kws)
+            right_hit = any(bkw in right_text for bkw in btn_kws)
+            if left_hit and not right_hit:
+                return [left_candidate, right_candidate]
+            if right_hit and not left_hit:
+                return [right_candidate, left_candidate]
+    for btn_kw in CHOICE_EVENT_DIRECT_PREFERRED_BUTTONS:
+        left_hit = btn_kw in left_text
+        right_hit = btn_kw in right_text
+        if left_hit and not right_hit:
+            return [left_candidate, right_candidate]
+        if right_hit and not left_hit:
+            return [right_candidate, left_candidate]
+    if prefer_side == "left":
+        return [left_candidate, right_candidate]
+    return [right_candidate, left_candidate]
+
+
 def detect_resident_choice_event(
     frame_bgr: np.ndarray,
     ocr_roi_fn: OcrRoiCallable,
@@ -201,24 +243,26 @@ def detect_resident_choice_event(
     if any(kw in combined for kw in CHOICE_EVENT_HAZARD_KEYWORDS):
         return None
 
-    candidates: list[tuple[str, str, tuple[float, float]]] = [
-        (
-            "right",
-            right_text,
-            _resolve_button_center(
-                right_lines, CHOICE_EVENT_RIGHT_BTN_ROI, CHOICE_EVENT_RIGHT_BTN_PT
-            ),
+    left_candidate = (
+        "left",
+        left_text,
+        _resolve_button_center(
+            left_lines, CHOICE_EVENT_LEFT_BTN_ROI, CHOICE_EVENT_LEFT_BTN_PT
         ),
-        (
-            "left",
-            left_text,
-            _resolve_button_center(
-                left_lines, CHOICE_EVENT_LEFT_BTN_ROI, CHOICE_EVENT_LEFT_BTN_PT
-            ),
+    )
+    right_candidate = (
+        "right",
+        right_text,
+        _resolve_button_center(
+            right_lines, CHOICE_EVENT_RIGHT_BTN_ROI, CHOICE_EVENT_RIGHT_BTN_PT
         ),
-    ]
-    if prefer_side == "left":
-        candidates.reverse()
+    )
+    candidates = _order_choice_candidates(
+        title_text,
+        left_candidate,
+        right_candidate,
+        prefer_side=prefer_side,
+    )
 
     for side, text, pt in candidates:
         if check_forbidden_click(pt[0], pt[1]) is None:
@@ -237,10 +281,12 @@ def detect_resident_choice_event(
 
 __all__ = [
     "CHOICE_EVENT_CENTER_GAP_ROI",
+    "CHOICE_EVENT_DIRECT_PREFERRED_BUTTONS",
     "CHOICE_EVENT_HAZARD_KEYWORDS",
     "CHOICE_EVENT_LEFT_BTN_PT",
     "CHOICE_EVENT_LEFT_BTN_ROI",
     "CHOICE_EVENT_LEFT_PARCHMENT_ROI",
+    "CHOICE_EVENT_PREFERRED_BUTTON_RULES",
     "CHOICE_EVENT_RIGHT_BTN_PT",
     "CHOICE_EVENT_RIGHT_BTN_ROI",
     "CHOICE_EVENT_RIGHT_PARCHMENT_ROI",

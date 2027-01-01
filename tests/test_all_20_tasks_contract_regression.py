@@ -81,6 +81,7 @@ EXPECTED_13_MODULE_IDS: frozenset[str] = frozenset(
         "island.gather.diving",
         "island.floater",
         "island.cargo",
+        "island.choiceEvent",
         "guild.order",
         "island.resident",
         "activity.weekOrder",
@@ -274,7 +275,7 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     reg = build_default_module_registry()
     expected_default_modules = EXPECTED_13_MODULE_IDS
     expected_default_tasks = EXPECTED_20_TASK_IDS
-    assert len(expected_default_modules) == 32
+    assert len(expected_default_modules) == 33
     assert len(expected_default_tasks) == 42
     assert frozenset(reg.module_ids) == expected_default_modules
     all_descs = reg.all_tasks()

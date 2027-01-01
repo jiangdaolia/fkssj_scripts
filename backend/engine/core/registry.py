@@ -546,6 +546,7 @@ def build_default_module_registry(
         from backend.engine.modules.island.basic import IslandBasicModule
         from backend.engine.modules.island.building import IslandBuildingModule
         from backend.engine.modules.island.cargo import IslandCargoModule
+        from backend.engine.modules.island.choice_event import IslandChoiceEventModule
         from backend.engine.modules.island.equip import IslandEquipModule
         from backend.engine.modules.island.factory import IslandFactoryModule
         from backend.engine.modules.island.farm import IslandFarmModule
@@ -575,6 +576,7 @@ def build_default_module_registry(
                 IslandDivingModule(),
                 IslandFloaterModule(),
                 IslandCargoModule(),
+                IslandChoiceEventModule(),
                 GuildOrderModule(),
                 IslandResidentModule(),
                 ActivityWeekOrderModule(),

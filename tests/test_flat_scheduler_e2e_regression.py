@@ -178,15 +178,19 @@ def test_legacy_7_stage_orchestration_contract_completely_retired() -> None:
     assert cfg.quiescent_cooldown_min_s == 300.0
     assert cfg.quiescent_cooldown_max_s == 600.0
 
-    # 全量默认注册表（32 模块 / 42 任务，含周日英雄自动升星、周三藏品培养、英雄/藏品共享批量抽、城战与不差钱商人）均严格遵循扁平化任务契约，零 execute_stage / stage_slots 残留
+    # 全量默认注册表（33 模块 / 42 任务，含随机事件能力模块、周日英雄自动升星、周三藏品培养、英雄/藏品共享批量抽、城战与不差钱商人）均严格遵循扁平化任务契约，零 execute_stage / stage_slots 残留
     registry = build_default_module_registry()
-    assert len(registry.modules) == 32
+    assert len(registry.modules) == 33
     assert len(registry.all_tasks()) == 42
     for module in registry.modules:
         assert not hasattr(module.descriptor, "stage_slots")
         assert not hasattr(module, "execute_stage")
         assert not hasattr(module, "should_run_in_stage")
-        assert len(module.task_descriptors()) >= 1
+        # 主动调度模块须声明 >=1 自治任务；纯被动弹窗能力模块（如 island.choiceEvent）通过 implemented_config_paths 声明能力且 0 轮询
+        assert (
+            len(module.task_descriptors()) >= 1
+            or bool(module.descriptor.implemented_config_paths)
+        )
 
 
 # ---------------------------------------------------------------------------
