@@ -35,6 +35,13 @@ if [ ! -d "frontend/node_modules" ] || [ ! -x "frontend/node_modules/.bin/vitest
   npm --prefix frontend ci --prefer-offline
 fi
 
+UV_SYNC_EXTRA_ARGS=()
+if [ "$(uname -s)" = "Darwin" ]; then
+  UV_SYNC_EXTRA_ARGS=(--extra macos)
+fi
+echo "[gates] syncing backend dependencies (uv sync --frozen ${UV_SYNC_EXTRA_ARGS[*]})..."
+uv sync --frozen "${UV_SYNC_EXTRA_ARGS[@]}" --offline 2>/dev/null || uv sync --frozen "${UV_SYNC_EXTRA_ARGS[@]}"
+
 echo "[gates] 1/5 vue-tsc typecheck (frontend)"
 npm --prefix frontend run typecheck
 
@@ -43,13 +50,6 @@ npm --prefix frontend test
 
 echo "[gates] 3/5 vite build (frontend)"
 npm --prefix frontend run build
-
-UV_SYNC_EXTRA_ARGS=()
-if [ "$(uname -s)" = "Darwin" ]; then
-  UV_SYNC_EXTRA_ARGS=(--extra macos)
-fi
-echo "[gates] syncing backend dependencies (uv sync --frozen ${UV_SYNC_EXTRA_ARGS[*]})..."
-uv sync --frozen "${UV_SYNC_EXTRA_ARGS[@]}" --offline 2>/dev/null || uv sync --frozen "${UV_SYNC_EXTRA_ARGS[@]}"
 
 echo "[gates] 4/5 ruff check (backend + tests)"
 uv run ruff check backend tests
