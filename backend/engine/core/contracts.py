@@ -26,8 +26,10 @@ from backend.engine.capabilities import (
 from backend.engine.recipe_dag import VALID_GATHER_METHODS, VALID_RECIPE_CATEGORIES
 
 if TYPE_CHECKING:
-    from backend.engine.core.context import CycleContext, TaskExecutionContext
     from backend.engine.scheduling_projector import SchedulingProjection
+
+# 运行期上下文前向契约别名（消除 contracts <-> context 循环依赖；由 core/context.py 承载具体实现）
+ExecutionContextLike = Any
 
 DemandSwitchResolver = Callable[[Mapping[str, Any]], bool]
 
@@ -1932,11 +1934,11 @@ class AutonomousTaskUnit(Protocol):
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility: ...
 
-    def has_idle_work(self, ctx: TaskExecutionContext) -> bool: ...
+    def has_idle_work(self, ctx: ExecutionContextLike) -> bool: ...
 
     def should_wake_from_clean_hud(
         self,
-        ctx: TaskExecutionContext,
+        ctx: ExecutionContextLike,
         hud_frame: Any,
     ) -> bool: ...
 
@@ -1947,19 +1949,19 @@ class AutonomousTaskUnit(Protocol):
 
     def on_degradation_cleared(
         self,
-        ctx: TaskExecutionContext,
+        ctx: ExecutionContextLike,
     ) -> None: ...
 
     async def enter(
         self,
-        ctx: TaskExecutionContext,
+        ctx: ExecutionContextLike,
         *,
         session: Any = None,
     ) -> EntryVerificationResult: ...
 
     async def execute(
         self,
-        ctx: TaskExecutionContext,
+        ctx: ExecutionContextLike,
         *,
         entry: EntryVerificationResult,
         session: Any = None,
@@ -1967,7 +1969,7 @@ class AutonomousTaskUnit(Protocol):
 
     async def withdraw(
         self,
-        ctx: TaskExecutionContext,
+        ctx: ExecutionContextLike,
         *,
         reason: WithdrawReason,
         session: Any = None,
@@ -1983,13 +1985,13 @@ class BaseAutonomousTask:
         _ = view
         return TaskEligibility.runnable()
 
-    def has_idle_work(self, ctx: TaskExecutionContext) -> bool:
+    def has_idle_work(self, ctx: ExecutionContextLike) -> bool:
         _ = ctx
         return False
 
     def should_wake_from_clean_hud(
         self,
-        ctx: TaskExecutionContext,
+        ctx: ExecutionContextLike,
         hud_frame: Any,
     ) -> bool:
         """活跃波次持有干净主界面帧时的只读提前唤醒探针（默认 False，按需覆写）。"""
@@ -2006,7 +2008,7 @@ class BaseAutonomousTask:
 
     def on_degradation_cleared(
         self,
-        ctx: TaskExecutionContext,
+        ctx: ExecutionContextLike,
     ) -> None:
         """任务局部降级解除时的业务内存清理钩子（默认 no-op，按需覆写如重置连续失败计数）。"""
         _ = ctx
@@ -2014,7 +2016,7 @@ class BaseAutonomousTask:
 
     async def enter(
         self,
-        ctx: TaskExecutionContext,
+        ctx: ExecutionContextLike,
         *,
         session: Any = None,
     ) -> EntryVerificationResult:
@@ -2027,7 +2029,7 @@ class BaseAutonomousTask:
 
     async def execute(
         self,
-        ctx: TaskExecutionContext,
+        ctx: ExecutionContextLike,
         *,
         entry: EntryVerificationResult,
         session: Any = None,
@@ -2039,7 +2041,7 @@ class BaseAutonomousTask:
 
     async def withdraw(
         self,
-        ctx: TaskExecutionContext,
+        ctx: ExecutionContextLike,
         *,
         reason: WithdrawReason,
         session: Any = None,
@@ -2049,7 +2051,7 @@ class BaseAutonomousTask:
 
     async def post_withdraw_sync(
         self,
-        ctx: TaskExecutionContext,
+        ctx: ExecutionContextLike,
         *,
         reason: WithdrawReason,
         session: Any = None,
@@ -2070,23 +2072,23 @@ class GameplayModule(Protocol):
 
     def task_descriptors(self) -> tuple[TaskDescriptor, ...]: ...
 
-    def build_card(self, ctx: CycleContext) -> CardContribution | None: ...
+    def build_card(self, ctx: ExecutionContextLike) -> CardContribution | None: ...
 
     def build_role_card_contribution(
         self,
-        ctx: CycleContext,
+        ctx: ExecutionContextLike,
     ) -> Mapping[str, Any] | None: ...
 
     def on_human_yield(
         self,
-        ctx: CycleContext,
+        ctx: ExecutionContextLike,
         *,
         reason: str = "human_yield",
     ) -> None: ...
 
     def on_task_degradation_cleared(
         self,
-        ctx: CycleContext,
+        ctx: ExecutionContextLike,
         *,
         task_id: str,
     ) -> None: ...
@@ -2126,7 +2128,7 @@ class BaseGameplayModule:
 
     def on_guard_recovered(
         self,
-        ctx: CycleContext,
+        ctx: ExecutionContextLike,
         *,
         clear_ephemeral_schedules: bool = False,
     ) -> None:
@@ -2136,7 +2138,7 @@ class BaseGameplayModule:
 
     def on_human_yield(
         self,
-        ctx: CycleContext,
+        ctx: ExecutionContextLike,
         *,
         reason: str = "human_yield",
     ) -> None:
@@ -2146,7 +2148,7 @@ class BaseGameplayModule:
 
     def on_task_degradation_cleared(
         self,
-        ctx: CycleContext,
+        ctx: ExecutionContextLike,
         *,
         task_id: str,
     ) -> None:
@@ -2162,13 +2164,13 @@ class BaseGameplayModule:
                 break
         return None
 
-    def build_card(self, ctx: CycleContext) -> CardContribution | None:
+    def build_card(self, ctx: ExecutionContextLike) -> CardContribution | None:
         _ = ctx
         return None
 
     def build_role_card_contribution(
         self,
-        ctx: CycleContext,
+        ctx: ExecutionContextLike,
     ) -> Mapping[str, Any] | None:
         """向全局角色卡（`role_card`）贡献本玩法域摘要字段的标准钩子（默认 None）。"""
         _ = ctx

@@ -30,8 +30,8 @@ from backend.vision.templates import (
     DEFAULT_OVERRIDE_DIR,
     DEFAULT_SEED_DIR,
     TemplateSource,
-    _read_bgr_image,
-    _resolve_safe_child,
+    read_bgr_image,
+    resolve_safe_child,
 )
 
 HomelandIconVariant = Literal[
@@ -264,9 +264,9 @@ class HomelandIconStore:
 
         wood_rel = raw.get("woodTileFile")
         if isinstance(wood_rel, str) and wood_rel.strip():
-            wood_path = _resolve_safe_child(layer_dir, wood_rel.strip())
+            wood_path = resolve_safe_child(layer_dir, wood_rel.strip())
             if wood_path.is_file():
-                self._wood_tile_bgr = _read_bgr_image(wood_path)
+                self._wood_tile_bgr = read_bgr_image(wood_path)
 
         items_map = raw.get("items") if isinstance(raw.get("items"), dict) else raw
         for rec in items_map.values():
@@ -278,10 +278,10 @@ class HomelandIconStore:
             if not cname or level <= 0 or variant_raw not in HOMELAND_ICON_VARIANTS:
                 continue
             variant: HomelandIconVariant = variant_raw  # type: ignore[assignment]
-            img_path = _resolve_safe_child(layer_dir, str(rec["file"]))
+            img_path = resolve_safe_child(layer_dir, str(rec["file"]))
             if not img_path.is_file():
                 continue
-            img = _read_bgr_image(img_path)
+            img = read_bgr_image(img_path)
             self._entries[(cname, level, variant)] = HomelandIconEntry(
                 name=cname,
                 level=level,
@@ -346,7 +346,7 @@ class HomelandIconStore:
         canonical_key = f"{cname}_Lv{lv}_{var}"
         fname = f"{canonical_key}.png"
         self.override_dir.mkdir(parents=True, exist_ok=True)
-        out_path = _resolve_safe_child(self.override_dir, fname)
+        out_path = resolve_safe_child(self.override_dir, fname)
         _atomic_write_bytes(out_path, _encode_png_bytes(crop_bgr))
 
         index_path = self.override_dir / "index.json"

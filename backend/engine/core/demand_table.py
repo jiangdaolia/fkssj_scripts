@@ -21,7 +21,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import math
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from backend.engine.recipe_dag import (
     DEFAULT_RECIPE_CATALOG,
@@ -31,9 +31,17 @@ from backend.engine.recipe_dag import (
 )
 
 if TYPE_CHECKING:
-    from backend.engine.core.registry import ModuleRegistry
     from backend.engine.safety_runtime import EpochDegradationRegistry
     from backend.engine.scheduling_projector import SchedulingProjection
+
+
+class DemandRegistryLike(Protocol):
+    """需求表只读查询所需的最小模块注册表结构协议（消除 demand_table -> registry 循环依赖）。"""
+
+    def get_task(self, task_id: str) -> Any: ...
+    def module_for_task(self, task_id: str) -> Any: ...
+    def get(self, module_id: str) -> Any: ...
+    def tasks_for_module(self, module_id: str) -> Iterable[Any]: ...
 
 FARM_DEMAND_SOURCE = "farm"
 FACTORY_DEMAND_SOURCE = "factory"
@@ -158,11 +166,11 @@ class ModuleDemandTable:
     def __init__(
         self,
         *,
-        registry: ModuleRegistry | None = None,
+        registry: DemandRegistryLike | None = None,
         epoch: str | None = None,
         day_key: str | None = None,
     ) -> None:
-        self._registry: ModuleRegistry | None = registry
+        self._registry: DemandRegistryLike | None = registry
         self._epoch: str | None = str(epoch).strip() if epoch else None
         self._day_key: str | None = str(day_key).strip() if day_key else None
         self._entries: dict[str, DemandTableEntry] = {}
@@ -182,7 +190,7 @@ class ModuleDemandTable:
     def day_key(self) -> str | None:
         return self._day_key
 
-    def bind_registry(self, registry: ModuleRegistry | None) -> None:
+    def bind_registry(self, registry: DemandRegistryLike | None) -> None:
         self._registry = registry
 
     def ensure_epoch(self, epoch: str | None) -> bool:
@@ -388,7 +396,7 @@ class ModuleDemandTable:
         paused_task_ids: Collection[str] = (),
         degraded_task_ids: Collection[str] = (),
         degradation: EpochDegradationRegistry | None = None,
-        registry: ModuleRegistry | None = None,
+        registry: DemandRegistryLike | None = None,
     ) -> tuple[OrderedDemandRow, ...]:
         """生成按 `demandPriority` 排序且已自动排除禁用/暂停/降级来源的活跃只读视图。"""
         raw_priority: Sequence[str]
@@ -470,7 +478,7 @@ class ModuleDemandTable:
         paused_task_ids: Collection[str] = (),
         degraded_task_ids: Collection[str] = (),
         degradation: EpochDegradationRegistry | None = None,
-        registry: ModuleRegistry | None = None,
+        registry: DemandRegistryLike | None = None,
     ) -> list[dict[str, Any]]:
         """导出按优先级顺序排列的只读快照载荷（供 `evt-state.scheduler` 推盘）。"""
         rows = self.active_rows(
@@ -1175,7 +1183,7 @@ def resolve_active_demand_rows(
     paused_task_ids: Collection[str] = (),
     degraded_task_ids: Collection[str] = (),
     degradation: EpochDegradationRegistry | None = None,
-    registry: ModuleRegistry | None = None,
+    registry: DemandRegistryLike | None = None,
 ) -> tuple[OrderedDemandRow, ...]:
     """统一读取活跃需求表视图，自动透传 `paused_task_ids`（来自 `runtime_state['pausedTasks']` 与调度器）与 `degradation`。"""
     table = resolve_demand_table(ctx)

@@ -3,32 +3,24 @@
 from __future__ import annotations
 
 import ast
-from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _collect_import_targets(py_path: Path) -> list[tuple[int, str, list[str]]]:
-    """Return `(lineno, module_name, imported_names)` for every import in `py_path`."""
-    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-    out: list[tuple[int, str, list[str]]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            mod = ("." * node.level) + (node.module or "")
-            out.append((node.lineno, mod, [alias.name for alias in node.names]))
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                out.append((node.lineno, alias.name, []))
-    return out
+from tests.helpers.ast_architecture import (
+    REPO_ROOT,
+    find_prefix_import_violations,
+    iter_import_records,
+    module_name_for_path,
+    scan_directory_prefix_violations,
+)
 
 
 def test_farm_replant_planner_has_zero_module_layer_imports() -> None:
     planner_path = REPO_ROOT / "backend/engine/farm_replant_planner.py"
-    violations = [
-        (lineno, mod, names)
-        for lineno, mod, names in _collect_import_targets(planner_path)
-        if mod.startswith("backend.engine.modules")
-    ]
+    violations = find_prefix_import_violations(
+        planner_path.read_text(encoding="utf-8"),
+        module_name=module_name_for_path(planner_path),
+        forbidden_prefixes=("backend.engine.modules",),
+        filename=planner_path.relative_to(REPO_ROOT).as_posix(),
+    )
     assert violations == [], f"farm_replant_planner must not import modules layer: {violations}"
 
     from backend.engine import farm_replant_planner
@@ -49,25 +41,20 @@ def test_farm_replant_planner_has_zero_module_layer_imports() -> None:
 
 def test_world_domain_uses_shared_layer_without_legacy_io_or_island_helpers() -> None:
     world_dir = REPO_ROOT / "backend/engine/modules/world"
-    forbidden_modules = {
+    forbidden_prefixes = (
         "backend.engine.modules.world._io",
         "backend.engine.modules.island._vision_helpers",
         "backend.engine.modules.island._supply_helpers",
         "backend.engine.modules.island._shortage_modal",
         "backend.engine.modules.island._fulfillment_helpers",
         "backend.engine.mock_engine",
-    }
-    violations: list[str] = []
+    )
+    violations = scan_directory_prefix_violations(
+        world_dir,
+        forbidden_prefixes=forbidden_prefixes,
+    )
     for py_path in sorted(world_dir.rglob("*.py")):
         rel = py_path.relative_to(REPO_ROOT)
-        for lineno, mod, names in _collect_import_targets(py_path):
-            if mod in forbidden_modules:
-                violations.append(f"{rel}:{lineno}: from {mod} import {names}")
-            if mod.startswith("backend.engine.modules.world") and "_io" in names:
-                violations.append(f"{rel}:{lineno}: imports _io from {mod}")
-            if mod in (".", "._io") and ("_io" in names or mod == "._io"):
-                violations.append(f"{rel}:{lineno}: relative import of _io")
-
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name in {
@@ -83,13 +70,13 @@ def test_world_domain_uses_shared_layer_without_legacy_io_or_island_helpers() ->
 
 def test_island_domain_uses_shared_layer_without_legacy_helpers_or_duplicates() -> None:
     island_dir = REPO_ROOT / "backend/engine/modules/island"
-    forbidden_modules = {
+    forbidden_prefixes = (
         "backend.engine.modules.island._vision_helpers",
         "backend.engine.modules.island._shortage_modal",
         "backend.engine.modules.island._fulfillment_helpers",
         "backend.engine.modules.activity.weekly_policy",
         "backend.engine.mock_engine",
-    }
+    )
     island_specific_supply_symbols = {
         "EQUIP_SHORTCUT_PT",
         "FACTORY_TITLE_ROI",
@@ -119,20 +106,29 @@ def test_island_domain_uses_shared_layer_without_legacy_helpers_or_duplicates() 
         "_sync_runtime_state",
     }
 
-    violations: list[str] = []
+    violations = scan_directory_prefix_violations(
+        island_dir,
+        forbidden_prefixes=forbidden_prefixes,
+    )
     for py_path in sorted(island_dir.rglob("*.py")):
-        rel = py_path.relative_to(REPO_ROOT)
-        for lineno, mod, names in _collect_import_targets(py_path):
-            if mod in forbidden_modules:
-                violations.append(f"{rel}:{lineno}: from {mod} import {names}")
-            if mod == "backend.engine.modules.island._supply_helpers":
-                non_specific = [n for n in names if n not in island_specific_supply_symbols]
-                if non_specific:
-                    violations.append(
-                        f"{rel}:{lineno}: generic symbols imported from _supply_helpers: {non_specific}"
-                    )
+        rel = py_path.relative_to(REPO_ROOT).as_posix()
+        src = py_path.read_text(encoding="utf-8")
+        for lineno, _scope, target, sym in iter_import_records(
+            src,
+            module_name=module_name_for_path(py_path),
+            is_package_init=(py_path.name == "__init__.py"),
+            filename=rel,
+        ):
+            if (
+                target == "backend.engine.modules.island._supply_helpers"
+                and sym
+                and sym not in island_specific_supply_symbols
+            ):
+                violations.append(
+                    f"{rel}:{lineno}: generic symbol imported from _supply_helpers: {sym}"
+                )
 
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        tree = ast.parse(src, filename=str(py_path))
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name in forbidden_duplicate_defs:
                 if py_path.name == "_supply_helpers.py":

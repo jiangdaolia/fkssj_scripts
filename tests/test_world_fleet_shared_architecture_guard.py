@@ -14,10 +14,12 @@ import ast
 
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
-    find_graph_cycles,
+    analyze_subpackage_dag,
+    find_prefix_import_violations as find_forbidden_imports,
+    find_retired_module_import_violations,
     has_retired_python_source,
-    iter_import_records,
-    module_name_for_path,
+    load_flat_subpackage_sources,
+    scan_directory_prefix_violations,
 )
 
 WORLD_FLEET_SHARED_ROOT = REPO_ROOT / "backend" / "engine" / "shared" / "world_fleet"
@@ -62,79 +64,20 @@ RETIRED_WORLD_BASE_MODULE_NAMES: frozenset[str] = frozenset(
 )
 
 
-def _matches_prefix(target: str, prefix: str) -> bool:
-    return target == prefix or target.startswith(f"{prefix}.")
-
-
-def find_forbidden_imports(
-    source: str,
-    *,
-    module_name: str,
-    forbidden_prefixes: tuple[str, ...],
-    is_package_init: bool = False,
-    filename: str = "<memory>",
-) -> list[str]:
-    violations: list[str] = []
-    for lineno, scope, target, sym in iter_import_records(
-        source,
-        module_name=module_name,
-        is_package_init=is_package_init,
-        filename=filename,
-    ):
-        scope_label = ".".join(scope) or "<module>"
-        candidate = f"{target}.{sym}" if (sym and sym != "*") else target
-        if any(
-            _matches_prefix(target, prefix) or _matches_prefix(candidate, prefix)
-            for prefix in forbidden_prefixes
-        ):
-            detail = f"from {target} import {sym}" if sym else f"import {target}"
-            violations.append(f"{filename}:{lineno} ({scope_label}): {detail}")
-    return violations
-
-
 def analyze_world_fleet_dag(
     sources: dict[str, tuple[str, bool]],
     *,
     pkg_prefix: str = "backend.engine.shared.world_fleet",
 ) -> tuple[list[list[str]], list[str], list[str]]:
-    """分析 `shared/world_fleet/` 内部模块依赖图，返回 `(cycles, layer_violations, lazy_violations)`。"""
-    known = set(sources.keys())
-    graph: dict[str, set[str]] = {name: set() for name in known}
-    layer_violations: list[str] = []
-    lazy_violations: list[str] = []
-
-    for short_name, (src, is_init) in sorted(sources.items()):
-        full_mod = pkg_prefix if is_init else f"{pkg_prefix}.{short_name}"
-        src_rank = WORLD_FLEET_LAYER_RANK.get(short_name)
-        for lineno, scope, target, sym in iter_import_records(
-            src,
-            module_name=full_mod,
-            is_package_init=is_init,
-            filename=f"{short_name}.py",
-        ):
-            dep: str | None = None
-            if target == pkg_prefix:
-                dep = sym if (sym and sym != "*" and sym in known) else "__init__"
-            elif target.startswith(f"{pkg_prefix}."):
-                tail = target[len(pkg_prefix) + 1 :].split(".")[0]
-                if tail in known:
-                    dep = tail
-            if dep is None:
-                continue
-            graph[short_name].add(dep)
-
-            if any(not seg.startswith("class:") for seg in scope):
-                lazy_violations.append(
-                    f"{short_name}.py:{lineno} ({'.'.join(scope)}): lazy import -> {dep}"
-                )
-
-            dep_rank = WORLD_FLEET_LAYER_RANK.get(dep)
-            if src_rank is not None and dep_rank is not None and dep_rank >= src_rank:
-                layer_violations.append(
-                    f"{short_name}.py:{lineno} (L{src_rank}) -> {dep}.py (L{dep_rank})"
-                )
-
-    return find_graph_cycles(graph), layer_violations, lazy_violations
+    """分析 `shared/world_fleet/` 内部模块依赖图，返回 `(cycles, layer_violations, lazy_violations)`（复用统一 AST 守护辅助模块）。"""
+    return analyze_subpackage_dag(
+        pkg_prefix,
+        sources,
+        WORLD_FLEET_LAYER_RANK,
+        short_names=True,
+        forbid_init_reverse_import=True,
+        allow_class_scope_imports=True,
+    )
 
 
 def test_world_fleet_arch_guard_catches_synthetic_violations() -> None:
@@ -174,23 +117,12 @@ def test_shared_world_fleet_subpackage_is_strict_unidirectional_acyclic_dag() ->
     assert WORLD_FLEET_SHARED_ROOT.is_dir(), (
         "缺少共享世界舰队底座目录：backend/engine/shared/world_fleet/"
     )
-    sources: dict[str, tuple[str, bool]] = {}
-    reverse_violations: list[str] = []
-
-    for py_path in sorted(WORLD_FLEET_SHARED_ROOT.glob("*.py")):
-        src = py_path.read_text(encoding="utf-8")
-        short = py_path.stem
-        is_init = py_path.name == "__init__.py"
-        sources[short] = (src, is_init)
-        reverse_violations.extend(
-            find_forbidden_imports(
-                src,
-                module_name=module_name_for_path(py_path),
-                forbidden_prefixes=WORLD_FLEET_FORBIDDEN_PREFIXES,
-                is_package_init=is_init,
-                filename=py_path.relative_to(REPO_ROOT).as_posix(),
-            )
-        )
+    sources = load_flat_subpackage_sources(WORLD_FLEET_SHARED_ROOT)
+    reverse_violations = scan_directory_prefix_violations(
+        WORLD_FLEET_SHARED_ROOT,
+        forbidden_prefixes=WORLD_FLEET_FORBIDDEN_PREFIXES,
+        recursive=False,
+    )
 
     assert set(sources.keys()) == set(WORLD_FLEET_LAYER_RANK.keys()), (
         f"shared/world_fleet/ 模块集合与分层清单不一致："
@@ -216,17 +148,10 @@ def test_city_war_has_zero_direct_imports_from_world_domain() -> None:
     py_files = sorted(CITY_WAR_ROOT.rglob("*.py"))
     assert len(py_files) >= 5
 
-    violations: list[str] = []
-    for py_path in py_files:
-        violations.extend(
-            find_forbidden_imports(
-                py_path.read_text(encoding="utf-8"),
-                module_name=module_name_for_path(py_path),
-                forbidden_prefixes=("backend.engine.modules.world",),
-                is_package_init=(py_path.name == "__init__.py"),
-                filename=py_path.relative_to(REPO_ROOT).as_posix(),
-            )
-        )
+    violations = scan_directory_prefix_violations(
+        CITY_WAR_ROOT,
+        forbidden_prefixes=("backend.engine.modules.world",),
+    )
     assert violations == [], (
         "city_war/ 严禁直接导入 world/ 业务域：\n" + "\n".join(violations)
     )
@@ -244,25 +169,10 @@ def test_retired_world_base_files_deleted_and_zero_residual_imports() -> None:
         + "\n".join(still_present)
     )
 
-    residual: list[str] = []
-    for root in (REPO_ROOT / "backend", REPO_ROOT / "tests"):
-        for py_path in sorted(root.rglob("*.py")):
-            rel = py_path.relative_to(REPO_ROOT).as_posix()
-            mod_name = module_name_for_path(py_path)
-            is_init = py_path.name == "__init__.py"
-            for lineno, _scope, target, sym in iter_import_records(
-                py_path.read_text(encoding="utf-8"),
-                module_name=mod_name,
-                is_package_init=is_init,
-                filename=rel,
-            ):
-                candidate = f"{target}.{sym}" if (sym and sym != "*") else target
-                if (
-                    target in RETIRED_WORLD_BASE_MODULE_NAMES
-                    or candidate in RETIRED_WORLD_BASE_MODULE_NAMES
-                ):
-                    detail = f"from {target} import {sym}" if sym else f"import {target}"
-                    residual.append(f"{rel}:{lineno}: {detail}")
+    residual = find_retired_module_import_violations(
+        (REPO_ROOT / "backend", REPO_ROOT / "tests"),
+        retired_module_names=RETIRED_WORLD_BASE_MODULE_NAMES,
+    )
     assert residual == [], (
         "全仓仍残留对已退场旧世界底座文件的导入：\n" + "\n".join(residual)
     )
