@@ -80,7 +80,7 @@ from backend.engine.modules.battle.league_challenge import (
     is_league_challenge_enabled,
     read_league_challenge_next_due_ms,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     capture_frame,
     frame_mad as _frame_mad,
     ocr_roi,

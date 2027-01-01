@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
-from backend.engine.modules.island._vision_helpers import ocr_roi
+from backend.engine.shared.vision_io import ocr_roi
 from backend.vision.calibration import crop_ref
 from backend.vision.ports import CapturedFrame
 

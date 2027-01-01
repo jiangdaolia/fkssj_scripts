@@ -45,7 +45,6 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.mock_engine import SHANGHAI_TZ, format_shanghai_day
 from backend.engine.modules.battle._league_common import (
     LEAGUE_BATTLE_RETURN_PT,
     LEAGUE_BATTLE_RETURN_ROI,
@@ -54,8 +53,6 @@ from backend.engine.modules.battle._league_common import (
     LeagueMainPanelFields,
     enter_league_main_panel,
     format_power_display,
-    format_shanghai_day_int,
-    format_shanghai_hhmmss,
     inspect_league_main_panel,
     parse_league_power,
     parse_league_tickets,
@@ -65,7 +62,13 @@ from backend.engine.modules.battle._league_common import (
     read_league_main_panel_fields,
     withdraw_league_panel,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.time_utils import (
+    SHANGHAI_TZ,
+    format_shanghai_day,
+    format_shanghai_day_int,
+    format_shanghai_hhmmss,
+)
+from backend.engine.shared.vision_io import (
     capture_frame,
     ocr_roi,
     post_click_settle_s as _settle_s,

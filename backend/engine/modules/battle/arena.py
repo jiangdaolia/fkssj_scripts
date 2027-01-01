@@ -27,7 +27,6 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from enum import Enum
 from typing import Any
 
@@ -54,12 +53,15 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.battle._trial_layout import (
     CHALLENGE_BOTTOM_TAB_PT,
     RED_BACK_PT,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.navigation import withdraw_via_red_back_to_clean_hud
+from backend.engine.shared.time_utils import (
+    format_shanghai_hhmmss as _format_shanghai_hhmmss,
+)
+from backend.engine.shared.vision_io import (
     capture_frame,
     is_clean_hud_frame as _is_clean_hud,
     match_ui_anchor as _match_anchor,
@@ -411,13 +413,6 @@ def read_arena_sweep_next_due_ms(
     if not candidates:
         return None
     return max(candidates)
-
-
-def _format_shanghai_hhmmss(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
 
 
 async def _persist_arena_sweep_cooldown(
@@ -1044,22 +1039,13 @@ class BattleArenaSweepTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        if ctx.ports is None:
-            return
-        wait_s = _settle_s(ctx)
-        for step_idx in range(3):
-            raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            if _is_clean_hud(ctx, frame):
-                return
-            safe_click(
-                ctx,
-                RED_BACK_PT[0],
-                RED_BACK_PT[1],
-                label=f"battle:arena:exit_{step_idx}" if step_idx > 0 else "battle:arena:exit",
-                safe_radius_px=4.0,
-                settle_s=wait_s,
-            )
+        withdraw_via_red_back_to_clean_hud(
+            ctx,
+            label_prefix="battle:arena:exit",
+            max_steps=3,
+            back_pt=RED_BACK_PT,
+            safe_radius_px=4.0,
+        )
 
 
 # ---------------------------------------------------------------------------

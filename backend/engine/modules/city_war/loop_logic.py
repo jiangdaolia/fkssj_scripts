@@ -20,7 +20,6 @@ from backend.engine.modules.city_war.vision import (
     CityWarFleetState,
     CityWarShortcut,
 )
-
 # 城战开战热身宽限与定时唤醒时间点（核心时间窗边界常量见 core/time_window.py）
 CITY_WAR_PRE_OPEN_GRACE_END_MIN: int = 20 * 60 + 2
 CITY_WAR_WAKE_HOUR: int = 19

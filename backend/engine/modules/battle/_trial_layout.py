@@ -22,7 +22,9 @@ import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import EntryVerificationResult
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.rewarded_ad import is_still_in_rewarded_ad
+from backend.engine.shared.vision_io import (
+    RED_BACK_PT,
     capture_frame,
     is_clean_hud_frame,
     match_ui_anchor,
@@ -39,7 +41,6 @@ TrialKey = Literal["heroExp", "forge", "petExp"]
 # 试炼副本基准 894×1674 只读 ROI 与零黑名单安全坐标
 # ---------------------------------------------------------------------------
 
-RED_BACK_PT: tuple[float, float] = (75.0, 1565.0)
 CHALLENGE_BOTTOM_TAB_PT: tuple[float, float] = (505.0, 1610.0)
 TRIAL_DRAWER_ENTRY_PT: tuple[float, float] = (404.0, 1430.0)
 CONGRATS_DISMISS_PT: tuple[float, float] = (560.0, 1480.0)
@@ -293,11 +294,8 @@ def withdraw_from_trial_panel(
         frame = capture_frame(ctx)
         if is_clean_hud_frame(ctx, frame):
             return
-        if guard_rewarded_ad:
-            from backend.engine.modules._rewarded_ad_common import is_still_in_rewarded_ad
-
-            if is_still_in_rewarded_ad(ctx, frame):
-                return
+        if guard_rewarded_ad and is_still_in_rewarded_ad(ctx, frame):
+            return
         congrats_lines = ocr_roi(
             ctx, frame, TRIAL_CONGRATS_ROI, roi_name="trial_congrats_overlay"
         )

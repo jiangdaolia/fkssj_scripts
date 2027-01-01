@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
@@ -33,42 +32,40 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.activity.weekly_policy import (
-    evaluate_weekly_gating,
-    format_weekly_score_display,
-    persist_module_cooldowns,
-    read_module_cooldown_ms,
-    weekly_implemented_config_paths,
-    weekly_watched_config_paths,
-)
-from backend.engine.modules.hero._batch_recruit_card import (
-    is_hero_paid_recruit_enabled,
-    is_hero_recruit_task_enabled,
-)
 from backend.engine.modules.hero._hero_growth_policy import (
     evaluate_sunday_hero_settled_eligibility,
     execute_sunday_hero_cultivation_for_task,
     persist_hero_paid_recruit_cooldown_bridge,
-)
-from backend.engine.modules.hero.ad_recruit import (
-    HERO_BOTTOM_TAB_PT,
-    HERO_MAIN_RECRUIT_BTN_ROI,
-    verify_recruit_panel_context,
-    withdraw_recruit_panel,
 )
 from backend.engine.modules.hero.sunday_cultivation import (
     HERO_GROWTH_LEDGER_MODULE_ID,
     read_sunday_hero_daily_state,
     run_hero_starup_pass,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.recruit import (
+    HERO_BOTTOM_TAB_PT,
+    HERO_MAIN_RECRUIT_BTN_ROI,
+    is_hero_paid_recruit_enabled,
+    is_hero_recruit_task_enabled,
+    verify_recruit_panel_context,
+    withdraw_recruit_panel,
+)
+from backend.engine.shared.time_utils import format_shanghai_hhmm as _fmt_hhmm
+from backend.engine.shared.vision_io import (
     capture_frame,
     is_clean_hud_frame as _is_clean_hud,
     ocr_roi,
     post_click_settle_s as _settle_s,
     raise_if_interrupted,
     safe_click,
+)
+from backend.engine.shared.weekly_policy import (
+    evaluate_weekly_gating,
+    format_weekly_score_display,
+    persist_module_cooldowns,
+    read_module_cooldown_ms,
+    weekly_implemented_config_paths,
+    weekly_watched_config_paths,
 )
 from backend.vision.ports import CapturedFrame
 
@@ -152,13 +149,6 @@ class HeroStarUpOutcomeSnapshot:
     skipped_stop_loss: bool
     next_due_at_ms: int | None
     summary: str = ""
-
-
-def _fmt_hhmm(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M")
 
 
 def _weekly_score_label(score_source: str) -> str:

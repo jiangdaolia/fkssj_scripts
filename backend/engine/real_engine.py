@@ -57,7 +57,14 @@ from backend.engine.core import (
     resolve_effective_task_registry,
     resolve_trigger_task_target,
 )
-from backend.engine.core.contracts import PriorityTier, TaskState
+from backend.engine.core.contracts import (
+    PriorityTier,
+    TaskState,
+    WakeupCandidate,
+    WakeupQueryView,
+    normalize_wakeup_candidate,
+    select_earliest_wakeup,
+)
 from backend.engine.display_sleep_guard import (
     DisplaySleepGuard,
     MacOSDisplaySleepGuard,
@@ -1456,6 +1463,159 @@ class RealExecutionEngine:
             fallback_cooldown_s=fallback_s,
         )
 
+    def _build_wakeup_query_view(
+        self,
+        session: _RealAccountSession,
+        *,
+        now_ms: int,
+        independent_module_loops: bool,
+    ) -> WakeupQueryView:
+        """基于当前会话构建零副作用只读 `WakeupQueryView`（兼容轻量测试假会话对象）。"""
+        ctx = getattr(session, "modular_ctx", None)
+        session_cfg = getattr(session, "desired_config", None)
+        desired_cfg: Mapping[str, Any] = (
+            session_cfg
+            if isinstance(session_cfg, Mapping) and session_cfg
+            else (
+                ctx.desired_config
+                if ctx is not None and isinstance(getattr(ctx, "desired_config", None), Mapping)
+                else {}
+            )
+        )
+        rt_state: Mapping[str, Any] = (
+            ctx.runtime_state
+            if ctx is not None and isinstance(getattr(ctx, "runtime_state", None), Mapping)
+            else {}
+        )
+        daily_ledger: Mapping[str, Any] = (
+            ctx.daily_ledger
+            if ctx is not None and isinstance(getattr(ctx, "daily_ledger", None), Mapping)
+            else {}
+        )
+        projection = getattr(session, "projection", None)
+        if projection is None and ctx is not None:
+            projection = getattr(ctx, "projection", None)
+
+        paused_ids: set[str] = set()
+        raw_rt_paused = rt_state.get("pausedTasks")
+        if isinstance(raw_rt_paused, (list, tuple, set, frozenset)):
+            for item in raw_rt_paused:
+                clean = str(item or "").strip()
+                if clean:
+                    paused_ids.add(clean)
+
+        scheduler = getattr(session, "scheduler", None)
+        if scheduler is not None:
+            paused_targets_fn = getattr(scheduler, "paused_target_ids", None)
+            if callable(paused_targets_fn):
+                for item in paused_targets_fn():
+                    clean = str(item or "").strip()
+                    if clean:
+                        paused_ids.add(clean)
+            get_view_fn = getattr(scheduler, "get_task_view", None)
+            if callable(get_view_fn):
+                for mod in self._module_registry.modules:
+                    for unit in mod.task_units():
+                        tid = unit.descriptor.task_id
+                        try:
+                            tview = get_view_fn(tid, now_ms=now_ms)
+                        except KeyError:
+                            tview = None
+                        if tview is not None and getattr(tview, "state", None) is TaskState.SUSPENDED:
+                            paused_ids.add(tid)
+
+        degraded_tasks: set[str] = set()
+        degraded_buildings: set[str] = set()
+        for holder in (getattr(session, "safety", None), ctx):
+            degradation = getattr(holder, "degradation", None) if holder is not None else None
+            if degradation is None:
+                continue
+            list_tasks_fn = getattr(degradation, "list_degraded_tasks", None)
+            if callable(list_tasks_fn):
+                for rec in list_tasks_fn():
+                    tid = getattr(rec, "task_id", None)
+                    if tid:
+                        degraded_tasks.add(str(tid).strip())
+            list_bldgs_fn = getattr(degradation, "list_degraded_buildings", None)
+            if callable(list_bldgs_fn):
+                for rec in list_bldgs_fn():
+                    bname = getattr(rec, "building_name", None)
+                    if bname:
+                        degraded_buildings.add(str(bname).strip())
+
+        policy = self._scheduler_config.cycle_loop_policy
+        fallback_s = (
+            policy.fallback_cooldown_s
+            if policy is not None
+            else DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S
+        )
+        return WakeupQueryView(
+            now_ms=int(now_ms),
+            desired_config=desired_cfg,
+            runtime_state=rt_state,
+            daily_ledger=daily_ledger,
+            projection=projection,
+            ctx=ctx,
+            cycle_loop_policy=policy,
+            paused_task_ids=frozenset(paused_ids),
+            degraded_task_ids=frozenset(degraded_tasks),
+            degraded_buildings=frozenset(degraded_buildings),
+            independent_module_loops=independent_module_loops,
+            anchor_stage_completed_at_ms=getattr(
+                session, "anchor_stage_completed_at_ms", None
+            ),
+            farm_stage_completed_at_ms=getattr(
+                session, "farm_stage_completed_at_ms", None
+            ),
+            fallback_cooldown_s=fallback_s,
+        )
+
+    def _collect_registered_module_wakeups(
+        self,
+        session: _RealAccountSession,
+        *,
+        now_ms: int,
+        independent_module_loops: bool,
+    ) -> list[WakeupCandidate]:
+        """遍历 `ModuleRegistry` 中全部已注册玩法模块，调用标准只读 `resolve_next_wakeup` 接口汇聚有效唤醒候选。"""
+        view = self._build_wakeup_query_view(
+            session,
+            now_ms=now_ms,
+            independent_module_loops=independent_module_loops,
+        )
+        collected: list[WakeupCandidate] = []
+        for module in self._module_registry.modules:
+            resolver = getattr(module, "resolve_next_wakeup", None)
+            if not callable(resolver):
+                continue
+            mod_id = module.descriptor.module_id
+            units = tuple(module.task_units())
+            if units:
+                if not any(
+                    view.is_task_allowed(mod_id, unit.descriptor.task_id)
+                    for unit in units
+                ):
+                    continue
+            else:
+                if (
+                    not view.is_module_allowed(mod_id)
+                    or mod_id in view.paused_task_ids
+                    or mod_id in view.degraded_task_ids
+                ):
+                    continue
+            raw = resolver(view)
+            cand = normalize_wakeup_candidate(
+                raw,
+                now_ms=now_ms,
+                default_module_id=mod_id,
+            )
+            if cand is None:
+                continue
+            if cand.task_id and not view.is_task_allowed(mod_id, cand.task_id):
+                continue
+            collected.append(cand)
+        return collected
+
     def _compute_quiescent_cooldown_window(
         self, session: _RealAccountSession, *, now_ms: int
     ) -> tuple[str, int, int, int, int, str]:
@@ -1577,6 +1737,12 @@ class RealExecutionEngine:
             )
             if earliest_resident_ms is not None and int(earliest_resident_ms) > now_ms:
                 candidates.append(int(earliest_resident_ms))
+            for cand in self._collect_registered_module_wakeups(
+                session,
+                now_ms=now_ms,
+                independent_module_loops=True,
+            ):
+                candidates.append(int(cand.wake_at_ms))
             if candidates:
                 t_regular = min(candidates)
             else:
@@ -1688,7 +1854,7 @@ class RealExecutionEngine:
             earliest_resident_ms = self._resolve_resident_earliest_due_ms(
                 session, now_ms=now_ms
             )
-            next_wake_at, _source = compute_shortest_production_wake_at_ms(
+            next_wake_at, legacy_source = compute_shortest_production_wake_at_ms(
                 now_ms=now_ms,
                 earliest_production_ms=earliest_factory_ms,
                 fallback_cooldown_s=policy.fallback_cooldown_s,
@@ -1712,6 +1878,20 @@ class RealExecutionEngine:
                 earliest_floater_ms=earliest_floater_ms,
                 earliest_resident_ms=earliest_resident_ms,
             )
+            earliest_registered = select_earliest_wakeup(
+                self._collect_registered_module_wakeups(
+                    session,
+                    now_ms=now_ms,
+                    independent_module_loops=False,
+                )
+            )
+            if earliest_registered is not None:
+                if legacy_source == "fallback_5m":
+                    next_wake_at = int(earliest_registered.wake_at_ms)
+                else:
+                    next_wake_at = min(
+                        int(next_wake_at), int(earliest_registered.wake_at_ms)
+                    )
             t_regular = next_wake_at
             wake_kind = "regular"
             p0_due = (
@@ -1779,6 +1959,12 @@ class RealExecutionEngine:
             )
             if ts is not None
         ]
+        for cand in self._collect_registered_module_wakeups(
+            session,
+            now_ms=now_ms,
+            independent_module_loops=False,
+        ):
+            production_candidates.append(int(cand.wake_at_ms))
         earliest_production_due = min(production_candidates) if production_candidates else None
         if earliest_production_due is not None:
             floor_ms = now_ms + int(

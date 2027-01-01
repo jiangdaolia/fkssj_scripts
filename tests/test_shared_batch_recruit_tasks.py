@@ -25,36 +25,34 @@ from backend.engine.modules.activity.weekly_policy import (
     read_weekly_score_record,
 )
 from backend.engine.modules.antique.free_recruit import (
+    ANTIQUE_BATCH_RECRUIT_TASK_ID,
     ANTIQUE_FREE_RECRUIT_MODULE_ID,
+    AntiqueBatchRecruitTask,
     AntiqueFreeRecruitModule,
     AntiqueFreeRecruitTask,
 )
-from backend.engine.modules.hero._batch_recruit_vision import (
-    RECRUIT_RIGHT_BTN_SAFE_PT,
-    RECRUIT_TASK_CHEST_SAFE_PT,
-)
-from backend.engine.modules.hero.ad_recruit import (
-    ANTIQUE_TAB_ROI,
-    ANTIQUE_TAB_SAFE_PT,
-    HERO_BOTTOM_TAB_PT,
-    HERO_RECRUIT_ENTER_SAFE_PT,
-    HERO_TAB_ROI,
-    HERO_TAB_SAFE_PT,
-)
 from backend.engine.modules.hero.batch_recruit import (
-    ANTIQUE_BATCH_RECRUIT_TASK_ID,
-    BATCH_RECRUIT_COOLDOWN_KEY,
     HERO_BATCH_RECRUIT_TASK_ID,
-    AntiqueBatchRecruitTask,
-    BatchRecruitRunResult,
     HeroBatchRecruitTask,
-    claim_recruit_task_chest_if_ready,
-    run_shared_batch_recruit,
 )
 from backend.engine.modules.hero.free_recruit import (
     HERO_FREE_RECRUIT_MODULE_ID,
     HeroFreeRecruitModule,
     HeroFreeRecruitTask,
+)
+from backend.engine.shared.recruit import (
+    ANTIQUE_TAB_ROI,
+    ANTIQUE_TAB_SAFE_PT,
+    BATCH_RECRUIT_COOLDOWN_KEY,
+    HERO_BOTTOM_TAB_PT,
+    HERO_RECRUIT_ENTER_SAFE_PT,
+    HERO_TAB_ROI,
+    HERO_TAB_SAFE_PT,
+    RECRUIT_RIGHT_BTN_SAFE_PT,
+    RECRUIT_TASK_CHEST_SAFE_PT,
+    BatchRecruitRunResult,
+    claim_recruit_task_chest_if_ready,
+    run_shared_batch_recruit,
 )
 from backend.engine.modules.island._vision_helpers import RED_BACK_PT
 from backend.engine.three_module_loop import resolve_earliest_free_recruit_due_ms
