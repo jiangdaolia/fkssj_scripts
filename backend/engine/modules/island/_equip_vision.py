@@ -22,6 +22,7 @@ import numpy as np
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.modules.island._supply_helpers import EQUIP_SHORTCUT_PT
 from backend.engine.modules.island._vision_helpers import ocr_roi
+from backend.vision.hud_gate import MODAL_UPPER_HEADER_ROI
 from backend.vision.ports import CapturedFrame, OcrLine
 
 # ---------------------------------------------------------------------------
@@ -46,6 +47,12 @@ EQUIP_PRIMARY_BTN_ROI: tuple[int, int, int, int] = (310, 1515, 585, 1640)
 EQUIP_START_FORGE_SAFE_PT: tuple[float, float] = (525.0, 1575.0)
 EQUIP_REWARD_DISMISS_PT: tuple[float, float] = (447.0, 320.0)
 EQUIP_CONGRATS_ROI: tuple[int, int, int, int] = (180, 260, 720, 520)
+EQUIP_LEVEL_UP_KEYWORDS: tuple[str, ...] = (
+    "锻造等级提升",
+    "等级提升",
+    "等級提升",
+    "恭喜升级",
+)
 
 EQUIP_TYPE_TABS: tuple[tuple[str, tuple[float, float]], ...] = (
     ("枪械", (168.0, 838.0)),
@@ -942,6 +949,20 @@ def sync_universal_for_quality(
             )
 
 
+def is_equip_level_up_overlay(
+    ctx: TaskExecutionContext, frame: CapturedFrame
+) -> bool:
+    """检测当前帧是否为装备厂「锻造等级提升」全屏升级祝贺遮罩（高标题 ROI）。"""
+    lines = ocr_roi(
+        ctx,
+        frame,
+        MODAL_UPPER_HEADER_ROI,
+        roi_name="modal_upper_header",
+    )
+    text = "".join(line.text.strip() for line in lines if line.text.strip())
+    return any(kw in text for kw in EQUIP_LEVEL_UP_KEYWORDS)
+
+
 __all__ = [
     "EQUIP_CARD_ROW_ROI",
     "EQUIP_CONGRATS_ROI",
@@ -958,6 +979,7 @@ __all__ = [
     "EQUIP_GOLD_ROI",
     "EQUIP_HEADER_ROI",
     "EQUIP_IDLE_DURATION_ROI",
+    "EQUIP_LEVEL_UP_KEYWORDS",
     "EQUIP_PRIMARY_BTN_ROI",
     "EQUIP_QUALITIES_ASC",
     "EQUIP_QUALITY_BY_CODE",
@@ -987,6 +1009,7 @@ __all__ = [
     "choose_equip_forge_candidate",
     "default_material_name",
     "has_equip_shortcut_ready_badge",
+    "is_equip_level_up_overlay",
     "is_universal_checkbox_checked",
     "normalize_equip_qualities",
     "normalize_equip_types",

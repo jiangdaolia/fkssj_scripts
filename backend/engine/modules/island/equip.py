@@ -77,6 +77,7 @@ from backend.engine.modules.island._equip_vision import (
     EquipPanelObservation,
     choose_equip_forge_candidate,
     has_equip_shortcut_ready_badge,
+    is_equip_level_up_overlay,
     is_universal_checkbox_checked,
     normalize_equip_qualities,
     normalize_equip_types,
@@ -101,6 +102,7 @@ from backend.engine.modules.island._vision_helpers import (
     safe_click,
     sleep_interruptible,
 )
+from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
 from backend.vision.ports import CapturedFrame
 
 EQUIP_MODULE_ID = "island.equip"
@@ -414,6 +416,16 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                 )
                 continue
             if not _has_red_back_button(ctx, panel_frame):
+                if is_equip_level_up_overlay(ctx, panel_frame):
+                    # 领奖/进场恰逢「锻造等级提升」全屏升级遮罩：点击底部安全空白收起，不重复计件
+                    safe_click(
+                        ctx,
+                        CONGRATS_SAFE_BLANK_PT[0],
+                        CONGRATS_SAFE_BLANK_PT[1],
+                        label=f"equip:dismiss_level_up_enter_{attempt + 1}",
+                        settle_s=max(0.8, wait_s) if wait_s > 0.0 else wait_s,
+                    )
+                    continue
                 # 无红返回键且非干净主界面：极大概率是完工领奖「恭喜获得」遮罩
                 collected_count += 1
                 safe_click(
@@ -1096,6 +1108,7 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                 )
 
         # 安全点击「开始锻造」右半区 (525, 1575)
+        pre_level = current_obs.forge_level
         pre_exp = current_obs.forge_exp_current
         safe_click(
             ctx,
@@ -1106,10 +1119,38 @@ class IslandEquipForgeTask(BaseAutonomousTask):
         )
         after_frame = capture_frame(ctx)
         after_obs = observe_equip_panel(ctx, after_frame)
+        level_up_detected = False
+        for lv_attempt in range(3):
+            if after_obs.is_equip_panel:
+                break
+            if not is_equip_level_up_overlay(ctx, after_frame):
+                break
+            level_up_detected = True
+            raise_if_interrupted(ctx)
+            # 开造加经验触发「锻造等级提升」全屏遮罩时，动画淡入约 1.2–1.8s，
+            # 首轮稍等落稳后点击底部安全空白 CONGRATS_SAFE_BLANK_PT (560, 1545) 收起并复拍装备厂面板
+            if lv_attempt == 0 and wait_s > 0.0:
+                sleep_interruptible(ctx, min(0.8, max(0.4, wait_s)))
+            safe_click(
+                ctx,
+                CONGRATS_SAFE_BLANK_PT[0],
+                CONGRATS_SAFE_BLANK_PT[1],
+                label=f"equip:dismiss_level_up_{lv_attempt + 1}",
+                settle_s=max(0.8, wait_s) if wait_s > 0.0 else wait_s,
+            )
+            after_frame = capture_frame(ctx)
+            after_obs = observe_equip_panel(ctx, after_frame)
+
         forge_confirmed = bool(
             after_obs.is_equip_panel
             and (
                 after_obs.state == "forging"
+                or level_up_detected
+                or (
+                    pre_level is not None
+                    and after_obs.forge_level is not None
+                    and after_obs.forge_level > pre_level
+                )
                 or (
                     pre_exp is not None
                     and after_obs.forge_exp_current is not None
@@ -1334,8 +1375,8 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             else:
                 safe_click(
                     ctx,
-                    EQUIP_REWARD_DISMISS_PT[0],
-                    EQUIP_REWARD_DISMISS_PT[1],
+                    CONGRATS_SAFE_BLANK_PT[0],
+                    CONGRATS_SAFE_BLANK_PT[1],
                     label=f"equip:withdraw_dismiss_{step + 1}",
                     settle_s=max(0.6, wait_s) if wait_s > 0.0 else wait_s,
                 )

@@ -334,11 +334,12 @@ def _build_panel_ocr(
     duration_text: str = "00:30:00",
     forging_timer: str | None = None,
     exp_text: str = "200/3200",
+    forge_level: int = 21,
 ) -> list[OcrLine]:
     lines = [
         OcrLine(text=gold_text, confidence=0.99, bbox=(180.0, 185.0, 275.0, 210.0)),
         OcrLine(text="装备厂", confidence=0.99, bbox=(394.0, 625.0, 493.0, 667.0)),
-        OcrLine(text="锻造等级21", confidence=0.99, bbox=(75.0, 726.0, 229.0, 760.0)),
+        OcrLine(text=f"锻造等级{forge_level}", confidence=0.99, bbox=(75.0, 726.0, 229.0, 760.0)),
         OcrLine(text=exp_text, confidence=0.99, bbox=(398.0, 728.0, 530.0, 757.0)),
         OcrLine(text="枪械材料", confidence=0.99, bbox=(90.0, 818.0, 245.0, 859.0)),
         OcrLine(text="防具材料", confidence=0.99, bbox=(376.0, 817.0, 518.0, 857.0)),
@@ -1162,4 +1163,143 @@ def test_equip_forging_zero_timer_uses_short_retry_and_persists_rotation_and_eve
     assert draft2.event.status == "success"
     ledger_after_2 = store.get_real_engine_daily_ledger(acc_id, now_ms=now_ms2)
     assert ledger_after_2["moduleStates"][EQUIP_MODULE_ID]["lastForgedType"] == "防具"
+
+
+def test_equip_forge_dismisses_level_up_overlay_after_start_forge() -> None:
+    """复现 2027-01-01 13:36 实机事故：点击「开始锻造」刚好触发 Lv.24->Lv.25 弹出「锻造等级提升」全屏遮罩时，
+    自动点击底部安全空白 CONGRATS_SAFE_BLANK_PT (560, 1545) 收起并复拍装备厂面板，正常确认开造与升至 Lv.25，绝不误降级。"""
+    from backend.engine.core.contracts import TaskOutcomeStatus, WithdrawReason
+    from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
+
+    mod = IslandEquipModule()
+    reg = ModuleRegistry([mod])
+    h = build_contract_offline_context(
+        frames=[
+            _tagged_frame(1),  # enter hud
+            _tagged_frame(2),  # enter panel (枪械 idle Lv.24)
+            _tagged_frame(3),  # scan 防具
+            _tagged_frame(4),  # scan 兵刃
+            _tagged_frame(5),  # select 枪械 (史诗 PURPLE)
+            _tagged_frame(6),  # after start forge: 锻造等级提升遮罩第 1 帧（淡入动画中）
+            _tagged_frame(7),  # 首次点击仍未关完（仍在升级遮罩）
+            _tagged_frame(8),  # 二次点击收起，回到装备厂锻造中（Lv.25, exp 回绕 200/3600）
+        ],
+        registry=reg,
+        desired_config={
+            "island": {
+                "equip": {
+                    "enabled": True,
+                    "collect": True,
+                    "make": True,
+                    "makeTypes": ["枪械"],
+                    "makeQualities": ["PURPLE"],
+                }
+            }
+        },
+        runtime_state={},
+    )
+    h.bundle.ports.vision = _FakeVision(  # type: ignore[assignment]
+        hud_flags={
+            1: (True, False),
+            2: (False, True),
+            3: (False, True),
+            4: (False, True),
+            5: (False, True),
+            6: (False, False),
+            7: (False, False),
+            8: (False, True),
+        },
+        ocr_by_tag={
+            2: _build_panel_ocr(
+                equip_type="枪械",
+                quality_label="史诗",
+                stock=420,
+                need=160,
+                forge_level=24,
+                exp_text="2560/3200",
+            ),
+            3: _build_panel_ocr(
+                equip_type="防具",
+                quality_label="史诗",
+                stock=440,
+                need=160,
+                forge_level=24,
+                exp_text="2560/3200",
+            ),
+            4: _build_panel_ocr(
+                equip_type="兵刃",
+                quality_label="史诗",
+                stock=300,
+                need=160,
+                forge_level=24,
+                exp_text="2560/3200",
+            ),
+            5: _build_panel_ocr(
+                equip_type="枪械",
+                quality_label="史诗",
+                stock=420,
+                need=160,
+                forge_level=24,
+                exp_text="2560/3200",
+            ),
+            6: [OcrLine(text="锻造等级提升", confidence=0.92, bbox=(180.0, 210.0, 720.0, 310.0))],
+            7: [OcrLine(text="微等級提升", confidence=0.30, bbox=(180.0, 210.0, 720.0, 310.0))],
+            8: _build_panel_ocr(
+                equip_type="枪械",
+                quality_label="史诗",
+                stock=260,
+                need=160,
+                forge_level=25,
+                exp_text="200/3600",
+                forging_timer="00:07:32",
+            ),
+        },
+    )
+    fake_input = _FakeInputDriver()
+    h.bundle.ports.input_driver = fake_input  # type: ignore[assignment]
+
+    task = IslandEquipForgeTask()
+    entry = asyncio.run(task.enter(h.ctx))
+    assert entry.verified
+    draft = asyncio.run(task.execute(h.ctx, entry=entry))
+    assert draft.status is TaskOutcomeStatus.COMPLETED
+    assert draft.claimed_made_progress is True
+    assert draft.event is not None
+    assert "史诗枪械" in draft.event.title
+    assert draft.event.meta["forgedQuality"] == "PURPLE"
+    out = h.ctx.get_module_output("island.equip:forge")
+    assert out is not None
+    assert out.verified is True
+    assert out.panel_state == "forging"
+    assert out.forge_level == 25
+    assert out.remaining_s == 7 * 60 + 32
+
+    level_up_clicks = [c for c in fake_input.clicks if c[2].startswith("equip:dismiss_level_up_")]
+    assert len(level_up_clicks) == 2
+    for cx, cy, _ in level_up_clicks:
+        assert (cx, cy) == pytest.approx(CONGRATS_SAFE_BLANK_PT)
+
+    # 同步验证 withdraw 遇到升级/祝贺遮罩时改用底部安全空白 CONGRATS_SAFE_BLANK_PT 关闭，再点红返回回主界面
+    h_wd = build_contract_offline_context(
+        frames=[
+            _tagged_frame(6),  # 升级遮罩（无红返回）
+            _tagged_frame(8),  # 回到装备厂面板（有红返回）
+            _tagged_frame(1),  # 回到干净 HUD
+        ],
+        registry=reg,
+        desired_config={"island": {"equip": {"enabled": True, "collect": True, "make": True}}},
+        runtime_state={},
+    )
+    h_wd.bundle.ports.vision = _FakeVision(  # type: ignore[assignment]
+        hud_flags={6: (False, False), 8: (False, True), 1: (True, False)},
+        ocr_by_tag={},
+    )
+    wd_input = _FakeInputDriver()
+    h_wd.bundle.ports.input_driver = wd_input  # type: ignore[assignment]
+    asyncio.run(task.withdraw(h_wd.ctx, reason=WithdrawReason.COMPLETED))
+    assert len(wd_input.clicks) == 2
+    assert (wd_input.clicks[0][0], wd_input.clicks[0][1]) == pytest.approx(CONGRATS_SAFE_BLANK_PT)
+    assert wd_input.clicks[0][2] == "equip:withdraw_dismiss_1"
+    assert wd_input.clicks[1][2] == "equip:withdraw_red_back_2"
+
 
