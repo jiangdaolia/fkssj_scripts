@@ -14,6 +14,7 @@ import {
   patchCatalogOverridesDocument,
   saveCatalogOverridesDocument,
 } from '../stores/desiredConfigStore'
+import { deepClone } from '../utils/shared'
 
 const props = defineProps<{
   open: boolean
@@ -240,7 +241,7 @@ async function handleToggleDisableRow(row: MergedGroupRow) {
 
 async function handleRevertRowOverride(row: MergedGroupRow) {
   const gk = selectedGroupKey.value
-  const doc = JSON.parse(JSON.stringify(desiredConfigStore.catalogOverrides))
+  const doc = deepClone(desiredConfigStore.catalogOverrides)
   if (Array.isArray(doc.options?.[gk])) {
     doc.options[gk] = doc.options[gk].filter(
       (it: any) => String(it.value) !== String(row.value)

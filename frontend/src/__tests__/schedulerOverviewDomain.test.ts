@@ -1,8 +1,15 @@
 import { describe, expect, it } from 'vitest'
+import rawCapabilities from '@assets/capabilities.json'
+import { formatDemandSourceLabel as formatDisplayDemandSourceLabel } from '../engine/configDisplayDomain'
 import {
+  DEFAULT_LOG_CARD_MODULES,
+  CAPSULE_SHORT_LABELS,
+  EXCLUDED_LEGACY_CARD_NAMES,
+  WORLD_SECTION_DEFINITIONS,
   applyEvtStateUpdate,
   createEmptyRuntimeProjectionState,
   createVisibilityAwarePoller,
+  normalizeModuleCategory,
 } from '../engine/logDrawerDomain'
 import {
   LOG_POLL_FAST_INTERVAL_MS,
@@ -11,11 +18,13 @@ import {
   deriveSchedulerSummaryFromSnapshot,
   findDegradedTasksForModuleCard,
   formatDemandItemText,
+  formatDemandSourceLabel,
   formatHomeSchedulerBrief,
   formatNextWakeDisplay,
   formatQueueStateBadge,
   formatTaskStateBadge,
   formatTaskWaitDisplay,
+  mapTaskIdToModuleCard,
   normalizeSchedulerSnapshot,
   resolveAdaptiveLogPollIntervalMs,
   resolveTaskClearDegradedControl,
@@ -794,5 +803,65 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
         hasManualTriggerPending: true,
       })
     ).toBe(LOG_POLL_FAST_INTERVAL_MS)
+  })
+
+  it('单一静态资产驱动：全部 42 个已注册任务降级反查零漏映，且 25 卡清单与需求源文案 100% 对齐 capabilities.json (#372)', () => {
+    const taskEntries = Object.entries(rawCapabilities.taskToLogCard)
+    expect(taskEntries).toHaveLength(42)
+
+    // 1. 全部 42 个已注册任务均精确反查至对应日志卡片，且在降级快照中准确挂到目标卡片
+    const degradedSnapshot = normalizeSchedulerSnapshot({
+      queueState: 'quiescent',
+      bootstrapTasks: [],
+      tasks: taskEntries.map(([taskId]) => ({
+        taskId,
+        displayName: `任务 ${taskId}`,
+        state: 'suspended',
+        reason: 'degraded',
+        waitSummary: '测试降级',
+        canPause: true,
+        canClearDegraded: true,
+      })),
+    })!
+
+    const mappedCountByCard = new Map<string, number>()
+    for (const [taskId, expectedCard] of taskEntries) {
+      expect(mapTaskIdToModuleCard(taskId), `任务 ${taskId} 反查卡片失败`).toBe(expectedCard)
+      mappedCountByCard.set(expectedCard, (mappedCountByCard.get(expectedCard) ?? 0) + 1)
+    }
+
+    for (const [cardName, expectedCount] of mappedCountByCard.entries()) {
+      const degradedRefs = findDegradedTasksForModuleCard(degradedSnapshot, cardName)
+      expect(degradedRefs, `卡片「${cardName}」降级任务数量漏映`).toHaveLength(expectedCount)
+    }
+
+    // 特化前缀优先于泛化前缀（激励广告任务回落至「福利」而非「试炼副本」）
+    expect(mapTaskIdToModuleCard('battle.trial.adSweep:extra_slot')).toBe('福利')
+    expect(mapTaskIdToModuleCard('world.radar')).toBe('世界')
+    expect(mapTaskIdToModuleCard('cityWar.core:battle')).toBe('世界')
+    expect(mapTaskIdToModuleCard('island.homeland:workshop')).toBe('建筑')
+    expect(mapTaskIdToModuleCard('unknown.module:task')).toBeNull()
+
+    // 2. 需求源文案在调度总览与配置展示双入口 100% 与 capabilities.json 和 GLOSSARY 规范术语一致
+    expect(formatDemandSourceLabel('factory')).toBe('生产建筑')
+    expect(formatDemandSourceLabel('trade')).toBe('贸易订单')
+    expect(formatDisplayDemandSourceLabel('factory')).toBe('生产建筑')
+    expect(formatDisplayDemandSourceLabel('trade')).toBe('贸易订单')
+    expect(formatDisplayDemandSourceLabel('farm')).toBe('农田补种')
+    for (const [srcKey, expectedLabel] of Object.entries(rawCapabilities.demandSourceLabels)) {
+      expect(formatDemandSourceLabel(srcKey)).toBe(expectedLabel)
+      expect(formatDisplayDemandSourceLabel(srcKey)).toBe(expectedLabel)
+    }
+
+    // 3. 25 卡清单、短标签、世界 9 子面板、淘汰旧卡与中文别称与 capabilities.json 完全同源
+    expect(DEFAULT_LOG_CARD_MODULES).toEqual(rawCapabilities.defaultLogCardOrder)
+    expect(CAPSULE_SHORT_LABELS).toEqual(rawCapabilities.cardShortLabels)
+    expect(WORLD_SECTION_DEFINITIONS).toEqual(rawCapabilities.worldSections)
+    expect(Array.from(EXCLUDED_LEGACY_CARD_NAMES).sort()).toEqual(
+      [...rawCapabilities.excludedLegacyCardNames].sort()
+    )
+    for (const [alias, canonical] of Object.entries(rawCapabilities.logCardDisplayAliases)) {
+      expect(normalizeModuleCategory(alias)).toBe(canonical)
+    }
   })
 })

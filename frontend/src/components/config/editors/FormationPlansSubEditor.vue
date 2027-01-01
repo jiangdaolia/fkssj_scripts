@@ -24,6 +24,7 @@ import {
   refreshActiveAccountRuntimeSnapshot,
 } from '../../../stores/desiredConfigStore'
 import type { CatalogPayload, SchemaField, UnknownCatalogRef } from '../../../types/desiredConfig'
+import { deepClone } from '../../../utils/shared'
 import UnknownCatalogRefPills from '../UnknownCatalogRefPills.vue'
 
 const props = defineProps<{
@@ -118,13 +119,13 @@ const BOARD_X = Array.from({ length: FORMATION_BOARD_WIDTH }, (_, i) => i)
 const BOARD_Y = Array.from({ length: FORMATION_BOARD_HEIGHT }, (_, i) => i)
 
 function writePlans(nextPlans: FormationPlanItem[]) {
-  setByPath(props.config, 'battle.formationPlans', JSON.parse(JSON.stringify(nextPlans)))
+  setByPath(props.config, 'battle.formationPlans', deepClone(nextPlans))
   emit('change')
 }
 
 function updateActivePlan(nextPlan: FormationPlanItem) {
   const safeIdx = Math.min(plans.value.length - 1, Math.max(0, activePlanIdx.value))
-  const list = JSON.parse(JSON.stringify(plans.value)) as FormationPlanItem[]
+  const list = deepClone(plans.value)
   if (list[safeIdx]) {
     list[safeIdx] = nextPlan
     writePlans(list)
@@ -209,7 +210,7 @@ function handleBoardCellClick(x: number, y: number) {
   if (prev && !(prev.x === x && prev.y === y)) {
     const prevHero = getHeroAt(prev.x, prev.y)
     if (prevHero) {
-      let nextPlan = JSON.parse(JSON.stringify(activePlan.value)) as FormationPlanItem
+      let nextPlan = deepClone(activePlan.value)
       if (clickedHero) {
         nextPlan = assignOrSwapHeroAtSlot(nextPlan, { x, y }, prevHero, ctx.value.maxHeroes)
       } else {
@@ -424,7 +425,8 @@ async function handleRefreshSnapshot() {
                 style="width: 220px"
                 @change="
                   (e: any) => {
-                    const next = JSON.parse(JSON.stringify(activePlan))
+                    if (!activePlan) return
+                    const next = deepClone(activePlan)
                     next.name = e.target.value
                     updateActivePlan(next)
                   }

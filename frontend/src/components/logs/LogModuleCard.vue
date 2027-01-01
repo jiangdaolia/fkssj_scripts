@@ -13,6 +13,7 @@ import type {
   TablePayload,
 } from '../../types/logDrawer'
 import WorldOverviewSection from './WorldOverviewSection.vue'
+import { formatLocalDateTime } from '../../utils/shared'
 
 const props = withDefaults(
   defineProps<{
@@ -54,10 +55,7 @@ const CHAT_CHANNEL_TABS: ReadonlyArray<{ key: ChatChannel; label: string }> = [
   { key: 'system', label: '系统' },
 ]
 
-function formatTs(ts?: number | null): string {
-  if (!ts || !Number.isFinite(ts) || ts <= 0) return '--'
-  return new Date(ts).toLocaleString('zh-CN', { hour12: false })
-}
+const formatTs = formatLocalDateTime
 
 function formatCd(targetMs?: number | null): string {
   return formatCountdownOrFrozen({

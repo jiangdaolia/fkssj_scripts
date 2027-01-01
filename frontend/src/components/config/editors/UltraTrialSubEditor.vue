@@ -16,6 +16,7 @@ import {
 } from '../../../engine/subEditors/ultraTrialDomain'
 import { desiredConfigStore } from '../../../stores/desiredConfigStore'
 import type { CatalogPayload, SchemaField, UnknownCatalogRef } from '../../../types/desiredConfig'
+import { deepClone } from '../../../utils/shared'
 import UnknownCatalogRefPills from '../UnknownCatalogRefPills.vue'
 
 const props = defineProps<{
@@ -75,10 +76,7 @@ const fieldUnknownRefs = computed(() =>
 )
 
 function writeActiveDifficultyPlan(nextPlan: UltraTrialDifficultyPlan) {
-  const merged = JSON.parse(JSON.stringify(allDiffPlans.value)) as Record<
-    UltraTrialDifficultyKey,
-    UltraTrialDifficultyPlan
-  >
+  const merged = deepClone(allDiffPlans.value)
   merged[activeDiffKey.value] = nextPlan
   setByPath(props.config, 'activity.ultraTrial.manual.difficulties', merged)
   emit('change')
@@ -96,7 +94,7 @@ function handleMoveGroup(groupId: number, delta: -1 | 1) {
 
 function handleToggleIncremental(checked: boolean) {
   writeActiveDifficultyPlan({
-    ...JSON.parse(JSON.stringify(activePlan.value)),
+    ...deepClone(activePlan.value),
     incremental: Boolean(checked),
   })
 }

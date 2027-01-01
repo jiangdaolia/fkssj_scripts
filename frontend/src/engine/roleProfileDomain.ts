@@ -7,6 +7,7 @@ import type {
   RoleMutationPayload,
   RoleProfile,
 } from '../types/console'
+import { deepClone } from '../utils/shared'
 
 export const RUNNING_ROLE_DELETE_COUNTDOWN_SECONDS = 20
 
@@ -58,7 +59,7 @@ export function getStaticSchemaOverview() {
 }
 
 export function cloneDefaultDesiredConfig(): Record<string, any> {
-  return JSON.parse(JSON.stringify(schemaDefaults))
+  return deepClone(schemaDefaults)
 }
 
 export function isRoleActivelyRunning(role: Pick<RoleProfile, 'isStarted' | 'runStatus'>): boolean {

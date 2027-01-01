@@ -46,6 +46,7 @@ export default defineConfig({
         path.resolve(__dirname, 'src/__tests__/consoleCodeObjectHygiene.test.ts'),
         path.resolve(__dirname, 'src/__tests__/fieldCapabilitiesAndFilterUi.test.ts'),
         path.resolve(__dirname, 'src/__tests__/waveLogPanel.test.ts'),
+        path.resolve(__dirname, 'src/__tests__/dedicatedSubEditorsWiring.test.ts'),
       ],
     },
   },

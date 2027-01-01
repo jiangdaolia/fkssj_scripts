@@ -11,6 +11,7 @@ import {
   rollbackAccountToRevision,
 } from '../../stores/desiredConfigStore'
 import type { ConfigRevisionDetailResponse } from '../../types/desiredConfig'
+import { formatLocalDateTime } from '../../utils/shared'
 
 const props = defineProps<{
   open: boolean
@@ -39,10 +40,7 @@ watch(
   }
 )
 
-function formatTimestamp(ms: number): string {
-  if (!ms) return '--'
-  return new Date(ms).toLocaleString('zh-CN', { hour12: false })
-}
+const formatTimestamp = formatLocalDateTime
 
 async function handleInspectRevision(revision: number) {
   const aid = desiredConfigStore.activeAccountId
