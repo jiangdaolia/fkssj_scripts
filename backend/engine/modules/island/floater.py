@@ -34,6 +34,8 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
 )
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.core.time_window import (
@@ -42,6 +44,7 @@ from backend.engine.core.time_window import (
 )
 from backend.engine.shared.time_utils import format_shanghai_hhmmss
 from backend.engine.modules.island._floater_patrol import run_sea_patrol_salvage
+from backend.engine.modules.island._wakeup_helpers import extract_positive_int
 from backend.engine.shared.vision_io import (
     ocr_roi,
     raise_if_interrupted,
@@ -195,6 +198,41 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             )
         # ADR-0033：每 3 小时无条件巡海打捞全量目标（含特殊漂浮物/浮标/激励广告浮物），不再因基础原料满仓跳过
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        if not view.is_task_allowed("island.floater", self.descriptor.task_id):
+            return None
+        # 与引擎默认 5~10 分钟随机休眠分支（cycle_loop_policy=None）保持行为等价：
+        # 漂浮物作为 P3 背景巡海任务，仅在单模块独立循环或最短生产唤醒策略下参与休眠唤醒汇聚。
+        policy = view.cycle_loop_policy
+        if not view.independent_module_loops and not (
+            policy is not None and policy.use_shortest_production_wakeup
+        ):
+            return None
+        if not _is_floater_enabled_from_config(view.desired_config):
+            return None
+        candidates: list[int] = []
+        raw_out = view.get_module_output("island.floater:scan")
+        if raw_out is None:
+            raw_out = view.get_module_output("island.floater")
+        due_out = extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
+        if due_out is not None:
+            candidates.append(due_out)
+
+        rt_due = _resolve_next_due_from_runtime(view.runtime_state)
+        if rt_due is not None:
+            candidates.append(rt_due)
+
+        future = [ts for ts in candidates if ts > int(view.now_ms)]
+        if not future:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=min(future),
+            source="floater_due",
+            reason="外海漂浮物冷却到期唤醒",
+            module_id="island.floater",
+            task_id=self.descriptor.task_id,
+        )
 
     @staticmethod
     def _record_result(ctx: TaskExecutionContext, result: FloaterScanResult) -> None:
