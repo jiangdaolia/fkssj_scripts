@@ -38,6 +38,8 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.shared.vision_io import (
@@ -333,6 +335,52 @@ class WorldRadarTask(BaseAutonomousTask):
                 )
         # 兼容 30 级 + 月卡六子开关全关的纯自动领奖模式：仍返回 RUNNABLE，进图仅领全奖 0 派兵
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报联盟情报下次最早唤醒时刻（合并内存输出与持久化刷新冷却，支持配置指纹穿透）。"""
+        cfg = view.desired_config
+        if isinstance(cfg, Mapping):
+            world_cfg = cfg.get("world")
+            radar_cfg = world_cfg.get("radar") if isinstance(world_cfg, Mapping) else None
+            if not (isinstance(radar_cfg, Mapping) and bool(radar_cfg.get("enabled", False))):
+                return None
+
+        cur_sig = compute_radar_config_sig(cfg) if isinstance(cfg, Mapping) else None
+        stored_due = read_radar_next_refresh_due_ms(
+            view.runtime_state, module_id=WORLD_RADAR_MODULE_ID
+        )
+        stored_sig = read_radar_next_refresh_cfg_sig(
+            view.runtime_state, module_id=WORLD_RADAR_MODULE_ID
+        )
+
+        candidates: list[int] = []
+        raw_out = view.get_module_output(WORLD_RADAR_MODULE_ID)
+        raw_due_out = getattr(raw_out, "next_due_at_ms", None)
+        if raw_due_out is not None and not isinstance(raw_due_out, bool):
+            try:
+                due_out = int(raw_due_out)
+            except (TypeError, ValueError):
+                due_out = 0
+            out_sig = getattr(raw_out, "config_sig", None)
+            if due_out > 0 and (
+                cur_sig is None or out_sig is None or int(out_sig) == cur_sig
+            ):
+                candidates.append(due_out)
+        if stored_due is not None and (
+            cur_sig is None or stored_sig is None or stored_sig == cur_sig
+        ):
+            candidates.append(stored_due)
+
+        future = [ts for ts in candidates if ts > view.now_ms]
+        if not future:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=min(future),
+            source="radar_due",
+            reason="联盟情报周期/在途唤醒到期",
+            module_id=WORLD_RADAR_MODULE_ID,
+            task_id=self.descriptor.task_id,
+        )
 
     def should_wake_from_clean_hud(self, ctx: TaskExecutionContext, hud_frame: Any) -> bool:
         """零硬编码提前唤醒：仅当联盟情报已启用、未处于领奖卡死保护且左下入口亮绿勾时返回 True。"""

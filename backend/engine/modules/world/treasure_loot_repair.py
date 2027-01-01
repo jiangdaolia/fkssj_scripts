@@ -27,6 +27,8 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.shared.time_utils import live_now_ms, shanghai_hour_key
@@ -218,6 +220,47 @@ class WorldTreasureLootRepairTask(BaseAutonomousTask):
             next_shanghai_midnight_ms(view.now_ms),
             reason="等待货轮残血阈值触发或清空后维修",
             persistent=True,
+        )
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报货轮返航补修下次最早唤醒时刻（兼容扁平/嵌套冷却双源与内存输出）。"""
+        plans = parse_fleet_loot_plans(view.desired_config)
+        active_plans = tuple(
+            p for p in plans if p.enabled and p.levels and p.max_personal_progress > 0
+        )
+        if not active_plans:
+            return None
+
+        candidates: list[int] = []
+        raw_out = view.get_module_output(self.descriptor.task_id)
+        raw_due_out = getattr(raw_out, "next_due_at_ms", None)
+        if raw_due_out is not None and not isinstance(raw_due_out, bool):
+            try:
+                due_out = int(raw_due_out)
+            except (TypeError, ValueError):
+                due_out = 0
+            if due_out > 0:
+                candidates.append(due_out)
+
+        rt_candidates: list[int] = []
+        flat_cd = view.get_flat_cooldown(f"{self._module_id}:{LOOT_REPAIR_DUE_AT_KEY}")
+        if flat_cd is not None:
+            rt_candidates.append(flat_cd)
+        nested_cd = view.get_module_cooldowns(self._module_id).get(LOOT_REPAIR_DUE_AT_KEY)
+        if nested_cd is not None and nested_cd > 0:
+            rt_candidates.append(nested_cd)
+        if rt_candidates:
+            candidates.append(max(rt_candidates))
+
+        future = [ts for ts in candidates if ts > view.now_ms]
+        if not future:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=min(future),
+            source="treasure_loot_due",
+            reason="搁浅的货轮返航补修冷却到期",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
         )
 
     def enter(

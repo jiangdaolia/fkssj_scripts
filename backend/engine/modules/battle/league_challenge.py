@@ -43,6 +43,8 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.modules.battle._league_common import (
@@ -608,6 +610,40 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
                 persistent=True,
             )
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报跨服积分赛自动挑战下次最早唤醒时刻（含 9h 冷却、休赛期 06:01 与 22:45 清票保底）。"""
+        if not is_league_challenge_enabled(view.desired_config):
+            return None
+
+        candidates: list[int] = []
+        raw_out = view.get_module_output(self.descriptor.task_id)
+        raw_due_out = getattr(raw_out, "next_due_at_ms", None)
+        if raw_due_out is not None and not isinstance(raw_due_out, bool):
+            try:
+                due_out = int(raw_due_out)
+            except (TypeError, ValueError):
+                due_out = 0
+            if due_out > view.now_ms:
+                candidates.append(due_out)
+
+        eff_due = compute_league_challenge_effective_due_ms(
+            view.now_ms,
+            view.runtime_state,
+            module_id=self._module_id,
+        )
+        if eff_due is not None and eff_due > view.now_ms:
+            candidates.append(eff_due)
+
+        if not candidates:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=min(candidates),
+            source="league_challenge_due",
+            reason="跨服积分赛挑战冷却/开赛/23点前保底唤醒",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     async def enter(
         self,

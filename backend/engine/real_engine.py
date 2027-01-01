@@ -1536,6 +1536,14 @@ class RealExecutionEngine:
                     tid = getattr(rec, "task_id", None)
                     if tid:
                         degraded_tasks.add(str(tid).strip())
+            else:
+                is_degraded_fn = getattr(degradation, "is_task_degraded", None)
+                if callable(is_degraded_fn):
+                    for mod in self._module_registry.modules:
+                        for unit in mod.task_units():
+                            tid = unit.descriptor.task_id
+                            if is_degraded_fn(tid):
+                                degraded_tasks.add(tid)
             list_bldgs_fn = getattr(degradation, "list_degraded_buildings", None)
             if callable(list_bldgs_fn):
                 for rec in list_bldgs_fn():
@@ -1964,7 +1972,8 @@ class RealExecutionEngine:
             now_ms=now_ms,
             independent_module_loops=False,
         ):
-            production_candidates.append(int(cand.wake_at_ms))
+            if cand.participates_in_default_quiescent:
+                production_candidates.append(int(cand.wake_at_ms))
         earliest_production_due = min(production_candidates) if production_candidates else None
         if earliest_production_due is not None:
             floor_ms = now_ms + int(

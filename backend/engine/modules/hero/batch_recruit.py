@@ -19,11 +19,13 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskExecutionDraft,
     TaskRole,
+    WakeupQueryView,
 )
 from backend.engine.modules.hero._hero_growth_policy import (
     evaluate_sunday_hero_settled_eligibility,
     execute_sunday_hero_cultivation_for_task,
 )
+from backend.engine.modules.hero.sunday_cultivation import read_sunday_hero_daily_state
 from backend.engine.shared.recruit import (
     ANTIQUE_BATCH_RECRUIT_MODULE_ID,
     ANTIQUE_BATCH_RECRUIT_TASK_ID,
@@ -53,6 +55,7 @@ from backend.engine.shared.recruit import (
 )
 from backend.engine.shared.vision_io import raise_if_interrupted
 from backend.engine.shared.weekly_policy import (
+    WeeklyGatingDecision,
     WeeklySubKey,
     evaluate_weekly_gating,
     weekly_watched_config_paths,
@@ -101,6 +104,29 @@ class HeroBatchRecruitTask(BaseBatchRecruitTask):
 
     def _should_claim_task_chest(self, ctx: TaskExecutionContext) -> bool:
         return is_hero_recruit_task_enabled(ctx)
+
+    def _resolve_weekly_settled_wakeup(
+        self,
+        view: WakeupQueryView,
+        decision: WeeklyGatingDecision,
+    ) -> tuple[bool, int | None, str]:
+        sunday_state = read_sunday_hero_daily_state(
+            day_key=decision.day_key,
+            desired_config=view.desired_config,
+            daily_ledger=view.daily_ledger,
+            view=view,
+            ctx=view.ctx,
+        )
+        if sunday_state is not None and (
+            sunday_state.target_reached or sunday_state.stop_loss_skipped
+        ):
+            reason = (
+                "weekly_hero_stop_loss_16000"
+                if sunday_state.stop_loss_skipped
+                else "weekly_hero_downgraded_target_reached"
+            )
+            return True, decision.next_window_start_ms, reason
+        return False, None, ""
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         base = super().evaluate_eligibility(view)

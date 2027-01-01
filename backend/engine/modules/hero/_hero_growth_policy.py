@@ -200,6 +200,8 @@ def resolve_hero_growth_due_ms(
     *,
     runtime_state: Mapping[str, Any] | None = None,
     desired_config: Mapping[str, Any] | None = None,
+    daily_ledger: Mapping[str, Any] | None = None,
+    view: Any = None,
     now_ms: int | None = None,
 ) -> int | None:
     """读取英雄自动升星（`hero.growth:star_up`）下一次计划唤醒时间戳；感知周活动日门控、降档止损与冷却并取 min(...)。"""
@@ -227,6 +229,8 @@ def resolve_hero_growth_due_ms(
             "hero",
             now_ms=int(now_ms),
             desired_config=cfg,
+            daily_ledger=daily_ledger,
+            view=view,
             ctx=ctx,
         )
         if decision.gating_active and decision.suppressed:
@@ -237,6 +241,8 @@ def resolve_hero_growth_due_ms(
             sunday_state = read_sunday_hero_daily_state(
                 day_key=decision.day_key,
                 desired_config=cfg,
+                daily_ledger=daily_ledger,
+                view=view,
                 ctx=ctx,
             )
             if sunday_state is not None and (
