@@ -1,10 +1,8 @@
-"""周日英雄培育阶梯降档止损策略、零万能碎片升星遍历与三段式省卡闭环编排（ADR-0036 / Issue #321）。
+"""周日英雄培育阶梯降档止损策略与三段式省卡闭环编排（ADR-0036 / ADR-0040 / Issue #321 / #369）。
 
 核心契约：
-- 零万能碎片升星遍历（`run_hero_starup_pass`）：
-  - 严格执行三重零万能碎片防呆（`[ ] 自动兑换` 未勾选 + 专属碎片 `cur >= req` + 居中蓝色「升星」白字带红感叹号）；
-  - 支持右侧 `>` 翻页遍历、同英雄连升与 `hero.heroes` 白名单过滤（为空默认全员放行）；
-  - 支持 `dry_estimate_only=True` 只读预估已有可升星分（绝不点击升星按钮）；
+- 组合复用 `backend.engine.shared.weekly_cultivation` 共享周培育日态管理、配置签名与阶梯规划深模块；
+- 复用 `backend.engine.modules.hero._star_up_pass.run_hero_starup_pass` 零万能碎片升星遍历；
 - 阶梯降档与 16,000 分止损底线（`plan_sunday_hero_target`）：
   - `stopCondition == "score"` 下按 `24000 → 20000 → 16000` 自动降档至最高可达成档位；
   - 预估总分不足 16,000 分时跳过抽卡、全额留卡至下周日（`scoreTarget == "unlimited"` 除外）；
@@ -23,22 +21,15 @@ from typing import Any, Literal
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
-from backend.engine.modules.hero._star_up_vision import (
-    HERO_DETAIL_NEXT_ARROW_SAFE_PT,
-    HERO_LIST_FIRST_CARD_SAFE_PT,
-    HERO_STARUP_BTN_SAFE_PT,
-    HERO_STARUP_TAB_SAFE_PT,
-    HeroStarUpDetailProbe,
-    detect_universal_shard_modal,
-    is_hero_in_whitelist,
-    probe_hero_starup_detail,
-)
-from backend.engine.shared.module_state import (
-    persist_module_daily_state,
-    read_module_daily_state,
+from backend.engine.modules.hero._star_up_pass import (
+    HERO_STARUP_MAX_STARS_PER_HERO,
+    HERO_STARUP_MAX_TRAVERSAL_STEPS,
+    HeroStarUpPassResult,
+    is_hero_list_frame as _is_hero_list_frame,
+    return_to_hero_list as _return_to_hero_list,
+    run_hero_starup_pass,
 )
 from backend.engine.shared.recruit import (
-    HERO_MAIN_RECRUIT_BTN_ROI,
     HERO_RECRUIT_ENTER_SAFE_PT,
     HERO_TAB_SAFE_PT,
     claim_recruit_task_chest_if_ready,
@@ -48,33 +39,32 @@ from backend.engine.shared.recruit import (
 )
 from backend.engine.shared.time_utils import format_shanghai_day
 from backend.engine.shared.vision_io import (
-    RED_BACK_PT,
     capture_frame,
-    is_clean_hud_frame as _is_clean_hud,
-    ocr_roi,
     post_click_settle_s as _settle_s,
     raise_if_interrupted,
-    require_ports,
     safe_click,
+)
+from backend.engine.shared.weekly_cultivation import (
+    WeeklyCultivationDailyState,
+    WeeklyCultivationSpec,
+    build_weekly_cultivation_config_sig,
+    persist_weekly_cultivation_daily_state,
+    plan_weekly_cultivation_target,
+    read_weekly_cultivation_daily_state,
 )
 from backend.engine.shared.weekly_policy import (
     HERO_RECRUIT_CARD_WEEKLY_SCORE,
     WEEKLY_DEFAULT_STOP_LOSS_FLOOR,
     WEEKLY_DEFAULT_TIER_LADDER,
     WeeklyGatingDecision,
-    get_hero_starup_score,
-    plan_weekly_tiered_target,
     read_weekly_score_record,
     record_weekly_estimated_score,
 )
 from backend.vision.ports import CapturedFrame
-from backend.vision.rewarded_ad import CONGRATS_SAFE_BLANK_PT, probe_ad_frame
 
 HERO_GROWTH_LEDGER_MODULE_ID: str = "hero.growth"
 HERO_WEEKLY_SCORE_TIERS_DESC: tuple[int, ...] = WEEKLY_DEFAULT_TIER_LADDER
 HERO_WEEKLY_MIN_STOP_LOSS_SCORE: int = WEEKLY_DEFAULT_STOP_LOSS_FLOOR
-HERO_STARUP_MAX_TRAVERSAL_STEPS: int = 60
-HERO_STARUP_MAX_STARS_PER_HERO: int = 10
 
 SundayPlanReason = Literal[
     "time_window",
@@ -85,6 +75,44 @@ SundayPlanReason = Literal[
     "downgraded_to_16000",
     "below_min_stop_loss_16000",
 ]
+
+SundayHeroDailyState = WeeklyCultivationDailyState
+
+
+def _hero_extra_config_sig_parts(desired_config: Mapping[str, Any]) -> tuple[str, ...]:
+    hero_cfg = desired_config.get("hero")
+    hero_m = hero_cfg if isinstance(hero_cfg, Mapping) else {}
+    rec_cfg = hero_m.get("recruit")
+    rec_m = rec_cfg if isinstance(rec_cfg, Mapping) else {}
+    heroes_list = hero_m.get("heroes")
+    wl_str = (
+        ",".join(str(x).strip() for x in heroes_list if str(x).strip())
+        if isinstance(heroes_list, Sequence) and not isinstance(heroes_list, (str, bytes))
+        else ""
+    )
+    return (
+        f"su={int(bool(hero_m.get('starUp', False)))}",
+        f"wl={wl_str}",
+        f"re={int(bool(rec_m.get('enabled', False)))}",
+        f"rp={int(bool(rec_m.get('paid', False)))}",
+    )
+
+
+HERO_WEEKLY_CULTIVATION_SPEC = WeeklyCultivationSpec(
+    sub_key="hero",
+    module_id=HERO_GROWTH_LEDGER_MODULE_ID,
+    task_id="hero.growth:star_up",
+    state_prefix="sunday",
+    config_sig_sub_flag="wkh",
+    cooldown_key="star_up_next_due_at",
+    weekly_aligned_key="star_up_weekly_aligned_due_at",
+    score_per_ticket=HERO_RECRUIT_CARD_WEEKLY_SCORE,
+    stop_loss_eligibility_reason="weekly_hero_stop_loss_16000",
+    downgraded_reached_eligibility_reason="weekly_hero_downgraded_target_reached",
+    extra_sig_parts=_hero_extra_config_sig_parts,
+    tier_ladder=HERO_WEEKLY_SCORE_TIERS_DESC,
+    stop_loss_floor=HERO_WEEKLY_MIN_STOP_LOSS_SCORE,
+)
 
 
 @dataclass(frozen=True)
@@ -101,26 +129,6 @@ class SundayHeroTargetPlan:
     recommended_target_cards: int | None
     reason: SundayPlanReason
     summary: str
-
-
-@dataclass(frozen=True)
-class HeroStarUpPassResult:
-    """单轮英雄升星（或只读预估）遍历执行结果。"""
-
-    starups_completed: int
-    estimated_score_gained: int
-    heroes_inspected: int
-    skipped_auto_exchange: int
-    skipped_red_text: int
-    skipped_insufficient: int
-    skipped_whitelist: int
-    universal_modal_blocked: int
-    preempted: bool
-    degraded: bool
-    score_cap_reached: bool
-    summary: str
-    action_evidences: tuple[ActionEvidence, ...]
-    last_frame: CapturedFrame | None = None
 
 
 @dataclass(frozen=True)
@@ -148,75 +156,10 @@ class SundayHeroCultivationResult:
     last_frame: CapturedFrame | None = None
 
 
-@dataclass(frozen=True)
-class SundayHeroDailyState:
-    """当日持久化的周日英雄培育降档/止损/达标决策快照。"""
-
-    day_key: str
-    config_sig: str
-    effective_target_score: int | None
-    downgraded: bool
-    target_reached: bool
-    stop_loss_skipped: bool
-    summary: str = ""
-
-
 def compute_sunday_hero_config_sig(desired_config: Mapping[str, Any] | None) -> str:
     """计算影响周日英雄培育策略的配置签名，用于热更新配置后自动解除旧止损/降档标记。"""
-    if not isinstance(desired_config, Mapping):
-        return ""
-    hero_cfg = desired_config.get("hero")
-    hero_m = hero_cfg if isinstance(hero_cfg, Mapping) else {}
-    rec_cfg = hero_m.get("recruit")
-    rec_m = rec_cfg if isinstance(rec_cfg, Mapping) else {}
-    act_cfg = desired_config.get("activity")
-    act_m = act_cfg if isinstance(act_cfg, Mapping) else {}
-    wk_cfg = act_m.get("weekly")
-    wk_m = wk_cfg if isinstance(wk_cfg, Mapping) else {}
-    wk_hero = wk_m.get("hero")
-    wkh_m = wk_hero if isinstance(wk_hero, Mapping) else {}
-
-    tr = wkh_m.get("timeRange")
-    tr_str = (
-        f"{tr.get('start', '00:00')}-{tr.get('end', '24:00')}"
-        if isinstance(tr, Mapping)
-        else "00:00-24:00"
-    )
-    heroes_list = hero_m.get("heroes")
-    wl_str = (
-        ",".join(str(x).strip() for x in heroes_list if str(x).strip())
-        if isinstance(heroes_list, Sequence) and not isinstance(heroes_list, (str, bytes))
-        else ""
-    )
-    return "|".join(
-        (
-            f"wk={int(bool(wk_m.get('enabled', False)))}",
-            f"wkh={int(bool(wkh_m.get('enabled', False)))}",
-            f"tr={tr_str}",
-            f"sc={str(wkh_m.get('stopCondition') or 'time').strip().lower()}",
-            f"st={str(wkh_m.get('scoreTarget') or 'unlimited').strip().lower()}",
-            f"cs={wkh_m.get('customScore')}",
-            f"su={int(bool(hero_m.get('starUp', False)))}",
-            f"wl={wl_str}",
-            f"re={int(bool(rec_m.get('enabled', False)))}",
-            f"rp={int(bool(rec_m.get('paid', False)))}",
-        )
-    )
-
-
-def _extract_hero_growth_daily_state(
-    *,
-    day_key: str,
-    daily_ledger: Mapping[str, Any] | None = None,
-    view: Any = None,
-    ctx: Any = None,
-) -> Mapping[str, Any]:
-    return read_module_daily_state(
-        HERO_GROWTH_LEDGER_MODULE_ID,
-        day_key=day_key,
-        daily_ledger=daily_ledger,
-        view=view,
-        ctx=ctx,
+    return build_weekly_cultivation_config_sig(
+        desired_config, spec=HERO_WEEKLY_CULTIVATION_SPEC
     )
 
 
@@ -229,37 +172,13 @@ def read_sunday_hero_daily_state(
     ctx: Any = None,
 ) -> SundayHeroDailyState | None:
     """读取当日持久化的周日英雄培育降档/止损决策；跨日或配置签名变化时返回 None。"""
-    raw = _extract_hero_growth_daily_state(
-        day_key=day_key, daily_ledger=daily_ledger, view=view, ctx=ctx
-    )
-    if not raw:
-        return None
-    stored_day = str(raw.get("sundayDayKey") or "").strip()
-    if stored_day != day_key:
-        return None
-    cfg = desired_config
-    if cfg is None and view is not None:
-        cfg = getattr(view, "desired_config", None)
-    if cfg is None and ctx is not None:
-        cfg = getattr(ctx, "desired_config", None)
-    cur_sig = compute_sunday_hero_config_sig(cfg)
-    stored_sig = str(raw.get("sundayConfigSig") or "").strip()
-    if cur_sig and stored_sig and stored_sig != cur_sig:
-        return None
-    raw_target = raw.get("sundayEffectiveTarget")
-    eff_target = (
-        int(raw_target)
-        if isinstance(raw_target, (int, float)) and not isinstance(raw_target, bool) and int(raw_target) > 0
-        else None
-    )
-    return SundayHeroDailyState(
-        day_key=stored_day,
-        config_sig=stored_sig,
-        effective_target_score=eff_target,
-        downgraded=bool(raw.get("sundayDowngraded", False)),
-        target_reached=bool(raw.get("sundayTargetReached", False)),
-        stop_loss_skipped=bool(raw.get("sundayStopLossSkipped", False)),
-        summary=str(raw.get("sundaySummary") or ""),
+    return read_weekly_cultivation_daily_state(
+        HERO_WEEKLY_CULTIVATION_SPEC,
+        day_key=day_key,
+        desired_config=desired_config,
+        daily_ledger=daily_ledger,
+        view=view,
+        ctx=ctx,
     )
 
 
@@ -275,23 +194,16 @@ async def persist_sunday_hero_daily_state(
     summary: str,
 ) -> None:
     """将当日周日英雄培育降档/止损/达标决策持久化至 SQLite 日台账。"""
-    sig = compute_sunday_hero_config_sig(ctx.desired_config)
-    patch: dict[str, Any] = {
-        "sundayDayKey": day_key,
-        "sundayConfigSig": sig,
-        "sundayEffectiveTarget": effective_target_score,
-        "sundayDowngraded": bool(downgraded),
-        "sundayTargetReached": bool(target_reached),
-        "sundayStopLossSkipped": bool(stop_loss_skipped),
-        "sundaySummary": summary,
-        "updatedAt": int(now_ms),
-    }
-    await persist_module_daily_state(
+    await persist_weekly_cultivation_daily_state(
         ctx,
-        HERO_GROWTH_LEDGER_MODULE_ID,
-        patch,
+        HERO_WEEKLY_CULTIVATION_SPEC,
         day_key=day_key,
         now_ms=now_ms,
+        effective_target_score=effective_target_score,
+        downgraded=downgraded,
+        target_reached=target_reached,
+        stop_loss_skipped=stop_loss_skipped,
+        summary=summary,
     )
 
 
@@ -304,154 +216,70 @@ def plan_sunday_hero_target(
     pending_starup_score: int,
     ticket_balance: int | None,
 ) -> SundayHeroTargetPlan:
-    """ADR-0036 纯领域降档与止损决策：委托共享阶梯降档纯函数按 24000 → 20000 → 16000 降档，不足 16,000 分止损留卡。"""
-    cur = max(0, int(current_score))
-    pending = max(0, int(pending_starup_score))
-    cards = max(0, int(ticket_balance)) if ticket_balance is not None else 0
-    total_potential = cur + pending + cards * HERO_RECRUIT_CARD_WEEKLY_SCORE
-
-    tiered = plan_weekly_tiered_target(
+    """ADR-0036 纯领域降档与止损决策：委托共享周培育规划深模块按 24000 → 20000 → 16000 降档，不足 16,000 分止损留卡。"""
+    shared = plan_weekly_cultivation_target(
         gating_active=True,
         stop_condition=stop_condition,
         score_target_raw=score_target_raw,
         configured_target_score=configured_target_score,
-        current_score=cur,
-        projected_total_score=total_potential,
+        current_score=current_score,
+        pending_starup_score=pending_starup_score,
+        ticket_balance=ticket_balance,
+        score_per_ticket=HERO_RECRUIT_CARD_WEEKLY_SCORE,
         tier_ladder=HERO_WEEKLY_SCORE_TIERS_DESC,
         stop_loss_floor=HERO_WEEKLY_MIN_STOP_LOSS_SCORE,
     )
 
-    if tiered.reason == "time_window":
-        return SundayHeroTargetPlan(
-            should_run=True,
-            skip_draw=False,
-            effective_target_score=None,
-            configured_target_score=None,
-            downgraded=False,
-            total_potential_score=total_potential,
-            remaining_score_gap=None,
-            recommended_target_cards=None,
-            reason="time_window",
-            summary="按设置时间段放行周日英雄培育",
+    if shared.reason == "time_window":
+        reason: SundayPlanReason = "time_window"
+        summary = "按设置时间段放行周日英雄培育"
+    elif shared.reason == "unlimited_target":
+        reason = "unlimited_target"
+        summary = "积分目标不设上限，放行周日英雄培育（不受 16000 底线限制）"
+    elif shared.reason == "already_reached":
+        reason = "already_reached"
+        summary = (
+            f"当日积分 {shared.current_score} 已达成生效档位 {shared.effective_target_score}，切回抑制态"
+            if shared.downgraded
+            else f"当日积分 {shared.current_score}/{shared.effective_target_score} 已达标，切回抑制态"
         )
-    if tiered.reason == "unlimited_target":
-        return SundayHeroTargetPlan(
-            should_run=True,
-            skip_draw=False,
-            effective_target_score=None,
-            configured_target_score=None,
-            downgraded=False,
-            total_potential_score=total_potential,
-            remaining_score_gap=None,
-            recommended_target_cards=None,
-            reason="unlimited_target",
-            summary="积分目标不设上限，放行周日英雄培育（不受 16000 底线限制）",
+    elif shared.stop_loss_triggered:
+        reason = "below_min_stop_loss_16000"
+        summary = (
+            f"预估总分 {shared.projected_total_score}（已有 {shared.current_score} + "
+            f"可升星 {shared.pending_starup_score} + 招募卡 {shared.ticket_balance}×60）"
+            "不足 16000 止损底线，本周日跳过抽卡、全额留卡至下周日"
         )
-    if tiered.reason == "already_reached":
-        return SundayHeroTargetPlan(
-            should_run=False,
-            skip_draw=True,
-            effective_target_score=tiered.effective_target_score,
-            configured_target_score=tiered.configured_target_score,
-            downgraded=tiered.downgraded,
-            total_potential_score=total_potential,
-            remaining_score_gap=0,
-            recommended_target_cards=0,
-            reason="already_reached",
-            summary=(
-                f"当日积分 {cur} 已达成生效档位 {tiered.effective_target_score}，切回抑制态"
-                if tiered.downgraded
-                else f"当日积分 {cur}/{tiered.effective_target_score} 已达标，切回抑制态"
-            ),
-        )
-    if tiered.stop_loss_triggered:
-        return SundayHeroTargetPlan(
-            should_run=False,
-            skip_draw=True,
-            effective_target_score=None,
-            configured_target_score=tiered.configured_target_score,
-            downgraded=False,
-            total_potential_score=total_potential,
-            remaining_score_gap=None,
-            recommended_target_cards=0,
-            reason="below_min_stop_loss_16000",
-            summary=(
-                f"预估总分 {total_potential}（已有 {cur} + 可升星 {pending} + "
-                f"招募卡 {cards}×60）不足 16000 止损底线，本周日跳过抽卡、全额留卡至下周日"
-            ),
-        )
-
-    assert tiered.effective_target_score is not None
-    gap = tiered.remaining_score_gap or 0
-    rec_cards = (gap + HERO_RECRUIT_CARD_WEEKLY_SCORE - 1) // HERO_RECRUIT_CARD_WEEKLY_SCORE
-    if tiered.downgraded:
-        reason: SundayPlanReason = (
+    elif shared.downgraded:
+        reason = (
             "downgraded_to_20000"
-            if tiered.effective_target_score == 20_000
+            if shared.effective_target_score == 20_000
             else "downgraded_to_16000"
         )
         summary = (
-            f"预估总分 {total_potential} 不足原目标 {tiered.configured_target_score}，"
-            f"自动降档至 {tiered.effective_target_score}（剩余缺口 {gap} 分 ≈ {rec_cards} 张卡）"
+            f"预估总分 {shared.projected_total_score} 不足原目标 {shared.configured_target_score}，"
+            f"自动降档至 {shared.effective_target_score}"
+            f"（剩余缺口 {shared.remaining_score_gap or 0} 分 ≈ {shared.recommended_tickets or 0} 张卡）"
         )
     else:
         reason = "target_feasible"
         summary = (
-            f"预估总分 {total_potential} 满足目标 {tiered.effective_target_score}"
-            f"（剩余缺口 {gap} 分 ≈ {rec_cards} 张卡）"
+            f"预估总分 {shared.projected_total_score} 满足目标 {shared.effective_target_score}"
+            f"（剩余缺口 {shared.remaining_score_gap or 0} 分 ≈ {shared.recommended_tickets or 0} 张卡）"
         )
+
     return SundayHeroTargetPlan(
-        should_run=True,
-        skip_draw=False,
-        effective_target_score=tiered.effective_target_score,
-        configured_target_score=tiered.configured_target_score,
-        downgraded=tiered.downgraded,
-        total_potential_score=total_potential,
-        remaining_score_gap=gap,
-        recommended_target_cards=rec_cards,
+        should_run=shared.should_proceed,
+        skip_draw=not shared.should_proceed,
+        effective_target_score=shared.effective_target_score,
+        configured_target_score=shared.configured_target_score,
+        downgraded=shared.downgraded,
+        total_potential_score=shared.projected_total_score,
+        remaining_score_gap=shared.remaining_score_gap,
+        recommended_target_cards=shared.recommended_tickets,
         reason=reason,
         summary=summary,
     )
-
-
-def _is_hero_list_frame(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
-    if _is_clean_hud(ctx, frame):
-        return False
-    btn_lines = ocr_roi(
-        ctx, frame, HERO_MAIN_RECRUIT_BTN_ROI, roi_name="hero_main_recruit_btn"
-    )
-    btn_text = " ".join(ln.text.strip() for ln in btn_lines if ln.text.strip())
-    return "招募" in btn_text or "搜集" in btn_text
-
-
-def _return_to_hero_list(
-    ctx: TaskExecutionContext,
-    cur_frame: CapturedFrame,
-    *,
-    module_id: str,
-    wait_s: float,
-    max_backs: int = 3,
-) -> tuple[CapturedFrame, bool]:
-    """从英雄详情页或招募页安全退回英雄列表页（不退出至主界面）。"""
-    frame = cur_frame
-    if _is_hero_list_frame(ctx, frame):
-        return frame, True
-    for step in range(max(1, int(max_backs))):
-        raise_if_interrupted(ctx)
-        safe_click(
-            ctx,
-            RED_BACK_PT[0],
-            RED_BACK_PT[1],
-            label=f"{module_id}:back_to_hero_list_{step}",
-            safe_radius_px=4.0,
-            settle_s=wait_s,
-        )
-        frame = capture_frame(ctx)
-        if _is_hero_list_frame(ctx, frame):
-            return frame, True
-        if _is_clean_hud(ctx, frame):
-            return frame, False
-    return frame, _is_hero_list_frame(ctx, frame)
 
 
 def _enter_hero_recruit_from_list(
@@ -492,272 +320,6 @@ def _enter_hero_recruit_from_list(
     )
     frame = capture_frame(ctx)
     return frame, verify_recruit_panel_context(ctx, frame, target="hero").verified
-
-
-def _probe_identity(probe: HeroStarUpDetailProbe) -> tuple[str, int | None, int | None]:
-    return (probe.hero_name, probe.shard_current, probe.shard_required)
-
-
-async def run_hero_starup_pass(
-    ctx: TaskExecutionContext,
-    *,
-    module_id: str,
-    initial_frame: CapturedFrame | None = None,
-    whitelist: Sequence[str] | None = None,
-    dry_estimate_only: bool = False,
-    record_weekly_score: bool = False,
-    current_weekly_score: int = 0,
-    score_cap: int | None = None,
-    max_heroes: int = HERO_STARUP_MAX_TRAVERSAL_STEPS,
-    stop_on_preempt: bool = True,
-) -> HeroStarUpPassResult:
-    """从英雄列表进入详情「升星」页签并通过 `>` 翻页遍历执行零万能碎片自动升星（或只读预估）。"""
-    raise_if_interrupted(ctx)
-    wait_s = _settle_s(ctx)
-    ports = require_ports(ctx)
-
-    cur_frame = (
-        initial_frame if isinstance(initial_frame, CapturedFrame) else capture_frame(ctx)
-    )
-    if _is_hero_list_frame(ctx, cur_frame):
-        safe_click(
-            ctx,
-            HERO_LIST_FIRST_CARD_SAFE_PT[0],
-            HERO_LIST_FIRST_CARD_SAFE_PT[1],
-            label=f"{module_id}:open_first_hero_detail",
-            safe_radius_px=4.0,
-            settle_s=wait_s,
-        )
-        cur_frame = capture_frame(ctx)
-        safe_click(
-            ctx,
-            HERO_STARUP_TAB_SAFE_PT[0],
-            HERO_STARUP_TAB_SAFE_PT[1],
-            label=f"{module_id}:open_starup_tab",
-            safe_radius_px=4.0,
-            settle_s=wait_s,
-        )
-        cur_frame = capture_frame(ctx)
-
-    starups_completed = 0
-    estimated_score_gained = 0
-    running_score = max(0, int(current_weekly_score))
-    heroes_inspected = 0
-    skipped_auto_exchange = 0
-    skipped_red_text = 0
-    skipped_insufficient = 0
-    skipped_whitelist = 0
-    universal_modal_blocked = 0
-    preempted = False
-    degraded = False
-    score_cap_reached = False
-    evidences: list[ActionEvidence] = []
-
-    first_hero_name: str | None = None
-    prev_identity: tuple[str, int | None, int | None] | None = None
-    same_identity_streak = 0
-
-    for step_idx in range(max(1, int(max_heroes))):
-        raise_if_interrupted(ctx)
-        if stop_on_preempt and ctx.should_preempt():
-            preempted = True
-            break
-
-        if not dry_estimate_only and score_cap is not None and running_score >= score_cap:
-            score_cap_reached = True
-            break
-
-        probe = probe_hero_starup_detail(ctx, cur_frame)
-        cur_ident = _probe_identity(probe)
-
-        if step_idx > 0:
-            if first_hero_name and probe.hero_name and probe.hero_name == first_hero_name:
-                break
-            if prev_identity is not None and cur_ident == prev_identity:
-                same_identity_streak += 1
-                if same_identity_streak >= 1:
-                    break
-            else:
-                same_identity_streak = 0
-        else:
-            first_hero_name = probe.hero_name or None
-
-        heroes_inspected += 1
-
-        if probe.state == "universal_modal":
-            universal_modal_blocked += 1
-            degraded = True
-            break
-        elif probe.state == "auto_exchange_checked":
-            skipped_auto_exchange += 1
-        elif probe.state == "red_text_btn":
-            skipped_red_text += 1
-        elif probe.state == "insufficient_shards":
-            skipped_insufficient += 1
-        elif probe.can_click_starup:
-            if not is_hero_in_whitelist(probe.hero_name, whitelist):
-                skipped_whitelist += 1
-            elif dry_estimate_only:
-                unit_score = get_hero_starup_score(probe.quality_code) or 500
-                estimated_score_gained += unit_score
-            else:
-                # 同一英雄连续升星直到专属碎片不足或达目标分上限
-                hero_stars = 0
-                cur_probe = probe
-                while (
-                    cur_probe.can_click_starup
-                    and hero_stars < HERO_STARUP_MAX_STARS_PER_HERO
-                ):
-                    raise_if_interrupted(ctx)
-                    if stop_on_preempt and ctx.should_preempt():
-                        preempted = True
-                        break
-                    if score_cap is not None and running_score >= score_cap:
-                        score_cap_reached = True
-                        break
-
-                    before_cur = cur_probe.shard_current
-                    before_req = cur_probe.shard_required
-                    hero_name = cur_probe.hero_name or f"hero_{step_idx}"
-                    qual = cur_probe.quality_code
-
-                    safe_click(
-                        ctx,
-                        HERO_STARUP_BTN_SAFE_PT[0],
-                        HERO_STARUP_BTN_SAFE_PT[1],
-                        label=f"{module_id}:click_starup_{step_idx}_{hero_stars}",
-                        safe_radius_px=4.0,
-                        settle_s=wait_s,
-                    )
-                    cur_frame = capture_frame(ctx)
-
-                    # 1. 立即拦截万能碎片/钻石弹窗，绝不确认兑换
-                    after_probe = probe_hero_starup_detail(ctx, cur_frame)
-                    if after_probe.state == "universal_modal" or detect_universal_shard_modal(
-                        after_probe.dialog_ocr
-                    ):
-                        universal_modal_blocked += 1
-                        degraded = True
-                        break
-
-                    # 2. 若弹出升星成功结算浮层，点击安全空白处消解并重测
-                    dismissed_settlement = False
-                    ad_sig = probe_ad_frame(ports, cur_frame, include_settlement=True)
-                    if ad_sig.settlement_modal_detected and not ad_sig.has_ad_chrome:
-                        dismissed_settlement = True
-                        safe_click(
-                            ctx,
-                            CONGRATS_SAFE_BLANK_PT[0],
-                            CONGRATS_SAFE_BLANK_PT[1],
-                            label=f"{module_id}:dismiss_starup_congrats_{step_idx}_{hero_stars}",
-                            safe_radius_px=4.0,
-                            settle_s=wait_s,
-                        )
-                        cur_frame = capture_frame(ctx)
-                        after_probe = probe_hero_starup_detail(ctx, cur_frame)
-
-                    progressed = (
-                        dismissed_settlement
-                        or (
-                            before_cur is not None
-                            and after_probe.shard_current is not None
-                            and after_probe.shard_current < before_cur
-                        )
-                        or (
-                            before_req is not None
-                            and after_probe.shard_required is not None
-                            and after_probe.shard_required != before_req
-                        )
-                        or not after_probe.can_click_starup
-                    )
-                    if not progressed:
-                        break
-
-                    hero_stars += 1
-                    starups_completed += 1
-                    unit_score = get_hero_starup_score(qual)
-                    estimated_score_gained += unit_score
-                    running_score += unit_score
-
-                    evidences.append(
-                        ActionEvidence(
-                            kind="hero_star_up",
-                            summary=(
-                                f"英雄「{hero_name}」（{qual or 'UNKNOWN'}）零万能碎片升星 +1"
-                                + (f"（估算 +{unit_score} 分）" if unit_score > 0 else "")
-                            ),
-                            before=f"{before_cur}/{before_req}",
-                            after=(
-                                f"{after_probe.shard_current}/{after_probe.shard_required}"
-                                if after_probe.shard_current is not None
-                                else after_probe.state
-                            ),
-                            delta=1,
-                            verified=True,
-                            frame_id=cur_frame.frame_id,
-                            meta={
-                                "heroName": hero_name,
-                                "quality": qual,
-                                "estimatedScore": unit_score,
-                            },
-                        )
-                    )
-                    if record_weekly_score and unit_score > 0:
-                        await record_weekly_estimated_score(
-                            ctx,
-                            "hero",
-                            delta=unit_score,
-                            now_ms=ctx.now_ms(),
-                            category=f"starup_{(qual or 'unknown').lower()}",
-                            count=1,
-                        )
-                    cur_probe = after_probe
-                    if score_cap is not None and running_score >= score_cap:
-                        score_cap_reached = True
-                        break
-
-                if preempted or degraded or score_cap_reached:
-                    break
-                cur_ident = _probe_identity(cur_probe)
-
-        prev_identity = cur_ident
-
-        # 点击同页右侧 `>` 翻页遍历下一个英雄
-        safe_click(
-            ctx,
-            HERO_DETAIL_NEXT_ARROW_SAFE_PT[0],
-            HERO_DETAIL_NEXT_ARROW_SAFE_PT[1],
-            label=f"{module_id}:next_hero_{step_idx}",
-            safe_radius_px=4.0,
-            settle_s=wait_s,
-        )
-        cur_frame = capture_frame(ctx)
-
-    mode_label = "只读预估" if dry_estimate_only else "零万能碎片升星"
-    summary = (
-        f"英雄{mode_label}巡检 {heroes_inspected} 名"
-        + (
-            f"，预估可升星 {estimated_score_gained} 分"
-            if dry_estimate_only
-            else f"，完成升星 {starups_completed} 次（估算 +{estimated_score_gained} 分）"
-        )
-    )
-    return HeroStarUpPassResult(
-        starups_completed=starups_completed,
-        estimated_score_gained=estimated_score_gained,
-        heroes_inspected=heroes_inspected,
-        skipped_auto_exchange=skipped_auto_exchange,
-        skipped_red_text=skipped_red_text,
-        skipped_insufficient=skipped_insufficient,
-        skipped_whitelist=skipped_whitelist,
-        universal_modal_blocked=universal_modal_blocked,
-        preempted=preempted,
-        degraded=degraded,
-        score_cap_reached=score_cap_reached,
-        summary=summary,
-        action_evidences=tuple(evidences),
-        last_frame=cur_frame,
-    )
 
 
 def _extract_hero_whitelist(desired_config: Mapping[str, Any] | None) -> tuple[str, ...]:
@@ -1060,7 +622,6 @@ async def run_sunday_hero_cultivation(
     # ------------------------------------------------------------------
     after_s1_score = _cur_score()
     if allow_paid_recruit and not preempted and not degraded:
-        # 若阶段①已达成原配置目标，直接跳过抽卡
         if not (
             stop_condition == "score"
             and configured_target is not None
@@ -1155,7 +716,6 @@ async def run_sunday_hero_cultivation(
                                 count=cards_consumed,
                             )
                     elif claim_task_chest and not preempted and not degraded:
-                        # 阶段①已达成降档目标但同页面积分宝箱可能满格，顺手领取防止溢出
                         cur_frame, c_claims, _b, _a, c_evs = claim_recruit_task_chest_if_ready(
                             ctx,
                             target="hero",
@@ -1268,6 +828,7 @@ __all__ = [
     "HERO_GROWTH_LEDGER_MODULE_ID",
     "HERO_STARUP_MAX_STARS_PER_HERO",
     "HERO_STARUP_MAX_TRAVERSAL_STEPS",
+    "HERO_WEEKLY_CULTIVATION_SPEC",
     "HERO_WEEKLY_MIN_STOP_LOSS_SCORE",
     "HERO_WEEKLY_SCORE_TIERS_DESC",
     "HeroStarUpPassResult",

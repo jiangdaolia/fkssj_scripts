@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.antique._cultivation_vision import (
+from backend.engine.modules.antique.cultivation.vision import (
     ANTIQUE_DETAIL_ACTION_BADGE_ROI,
     ANTIQUE_DETAIL_ACTION_BTN_ROI,
     ANTIQUE_DETAIL_ACTION_BTN_SAFE_PT,
