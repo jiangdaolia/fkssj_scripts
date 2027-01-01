@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
@@ -564,10 +563,10 @@ async def get_game_account_config(account_id: int, request: Request) -> dict[str
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
     assets = get_assets(request)
     catalog_provider = get_catalog(request)
-    desired_cfg = copy.deepcopy(cfg["desiredConfig"])
+    desired_cfg = cfg["desiredConfig"]
     enforce_locked_schema_fields(desired_cfg, assets)
     unknown_refs = collect_unknown_catalog_refs(
-        desired_cfg, assets, catalog_provider.get_catalog()
+        desired_cfg, assets, catalog_provider.get_catalog_readonly()
     )
     return {
         "code": 200,
