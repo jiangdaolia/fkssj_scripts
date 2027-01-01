@@ -1878,7 +1878,7 @@ def test_museum_building_anchor_uses_open_sign_offset_and_avoids_forbidden_zones
 
 def test_museum_and_homeland_use_strictly_separate_entry_shortcuts() -> None:
     """守卫契约：博物馆探宝与家园工坊必须使用各自独立的左侧快捷入口，绝不共用同一入口坐标。"""
-    from backend.engine.modules.island._homeland_nav import (
+    from backend.engine.modules.island.homeland.nav import (
         PAN_TO_COMMAND_CENTER_END,
         PAN_TO_COMMAND_CENTER_START,
     )

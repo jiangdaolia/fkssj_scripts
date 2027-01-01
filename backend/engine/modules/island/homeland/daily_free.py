@@ -22,7 +22,7 @@ import numpy as np
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
 from backend.engine.shared.time_utils import format_shanghai_day
-from backend.engine.modules.island._homeland_safety import (
+from backend.engine.modules.island.homeland.safety import (
     HOMELAND_MODAL_OUTSIDE_SAFE_PT,
     HomelandPhaseOutcome,
     close_homeland_modal,
@@ -30,7 +30,7 @@ from backend.engine.modules.island._homeland_safety import (
     make_ctx_ocr_fn,
     verify_workshop_frame,
 )
-from backend.engine.modules.island._homeland_vision import (
+from backend.engine.modules.island.homeland.vision import (
     SHOP_FREE_CHEST_BTN_RECT,
     SHOP_PAID_DAILY_HAZARD_RECT,
     SHOP_PAID_HOT_HAZARD_RECT,
