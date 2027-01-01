@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import pytest
 
-from backend.engine.modules.hero._batch_recruit_vision import (
+from backend.engine.shared.recruit import (
     RECRUIT_RESULT_CONFIRM_SAFE_PT,
     RECRUIT_RESULT_CONTINUE_SAFE_PT,
     RECRUIT_RIGHT_BTN_SAFE_PT,

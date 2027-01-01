@@ -1603,7 +1603,7 @@ async def test_salvage_withdraw_retries_settlement_dismiss_when_first_tap_is_swa
         MAX_GATHER_SETTLEMENT_DISMISS_CLICKS,
         _poll_and_dismiss_gather_settlement,
     )
-    from backend.engine.modules.island._supply_helpers import safe_click
+    from backend.engine.shared.vision_io import safe_click
 
     _, sink, account_id = _create_account_and_sink(tmp_path, "salvage_double_tap.db")
     tpl_store = VisionTemplateStore()

@@ -20,7 +20,7 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.weekly_policy import (
     evaluate_weekly_gating,
     read_weekly_score_record,
     record_weekly_verified_score,

@@ -18,10 +18,10 @@ from backend.engine.modules.island._farm_vision import (
 )
 from backend.engine.modules.island._supply_helpers import (
     EQUIP_SHORTCUT_PT,
-    RED_BACK_PT,
     _FARM_CAMERA_PAN_DONE_KEY,
     _STAGE1_CAMERA_RESET_KEY,
 )
+from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.modules.island.farm import (
     FarmHarvestTask,
     _reset_and_enter_column_head,
