@@ -352,6 +352,56 @@ def load_and_validate_recipe_catalog(
 DEFAULT_RECIPE_CATALOG: dict[str, RecipeNode] = load_and_validate_recipe_catalog()
 
 
+def is_crop_derivative_item(
+    recipes: Mapping[str, RecipeNode],
+    item_name: str,
+) -> bool:
+    """判断成品制作材料是否在其配方 DAG 上游直接或间接消耗农作物或绿洲原种。
+
+    严格限定为成品**制作材料**（`node.category == "crafted"`），排除选种厂产出的 13 种**作物种子**
+    （`building_official == "选种厂"`）及 13 种原**农作物**本身；带环保护，绝不修改输入映射。
+    """
+    cleaned = str(item_name or "").strip()
+    if not cleaned or not recipes:
+        return False
+    root = recipes.get(cleaned)
+    if (
+        root is None
+        or root.category != "crafted"
+        or root.building_official == "选种厂"
+    ):
+        return False
+
+    visited: set[str] = {cleaned}
+    stack: list[str] = [child for child, _ in root.ingredients]
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        node = recipes.get(cur)
+        if node is None:
+            continue
+        if node.category in ("crop", "restricted_raw"):
+            return True
+        for child, _ in node.ingredients:
+            if child not in visited:
+                stack.append(child)
+    return False
+
+
+def collect_crop_derivative_items(
+    recipes: Mapping[str, RecipeNode] | None = None,
+) -> frozenset[str]:
+    """收集配方图谱中全部上游消耗农作物或绿洲原种的成品制作材料集合（排除原农作物与选种厂种子）。"""
+    recipe_map = DEFAULT_RECIPE_CATALOG if recipes is None else recipes
+    return frozenset(
+        item_name
+        for item_name in recipe_map
+        if is_crop_derivative_item(recipe_map, item_name)
+    )
+
+
 def estimate_effective_craft_seconds(
     node: RecipeNode,
     *,
@@ -747,6 +797,8 @@ def compute_topological_net_gaps(
                     continue
                 if res.skip_crop_orders and node is not None and node.category == "crop":
                     continue
+                if res.skip_seed_products and is_crop_derivative_item(recipe_map, item_name):
+                    continue
                 if (
                     res.skip_metal_orders
                     and node is not None
@@ -1088,9 +1140,11 @@ __all__ = [
     "TopologicalGapPlan",
     "VALID_GATHER_METHODS",
     "VALID_RECIPE_CATEGORIES",
+    "collect_crop_derivative_items",
     "compute_idle_farm_crop_gaps",
     "compute_topological_net_gaps",
     "estimate_effective_craft_seconds",
+    "is_crop_derivative_item",
     "is_predicted_instant_craft",
     "load_and_validate_recipe_catalog",
     "normalize_factory_to_official",

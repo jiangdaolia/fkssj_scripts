@@ -43,8 +43,10 @@ from backend.engine.recipe_dag import (
     RecipeCategory,
     RecipeNode,
     TopologicalGapPlan,
+    collect_crop_derivative_items,
     compute_topological_net_gaps,
     estimate_effective_craft_seconds,
+    is_crop_derivative_item,
     is_predicted_instant_craft,
     load_and_validate_recipe_catalog,
     normalize_factory_to_official,
@@ -229,6 +231,7 @@ class ResidentOrderProjection:
     skip_production_required_orders: bool
     blocked_materials: tuple[str, ...]
     effective_daily_cap: int = DEFAULT_RESIDENT_NATIVE_DAILY_CAP
+    skip_seed_products: bool = False
 
 
 @dataclass(frozen=True)
@@ -321,6 +324,7 @@ class SchedulingProjection:
                 "effectiveDailyCap": self.resident.effective_daily_cap,
                 "skipProductionRequiredOrders": self.resident.skip_production_required_orders,
                 "skipCropOrders": self.resident.skip_crop_orders,
+                "skipSeedProducts": self.resident.skip_seed_products,
                 "skipMetalOrders": self.resident.skip_metal_orders,
             },
             "guildRecruitment": {
@@ -865,6 +869,7 @@ def project_scheduling_config(
         effective_daily_cap=resolve_effective_resident_daily_cap(raw_resident_daily_cap),
         stock_threshold=max(0, _safe_int(resident_cfg.get("stockThreshold", 10), 10)),
         skip_crop_orders=bool(resident_cfg.get("skipCropOrders", False)),
+        skip_seed_products=bool(resident_cfg.get("skipSeedProducts", False)),
         skip_metal_orders=bool(resident_cfg.get("skipMetalOrders", False)),
         skip_production_required_orders=bool(
             resident_cfg.get("skipProductionRequiredOrders", False)
@@ -993,8 +998,10 @@ __all__ = [
     "SeedFactoryProjection",
     "TopologicalGapPlan",
     "TradeOrderProjection",
+    "collect_crop_derivative_items",
     "compute_topological_net_gaps",
     "estimate_effective_craft_seconds",
+    "is_crop_derivative_item",
     "is_demand_source_switch_enabled",
     "is_predicted_instant_craft",
     "load_and_validate_recipe_catalog",

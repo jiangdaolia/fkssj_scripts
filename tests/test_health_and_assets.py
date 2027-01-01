@@ -40,8 +40,8 @@ async def test_health_endpoint_verifies_sqlite_wal_foreign_keys_and_all_static_a
         "version": 1,
         "tabCount": 9,
         "groupCount": 68,
-        "fieldCount": 682,
-        "visibleFieldCount": 634,
+        "fieldCount": 683,
+        "visibleFieldCount": 635,
         "hiddenFieldCount": 48,
         "defaultNamespaceCount": 12,
     }

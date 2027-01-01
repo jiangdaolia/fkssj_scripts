@@ -86,9 +86,10 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "gather.diving",
         "gather.floater",
         "gather.floaterCollectWhenFull",
-        # island.resident (8，含 ADR-0031 外卖袋领奖 orderReward)
+        # island.resident (9，含 ADR-0038 外卖袋领奖 orderReward 与独立农产品衍生物开关 skipSeedProducts)
         "island.resident.enabled",
         "island.resident.skipCropOrders",
+        "island.resident.skipSeedProducts",
         "island.resident.skipProductionRequiredOrders",
         "island.resident.skipMetalOrders",
         "island.resident.stockThreshold",
@@ -296,11 +297,11 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     derived = reg.derive_implemented_config_paths()
     assert derived == EXPECTED_IMPLEMENTED_CONFIG_PATHS
 
-    # 精确校验开关数量（99 个真实生效开关，含 #318/#319/#320/#321/#322 周活动、英雄自动升星、藏品升星/激活与随机事件）
+    # 精确校验开关数量（100 个真实生效开关，含 #318/#319/#320/#321/#322 周活动、英雄自动升星、藏品升星/激活、随机事件与 skipSeedProducts）
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 99
+    assert len(implemented_switches) == 100
 
     # ADR-0035：4 组历史隐藏 .weekly 字段严禁启用或进入已实现路径
     for legacy_hidden_weekly in (
@@ -479,9 +480,9 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
     }
     assert section_progress["island:居民需求"] == {
         "status": "partial",
-        "implementedCount": 8,
-        "totalCount": 10,
-        "label": "部分实现 8/10",
+        "implementedCount": 9,
+        "totalCount": 11,
+        "label": "部分实现 9/11",
     }
     assert section_progress["island:家园"] == {
         "status": "partial",

@@ -112,6 +112,7 @@ from backend.engine.modules.island._vision_helpers import (
     sync_daily_ledger_to_ctx as _sync_daily_ledger,
 )
 from backend.engine.pipeline_types import ResidentFulfillmentResult
+from backend.engine.recipe_dag import is_crop_derivative_item
 from backend.engine.scheduling_projector import (
     DEFAULT_RESIDENT_NATIVE_DAILY_CAP,
     ResidentOrderProjection,
@@ -136,6 +137,7 @@ def _resolve_resident_settings(view_or_ctx: Any) -> ResidentOrderProjection:
             daily_cap=configured_cap,
             stock_threshold=max(0, int(rc.stock_threshold)),
             skip_crop_orders=bool(rc.skip_crop_orders),
+            skip_seed_products=bool(rc.skip_seed_products),
             skip_metal_orders=bool(rc.skip_metal_orders),
             skip_production_required_orders=bool(rc.skip_production_required_orders),
             blocked_materials=tuple(rc.blocked_materials),
@@ -149,6 +151,7 @@ def _resolve_resident_settings(view_or_ctx: Any) -> ResidentOrderProjection:
             daily_cap=0,
             stock_threshold=DEFAULT_RESIDENT_STOCK_THRESHOLD,
             skip_crop_orders=False,
+            skip_seed_products=False,
             skip_metal_orders=False,
             skip_production_required_orders=False,
             blocked_materials=(),
@@ -173,6 +176,7 @@ def _resolve_resident_settings(view_or_ctx: Any) -> ResidentOrderProjection:
         daily_cap=raw_cap,
         stock_threshold=threshold,
         skip_crop_orders=bool(raw.get("skipCropOrders", False)),
+        skip_seed_products=bool(raw.get("skipSeedProducts", False)),
         skip_metal_orders=bool(raw.get("skipMetalOrders", False)),
         skip_production_required_orders=bool(raw.get("skipProductionRequiredOrders", False)),
         blocked_materials=blocked,
@@ -185,7 +189,7 @@ def _match_item_filter(
     item_name: str,
     res_cfg: ResidentOrderProjection,
 ) -> str:
-    """检查单个已知物品是否命中居民订单过滤策略（屏蔽材料 / 跳过农作物 / 跳过金属厂）。"""
+    """检查单个已知物品是否命中居民订单过滤策略（屏蔽材料 / 跳过农作物 / 跳过农产品衍生物 / 跳过金属厂）。"""
     if not item_name:
         return ""
     if item_name in res_cfg.blocked_materials:
@@ -193,6 +197,8 @@ def _match_item_filter(
     node = ctx.recipes.get(item_name)
     if res_cfg.skip_crop_orders and node is not None and node.category == "crop":
         return "skip_crop_order"
+    if res_cfg.skip_seed_products and is_crop_derivative_item(ctx.recipes, item_name):
+        return "skip_seed_product"
     if (
         res_cfg.skip_metal_orders
         and node is not None
@@ -214,7 +220,7 @@ def _evaluate_order_snapshot(
 
     返回 `(can_submit, skip_reason, has_physical_shortage, known_item_needs)`：
     - 槽位已处于刷新冷却态 -> `refresh_cooldown`（严禁点击任何按钮）；
-    - 命中过滤策略（屏蔽/农作物/金属厂）-> 触发单槽免费刷新（秒产亦受过滤约束）；
+    - 命中过滤策略（屏蔽/农作物/农产品衍生物/金属厂）-> 触发单槽免费刷新（秒产亦受过滤约束）；
     - 任一非秒产物资命中高优按表礼让禁耗集 -> `priority_yield`（秒产物资豁免礼让，触发单槽免费刷新）；
     - 任一非秒产物资（非秒产制作材料/农作物/基础原料/未知物品）物理缺货或提交后剩余
       `< stock_threshold`（默认 10；0 等价于够交即提交）-> 立即触发单槽免费刷新（不写需求表）；
@@ -242,6 +248,7 @@ def _evaluate_order_snapshot(
     has_item_guard_rules = bool(
         res_cfg.blocked_materials
         or res_cfg.skip_crop_orders
+        or res_cfg.skip_seed_products
         or res_cfg.skip_metal_orders
         or forbidden_items
     )
@@ -344,6 +351,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
         implemented_config_paths=(
             "island.resident.enabled",
             "island.resident.skipCropOrders",
+            "island.resident.skipSeedProducts",
             "island.resident.skipProductionRequiredOrders",
             "island.resident.skipMetalOrders",
             "island.resident.stockThreshold",

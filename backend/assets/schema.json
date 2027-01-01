@@ -14,7 +14,7 @@
       "sha256": "b0a91b5ab56fa0ad6aae0ef2da48c63a05a9e14963fe823362ecd78a21060bc1"
     }
   },
-  "fieldCount": 682,
+  "fieldCount": 683,
   "sourceSymbols": {
     "fields": "e_e / U_e",
     "defaults": "hbe / X_e",
@@ -207,6 +207,7 @@
         "skipMetalOrders": false,
         "stockThreshold": 10,
         "skipCropOrders": false,
+        "skipSeedProducts": false,
         "skipProductionRequiredOrders": false,
         "minExp": 0,
         "minGold": 0,
@@ -3756,7 +3757,7 @@
               "section": "居民需求",
               "sectionNote": "Lv.2 解锁",
               "kind": "switch",
-              "tooltip": "需求里含农作物时跳过；Lv.12 起自动刷新",
+              "tooltip": "仅当需求里含 13 种原生农作物（小麦、玉米、土豆等）时跳过并免费刷新；不包含农产品加工衍生物（请使用下方「跳过农产品衍生物（耗种子）」独立开关控制）。",
               "when": [
                 "island.resident.enabled"
               ],
@@ -3775,7 +3776,35 @@
               "search": {
                 "label": "跳过农作物订单",
                 "breadcrumb": "基地 › 居民需求",
-                "text": "跳过农作物订单 基地 › 居民需求 需求里含农作物时跳过;lv.12 起自动刷新 island.resident.skipcroporders"
+                "text": "跳过农作物订单 基地 › 居民需求 仅当需求里含 13 种原生农作物(小麦、玉米、土豆等)时跳过并免费刷新;不包含农产品加工衍生物(请使用下方「跳过农产品衍生物(耗种子)」独立开关控制)。 island.resident.skipcroporders"
+              }
+            },
+            {
+              "path": "island.resident.skipSeedProducts",
+              "label": "跳过农产品衍生物（耗种子）",
+              "tab": "island",
+              "section": "居民需求",
+              "sectionNote": "Lv.2 解锁",
+              "kind": "switch",
+              "tooltip": "基于配方图谱自动跳过所有上游消耗农作物或绿洲原种的 29 种成品制作材料（含酒精、海藻酒、面包、橡胶圈、防水地板、马桶、制冰机、珊瑚手串等，不含 13 种原农作物本身）；命中即单槽免费刷新（即使已入秒产仍按本策略刷新），省下种子优先供给海兽进阶。",
+              "when": [
+                "island.resident.enabled"
+              ],
+              "ordinal": 73,
+              "storage": "desiredConfig",
+              "visibility": {
+                "all": [
+                  {
+                    "path": "island.resident.enabled",
+                    "invert": false
+                  }
+                ]
+              },
+              "default": false,
+              "search": {
+                "label": "跳过农产品衍生物（耗种子）",
+                "breadcrumb": "基地 › 居民需求",
+                "text": "跳过农产品衍生物(耗种子) 基地 › 居民需求 基于配方图谱自动跳过所有上游消耗农作物或绿洲原种的 29 种成品制作材料(含酒精、海藻酒、面包、橡胶圈、防水地板、马桶、制冰机、珊瑚手串等,不含 13 种原农作物本身);命中即单槽免费刷新(即使已入秒产仍按本策略刷新),省下种子优先供给海兽进阶。 island.resident.skipseedproducts"
               }
             },
             {
@@ -6697,7 +6726,7 @@
           ]
         }
       ],
-      "fieldCount": 170,
+      "fieldCount": 171,
       "hiddenCount": 16
     },
     {

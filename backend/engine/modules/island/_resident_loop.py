@@ -54,6 +54,7 @@ FREE_REFRESHABLE_REASONS: frozenset[str] = frozenset(
         "shortage",
         "blocked_material",
         "skip_crop_order",
+        "skip_seed_product",
         "skip_metal_order",
         "priority_yield",
         "unidentified_item_filter_guard",

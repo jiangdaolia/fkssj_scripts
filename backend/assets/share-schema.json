@@ -440,6 +440,9 @@
               "skipCropOrders": {
                 "type": "boolean"
               },
+              "skipSeedProducts": {
+                "type": "boolean"
+              },
               "skipProductionRequiredOrders": {
                 "type": "boolean"
               },
@@ -3116,6 +3119,9 @@
                 "type": "number"
               },
               "skipCropOrders": {
+                "type": "boolean"
+              },
+              "skipSeedProducts": {
                 "type": "boolean"
               },
               "skipProductionRequiredOrders": {
