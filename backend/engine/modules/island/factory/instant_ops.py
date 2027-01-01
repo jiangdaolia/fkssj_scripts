@@ -10,10 +10,29 @@
 
 from __future__ import annotations
 
+from backend.engine.modules.island.factory.layout import FACTORY_QUEUE_ROI
+from backend.engine.modules.island.factory.vision import (
+    detect_unlocked_green_recipe_cells,
+    ordered_recipes_for_building,
+    resolve_recipe_slot_index,
+)
+from backend.engine.modules.island.factory.ledger_sync import (
+    _compute_max_affordable_fac,
+    _deduct_ingredients_fac,
+    _observed_queue_occupied_fac,
+)
+from backend.engine.modules.island.factory.navigation import (
+    _dismiss_shortage_modal_fac,
+    _select_recipe_slot_fac,
+)
+from backend.engine.modules.island.factory.produce_ops import (
+    _batch_instant_craft_in_place_fac,
+    _try_click_produce_once_fac,
+)
+
 from collections.abc import Mapping, Sequence
 import logging
 import math
-from typing import Any
 
 from backend.engine.core.contracts import ActionEvidence
 from backend.engine.factory_production_planner import (
@@ -26,7 +45,7 @@ from backend.engine.factory_progress_ledger import (
     BuildingQueueState,
     compute_queue_next_claim_at_ms,
 )
-from backend.engine.modules.island._factory_stock_scan import (
+from backend.engine.modules.island.factory.stock_scan import (
     read_detail_card_snapshot,
     read_detail_card_truth,
     scan_factory_green_cells_with_badge_digits,
@@ -39,24 +58,19 @@ from backend.engine.shared.vision_io import (
     raise_if_interrupted,
 )
 from backend.engine.shared.vision_io import sleep_preemptible
-from backend.engine.modules.island.factory_unified.click_ops import (
-    _FactoryRingNavigator,
+from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.click_ops import (
     _expand_queue_slots,
     _observe_building_panel_queue,
     resolve_entry_queue_under_5s,
 )
-from backend.engine.modules.island.factory_unified.runtime import UnifiedProduceRuntime
+from backend.engine.modules.island.factory.runtime import UnifiedProduceRuntime
 from backend.engine.recipe_dag import RecipeNode
 
 DEFAULT_BUILDING_INSTANT_OCR_MAX_ROUNDS: int = 3
 logger = logging.getLogger(__name__)
 
 
-def _fac_module() -> Any:
-    """延迟加载 `island.factory` 模块，避免子包导入期与 `factory.py` 循环依赖。"""
-    from backend.engine.modules.island import factory as fac
-
-    return fac
 
 
 def _has_unrecoverable_base_shortage(
@@ -87,19 +101,18 @@ def _wait_queue_empty_no_claim(
 
     返回 True 表示已清空（或未阻塞），False 表示发生软抢占或仍非空。
     """
-    fac = _fac_module()
     frame = capture_frame(runtime.ctx)  # type: ignore[arg-type]
     navigator.frame = frame
-    fac._dismiss_shortage_modal_fac(runtime.ctx, frame)
+    _dismiss_shortage_modal_fac(runtime.ctx, frame)
     for _ in range(max_polls):
-        if fac._observed_queue_occupied_fac(runtime.ctx, frame) <= 0:
+        if _observed_queue_occupied_fac(runtime.ctx, frame) <= 0:
             return True
         if sleep_preemptible(runtime.ctx, poll_s):
             runtime.preempted_now = True
             return False
         frame = capture_frame(runtime.ctx)  # type: ignore[arg-type]
         navigator.frame = frame
-    return fac._observed_queue_occupied_fac(runtime.ctx, frame) <= 0
+    return _observed_queue_occupied_fac(runtime.ctx, frame) <= 0
 
 
 def _verify_building_stocks_via_ocr(
@@ -113,10 +126,9 @@ def _verify_building_stocks_via_ocr(
     last_selected_item: str | None,
 ) -> tuple[dict[str, int], str | None]:
     """整厂 OCR 复核本厂库存（不点气泡）：有绿格走一屏字模+低置信详情卡，无绿格读详情卡真值。"""
-    fac = _fac_module()
     frame = capture_frame(runtime.ctx)  # type: ignore[arg-type]
     navigator.frame = frame
-    green_cells = fac.detect_unlocked_green_recipe_cells(frame.frame_bgr)
+    green_cells = detect_unlocked_green_recipe_cells(frame.frame_bgr)
     refreshed: dict[str, int] = {}
     cur_selected = last_selected_item
 
@@ -158,10 +170,10 @@ def _verify_building_stocks_via_ocr(
         if node is None:
             continue
         if cur_selected != item_name:
-            slot_idx = fac.resolve_recipe_slot_index(
+            slot_idx = resolve_recipe_slot_index(
                 node, ordered_recipes=ordered_recipes, fallback_idx=0
             )
-            fac._select_recipe_slot_fac(
+            _select_recipe_slot_fac(
                 runtime.ctx,
                 official_name=official_name,
                 node=node,
@@ -205,14 +217,13 @@ def top_up_empty_building_instants(
     防呆边界：最多 `max_verify_rounds`（默认 3）轮，且任一轮净增长 <= 0 立即停止。
     返回 `(总产出件数, 实际消耗原料映射, 实际产出明细映射, 是否因不可产基础原料/农作物阻塞)`。
     """
-    fac = _fac_module()
     if (
         official_name not in runtime.empty_buildings
         or official_name in runtime.slot1_blocked_buildings
     ):
         return 0, {}, {}, False
 
-    bldg_ordered = fac.ordered_recipes_for_building(runtime.ctx.recipes, official_name)
+    bldg_ordered = ordered_recipes_for_building(runtime.ctx.recipes, official_name)
     local_scroll = scroll_state if scroll_state is not None else {"row3": False}
     total_crafted = 0
     consumed_total: dict[str, int] = {}
@@ -293,13 +304,13 @@ def top_up_empty_building_instants(
                 cand_node = runtime.ctx.recipes.get(cand_item)
                 if cand_node is None:
                     continue
-                if fac._compute_max_affordable_fac(cand_node, runtime.raw_inventory, {}) >= 1:
+                if _compute_max_affordable_fac(cand_node, runtime.raw_inventory, {}) >= 1:
                     unlocked_by_detail = True
                     continue
-                cand_slot = fac.resolve_recipe_slot_index(
+                cand_slot = resolve_recipe_slot_index(
                     cand_node, ordered_recipes=bldg_ordered, fallback_idx=0
                 )
-                fac._select_recipe_slot_fac(
+                _select_recipe_slot_fac(
                     runtime.ctx,
                     official_name=official_name,
                     node=cand_node,
@@ -372,7 +383,7 @@ def top_up_empty_building_instants(
                     if cand_raw >= cand_cap:
                         runtime.stock_capped_hit.add(cand_node.item)
                     continue
-                if fac._compute_max_affordable_fac(cand_node, runtime.raw_inventory, {}) >= 1:
+                if _compute_max_affordable_fac(cand_node, runtime.raw_inventory, {}) >= 1:
                     unlocked_by_detail = True
                 else:
                     runtime.shortage_items_hit.add(cand_node.item)
@@ -438,7 +449,7 @@ def top_up_empty_building_instants(
             node = runtime.ctx.recipes.get(action.item)
             if node is None:
                 continue
-            slot_idx = fac.resolve_recipe_slot_index(
+            slot_idx = resolve_recipe_slot_index(
                 node, ordered_recipes=bldg_ordered, fallback_idx=0
             )
             cap = (
@@ -447,7 +458,7 @@ def top_up_empty_building_instants(
                 else runtime.proj.native_stock_cap
             )
 
-            fac._select_recipe_slot_fac(
+            _select_recipe_slot_fac(
                 runtime.ctx,
                 official_name=official_name,
                 node=node,
@@ -492,7 +503,7 @@ def top_up_empty_building_instants(
                     runtime.stock_capped_hit.add(node.item)
                 continue
 
-            if fac._compute_max_affordable_fac(node, runtime.raw_inventory, {}) < 1:
+            if _compute_max_affordable_fac(node, runtime.raw_inventory, {}) < 1:
                 runtime.shortage_items_hit.add(node.item)
                 if _has_unrecoverable_base_shortage(
                     node, runtime.raw_inventory, runtime.ctx.recipes
@@ -506,7 +517,7 @@ def top_up_empty_building_instants(
             if obs_stock is not None:
                 local_instant_out: dict[str, int] = {}
                 b_delta, b_outcome, b_frame, b_preempt = (
-                    fac._batch_instant_craft_in_place_fac(
+                    _batch_instant_craft_in_place_fac(
                         runtime.ctx,
                         runtime.state,
                         official_name=official_name,
@@ -576,13 +587,13 @@ def top_up_empty_building_instants(
                     if b_frame is not None:
                         obs_occ_blk = max(
                             obs_occ_blk,
-                            fac._observed_queue_occupied_fac(runtime.ctx, b_frame),
+                            _observed_queue_occupied_fac(runtime.ctx, b_frame),
                         )
                         obs_q_map_blk = parse_named_counts(
                             ocr_roi(
                                 runtime.ctx,
                                 b_frame,
-                                fac.FACTORY_QUEUE_ROI,
+                                FACTORY_QUEUE_ROI,
                                 roi_name="factory_queue",  # type: ignore[arg-type]
                             )
                         )
@@ -651,13 +662,13 @@ def top_up_empty_building_instants(
                         if runtime.ctx.should_preempt():
                             runtime.preempted_now = True
                         break
-                    if fac._compute_max_affordable_fac(node, runtime.raw_inventory, {}) < 1:
+                    if _compute_max_affordable_fac(node, runtime.raw_inventory, {}) < 1:
                         if _has_unrecoverable_base_shortage(
                             node, runtime.raw_inventory, runtime.ctx.recipes
                         ):
                             had_unrecoverable_shortage = True
                         break
-                    outcome, obs_flag, ev = fac._try_click_produce_once_fac(
+                    outcome, obs_flag, ev = _try_click_produce_once_fac(
                         runtime.ctx,
                         official_name=official_name,
                         node=node,
@@ -703,7 +714,7 @@ def top_up_empty_building_instants(
                     runtime.consecutive_no_change = 0
                     if ev is not None:
                         runtime.action_evidences.append(ev)
-                    fac._deduct_ingredients_fac(node, runtime.raw_inventory)
+                    _deduct_ingredients_fac(node, runtime.raw_inventory)
                     for ing_name, req_qty in node.ingredients:
                         if req_qty > 0:
                             consumed_total[ing_name] = (
@@ -956,7 +967,6 @@ def drain_consumed_empty_instant_refills(
     navigator: _FactoryRingNavigator,
 ) -> None:
     """跨厂级联秒产收敛与波尾空厂秒产补回：沿双向最短路径定向补满全部受影响空厂已知秒产。"""
-    fac = _fac_module()
     max_refill_hops = max(12, 3 * max(1, len(runtime.visited_order)))
     for _ in range(max_refill_hops):
         if (
@@ -1021,7 +1031,7 @@ def drain_consumed_empty_instant_refills(
                 runtime.preempted_now = True
             break
 
-        bldg_ordered = fac.ordered_recipes_for_building(runtime.ctx.recipes, target_bldg)
+        bldg_ordered = ordered_recipes_for_building(runtime.ctx.recipes, target_bldg)
         (
             obs_frame,
             templates,

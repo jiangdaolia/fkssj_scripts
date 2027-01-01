@@ -954,10 +954,10 @@ def test_seed_factory_direct_entry_miss_is_memoized_and_consecutive_same_seed_sk
     _DIRECT_ENTRY_MISSED_KEYS.clear()
 
     # 测试 (2)：连续排产土豆种子×2 + 空队优先秒产小麦种子×2（already_selected 复用）
-    from backend.engine.modules.island import factory as fac_mod
+    from backend.engine.modules.island.factory import seed_factory as fac_seed_mod
 
     produce_trace: list[tuple[str, bool, bool]] = []
-    orig_try = fac_mod._try_click_produce_once_fac
+    orig_try = fac_seed_mod._try_click_produce_once_fac
 
     def _fake_try(ctx: Any, *, official_name: str, node: Any, is_instant_mode: bool, already_selected: bool = False, **kw: Any):
         _ = (ctx, official_name, kw)
@@ -972,7 +972,7 @@ def test_seed_factory_direct_entry_miss_is_memoized_and_consecutive_same_seed_sk
         )
         return ("crafted_instant" if is_instant_mode else "queued_long"), is_instant_mode, ev
 
-    fac_mod._try_click_produce_once_fac = _fake_try  # type: ignore[assignment]
+    fac_seed_mod._try_click_produce_once_fac = _fake_try  # type: ignore[assignment]
     try:
         plan = SeedFactoryPlan(
             entries=(
@@ -994,7 +994,7 @@ def test_seed_factory_direct_entry_miss_is_memoized_and_consecutive_same_seed_sk
             initial_selected_item="小麦种子",
         )
     finally:
-        fac_mod._try_click_produce_once_fac = orig_try  # type: ignore[assignment]
+        fac_seed_mod._try_click_produce_once_fac = orig_try  # type: ignore[assignment]
 
     # 空队时先执行秒产小麦种子×2（不占 6 槽，且首下命中 initial_selected_item 复用选中），再执行土豆种子×2（第 2 下 already_selected=True）
     assert produce_trace == [

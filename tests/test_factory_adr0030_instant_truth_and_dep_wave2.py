@@ -20,6 +20,7 @@ from backend.engine.factory_wave2_planner import (
     plan_wave2_buildings,
 )
 from backend.engine.modules.island import factory as fac
+from backend.engine.modules.island.factory import instant_ops as fac_instant_ops
 from backend.engine.modules.island.gather import (
     LIVE_BASIC_MATERIAL_ORDER,
     parse_basic_material_bar,
@@ -448,7 +449,7 @@ def test_adr0030_verify_bound_logs_warning_and_proceeds_to_non_instant_without_d
 
     # 模拟连点返回 0 增长且 OCR 仍读为 48（复核熔断）
     monkeypatch.setattr(
-        fac,
+        fac_instant_ops,
         "_batch_instant_craft_in_place_fac",
         lambda *args, **kwargs: (0, "ok", None, False),
     )

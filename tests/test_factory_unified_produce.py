@@ -962,6 +962,7 @@ def test_step_factory_ring_invalidates_stage1_camera_reset_flag(
 ) -> None:
     """切厂移动基地视口后必须失效 `_STAGE1_CAMERA_RESET_KEY`，防止后续排产跳过装备厂复位盲点空水面。"""
     from backend.engine.modules.island import factory as fac
+    from backend.engine.modules.island.factory import navigation as fac_nav
 
     ring = [("金属厂", 2), ("饰品厂", 1)]
     _unit, _reg, harness, _sim = _build_unified_produce_sim(
@@ -983,7 +984,7 @@ def test_step_factory_ring_invalidates_stage1_camera_reset_flag(
     assert harness.ctx.get_module_output(fac._STAGE1_CAMERA_RESET_KEY) is False
 
     # direction="next" 成功切厂同样必须失效缓存
-    monkeypatch.setattr(fac, "_click_verified_fac", lambda *_a, **_kw: True)
+    monkeypatch.setattr(fac_nav, "_click_verified_fac", lambda *_a, **_kw: True)
     harness.ctx.set_module_output(fac._STAGE1_CAMERA_RESET_KEY, True)
     stepped_next = fac._step_factory_ring_common(
         harness.ctx,
@@ -996,7 +997,7 @@ def test_step_factory_ring_invalidates_stage1_camera_reset_flag(
     assert harness.ctx.get_module_output(fac._STAGE1_CAMERA_RESET_KEY) is False
 
     # direction="next" 未成功切厂时应保留原缓存标记
-    monkeypatch.setattr(fac, "_click_verified_fac", lambda *_a, **_kw: False)
+    monkeypatch.setattr(fac_nav, "_click_verified_fac", lambda *_a, **_kw: False)
     harness.ctx.set_module_output(fac._STAGE1_CAMERA_RESET_KEY, True)
     stepped_fail = fac._step_factory_ring_common(
         harness.ctx,
@@ -1310,10 +1311,10 @@ def test_unified_non_empty_full_6_slots_under_5min_skips_zero_click() -> None:
 def test_step3_project_non_empty_queue_advances_completed_slot1_without_ghost_slot() -> None:
     """场景 17（Spec H1）：第 3 步投影非空多槽队列时若流逝时间跨过第 1 槽完工，
     必须推进至第 2 槽作为新队首并准确扣除剩余时间，绝不残留第 1 槽幽灵槽位。"""
-    from backend.engine.modules.island.factory_unified.loop import (
+    from backend.engine.modules.island.factory.loop import (
         _project_non_empty_queue_at,
     )
-    from backend.engine.modules.island.factory_unified.runtime import (
+    from backend.engine.modules.island.factory.runtime import (
         UnifiedProduceRuntime,
     )
 

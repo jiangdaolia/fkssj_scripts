@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from backend.engine.modules.island.factory.layout import FACT_FACTORY_SNAPSHOT
+from backend.engine.modules.island.factory.ledger_sync import (
+    _append_observed_instant_items,
+    _enrich_instant_items_from_daily_fac,
+    _merge_hud_basic_materials_into_inventory_fac,
+    _resolve_effective_instant_items,
+    _resolve_factory_snapshots_fac,
+)
+
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
@@ -18,11 +27,9 @@ from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
 )
 from backend.engine.shared.time_utils import live_now_ms
-from backend.engine.modules.island.factory_unified.click_ops import (
-    _FactoryRingNavigator,
-)
-from backend.engine.modules.island.factory_unified.runtime import UnifiedProduceRuntime
-from backend.engine.modules.island.factory_unified.skip_gate import (
+from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.runtime import UnifiedProduceRuntime
+from backend.engine.modules.island.factory.ledger_sync import (
     compute_earliest_factory_wakeup_ms,
     extract_order_demands_and_priorities,
 )
@@ -33,11 +40,6 @@ from backend.engine.recipe_dag import (
 )
 
 
-def _fac_module() -> Any:
-    """延迟加载 `island.factory` 模块，避免子包导入期与 `factory.py` 循环依赖。"""
-    from backend.engine.modules.island import factory as fac
-
-    return fac
 
 
 async def sync_factory_next_claim_cooldown(
@@ -96,8 +98,7 @@ def _publish_factory_snapshot_fact(
     """共享单源：向 `ctx.fact_store` 稳定发布波次级 `FACT_FACTORY_SNAPSHOT` 前置事实。"""
     if ctx.fact_store is None or not factories:
         return
-    fac = _fac_module()
-    prev_snap_raw = ctx.fact_store.get_value(fac.FACT_FACTORY_SNAPSHOT)
+    prev_snap_raw = ctx.fact_store.get_value(FACT_FACTORY_SNAPSHOT)
     prev_unlocked: dict[str, frozenset[str]] = (
         {
             str(b): frozenset(items)
@@ -157,7 +158,7 @@ def _publish_factory_snapshot_fact(
         payload["nextWakeupMs"] = next_wakeup_ms
 
     ctx.fact_store.set_fact(
-        fac.FACT_FACTORY_SNAPSHOT,
+        FACT_FACTORY_SNAPSHOT,
         payload,
         scope=FactScope.WAVE,
         producer_task_id=task_id,
@@ -177,13 +178,12 @@ async def handle_step0_short_circuit(
     task_id: str,
 ) -> TaskExecutionDraft:
     """第 0 步 0 点击短路分支：发布波次级快照、同步共享资源账本与唤醒冷却，返回 `waiting_schedule` 或 `CYCLE`。"""
-    fac = _fac_module()
     next_wakeup_ms = ps.get("next_wakeup_ms")
     skipped_reason = str(ps.get("skipped_reason") or short_circuit_kind)
-    _, prior_observed, eff_instant = fac._resolve_effective_instant_items(ctx)
-    fac._enrich_instant_items_from_daily_fac(ctx, state, eff_instant)
+    _, prior_observed, eff_instant = _resolve_effective_instant_items(ctx)
+    _enrich_instant_items_from_daily_fac(ctx, state, eff_instant)
 
-    stage1_factories = fac._resolve_factory_snapshots_fac(ctx)
+    stage1_factories = _resolve_factory_snapshots_fac(ctx)
     sc_stock = dict(state.dynamic.stock)
     for b_snap in stage1_factories.values():
         for it, qty in b_snap.stock.items():
@@ -191,7 +191,7 @@ async def handle_step0_short_circuit(
     if ctx.ledger is not None:
         for it, qty in ctx.ledger.stock.items():
             sc_stock.setdefault(it, max(0, int(qty)))
-    fac._merge_hud_basic_materials_into_inventory_fac(ctx, sc_stock)
+    _merge_hud_basic_materials_into_inventory_fac(ctx, sc_stock)
 
     sc_factories: dict[str, FactoryBuildingSnapshot] = dict(stage1_factories)
     sc_in_prog: dict[str, int] = {}
@@ -328,7 +328,6 @@ async def finalize_step4(
     navigator: _FactoryRingNavigator,
 ) -> TaskExecutionDraft:
     """第 4 步：离厂唯一 1 次收气泡、原子落盘三层账本、独立发布波次快照与定点唤醒点。"""
-    fac = _fac_module()
     # 离厂单次收气泡铁律：最后退出回 HUD 前（含高优软抢占安全撤退，不含人工退让硬中断）
     # 对当前建筑最多点击唯一 1 次可见气泡
     if navigator.claim_visible_bubble():
@@ -339,7 +338,7 @@ async def finalize_step4(
             )
 
     if runtime.newly_observed_instant:
-        await fac._append_observed_instant_items(
+        await _append_observed_instant_items(
             runtime.ctx, sorted(runtime.newly_observed_instant)
         )
 

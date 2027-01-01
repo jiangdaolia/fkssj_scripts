@@ -20,7 +20,7 @@ from backend.engine.factory_progress_ledger import (
     should_skip_factory_visit,
 )
 from backend.engine.modules.island.factory import ordered_recipes_for_building
-from backend.engine.modules.island.factory_unified.wave1 import (
+from backend.engine.modules.island.factory.wave1 import (
     calibrate_missing_crop_ingredients_for_empty_building,
 )
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
@@ -192,15 +192,15 @@ def test_calibrate_missing_crop_ingredients_syncs_once_per_crop_and_dedups_wheat
 
     with (
         patch(
-            "backend.engine.modules.island.factory._select_recipe_slot_fac",
+            "backend.engine.modules.island.factory.wave1._select_recipe_slot_fac",
             side_effect=fake_select,
         ),
         patch(
-            "backend.engine.modules.island.factory_unified.wave1.capture_frame",
+            "backend.engine.modules.island.factory.wave1.capture_frame",
             return_value="detail_frame",
         ),
         patch(
-            "backend.engine.modules.island.factory_unified.wave1.read_detail_card_snapshot",
+            "backend.engine.modules.island.factory.wave1.read_detail_card_snapshot",
             side_effect=fake_read_detail,
         ),
     ):
@@ -221,15 +221,15 @@ def test_calibrate_missing_crop_ingredients_syncs_once_per_crop_and_dedups_wheat
     selected_items.clear()
     with (
         patch(
-            "backend.engine.modules.island.factory._select_recipe_slot_fac",
+            "backend.engine.modules.island.factory.wave1._select_recipe_slot_fac",
             side_effect=fake_select,
         ),
         patch(
-            "backend.engine.modules.island.factory_unified.wave1.capture_frame",
+            "backend.engine.modules.island.factory.wave1.capture_frame",
             return_value="detail_frame",
         ),
         patch(
-            "backend.engine.modules.island.factory_unified.wave1.read_detail_card_snapshot",
+            "backend.engine.modules.island.factory.wave1.read_detail_card_snapshot",
             side_effect=fake_read_detail,
         ),
     ):

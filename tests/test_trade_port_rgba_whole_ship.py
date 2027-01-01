@@ -22,7 +22,7 @@ from backend.engine.modules.island.cargo.whole_ship import (
     has_rendered_trade_crate_icons,
     read_trade_crate_quantity_from_pill,
 )
-from backend.engine.modules.island._factory_icon_learner import (
+from backend.engine.modules.island.factory.icon_learner import (
     FACTORY_PREVIEW_ICON_ROI,
     extract_factory_preview_rgba,
     is_item_icon_missing,

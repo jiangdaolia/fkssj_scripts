@@ -1,47 +1,46 @@
-"""统一工厂排产第 0 步 0 点击跳过预判、可排快照单源计算与最早唤醒点汇总。"""
+"""生产建筑 0 点击短路跳过判定门禁（L10）。"""
 
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
-from backend.engine.core.context import CycleContext, TaskExecutionContext
-from backend.engine.core.demand_table import (
-    FARM_DEMAND_SOURCE,
-    OrderedDemandRow,
-    PriorityDeductedDemandPlan,
-    resolve_active_demand_rows as resolve_active_demand_rows_core,
-)
+from backend.engine.core.context import TaskExecutionContext
+from backend.engine.core.demand_table import OrderedDemandRow
 from backend.engine.factory_production_planner import (
     DEFAULT_QUEUE_CAPACITY,
     EXCLUDED_REGULAR_FACTORY_BUILDINGS,
-    compute_factory_demand_plan,
     is_non_instant_yielded_by_demand_table,
-    resolve_regular_factory_targets,
 )
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
     decay_slot1_remaining_s,
     should_skip_factory_visit,
 )
-from backend.engine.modules.island.factory_unified.special_buildings import (
-    assess_seed_factory_queue,
-)
 from backend.engine.pipeline_types import FactoryBuildingSnapshot
 from backend.engine.recipe_dag import (
-    RecipeNode,
     normalize_factory_to_official,
     plan_arsenal_factory_restock,
 )
 from backend.engine.scheduling_projector import SchedulingProjection
-
-
-def _fac_module() -> Any:
-    """延迟加载 `island.factory` 模块，避免子包导入期与 `factory.py` 循环依赖。"""
-    from backend.engine.modules.island import factory as fac
-
-    return fac
+from backend.engine.modules.island.factory.ledger_sync import (
+    _enrich_instant_items_from_daily_fac,
+    _has_ingredients_fac,
+    _merge_hud_basic_materials_into_inventory_fac,
+    _resolve_effective_instant_items,
+    _resolve_factory_snapshots_fac,
+    _resolve_unlocked_items_by_building_fac,
+    compute_earliest_factory_wakeup_ms,
+    extract_farm_seed_demands,
+    extract_order_demands_and_priorities,
+    resolve_active_demand_rows,
+    resolve_disabled_regular_factories,
+    resolve_regular_targets_from_projection,
+    resolve_schedulable_factory_snapshots,
+)
+from backend.engine.modules.island.factory.seed_factory import build_seed_factory_three_tier_plan
+from backend.engine.modules.island.factory.special_buildings import assess_seed_factory_queue
 
 
 @dataclass(frozen=True)
@@ -52,179 +51,6 @@ class ProduceSkipCheckResult:
     reason: str
     next_wakeup_ms: int | None
     short_circuit_kind: Literal["none", "progress_skip", "full_slots"] = "none"
-
-
-def resolve_disabled_regular_factories(
-    proj: SchedulingProjection,
-    *,
-    degradation: Any = None,
-) -> tuple[str, ...]:
-    """返回配置禁用或会话降级的常规生产建筑官方名集合。"""
-    disabled: set[str] = set()
-    for policy in proj.factory.buildings:
-        if policy.special_mode != "regular":
-            continue
-        if policy.is_disabled_for_regular_restock or not policy.produce_enabled:
-            disabled.add(policy.official_name)
-    if degradation is not None:
-        for policy in proj.factory.buildings:
-            if policy.special_mode == "regular" and degradation.is_building_degraded(
-                policy.official_name
-            ):
-                disabled.add(policy.official_name)
-    return tuple(sorted(disabled))
-
-
-def resolve_schedulable_factory_snapshots(
-    stage1_factories: Mapping[str, FactoryBuildingSnapshot],
-    *,
-    proj: SchedulingProjection,
-    degradation: Any = None,
-) -> list[FactoryBuildingSnapshot]:
-    """单源过滤未降级且允许排产的建筑快照列表（供第 0 步预判与 `FactoryProduceTask.enter` 共用）。"""
-    fac_proj = proj.factory
-    out: list[FactoryBuildingSnapshot] = []
-    for name, snap in stage1_factories.items():
-        if degradation is not None and degradation.is_building_degraded(name):
-            continue
-        policy = fac_proj.get_building(name)
-        if policy is None or policy.produce_enabled:
-            out.append(snap)
-    return out
-
-
-def resolve_regular_targets_from_projection(
-    proj: SchedulingProjection,
-    recipes: Mapping[str, RecipeNode],
-    *,
-    unlocked_items_by_building: Mapping[str, Collection[str]] | None = None,
-    degradation: Any = None,
-) -> dict[str, int]:
-    """将 `SchedulingProjection` 桥接至 `resolve_regular_factory_targets` 单源计算常规厂目标水位。"""
-    if not proj.factory.enabled or not proj.factory.produce_enabled:
-        return {}
-    disabled = resolve_disabled_regular_factories(proj, degradation=degradation)
-    fw_stock = (
-        int(proj.factory.fresh_water.effective_stock)
-        if proj.factory.fresh_water.enabled
-        else 0
-    )
-    return resolve_regular_factory_targets(
-        recipes,
-        unlocked_items_by_building=unlocked_items_by_building,
-        disabled_factories=disabled,
-        keep_stock=proj.factory.effective_keep_stock,
-        fresh_water_stock=fw_stock,
-        stock_cap=proj.native_stock_cap,
-    )
-
-
-def resolve_active_demand_rows(
-    ctx: TaskExecutionContext | CycleContext,
-    *,
-    proj: SchedulingProjection | None = None,
-) -> tuple[OrderedDemandRow, ...]:
-    """从唯一纯被动 `ModuleDemandTable` 读取按 `demandPriority` 排序的活跃需求行（自动透传暂停与降级过滤）。"""
-    fac = _fac_module()
-    eff_proj = proj if proj is not None else fac._resolve_projection_fac(ctx)
-    return resolve_active_demand_rows_core(ctx, projection=eff_proj)
-
-
-def extract_farm_seed_demands(
-    demand_rows: Sequence[OrderedDemandRow],
-    demand_plan: PriorityDeductedDemandPlan,
-    recipes: Mapping[str, RecipeNode],
-) -> dict[str, int]:
-    """从模块需求表 `farm` 种子行与高优订单展开的农作物地块需求提取选种厂种子需求映射。"""
-    farm_direct: dict[str, int] = {}
-    for row in demand_rows:
-        if row.demand_source != FARM_DEMAND_SOURCE:
-            continue
-        for item_name, qty in row.demands.items():
-            if int(qty) <= 0:
-                continue
-            node = recipes.get(item_name)
-            if node is not None and node.building_official == "选种厂":
-                farm_direct[item_name] = farm_direct.get(item_name, 0) + int(qty)
-
-    merged: dict[str, int] = dict(farm_direct)
-    for crop_name, plots_needed in demand_plan.crop_plots_needed.items():
-        if int(plots_needed) <= 0:
-            continue
-        crop_node = recipes.get(crop_name)
-        if crop_node is None:
-            continue
-        for ing_name, req_qty in crop_node.ingredients:
-            if req_qty <= 0:
-                continue
-            ing_node = recipes.get(ing_name)
-            if ing_node is not None and ing_node.building_official == "选种厂":
-                need_seeds = int(plots_needed) * int(req_qty)
-                if need_seeds > merged.get(ing_name, 0):
-                    merged[ing_name] = need_seeds
-    return merged
-
-
-def extract_order_demands_and_priorities(
-    ctx: TaskExecutionContext | CycleContext,
-    *,
-    raw_inventory: Mapping[str, int] | None = None,
-    in_progress_by_item: Mapping[str, int] | None = None,
-    demand_rows: Sequence[OrderedDemandRow] | None = None,
-) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
-    """从模块需求表提取 `(order_demands, order_item_priority, farm_seed_demands)`。"""
-    rows = (
-        tuple(demand_rows)
-        if demand_rows is not None
-        else resolve_active_demand_rows(ctx)
-    )
-    if not rows:
-        return {}, {}, {}
-    stock_map: Mapping[str, int] = (
-        raw_inventory
-        if raw_inventory is not None
-        else (ctx.ledger.stock if ctx.ledger is not None else {})
-    )
-    in_prog_map: Mapping[str, int] = (
-        in_progress_by_item
-        if in_progress_by_item is not None
-        else (ctx.ledger.in_progress if ctx.ledger is not None else {})
-    )
-    plan = compute_factory_demand_plan(
-        rows,
-        raw_inventory=stock_map,
-        in_progress_by_item=in_prog_map,
-        recipes=ctx.recipes,
-    )
-    order_demands = dict(plan.crafted_net_demands)
-    order_item_priority = dict(plan.item_best_priority_rank)
-    farm_seed_demands = extract_farm_seed_demands(rows, plan, ctx.recipes)
-    return order_demands, order_item_priority, farm_seed_demands
-
-
-def compute_earliest_factory_wakeup_ms(
-    state: AccountFactoryProgressState,
-    *,
-    extra_wakeups_ms: Sequence[int | None] = (),
-) -> int | None:
-    """汇总全厂所有非空队列的 `next_claim_at_ms` 及外部等待源，应用工厂 5 分钟循环底线后严格取 `min(...)`（CODING_STANDARDS #5）。"""
-    raw_min_visit = getattr(state.dynamic, "min_next_visit_at_ms", None)
-    min_visit_ms = (
-        int(raw_min_visit)
-        if raw_min_visit is not None and not isinstance(raw_min_visit, bool)
-        else None
-    )
-    candidates: list[int] = []
-    for bldg in state.dynamic.buildings.values():
-        if bldg.queue_slots and bldg.next_claim_at_ms is not None:
-            claim_ms = int(bldg.next_claim_at_ms)
-            if min_visit_ms is not None:
-                claim_ms = max(claim_ms, min_visit_ms)
-            candidates.append(claim_ms)
-    for w in extra_wakeups_ms:
-        if w is not None:
-            candidates.append(int(w))
-    return min(candidates) if candidates else None
 
 
 def _has_special_building_pending_work(
@@ -242,7 +68,6 @@ def _has_special_building_pending_work(
     now_ms: int,
 ) -> bool:
     """检查选种厂与兵工厂是否存在待排工作（有空槽且有计划动作，或已到 `next_claim_at_ms`）。"""
-    fac = _fac_module()
 
     for special_name in EXCLUDED_REGULAR_FACTORY_BUILDINGS:
         if ctx.degradation.is_building_degraded(special_name):
@@ -270,7 +95,7 @@ def _has_special_building_pending_work(
             free_slots = max(0, int(bldg_snap.free_slots))
 
         if special_name == "选种厂":
-            unlocked_map = fac._resolve_unlocked_items_by_building_fac(ctx)
+            unlocked_map = _resolve_unlocked_items_by_building_fac(ctx)
             unlocked_seeds = unlocked_map.get(
                 "选种厂"
             ) or state.daily.unlocked_items_by_building.get("选种厂")
@@ -281,8 +106,8 @@ def _has_special_building_pending_work(
                 and ctx.recipes.get(k) is not None
                 and ctx.recipes[k].building_official == "选种厂"
             }
-            _, _, eff_inst_sf = fac._resolve_effective_instant_items(ctx)
-            fac._enrich_instant_items_from_daily_fac(ctx, state, eff_inst_sf)
+            _, _, eff_inst_sf = _resolve_effective_instant_items(ctx)
+            _enrich_instant_items_from_daily_fac(ctx, state, eff_inst_sf)
             sf_existing_slots: tuple[str, ...] = ()
             sf_slot1_rem_s: float | None = None
             if bldg_dyn is not None and bldg_dyn.queue_slots:
@@ -309,7 +134,7 @@ def _has_special_building_pending_work(
             )
             if sf_q.free_slots <= 0:
                 continue
-            seed_plan = fac.build_seed_factory_three_tier_plan(
+            seed_plan = build_seed_factory_three_tier_plan(
                 ctx,
                 seed_stock=raw_inventory,
                 seed_in_production=in_progress_by_item,
@@ -335,7 +160,7 @@ def _has_special_building_pending_work(
                         if entry.quantity <= 0:
                             continue
                         s_node = ctx.recipes.get(entry.seed)
-                        if s_node is not None and fac._has_ingredients_fac(s_node, raw_inventory):
+                        if s_node is not None and _has_ingredients_fac(s_node, raw_inventory):
                             can_craft_any = True
                             break
                     if can_craft_any:
@@ -392,12 +217,11 @@ def evaluate_produce_skip_decision(
             next_wakeup_ms=None,
             short_circuit_kind="none",
         )
-    fac = _fac_module()
 
     now_ms = ctx.now_ms()
-    stage1_factories = fac._resolve_factory_snapshots_fac(ctx)
-    _, _, eff_instant = fac._resolve_effective_instant_items(ctx)
-    fac._enrich_instant_items_from_daily_fac(ctx, state, eff_instant)
+    stage1_factories = _resolve_factory_snapshots_fac(ctx)
+    _, _, eff_instant = _resolve_effective_instant_items(ctx)
+    _enrich_instant_items_from_daily_fac(ctx, state, eff_instant)
 
     raw_inv: dict[str, int] = dict(state.dynamic.stock)
     for b_snap in stage1_factories.values():
@@ -406,7 +230,7 @@ def evaluate_produce_skip_decision(
     if ctx.ledger is not None:
         for it, qty in ctx.ledger.stock.items():
             raw_inv[it] = max(0, int(qty))
-    fac._merge_hud_basic_materials_into_inventory_fac(ctx, raw_inv)
+    _merge_hud_basic_materials_into_inventory_fac(ctx, raw_inv)
 
     in_prog: dict[str, int] = (
         dict(ctx.ledger.in_progress) if ctx.ledger is not None else {}
@@ -586,3 +410,17 @@ def evaluate_produce_skip_decision(
         next_wakeup_ms=None,
         short_circuit_kind="none",
     )
+
+
+__all__ = [
+    "ProduceSkipCheckResult",
+    "_has_special_building_pending_work",
+    "compute_earliest_factory_wakeup_ms",
+    "evaluate_produce_skip_decision",
+    "extract_farm_seed_demands",
+    "extract_order_demands_and_priorities",
+    "resolve_active_demand_rows",
+    "resolve_disabled_regular_factories",
+    "resolve_regular_targets_from_projection",
+    "resolve_schedulable_factory_snapshots",
+]

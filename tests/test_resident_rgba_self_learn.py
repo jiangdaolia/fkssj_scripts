@@ -222,7 +222,7 @@ def test_factory_icon_learner_upgrades_resident_learned_template_to_high_res_fac
 ) -> None:
     """生产建筑巡检遇到同名且来源为 resident 的模板时，允许用工厂高清绿底模板平滑覆盖升级并跨重启保真。"""
     from backend.engine.core.registry import ModuleRegistry
-    from backend.engine.modules.island._factory_icon_learner import (
+    from backend.engine.modules.island.factory.icon_learner import (
         FACTORY_PREVIEW_ICON_ROI,
         is_item_icon_missing,
         maybe_learn_factory_item_icon,

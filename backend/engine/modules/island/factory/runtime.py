@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from backend.engine.modules.island.factory.ledger_sync import (
+    _enrich_instant_items_from_daily_fac,
+    _get_fresh_factory_snapshot_fac,
+    _merge_hud_basic_materials_into_inventory_fac,
+    _resolve_effective_instant_items,
+    _resolve_factory_snapshots_fac,
+    _resolve_unlocked_items_by_building_fac,
+)
+
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -21,7 +30,7 @@ from backend.engine.factory_production_planner import (
     plan_empty_building_instant_topups,
 )
 from backend.engine.factory_progress_ledger import AccountFactoryProgressState
-from backend.engine.modules.island.factory_unified.skip_gate import (
+from backend.engine.modules.island.factory.ledger_sync import (
     extract_farm_seed_demands,
     resolve_active_demand_rows,
     resolve_disabled_regular_factories,
@@ -35,11 +44,6 @@ from backend.engine.recipe_dag import (
 from backend.engine.scheduling_projector import SchedulingProjection
 
 
-def _fac_module() -> Any:
-    """延迟加载 `island.factory` 模块，避免子包导入期与 `factory.py` 循环依赖。"""
-    from backend.engine.modules.island import factory as fac
-
-    return fac
 
 
 class UnifiedProduceRuntime:
@@ -53,7 +57,6 @@ class UnifiedProduceRuntime:
         state: AccountFactoryProgressState,
         task_id: str,
     ) -> None:
-        fac = _fac_module()
         self.ctx = ctx
         self.proj = proj
         self.fac_proj = proj.factory
@@ -61,11 +64,11 @@ class UnifiedProduceRuntime:
         self.state = state
         self.task_id = task_id
 
-        self.stage1_factories = fac._resolve_factory_snapshots_fac(ctx)
+        self.stage1_factories = _resolve_factory_snapshots_fac(ctx)
         _, self.prior_observed, self.effective_instant_items = (
-            fac._resolve_effective_instant_items(ctx)
+            _resolve_effective_instant_items(ctx)
         )
-        fac._enrich_instant_items_from_daily_fac(ctx, state, self.effective_instant_items)
+        _enrich_instant_items_from_daily_fac(ctx, state, self.effective_instant_items)
         self.newly_observed_instant: set[str] = set()
 
         self.raw_inventory: dict[str, int] = dict(state.dynamic.stock)
@@ -75,7 +78,7 @@ class UnifiedProduceRuntime:
         if ctx.ledger is not None:
             for it, qty in ctx.ledger.stock.items():
                 self.raw_inventory[it] = max(0, int(qty))
-        fac._merge_hud_basic_materials_into_inventory_fac(ctx, self.raw_inventory)
+        _merge_hud_basic_materials_into_inventory_fac(ctx, self.raw_inventory)
 
         self.in_progress_by_item: dict[str, int] = (
             dict(ctx.ledger.in_progress) if ctx.ledger is not None else {}
@@ -142,7 +145,7 @@ class UnifiedProduceRuntime:
         }
         self.unlocked_by_building: dict[str, set[str]] = {
             b: set(items)
-            for b, items in fac._resolve_unlocked_items_by_building_fac(ctx).items()
+            for b, items in _resolve_unlocked_items_by_building_fac(ctx).items()
         }
         for b, items in state.daily.unlocked_items_by_building.items():
             if b not in self.unlocked_by_building and items:
@@ -156,7 +159,7 @@ class UnifiedProduceRuntime:
         self.first_pass_uncalibrated = (not state.dynamic.calibrated) or (
             state.dynamic.dirty_reason is not None
         )
-        self.has_fresh_snapshot = fac._get_fresh_factory_snapshot_fac(ctx) is not None
+        self.has_fresh_snapshot = _get_fresh_factory_snapshot_fac(ctx) is not None
 
     def record_no_change(self) -> bool:
         self.consecutive_no_change += 1
