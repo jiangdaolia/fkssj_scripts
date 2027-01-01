@@ -821,20 +821,25 @@ def test_console_default_single_module_loop_allows_floater_and_resolves_wakeup(
 ) -> None:
     """控制台默认单模块独立循环放行 `island.floater` 并按 `gather.floater` 与 1h 冷却汇聚最短唤醒。"""
     from backend.app import create_app
-    from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
-    from backend.engine.three_module_loop import (
-        FLOATER_ALLOWED_MODULE_IDS,
-        THREE_MODULE_ALLOWED_MODULE_IDS,
-        compute_shortest_production_wake_at_ms,
-        resolve_earliest_floater_due_ms,
+    from backend.engine.core.contracts import (
+        CycleLoopPolicy,
+        WakeupCandidate,
+        WakeupQueryView,
+        select_earliest_wakeup,
     )
+    from backend.engine.core.loop_policy import (
+        CORE_ECONOMY_ALLOWED_MODULE_IDS,
+        FLOATER_ALLOWED_MODULE_IDS,
+    )
+    from backend.engine.modules.island.floater import IslandFloaterModule
+    from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 
     assert FLOATER_ALLOWED_MODULE_IDS == ("island.floater",)
 
-    # 1. 纯净三模块默认策略不夹带 island.floater；显式 include_floater=True 才放行
+    # 1. 纯净基础经济默认策略不夹带 island.floater；显式 include_floater=True 才放行
     pure_cfg = RealSchedulerConfig.for_single_module_loop()
     assert pure_cfg.cycle_loop_policy is not None
-    assert pure_cfg.cycle_loop_policy.allowed_module_ids == THREE_MODULE_ALLOWED_MODULE_IDS
+    assert pure_cfg.cycle_loop_policy.allowed_module_ids == CORE_ECONOMY_ALLOWED_MODULE_IDS
     assert "island.floater" not in pure_cfg.cycle_loop_policy.allowed_module_ids
 
     with_floater_cfg = RealSchedulerConfig.for_single_module_loop(include_floater=True)
@@ -860,46 +865,52 @@ def test_console_default_single_module_loop_allows_floater_and_resolves_wakeup(
     cfg_on = {"gather": {"floater": True}}
     cfg_off = {"gather": {"floater": False}}
 
-    assert (
-        resolve_earliest_floater_due_ms(
-            None,
-            runtime_state={"floaterNextDueAt": floater_due},
-            desired_config=cfg_on,
+    floater_mod = IslandFloaterModule()
+    shortest_policy = CycleLoopPolicy(use_shortest_production_wakeup=True)
+    cand_next = floater_mod.resolve_next_wakeup(
+        WakeupQueryView(
             now_ms=now_ms,
+            desired_config=cfg_on,
+            runtime_state={"floaterNextDueAt": floater_due},
+            cycle_loop_policy=shortest_policy,
         )
-        == floater_due
     )
+    assert cand_next is not None and cand_next.wake_at_ms == floater_due
     last_scanned_ms = now_ms - 5 * 60_000
-    assert (
-        resolve_earliest_floater_due_ms(
-            None,
+    cand_last = floater_mod.resolve_next_wakeup(
+        WakeupQueryView(
+            now_ms=now_ms,
+            desired_config=cfg_on,
             runtime_state={
                 "floaterLastScannedAt": last_scanned_ms,
                 # 即使旧记录里残留 1h 周期写下的 floaterNextDueAt，也必须以 floaterLastScannedAt + 3h 为准
                 "floaterNextDueAt": last_scanned_ms + 60 * 60_000,
             },
-            desired_config=cfg_on,
-            now_ms=now_ms,
+            cycle_loop_policy=shortest_policy,
         )
-        == last_scanned_ms + FLOATER_COOLDOWN_MS
     )
+    assert cand_last is not None and cand_last.wake_at_ms == last_scanned_ms + FLOATER_COOLDOWN_MS
     assert (
-        resolve_earliest_floater_due_ms(
-            None,
-            runtime_state={"floaterNextDueAt": floater_due},
-            desired_config=cfg_off,
-            now_ms=now_ms,
+        floater_mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                desired_config=cfg_off,
+                runtime_state={"floaterNextDueAt": floater_due},
+                cycle_loop_policy=shortest_policy,
+            )
         )
         is None
     )
 
-    wake_ms, source = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=now_ms + 30 * 60_000,
-        earliest_floater_ms=floater_due,
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=now_ms + 30 * 60_000, source="factory_shortest"),
+            cand_next,
+        ]
     )
-    assert wake_ms == floater_due
-    assert source == "floater_due"
+    assert winner is not None
+    assert winner.wake_at_ms == floater_due
+    assert winner.source == "floater_due"
 
 
 def test_open_seabeast_berth_ropes_upgrade_pin_and_center_toast_excluded() -> None:

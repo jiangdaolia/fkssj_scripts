@@ -55,7 +55,7 @@ from backend.engine.shared.recruit import (
     run_shared_batch_recruit,
 )
 from backend.engine.shared.vision_io import RED_BACK_PT
-from backend.engine.three_module_loop import resolve_earliest_free_recruit_due_ms
+from backend.engine.core.contracts import WakeupQueryView, select_earliest_wakeup
 from backend.vision.calibration import (
     DEFAULT_CALIBRATION,
     REF_WIN_H,
@@ -715,8 +715,9 @@ async def test_weekly_gating_suppresses_paid_tasks_on_non_event_days_and_allows_
     assert rec.estimated_score == 50 * HERO_RECRUIT_CARD_WEEKLY_SCORE
 
     # 4. 队列静止最短唤醒同时感知免费与付费任务冷却/周活动对齐唤醒点
-    earliest = resolve_earliest_free_recruit_due_ms(
-        None,
+    recruit_mods = (HeroFreeRecruitModule(), AntiqueFreeRecruitModule())
+    view_cd = WakeupQueryView(
+        now_ms=wed_10,
         runtime_state={
             "cooldowns": {
                 f"{HERO_FREE_RECRUIT_MODULE_ID}:{BATCH_RECRUIT_COOLDOWN_KEY}": wed_10 + 600_000,
@@ -728,13 +729,13 @@ async def test_weekly_gating_suppresses_paid_tasks_on_non_event_days_and_allows_
             antique_master=False,
             weekly_enabled=False,
         ),
-        now_ms=wed_10,
     )
-    assert earliest == wed_10 + 600_000
+    earliest = select_earliest_wakeup(m.resolve_next_wakeup(view_cd) for m in recruit_mods)
+    assert earliest is not None and earliest.wake_at_ms == wed_10 + 600_000
 
     # 开启周活动门控后，周三下英雄付费对齐唤醒点为周日 08:00
-    earliest_weekly = resolve_earliest_free_recruit_due_ms(
-        None,
+    view_weekly = WakeupQueryView(
+        now_ms=wed_10,
         runtime_state={},
         desired_config=_make_paid_config(
             hero_enabled=True,
@@ -744,9 +745,11 @@ async def test_weekly_gating_suppresses_paid_tasks_on_non_event_days_and_allows_
             weekly_hero=True,
             time_range={"start": "08:00", "end": "22:00"},
         ),
-        now_ms=wed_10,
     )
-    assert earliest_weekly == sun_08
+    earliest_weekly = select_earliest_wakeup(
+        m.resolve_next_wakeup(view_weekly) for m in recruit_mods
+    )
+    assert earliest_weekly is not None and earliest_weekly.wake_at_ms == sun_08
 
 
 def _build_batch_recruit_contract_scenario(target: str) -> TaskContractScenario:

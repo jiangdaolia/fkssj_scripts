@@ -860,11 +860,9 @@ async def test_wednesday_downgrade_from_24000_to_16000_stops_at_16000_and_unlimi
 
 def test_capability_matrix_exposes_weekly_antique_and_excludes_suit_and_hidden_weekly() -> None:
     """ADR-0029：透出 activity.weekly.antique.*、antique.upgrade、antique.activate；绝不启用 antique.suit 与隐藏 .weekly。"""
+    from backend.engine.core.contracts import WakeupQueryView, select_earliest_wakeup
     from backend.engine.core.registry import build_default_module_registry
-    from backend.engine.three_module_loop import (
-        compute_shortest_production_wake_at_ms,
-        resolve_earliest_antique_cultivation_due_ms,
-    )
+    from backend.engine.modules.antique.cultivation import AntiqueCoreModule
 
     reg = build_default_module_registry()
     td = reg.get_task(ANTIQUE_CULTIVATION_TASK_ID)
@@ -896,15 +894,15 @@ def test_capability_matrix_exposes_weekly_antique_and_excludes_suit_and_hidden_w
     thu_10 = _ts_ms(2026, 7, 2, 10, 0)
     next_wed_08 = _ts_ms(2026, 7, 8, 8, 0)
     cfg = _make_antique_config(time_range={"start": "08:00", "end": "22:00"})
-    due = resolve_earliest_antique_cultivation_due_ms(None, desired_config=cfg, now_ms=thu_10)
-    assert due == next_wed_08
-    wake_ms, src = compute_shortest_production_wake_at_ms(
-        now_ms=thu_10,
-        earliest_production_ms=None,
-        earliest_antique_cultivation_ms=due,
+    cand = AntiqueCoreModule().resolve_next_wakeup(
+        WakeupQueryView(now_ms=thu_10, desired_config=cfg)
     )
-    assert wake_ms == next_wed_08
-    assert src == "antique_cultivation_due"
+    assert cand is not None
+    assert cand.wake_at_ms == next_wed_08
+    winner = select_earliest_wakeup([cand])
+    assert winner is not None
+    assert winner.wake_at_ms == next_wed_08
+    assert winner.source == "antique_cultivation_due"
 
 
 @pytest.mark.asyncio

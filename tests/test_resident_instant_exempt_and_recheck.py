@@ -763,7 +763,7 @@ async def test_resident_15m_instant_wait_persists_across_restart_guard_and_clear
     tmp_path: Path,
 ) -> None:
     """15 分钟秒产重检唤醒持久化集成：跨重启水合、人工退让/手动暂停保留、配置热更与手动直启穿透清理。"""
-    from backend.engine.core.contracts import TaskState
+    from backend.engine.core.contracts import CycleLoopPolicy, TaskState
     from backend.engine.core.registry import ModuleRegistry
     from backend.engine.modules.island._resident_card import persist_resident_cooldown
     from backend.engine.modules.island.resident import (
@@ -772,7 +772,6 @@ async def test_resident_15m_instant_wait_persists_across_restart_guard_and_clear
     )
     from backend.engine.protocol import EngineSink
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
-    from backend.engine.three_module_loop import CycleLoopPolicy
     from backend.store.database import StateStore
     from backend.vision.templates import VisionTemplateStore
     from backend.vision.testing import build_offline_platform_ports

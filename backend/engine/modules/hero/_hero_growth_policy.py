@@ -4,7 +4,7 @@
 - 为 `HeroStarUpTask`（`hero.growth:star_up`）与 `HeroBatchRecruitTask`（`hero.recruit:paid`）提供单一共享的
   周日英雄培育窗口编排序列（日台账已结案判停 → `run_sunday_hero_cultivation` → 双写冷却与快照 → 产出 `TaskExecutionDraft`），
   彻底消除两处 150 行重复流程序列漂移；
-- 承接从 `three_module_loop.py` 下沉的 `resolve_hero_growth_due_ms(...)` 英雄成长最短唤醒计算。
+- 承接下沉后的 `resolve_hero_growth_due_ms(...)` 英雄成长最短唤醒计算。
 """
 
 from __future__ import annotations

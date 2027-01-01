@@ -47,9 +47,10 @@ from backend.engine.modules.island.pet_breed import (
     IslandPetBreedTask,
 )
 from backend.engine.protocol import EngineSink
-from backend.engine.three_module_loop import (
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_pet_breed_due_ms,
+from backend.engine.core.contracts import (
+    WakeupCandidate,
+    WakeupQueryView,
+    select_earliest_wakeup,
 )
 from backend.store.database import StateStore
 from backend.vision.ports import CapturedFrame, OcrLine
@@ -446,8 +447,8 @@ def test_pet_disabled_master_switch_is_never_overridden_by_weekly_event() -> Non
     )
     assert elig.status is TaskEligibilityStatus.DISABLED
     assert (
-        resolve_earliest_pet_breed_due_ms(
-            None, runtime_state={}, desired_config=cfg, now_ms=tue_ms
+        IslandPetBreedModule().resolve_next_wakeup(
+            WakeupQueryView(now_ms=tue_ms, runtime_state={}, desired_config=cfg)
         )
         is None
     )
@@ -482,12 +483,10 @@ def test_non_tuesday_daily_breed_disabled_zero_click_suppression(tmp_path: Path)
     assert elig.status is TaskEligibilityStatus.WAITING_SCHEDULE
     assert elig.wake_at_ms == expected_next_tue
     assert elig.persistent_schedule is True
-    assert (
-        resolve_earliest_pet_breed_due_ms(
-            None, runtime_state={}, desired_config=cfg, now_ms=wed_ms
-        )
-        == expected_next_tue
+    cand_wed = IslandPetBreedModule().resolve_next_wakeup(
+        WakeupQueryView(now_ms=wed_ms, runtime_state={}, desired_config=cfg)
     )
+    assert cand_wed is not None and cand_wed.wake_at_ms == expected_next_tue
 
     # 即使直接调用 enter/execute（含可领取绿勾）也绝不产生任何点击
     state: dict[str, Any] = {
@@ -619,7 +618,7 @@ def test_non_tuesday_never_clicks_claim_and_breeds_only_one_blue_with_restart_re
     assert elig_after_restart.status is TaskEligibilityStatus.WAITING_SCHEDULE
     assert elig_after_restart.wake_at_ms == expected_thu_midnight
 
-    # resolve_earliest_pet_breed_due_ms 在重启上下文中也精确给出次日 00:00:05
+    # IslandPetBreedModule.resolve_next_wakeup 在重启上下文中也精确给出次日 00:00:05
     restart_cycle = CycleContext(
         account_id=acc_id,
         epoch="restart-ep",
@@ -631,15 +630,15 @@ def test_non_tuesday_never_clicks_claim_and_breeds_only_one_blue_with_restart_re
         daily_ledger=restarted_ledger,
         now_ms_override=wed_later_ms,
     )
-    assert (
-        resolve_earliest_pet_breed_due_ms(
+    cand_restart = IslandPetBreedModule().resolve_next_wakeup(
+        WakeupQueryView.from_context(
             restart_cycle,
+            now_ms=wed_later_ms,
             runtime_state={},
             desired_config=cfg,
-            now_ms=wed_later_ms,
         )
-        == expected_thu_midnight
     )
+    assert cand_restart is not None and cand_restart.wake_at_ms == expected_thu_midnight
 
 
 def test_non_tuesday_all_slots_occupied_skips_claim_and_breed_with_min_wake(
@@ -993,10 +992,11 @@ def test_config_hot_reload_and_multi_wait_source_min_wake() -> None:
             daily_ledger={},
         )
     )
+    pet_mod = IslandPetBreedModule()
     assert elig_unblocked.status is TaskEligibilityStatus.RUNNABLE
     assert (
-        resolve_earliest_pet_breed_due_ms(
-            None, runtime_state=aligned_rt, desired_config=cfg_disabled_weekly, now_ms=wed_ms
+        pet_mod.resolve_next_wakeup(
+            WakeupQueryView(now_ms=wed_ms, runtime_state=aligned_rt, desired_config=cfg_disabled_weekly)
         )
         is None
     )
@@ -1015,8 +1015,8 @@ def test_config_hot_reload_and_multi_wait_source_min_wake() -> None:
     )
     assert elig_daily_wakeup.status is TaskEligibilityStatus.RUNNABLE
     assert (
-        resolve_earliest_pet_breed_due_ms(
-            None, runtime_state=aligned_rt, desired_config=cfg_enable_daily, now_ms=wed_ms
+        pet_mod.resolve_next_wakeup(
+            WakeupQueryView(now_ms=wed_ms, runtime_state=aligned_rt, desired_config=cfg_enable_daily)
         )
         is None
     )
@@ -1053,13 +1053,24 @@ def test_config_hot_reload_and_multi_wait_source_min_wake() -> None:
     assert elig_mon.wake_at_ms == tue_0000
 
     # 5. 全局队列静止唤醒汇总取 min(...)
-    wake_at, source = compute_shortest_production_wake_at_ms(
-        now_ms=mon_ms,
-        earliest_production_ms=mon_ms + 24 * 3600 * 1000,
-        earliest_pet_breed_ms=tue_0000,
+    pet_mon_cand = pet_mod.resolve_next_wakeup(
+        WakeupQueryView(
+            now_ms=mon_ms,
+            runtime_state={},
+            desired_config=cfg_mon,
+            daily_ledger=mon_done_ledger,
+        )
     )
-    assert wake_at == tue_0000
-    assert source == "pet_breed_due"
+    assert pet_mon_cand is not None and pet_mon_cand.wake_at_ms == tue_0000
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=mon_ms + 24 * 3600 * 1000, source="factory_shortest"),
+            pet_mon_cand,
+        ]
+    )
+    assert winner is not None
+    assert winner.wake_at_ms == tue_0000
+    assert winner.source == "pet_breed_due"
 
 
 def test_pet_card_displays_weekly_gating_estimated_and_panel_truth_scores(

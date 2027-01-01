@@ -74,6 +74,46 @@ RETIRED_LEGACY_MODULE_PATHS: tuple[str, ...] = (
     "backend/engine/modules/battle/_stage_afk_common.py",
     "backend/engine/modules/hero/_batch_recruit_runner.py",
     "backend/engine/modules/hero/_batch_recruit_vision.py",
+    "backend/engine/three_module_loop.py",
+)
+
+RETIRED_THREE_MODULE_IDENTIFIERS: frozenset[str] = frozenset(
+    {
+        "three_module_loop",
+        "for_three_module_loop",
+        "build_three_module_loop_policy",
+        "compute_shortest_production_wake_at_ms",
+        "resolve_default_independent_group_wake_ms",
+    }
+)
+
+REAL_ENGINE_FORBIDDEN_WAKEUP_CONSTANTS: frozenset[str] = frozenset(
+    {
+        "FARM_LOOP_GROUP_ID",
+        "FACTORY_LOOP_GROUP_ID",
+    }
+)
+
+REAL_ENGINE_FORBIDDEN_WAKEUP_MODULE_LITERALS: frozenset[str] = frozenset(
+    {
+        "island.farm",
+        "island.factory",
+        "island.resident",
+        "island.museum",
+        "island.equip",
+        "island.pet.breed",
+        "island.homeland",
+        "island.floater",
+        "world.radar",
+        "world.treasureLoot",
+        "hero.recruit",
+        "antique.recruit",
+        "antique.core",
+        "hero.growth",
+        "welfare.daily",
+        "battle.league",
+        "battle.arena",
+    }
 )
 
 RETIRED_LEGACY_MODULE_NAMES: frozenset[str] = frozenset(
@@ -318,6 +358,103 @@ def find_cross_domain_private_import_violations(
     return violations
 
 
+def find_retired_three_module_symbol_violations(
+    source: str,
+    *,
+    filename: str = "<memory>",
+) -> list[str]:
+    """检出源码 AST 中残留的 `three_module_loop` / `for_three_module_loop` / `build_three_module_loop_policy` 等退场标识。"""
+    tree = ast.parse(source, filename=filename)
+    violations: list[str] = []
+
+    def _is_retired(name: str) -> bool:
+        clean = str(name or "")
+        if clean in RETIRED_THREE_MODULE_IDENTIFIERS:
+            return True
+        return "three_module_loop" in clean or "for_three_module_loop" in clean
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if _is_retired(node.name):
+                violations.append(f"{filename}:{node.lineno}: def/class {node.name}")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if _is_retired(alias.name) or (alias.asname and _is_retired(alias.asname)):
+                    violations.append(f"{filename}:{node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if _is_retired(mod):
+                violations.append(f"{filename}:{node.lineno}: from {mod} import ...")
+            for alias in node.names:
+                if _is_retired(alias.name) or (alias.asname and _is_retired(alias.asname)):
+                    violations.append(
+                        f"{filename}:{node.lineno}: from {mod} import {alias.name}"
+                    )
+        elif isinstance(node, ast.Name):
+            if _is_retired(node.id):
+                violations.append(f"{filename}:{node.lineno}: name {node.id}")
+        elif isinstance(node, ast.Attribute):
+            if _is_retired(node.attr):
+                violations.append(f"{filename}:{node.lineno}: attr .{node.attr}")
+    return violations
+
+
+def find_real_engine_hardcoded_wakeup_violations(
+    source: str,
+    *,
+    filename: str = "backend/engine/real_engine.py",
+) -> list[str]:
+    """检出 `real_engine.py` 按具体玩法名硬编码唤醒解析方法或在统一唤醒汇聚中硬编码玩法分支的违例。"""
+    tree = ast.parse(source, filename=filename)
+    violations: list[str] = []
+
+    def _is_hardcoded_wakeup_def(name: str) -> bool:
+        if name == "_resolve_farm_wake_context":
+            return True
+        if name.startswith("_resolve_") and (
+            "_earliest_" in name and name.endswith("_ms")
+        ):
+            return True
+        if name.startswith("resolve_earliest_") and name.endswith("_ms"):
+            return True
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if _is_hardcoded_wakeup_def(node.name):
+                violations.append(
+                    f"{filename}:{node.lineno}: hardcoded wakeup method {node.name}"
+                )
+            if node.name in {
+                "_compute_quiescent_cooldown_window",
+                "_resolve_independent_group_wake_ms",
+            }:
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Name) and (
+                        sub.id in REAL_ENGINE_FORBIDDEN_WAKEUP_CONSTANTS
+                        or sub.id.startswith("resolve_earliest_")
+                    ):
+                        violations.append(
+                            f"{filename}:{sub.lineno} ({node.name}): forbidden wakeup ref {sub.id}"
+                        )
+                    elif isinstance(sub, ast.Attribute) and (
+                        _is_hardcoded_wakeup_def(sub.attr)
+                        or sub.attr.startswith("resolve_earliest_")
+                    ):
+                        violations.append(
+                            f"{filename}:{sub.lineno} ({node.name}): forbidden wakeup call .{sub.attr}"
+                        )
+                    elif (
+                        isinstance(sub, ast.Constant)
+                        and isinstance(sub.value, str)
+                        and sub.value in REAL_ENGINE_FORBIDDEN_WAKEUP_MODULE_LITERALS
+                    ):
+                        violations.append(
+                            f"{filename}:{sub.lineno} ({node.name}): hardcoded module id {sub.value!r}"
+                        )
+    return violations
+
+
 # ---------------------------------------------------------------------------
 # 1. 规则自测：合成违例必须被 AST 守护精准拦截（杜绝假绿）
 # ---------------------------------------------------------------------------
@@ -442,6 +579,40 @@ def test_layered_ast_guards_catch_synthetic_violations_across_all_rules() -> Non
         )
         == 2
     )
+
+    # Rule 7: retired three_module_loop symbols & real_engine hardcoded wakeup branches
+    retired_bad = "\n".join(
+        [
+            "from backend.engine.three_module_loop import build_three_module_loop_policy",
+            "cfg = RealSchedulerConfig.for_three_module_loop()",
+            "def for_three_module_loop():",
+            "    return compute_shortest_production_wake_at_ms()",
+        ]
+    )
+    retired_hits = find_retired_three_module_symbol_violations(
+        retired_bad,
+        filename="backend/engine/sample.py",
+    )
+    assert len(retired_hits) >= 4, f"Expected >=4 retired symbol hits, got: {retired_hits}"
+
+    engine_wakeup_bad = "\n".join(
+        [
+            "class FakeEngine:",
+            "    def _resolve_radar_earliest_due_ms(self, session, *, now_ms):",
+            "        return None",
+            "    def _resolve_independent_group_wake_ms(self, session, gid, ctx, now_ms):",
+            "        if gid == FARM_LOOP_GROUP_ID or gid == 'island.factory':",
+            "            return self._resolve_radar_earliest_due_ms(session, now_ms=now_ms)",
+            "        return (now_ms, 'fallback_5m')",
+            "    def _compute_quiescent_cooldown_window(self, session, *, now_ms):",
+            "        return resolve_earliest_museum_due_ms(None)",
+        ]
+    )
+    engine_hits = find_real_engine_hardcoded_wakeup_violations(
+        engine_wakeup_bad,
+        filename="backend/engine/real_engine.py",
+    )
+    assert len(engine_hits) == 5, f"Expected 5 hardcoded engine wakeup hits, got: {engine_hits}"
 
 
 # ---------------------------------------------------------------------------
@@ -667,4 +838,35 @@ def test_rewarded_ad_recheck_due_at_ms_has_single_authoritative_implementation()
     ]
     assert ledger_defs == ["read_ad_recheck_due_at_ms"], (
         f"rewarded_ad_ledger.py 应仅保留唯一的 read_ad_recheck_due_at_ms 定义，实际：{ledger_defs}"
+    )
+
+
+def test_three_module_loop_retired_and_real_engine_zero_hardcoded_wakeups() -> None:
+    """#345 Contract 守护：`three_module_loop.py` 已物理删除、全仓 `backend/` 零残留、引擎零硬编码玩法唤醒分支。"""
+    assert not (ENGINE_ROOT / "three_module_loop.py").exists(), (
+        "backend/engine/three_module_loop.py 必须彻底物理删除（零兼容壳）"
+    )
+
+    backend_retired_hits: list[str] = []
+    for py_path in sorted((REPO_ROOT / "backend").rglob("*.py")):
+        rel = py_path.relative_to(REPO_ROOT).as_posix()
+        backend_retired_hits.extend(
+            find_retired_three_module_symbol_violations(
+                py_path.read_text(encoding="utf-8"),
+                filename=rel,
+            )
+        )
+    assert backend_retired_hits == [], (
+        "backend/ 仍残留历史 three_module_loop / for_three_module_loop 符号：\n"
+        + "\n".join(backend_retired_hits)
+    )
+
+    real_engine_path = ENGINE_ROOT / "real_engine.py"
+    engine_hits = find_real_engine_hardcoded_wakeup_violations(
+        real_engine_path.read_text(encoding="utf-8"),
+        filename=real_engine_path.relative_to(REPO_ROOT).as_posix(),
+    )
+    assert engine_hits == [], (
+        "backend/engine/real_engine.py 严禁按具体玩法名硬编码单模块唤醒解析分支：\n"
+        + "\n".join(engine_hits)
     )

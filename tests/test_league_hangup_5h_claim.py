@@ -51,25 +51,33 @@ from backend.engine.modules.battle.league import (
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
+from backend.engine.core.contracts import (
+    WakeupCandidate,
+    WakeupQueryView,
+    select_earliest_wakeup,
+)
+from backend.engine.core.loop_policy import (
+    ANTIQUE_CORE_ALLOWED_MODULE_IDS,
     ARENA_ALLOWED_MODULE_IDS,
+    BUILDING_BUBBLES_ALLOWED_TASK_IDS,
     CITY_WAR_ALLOWED_MODULE_IDS,
+    CORE_ECONOMY_ALLOWED_MODULE_IDS,
+    DAILY_TASKS_ALLOWED_TASK_IDS,
+    EQUIP_ALLOWED_MODULE_IDS,
     FLOATER_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
     HERO_GROWTH_ALLOWED_MODULE_IDS,
     HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
-    EQUIP_ALLOWED_MODULE_IDS,
-    PET_BREED_ALLOWED_MODULE_IDS,
-    TREASURE_LOOT_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
+    ORDER_MODULES_ALLOWED_MODULE_IDS,
+    PET_BREED_ALLOWED_MODULE_IDS,
     RADAR_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
     STAGE_AFK_ALLOWED_TASK_IDS,
-    THREE_MODULE_ALLOWED_MODULE_IDS,
+    TREASURE_LOOT_ALLOWED_MODULE_IDS,
+    TRIAL_ALLOWED_MODULE_IDS,
     build_single_module_loop_policy,
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_league_hangup_due_ms,
 )
 from backend.store.database import StateStore
 from backend.vision.calibration import DEFAULT_CALIBRATION
@@ -468,16 +476,8 @@ def test_app_default_single_module_policy_allows_battle_league_and_marks_partial
     assert isinstance(real_eng, RealExecutionEngine)
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
-    from backend.engine.three_module_loop import (
-        ANTIQUE_CORE_ALLOWED_MODULE_IDS,
-        BUILDING_BUBBLES_ALLOWED_TASK_IDS,
-        DAILY_TASKS_ALLOWED_TASK_IDS,
-        ORDER_MODULES_ALLOWED_MODULE_IDS,
-        TRIAL_ALLOWED_MODULE_IDS,
-    )
-
     assert policy.allowed_module_ids == (
-        *THREE_MODULE_ALLOWED_MODULE_IDS,
+        *CORE_ECONOMY_ALLOWED_MODULE_IDS,
         *REWARDED_AD_ALLOWED_MODULE_IDS,
         *MUSEUM_ALLOWED_MODULE_IDS,
         *EQUIP_ALLOWED_MODULE_IDS,
@@ -508,7 +508,7 @@ def test_app_default_single_module_policy_allows_battle_league_and_marks_partial
 
     pure_cfg = RealSchedulerConfig.for_single_module_loop()
     assert pure_cfg.cycle_loop_policy is not None
-    assert pure_cfg.cycle_loop_policy.allowed_module_ids == THREE_MODULE_ALLOWED_MODULE_IDS
+    assert pure_cfg.cycle_loop_policy.allowed_module_ids == CORE_ECONOMY_ALLOWED_MODULE_IDS
     assert LEAGUE_MODULE_ID not in pure_cfg.cycle_loop_policy.allowed_module_ids
 
 
@@ -567,15 +567,10 @@ def test_league_hangup_eligibility_waits_while_cooldown_active() -> None:
         "moduleCooldowns": {LEAGUE_MODULE_ID: {LEAGUE_HANGUP_COOLDOWN_KEY: due_ms}},
     }
     assert read_league_hangup_next_due_ms(stale_rt) == due_ms
-    assert (
-        resolve_earliest_league_hangup_due_ms(
-            None,
-            runtime_state=stale_rt,
-            desired_config=cfg,
-            now_ms=now_ms,
-        )
-        == due_ms
+    cand_stale = task.resolve_next_wakeup(
+        WakeupQueryView(now_ms=now_ms, runtime_state=stale_rt, desired_config=cfg)
     )
+    assert cand_stale is not None and cand_stale.wake_at_ms == due_ms
 
 
 # ---------------------------------------------------------------------------
@@ -760,47 +755,51 @@ def test_league_hangup_wakeup_candidate_integrated_with_min_and_isolated() -> No
     now_ms = 1_781_500_000_000
     league_due = now_ms + 90_000
     factory_due = now_ms + 600_000
-
-    wake_ms, source = compute_shortest_production_wake_at_ms(
-        now_ms=now_ms,
-        earliest_production_ms=factory_due,
-        earliest_league_hangup_ms=league_due,
-    )
-    assert wake_ms == league_due
-    assert source == "league_hangup_due"
+    league_mod = BattleLeagueModule()
 
     rt_state = {"cooldowns": {LEAGUE_HANGUP_COOLDOWN_FULL_KEY: league_due}}
-    assert (
-        resolve_earliest_league_hangup_due_ms(
-            None,
+    cand_on = league_mod.resolve_next_wakeup(
+        WakeupQueryView(
+            now_ms=now_ms,
             runtime_state=rt_state,
             desired_config=_build_league_config(enabled=True, hangup_reward=True),
-            now_ms=now_ms,
         )
-        == league_due
     )
+    assert cand_on is not None and cand_on.wake_at_ms == league_due
+    winner = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=factory_due, source="factory_shortest"),
+            cand_on,
+        ]
+    )
+    assert winner is not None
+    assert winner.wake_at_ms == league_due
+    assert winner.source == "league_hangup_due"
+
     assert (
-        resolve_earliest_league_hangup_due_ms(
-            None,
-            runtime_state=rt_state,
-            desired_config=_build_league_config(enabled=False, hangup_reward=True),
-            now_ms=now_ms,
+        league_mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                runtime_state=rt_state,
+                desired_config=_build_league_config(enabled=False, hangup_reward=True),
+            )
         )
         is None
     )
     assert (
-        resolve_earliest_league_hangup_due_ms(
-            None,
-            runtime_state=rt_state,
-            desired_config=_build_league_config(enabled=True, hangup_reward=False),
-            now_ms=now_ms,
+        league_mod.resolve_next_wakeup(
+            WakeupQueryView(
+                now_ms=now_ms,
+                runtime_state=rt_state,
+                desired_config=_build_league_config(enabled=True, hangup_reward=False),
+            )
         )
         is None
     )
 
 
 def test_real_engine_league_wakeup_respects_policy_paused_and_degraded(tmp_path: Path) -> None:
-    """`RealExecutionEngine._resolve_league_hangup_earliest_due_ms` 遵守策略白名单、暂停列表与降级状态。"""
+    """`RealExecutionEngine` 统一唤醒汇聚遵守策略白名单、暂停列表与降级状态。"""
     cfg_on = _build_league_config(enabled=True, hangup_reward=True)
     store_db = StateStore(db_path=tmp_path / "league_wake.db")
     account_id = _create_test_account(store_db, "唤醒隔离号", cfg_on)
@@ -841,13 +840,18 @@ def test_real_engine_league_wakeup_respects_policy_paused_and_degraded(tmp_path:
             self.desired_config = ctx.desired_config
             self.safety = _FakeSafety(degraded)
 
-    assert (
-        eng_allowed._resolve_league_hangup_earliest_due_ms(
-            _FakeSession(ctx_on),  # type: ignore[arg-type]
-            now_ms=now_ms,
-        )
-        == league_due
-    )
+    def _collect_hangup_wake(eng: RealExecutionEngine, sess: Any) -> int | None:
+        cands = [
+            c
+            for c in eng._collect_registered_module_wakeups(
+                sess, now_ms=now_ms, independent_module_loops=True
+            )
+            if c.task_id == LEAGUE_HANGUP_TASK_ID
+        ]
+        winner = select_earliest_wakeup(cands)
+        return winner.wake_at_ms if winner is not None else None
+
+    assert _collect_hangup_wake(eng_allowed, _FakeSession(ctx_on)) == league_due
 
     ctx_paused = CycleContext(
         account_id=account_id,
@@ -863,32 +867,14 @@ def test_real_engine_league_wakeup_respects_policy_paused_and_degraded(tmp_path:
         day_key="2026-12-20",
         fact_store=FactStore(),
     )
-    assert (
-        eng_allowed._resolve_league_hangup_earliest_due_ms(
-            _FakeSession(ctx_paused),  # type: ignore[arg-type]
-            now_ms=now_ms,
-        )
-        is None
-    )
-    assert (
-        eng_allowed._resolve_league_hangup_earliest_due_ms(
-            _FakeSession(ctx_on, degraded=True),  # type: ignore[arg-type]
-            now_ms=now_ms,
-        )
-        is None
-    )
+    assert _collect_hangup_wake(eng_allowed, _FakeSession(ctx_paused)) is None
+    assert _collect_hangup_wake(eng_allowed, _FakeSession(ctx_on, degraded=True)) is None
 
     eng_pure = RealExecutionEngine(
         sink=EngineSink(store_db),
         scheduler_config=RealSchedulerConfig.for_single_module_loop(include_league=False),
     )
-    assert (
-        eng_pure._resolve_league_hangup_earliest_due_ms(
-            _FakeSession(ctx_on),  # type: ignore[arg-type]
-            now_ms=now_ms,
-        )
-        is None
-    )
+    assert _collect_hangup_wake(eng_pure, _FakeSession(ctx_on)) is None
 
 
 # ---------------------------------------------------------------------------

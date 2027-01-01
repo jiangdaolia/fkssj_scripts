@@ -57,9 +57,10 @@ from backend.engine.modules.hero.star_up import (
 from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.protocol import EngineSink
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.three_module_loop import (
-    compute_shortest_production_wake_at_ms,
-    resolve_earliest_hero_growth_due_ms,
+from backend.engine.core.contracts import (
+    WakeupCandidate,
+    WakeupQueryView,
+    select_earliest_wakeup,
 )
 from backend.store.database import StateStore
 from backend.vision.calibration import DEFAULT_CALIBRATION, REF_WIN_H, REF_WIN_W
@@ -653,30 +654,31 @@ def test_hero_growth_shortest_wakeup_takes_min_across_wait_sources() -> None:
             }
         },
     }
-    hero_due = resolve_earliest_hero_growth_due_ms(
-        None,
-        runtime_state={},
-        desired_config=cfg,
-        now_ms=sat_22,
+    hero_cand = HeroGrowthModule().resolve_next_wakeup(
+        WakeupQueryView(now_ms=sat_22, runtime_state={}, desired_config=cfg)
     )
-    assert hero_due == sun_08
+    assert hero_cand is not None and hero_cand.wake_at_ms == sun_08
 
     # 若工厂在 20 分钟后完工（早于周日 08:00），全局取 min -> 工厂；若工厂更晚则取 hero_growth_due
-    wake_fac, src_fac = compute_shortest_production_wake_at_ms(
-        now_ms=sat_22,
-        earliest_production_ms=sat_22 + 20 * 60_000,
-        earliest_hero_growth_ms=hero_due,
+    winner_fac = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=sat_22 + 20 * 60_000, source="factory_shortest"),
+            hero_cand,
+        ]
     )
-    assert wake_fac == sat_22 + 20 * 60_000
-    assert src_fac == "factory_shortest"
+    assert winner_fac is not None
+    assert winner_fac.wake_at_ms == sat_22 + 20 * 60_000
+    assert winner_fac.source == "factory_shortest"
 
-    wake_hero, src_hero = compute_shortest_production_wake_at_ms(
-        now_ms=sat_22,
-        earliest_production_ms=sat_22 + 18 * 3600_000,
-        earliest_hero_growth_ms=hero_due,
+    winner_hero = select_earliest_wakeup(
+        [
+            WakeupCandidate(wake_at_ms=sat_22 + 18 * 3600_000, source="factory_shortest"),
+            hero_cand,
+        ]
     )
-    assert wake_hero == sun_08
-    assert src_hero == "hero_growth_due"
+    assert winner_hero is not None
+    assert winner_hero.wake_at_ms == sun_08
+    assert winner_hero.source == "hero_growth_due"
 
 
 def test_real_engine_non_quiescent_branch_includes_hero_growth_earliest_due_ms(
