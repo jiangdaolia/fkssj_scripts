@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
-from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.shared.time_utils import (
+    format_duration_hhmmss,
+    format_shanghai_hhmmss,
+)
 from backend.engine.modules.island._museum_vision import (
     MUSEUM_COOLDOWN_KEY,
     MUSEUM_FACTOR_HOURS,
@@ -24,23 +26,8 @@ def _format_retry_desc(
     next_due_ms: int | None, *, fallback_reason: str, wait_minutes: int
 ) -> str:
     if next_due_ms:
-        return f"下次检查 {_format_hhmmss(next_due_ms)}"
+        return f"下次检查 {format_shanghai_hhmmss(next_due_ms)}"
     return fallback_reason or f"等待 {wait_minutes} 分钟后重试"
-
-
-def _format_hhmmss(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
-
-
-def _format_remaining(remaining_s: int | None) -> str:
-    if remaining_s is None or remaining_s <= 0:
-        return "--"
-    hours, rem = divmod(int(remaining_s), 3600)
-    minutes, seconds = divmod(rem, 60)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 def build_museum_card(
@@ -112,7 +99,7 @@ def build_museum_card(
                 "ts": now_ms,
                 "status": "waiting" if in_cooldown else "info",
                 "title": (
-                    f"探索中，下次检查 {_format_hhmmss(next_due_ms)}"
+                    f"探索中，下次检查 {format_shanghai_hhmmss(next_due_ms)}"
                     if in_cooldown
                     else "等待本轮进入博物馆巡检探宝小队"
                 ),
@@ -121,13 +108,13 @@ def build_museum_card(
             header_stats=[
                 {
                     "label": "下次检查",
-                    "value": _format_hhmmss(next_due_ms) if in_cooldown else "待巡检",
+                    "value": format_shanghai_hhmmss(next_due_ms) if in_cooldown else "待巡检",
                     "color": "blue" if in_cooldown else "gray",
                 },
             ],
             kv_list=[
                 {"label": "循环周期", "value": f"{cycle_hours} 小时 / 返航倒计时驱动"},
-                {"label": "下次检查", "value": _format_hhmmss(next_due_ms)},
+                {"label": "下次检查", "value": format_shanghai_hhmmss(next_due_ms)},
             ],
             overview={
                 "schemaVersion": 1,
@@ -159,13 +146,13 @@ def build_museum_card(
         title = f"博物馆探宝：领奖 {result.claimed_count} 队，派遣 {result.dispatched_count} 队"
         desc = (
             (
-                f"存在物资不足订单，按最早返航将于 {_format_hhmmss(next_due_ms)}（约 {effective_wait_minutes} 分钟后）再次巡检"
+                f"存在物资不足订单，按最早返航将于 {format_shanghai_hhmmss(next_due_ms)}（约 {effective_wait_minutes} 分钟后）再次巡检"
                 if truncated_by_return
-                else f"存在物资不足订单，将于 {_format_hhmmss(next_due_ms)}（{effective_wait_minutes} 分钟后）再次巡检"
+                else f"存在物资不足订单，将于 {format_shanghai_hhmmss(next_due_ms)}（{effective_wait_minutes} 分钟后）再次巡检"
             )
             if result.has_unmet_order and next_due_ms
             else (
-                f"探索中 {result.exploring_count} 队 · 下次检查 {_format_hhmmss(next_due_ms)}"
+                f"探索中 {result.exploring_count} 队 · 下次检查 {format_shanghai_hhmmss(next_due_ms)}"
                 if next_due_ms
                 else f"探索中 {result.exploring_count} 队"
             )
@@ -193,12 +180,12 @@ def build_museum_card(
     else:
         status = "info"
         title = (
-            f"探索队均在途中（最短剩余 {_format_remaining(result.min_remaining_s)}）"
+            f"探索队均在途中（最短剩余 {format_duration_hhmmss(result.min_remaining_s)}）"
             if result.exploring_count > 0
             else "探宝界面已验真，当前无可领/可派小队"
         )
         desc = (
-            f"下次检查 {_format_hhmmss(next_due_ms)}"
+            f"下次检查 {format_shanghai_hhmmss(next_due_ms)}"
             if next_due_ms
             else (result.skipped_reason or "等待下一轮检查")
         )
@@ -247,14 +234,14 @@ def build_museum_card(
             {"label": "本轮领奖", "value": result.claimed_count, "color": "green" if result.claimed_count > 0 else "gray"},
             {"label": "本轮派遣", "value": result.dispatched_count, "color": "blue" if result.dispatched_count > 0 else "gray"},
             {"label": "探索中", "value": result.exploring_count, "color": "blue" if result.exploring_count > 0 else "gray"},
-            {"label": "下次检查", "value": _format_hhmmss(next_due_ms)},
+            {"label": "下次检查", "value": format_shanghai_hhmmss(next_due_ms)},
         ],
         kv_list=[
             {"label": "本轮领奖", "value": f"{result.claimed_count} 队"},
             {"label": "本轮派遣", "value": f"{result.dispatched_count} 队"},
             {"label": "探索中队列", "value": f"{result.exploring_count} 队"},
-            {"label": "最短剩余", "value": _format_remaining(result.min_remaining_s)},
-            {"label": "下次检查", "value": _format_hhmmss(next_due_ms)},
+            {"label": "最短剩余", "value": format_duration_hhmmss(result.min_remaining_s)},
+            {"label": "下次检查", "value": format_shanghai_hhmmss(next_due_ms)},
         ],
         overview={
             "schemaVersion": 1,

@@ -33,11 +33,14 @@ def test_shanghai_day_and_hour_formatting_boundaries() -> None:
     assert time_utils.shanghai_hour_key(ts) == 2026122723
     assert time_utils.format_shanghai_hhmm(ts) == "23:59"
     assert time_utils.format_shanghai_hhmmss(ts) == "23:59:55"
+    assert time_utils.format_shanghai_md_hhmm(ts) == "12-27 23:59"
     assert time_utils.format_shanghai_datetime(ts) == "2026/12/27 23:59:55"
 
     assert time_utils.format_shanghai_hhmm(None) == "--"
     assert time_utils.format_shanghai_hhmm(0) == "--"
     assert time_utils.format_shanghai_hhmmss(-1) == "--"
+    assert time_utils.format_shanghai_md_hhmm(None) == "--"
+    assert time_utils.format_shanghai_md_hhmm(0) == "--"
     assert time_utils.format_shanghai_datetime(None) == "--"
 
     with pytest.raises(ValueError):
@@ -248,3 +251,17 @@ def test_is_point_clear_of_forbidden_zones_and_persist_template_gate(tmp_path: P
     assert vision_io.should_persist_learned_item_template(ctx, isolated_store) is True  # type: ignore[arg-type]
     ctx.dry_run = True
     assert vision_io.should_persist_learned_item_template(ctx, isolated_store) is False  # type: ignore[arg-type]
+
+
+def test_sync_runtime_state_to_ctx_mirrors_wrapped_legacy_context() -> None:
+    legacy = SimpleNamespace(runtime_state={"old": 1})
+    ctx = SimpleNamespace(
+        runtime_state={"old": 1},
+        as_legacy_cycle_context=lambda: legacy,
+    )
+    payload = {"cooldowns": {"island.farm:nextWakeAt": 12345}}
+    vision_io.sync_runtime_state_to_ctx(ctx, payload)  # type: ignore[arg-type]
+    assert ctx.runtime_state == payload
+    assert legacy.runtime_state == payload
+    assert ctx.runtime_state is not payload
+    assert legacy.runtime_state is not ctx.runtime_state

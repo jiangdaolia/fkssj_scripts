@@ -43,7 +43,7 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.weekly_policy import (
     WeeklyGatingDecision,
     evaluate_weekly_gating,
     format_weekly_score_display,
@@ -98,14 +98,11 @@ from backend.engine.modules.island._pet_card import (
     PET_CARD_NAME,
     build_pet_breed_card,
 )
-from backend.engine.modules.island._supply_helpers import (
-    _STAGE1_CAMERA_RESET_KEY,
-    live_now_ms,
-)
-from backend.engine.modules.island._vision_helpers import (
-    RED_BACK_PT,
+from backend.engine.modules.island._supply_helpers import _STAGE1_CAMERA_RESET_KEY
+from backend.engine.shared.navigation import dismiss_and_withdraw_to_clean_hud
+from backend.engine.shared.time_utils import live_now_ms
+from backend.engine.shared.vision_io import (
     capture_frame,
-    is_clean_hud_frame,
     ocr_roi,
     post_click_settle_s,
     raise_if_interrupted,
@@ -120,16 +117,6 @@ _ENTRY_OBS_KEY = "island.pet.breed:_entry_obs"
 _ENTRY_WEEKLY_SUPPRESSED_KEY = "island.pet.breed:_weekly_suppressed"
 _MAX_RECENT_OPS = 10
 _MAX_BREED_SLOTS_PER_RUN = 3
-
-
-def _has_red_back_button(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
-    ports = getattr(ctx, "ports", None)
-    if ports is None:
-        return False
-    try:
-        return bool(ports.vision.check_clean_hud(frame.frame_bgr).has_red_back_button)
-    except RuntimeError:
-        return False
 
 
 def _pet_cfg_slice(cfg_source: Any) -> Mapping[str, Any]:
@@ -1235,26 +1222,18 @@ class IslandPetBreedTask(BaseAutonomousTask):
         _ = (reason, session)
         wait_s = post_click_settle_s(ctx)
         settle = max(0.6, wait_s) if wait_s > 0.0 else wait_s
-        for step in range(4):
-            frame = capture_frame(ctx)
-            if is_clean_hud_frame(ctx, frame):
-                return
-            if _has_red_back_button(ctx, frame):
-                safe_click(
-                    ctx,
-                    RED_BACK_PT[0],
-                    RED_BACK_PT[1],
-                    label=f"pet_breed:withdraw_red_back_{step + 1}",
-                    settle_s=settle,
-                )
-            else:
-                safe_click(
-                    ctx,
-                    PET_REWARD_DISMISS_PT[0],
-                    PET_REWARD_DISMISS_PT[1],
-                    label=f"pet_breed:withdraw_dismiss_{step + 1}",
-                    settle_s=settle,
-                )
+        dismiss_and_withdraw_to_clean_hud(
+            ctx,
+            label_prefix="pet_breed:withdraw",
+            dismiss_pt=PET_REWARD_DISMISS_PT,
+            max_steps=4,
+            safe_radius_px=None,
+            settle_s=settle,
+            back_label_suffix="red_back",
+            dismiss_label_suffix="dismiss",
+            step_index_base=1,
+            verify_final_frame=False,
+        )
 
     def build_event(
         self,

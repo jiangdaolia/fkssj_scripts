@@ -26,7 +26,7 @@ from backend.engine.modules.island._farm_vision import (
     FARM_PLOTS_PER_COLUMN,
     has_locked_plot_cost_capsules,
 )
-from backend.engine.modules.island._supply_helpers import raise_if_interrupted
+from backend.engine.shared.vision_io import raise_if_interrupted
 from backend.vision.ports import CapturedFrame
 
 PlotStatus = Literal[

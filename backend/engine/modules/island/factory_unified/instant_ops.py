@@ -32,13 +32,13 @@ from backend.engine.modules.island._factory_stock_scan import (
     scan_factory_green_cells_with_badge_digits,
     sync_detail_card_truth,
 )
-from backend.engine.modules.island._supply_helpers import (
+from backend.engine.shared.time_utils import parse_named_counts
+from backend.engine.shared.vision_io import (
     capture_frame,
     ocr_roi,
-    parse_named_counts,
     raise_if_interrupted,
 )
-from backend.engine.modules.island._vision_helpers import sleep_preemptible
+from backend.engine.shared.vision_io import sleep_preemptible
 from backend.engine.modules.island.factory_unified.click_ops import (
     _FactoryRingNavigator,
     _expand_queue_slots,

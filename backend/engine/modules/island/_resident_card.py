@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import CardContribution
-from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.activity.weekly_policy import read_module_cooldown_ms
+from backend.engine.shared.time_utils import (
+    format_shanghai_hhmmss,
+    normalize_shanghai_day_token,
+)
+from backend.engine.shared.vision_io import sync_runtime_state_to_ctx
+from backend.engine.shared.weekly_policy import read_module_cooldown_ms
 from backend.engine.pipeline_types import ResidentFulfillmentResult, ResidentOrderRecord
 from backend.engine.scheduling_projector import (
     DEFAULT_RESIDENT_NATIVE_DAILY_CAP,
@@ -25,52 +28,12 @@ RESIDENT_RUNTIME_SNAPSHOT_KEY = "residentCooldownSnapshot"
 _UNSET: Any = object()
 
 
-def _sync_runtime_state(
-    ctx: TaskExecutionContext | CycleContext,
-    rt: dict[str, Any],
-) -> None:
-    """将更新后的 `runtime_state` 同步写入当前上下文与旧 `CycleContext` 镜像。"""
-    ctx.runtime_state = rt
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(rt)
-
-
 def _encode_day_key_int(day_key: str) -> int | None:
     """将 `YYYY-MM-DD` 转为与 `cooldowns_json` 整型契约兼容的正整数 `YYYYMMDD`。"""
     digits = "".join(ch for ch in str(day_key or "") if ch.isdigit())
     if len(digits) != 8:
         return None
     return int(digits)
-
-
-def _normalize_day_token(raw: Any) -> str | None:
-    """将整型 `YYYYMMDD` 或字符串 `'YYYY-MM-DD'` 统一归一化为 `'YYYY-MM-DD'`。"""
-    if isinstance(raw, bool) or raw is None:
-        return None
-    if isinstance(raw, int):
-        s = str(raw)
-        if len(s) == 8:
-            return f"{s[0:4]}-{s[4:6]}-{s[6:8]}"
-        return None
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        if len(cleaned) == 10 and cleaned[4] == "-" and cleaned[7] == "-":
-            return cleaned
-        if len(cleaned) == 8 and cleaned.isdigit():
-            return f"{cleaned[0:4]}-{cleaned[4:6]}-{cleaned[6:8]}"
-    return None
-
-
-def _format_hhmmss(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
 
 
 def _parse_stage_progress_pair(raw: Any) -> tuple[int, int] | None:
@@ -102,13 +65,13 @@ def is_resident_final_reward_pending(
     """判断当日 40/40 最终里程碑外卖袋是否仍待补领（同时兼容持久化 `cooldowns_json` 与内存快照，跨自然日自动失效）。"""
     if not order_reward_enabled or not isinstance(runtime_state, Mapping):
         return False
-    clean_day = _normalize_day_token(day_key)
+    clean_day = normalize_shanghai_day_token(day_key)
     if not clean_day:
         return False
 
     cooldowns = runtime_state.get("cooldowns")
     if isinstance(cooldowns, Mapping):
-        stored = _normalize_day_token(
+        stored = normalize_shanghai_day_token(
             cooldowns.get(f"{module_id}:{RESIDENT_FINAL_REWARD_PENDING_DAY_KEY}")
         )
         if stored == clean_day:
@@ -118,7 +81,7 @@ def is_resident_final_reward_pending(
     if isinstance(mod_cds, Mapping):
         mod_bucket = mod_cds.get(module_id)
         if isinstance(mod_bucket, Mapping):
-            stored = _normalize_day_token(
+            stored = normalize_shanghai_day_token(
                 mod_bucket.get(RESIDENT_FINAL_REWARD_PENDING_DAY_KEY)
             )
             if stored == clean_day:
@@ -126,7 +89,7 @@ def is_resident_final_reward_pending(
 
     snap = runtime_state.get(RESIDENT_RUNTIME_SNAPSHOT_KEY)
     if isinstance(snap, Mapping):
-        if _normalize_day_token(snap.get("finalRewardPendingDay")) == clean_day:
+        if normalize_shanghai_day_token(snap.get("finalRewardPendingDay")) == clean_day:
             return True
     return False
 
@@ -155,7 +118,7 @@ def set_resident_runtime_progress_meta(
         rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = snap
     else:
         rt.pop(RESIDENT_RUNTIME_SNAPSHOT_KEY, None)
-    _sync_runtime_state(ctx, rt)
+    sync_runtime_state_to_ctx(ctx, rt)
 
 
 async def persist_resident_final_reward_pending_day(
@@ -208,7 +171,7 @@ async def persist_resident_final_reward_pending_day(
         rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = snap
     else:
         rt.pop(RESIDENT_RUNTIME_SNAPSHOT_KEY, None)
-    _sync_runtime_state(ctx, rt)
+    sync_runtime_state_to_ctx(ctx, rt)
 
 
 async def persist_resident_cooldown(
@@ -262,7 +225,7 @@ async def persist_resident_cooldown(
     if prev_snap.get("finalRewardPendingDay"):
         snap_payload["finalRewardPendingDay"] = prev_snap["finalRewardPendingDay"]
     rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = snap_payload
-    _sync_runtime_state(ctx, rt)
+    sync_runtime_state_to_ctx(ctx, rt)
 
 
 async def clear_resident_persisted_cooldown(
@@ -317,7 +280,7 @@ async def clear_resident_persisted_cooldown(
         rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = prev_snap
     else:
         rt.pop(RESIDENT_RUNTIME_SNAPSHOT_KEY, None)
-    _sync_runtime_state(ctx, rt)
+    sync_runtime_state_to_ctx(ctx, rt)
 
 
 def _format_order_entry(rec: ResidentOrderRecord) -> dict[str, Any]:
@@ -447,7 +410,7 @@ def build_resident_card(
     )
     daily_finished = today_done >= effective_daily_cap
     if next_wake_at_ms:
-        next_wake_str = _format_hhmmss(next_wake_at_ms)
+        next_wake_str = format_shanghai_hhmmss(next_wake_at_ms)
     elif daily_finished:
         next_wake_str = "明日 0 点"
     else:

@@ -20,7 +20,7 @@ from backend.engine.factory_progress_ledger import (
     estimate_queue_known_remaining_s,
     needs_daily_slot1_duration_refresh,
 )
-from backend.engine.modules.island._supply_helpers import ocr_roi
+from backend.engine.shared.vision_io import ocr_roi
 from backend.engine.modules.island.factory_unified.click_ops import (
     _FactoryRingNavigator,
     _click_and_probe_slot1_unknown,

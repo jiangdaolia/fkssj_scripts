@@ -35,8 +35,8 @@ from backend.engine.modules.island._resident_vision import (
     identify_resident_item_in_roi,
     resident_item_icon_roi,
 )
-from backend.engine.modules.island._shortage_modal import save_unknown_item_crop_best_effort
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.modals import save_unknown_item_crop_best_effort
+from backend.engine.shared.vision_io import (
     capture_frame,
     frame_mad,
     ocr_roi,

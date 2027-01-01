@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
@@ -42,8 +41,12 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.navigation import (
+    dismiss_and_withdraw_to_clean_hud,
+    has_red_back_button,
+)
+from backend.engine.shared.time_utils import format_shanghai_hhmmss, live_now_ms
+from backend.engine.shared.weekly_policy import (
     WeeklyGatingDecision,
     align_due_with_weekly_window,
     evaluate_weekly_gating,
@@ -89,11 +92,8 @@ from backend.engine.modules.island._equip_vision import (
     sync_universal_for_quality,
     update_slots_from_obs,
 )
-from backend.engine.modules.island._supply_helpers import (
-    _STAGE1_CAMERA_RESET_KEY,
-    live_now_ms,
-)
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.modules.island._supply_helpers import _STAGE1_CAMERA_RESET_KEY
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     capture_frame,
     is_clean_hud_frame,
@@ -101,6 +101,7 @@ from backend.engine.modules.island._vision_helpers import (
     raise_if_interrupted,
     safe_click,
     sleep_interruptible,
+    sync_runtime_state_to_ctx,
 )
 from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
 from backend.vision.ports import CapturedFrame
@@ -113,16 +114,6 @@ _ENTRY_WEEKLY_SUPPRESSED_KEY = "island.equip:_weekly_suppressed"
 _ENTRY_COLLECTED_COUNT_KEY = "island.equip:_collected_count"
 _ENTRY_OBS_KEY = "island.equip:_entry_obs"
 _MAX_RECENT_OPS = 10
-
-
-def _has_red_back_button(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
-    ports = getattr(ctx, "ports", None)
-    if ports is None:
-        return False
-    try:
-        return bool(ports.vision.check_clean_hud(frame.frame_bgr).has_red_back_button)
-    except RuntimeError:
-        return False
 
 
 def _equip_cfg_slice(cfg_source: Any) -> Mapping[str, Any]:
@@ -209,14 +200,7 @@ async def _persist_equip_state(
     updated_rt = dict(ctx.runtime_state)
     updated_rt["cooldowns"] = cooldowns
     updated_rt[EQUIP_RUNTIME_SNAPSHOT_KEY] = snap_dict
-    ctx.runtime_state = updated_rt
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
+    sync_runtime_state_to_ctx(ctx, updated_rt)
 
     if ctx.sink is not None and hasattr(ctx.sink, "update_module_daily_state"):
         await ctx.sink.update_module_daily_state(
@@ -268,10 +252,6 @@ def _finish_or_wait_draft(
         verified_noop=True,
         verified_noop_reason=noop_reason,
     )
-
-
-def _format_op_time(now_ms: int) -> str:
-    return datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%H:%M:%S")
 
 
 class IslandEquipForgeTask(BaseAutonomousTask):
@@ -415,7 +395,7 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                     settle_s=max(1.2, wait_s) if wait_s > 0.0 else wait_s,
                 )
                 continue
-            if not _has_red_back_button(ctx, panel_frame):
+            if not has_red_back_button(ctx, panel_frame):
                 if is_equip_level_up_overlay(ctx, panel_frame):
                     # 领奖/进场恰逢「锻造等级提升」全屏升级遮罩：点击底部安全空白收起，不重复计件
                     safe_click(
@@ -632,7 +612,7 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             recent_ops.insert(
                 0,
                 {
-                    "time": _format_op_time(now_ms),
+                    "time": format_shanghai_hhmmss(now_ms),
                     "title": "领取完工装备",
                     "gains": f"{collected_count} 件{score_note}",
                 },
@@ -1219,7 +1199,7 @@ class IslandEquipForgeTask(BaseAutonomousTask):
         recent_ops.insert(
             0,
             {
-                "time": _format_op_time(now_ms),
+                "time": format_shanghai_hhmmss(now_ms),
                 "title": f"开始锻造 {q_label}{candidate.equip_type}{univ_tag}",
                 "gains": f"剩余 {rem_s // 60} 分 {rem_s % 60} 秒{score_tag}",
             },
@@ -1298,7 +1278,7 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             else f"开始锻造 {q_label}{candidate.equip_type}{univ_tag}"
         )
         forge_desc = (
-            f"{forge_title} · 预计 {_format_op_time(next_due)} 完工"
+            f"{forge_title} · 预计 {format_shanghai_hhmmss(next_due)} 完工"
             f"（约 {rem_s // 60} 分 {rem_s % 60} 秒{score_tag}）"
         )
         return TaskExecutionDraft.completed(
@@ -1360,26 +1340,18 @@ class IslandEquipForgeTask(BaseAutonomousTask):
     ) -> None:
         _ = (reason, session)
         wait_s = post_click_settle_s(ctx)
-        for step in range(6):
-            frame = capture_frame(ctx)
-            if is_clean_hud_frame(ctx, frame):
-                return
-            if _has_red_back_button(ctx, frame):
-                safe_click(
-                    ctx,
-                    RED_BACK_PT[0],
-                    RED_BACK_PT[1],
-                    label=f"equip:withdraw_red_back_{step + 1}",
-                    settle_s=max(0.6, wait_s) if wait_s > 0.0 else wait_s,
-                )
-            else:
-                safe_click(
-                    ctx,
-                    CONGRATS_SAFE_BLANK_PT[0],
-                    CONGRATS_SAFE_BLANK_PT[1],
-                    label=f"equip:withdraw_dismiss_{step + 1}",
-                    settle_s=max(0.6, wait_s) if wait_s > 0.0 else wait_s,
-                )
+        dismiss_and_withdraw_to_clean_hud(
+            ctx,
+            label_prefix="equip:withdraw",
+            dismiss_pt=CONGRATS_SAFE_BLANK_PT,
+            max_steps=6,
+            safe_radius_px=None,
+            settle_s=max(0.6, wait_s) if wait_s > 0.0 else wait_s,
+            back_label_suffix="red_back",
+            dismiss_label_suffix="dismiss",
+            step_index_base=1,
+            verify_final_frame=False,
+        )
 
     def build_event(
         self,

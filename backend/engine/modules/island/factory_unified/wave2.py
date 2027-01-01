@@ -44,7 +44,7 @@ from backend.engine.factory_wave2_planner import (
     compute_ring_shortest_distance,
     plan_wave2_buildings,
 )
-from backend.engine.modules.island._supply_helpers import raise_if_interrupted
+from backend.engine.shared.vision_io import raise_if_interrupted
 from backend.engine.modules.island.factory_unified.click_ops import (
     _FactoryRingNavigator,
     _click_and_probe_slot1_unknown,

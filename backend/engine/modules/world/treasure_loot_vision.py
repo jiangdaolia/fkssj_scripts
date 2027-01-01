@@ -20,8 +20,11 @@ import re
 from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.island._vision_helpers import ocr_roi
+from backend.engine.shared.time_utils import (
+    SHANGHAI_TZ,
+    next_shanghai_midnight_ms as _shared_next_shanghai_midnight_ms,
+)
+from backend.engine.shared.vision_io import ocr_roi
 from backend.engine.modules.world.treasure_loot_rewards import (
     TreasureLootRewardMatcher,
     default_cargo_reward_catalog,
@@ -459,11 +462,7 @@ def parse_fleet_loot_plans(
 
 def next_shanghai_midnight_ms(now_ms: int) -> int:
     """计算下一个北京时间 00:00 + 刷新缓冲的毫秒时间戳。"""
-    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
-    next_day = (dt + timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    return int(next_day.timestamp() * 1000) + LOOT_REFRESH_BUFFER_MS
+    return _shared_next_shanghai_midnight_ms(now_ms, buffer_ms=LOOT_REFRESH_BUFFER_MS)
 
 
 def is_hour_allowed_for_plan(plan: TreasureLootFleetPlan, now_ms: int) -> bool:

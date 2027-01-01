@@ -28,16 +28,18 @@ from backend.engine.modules.island._factory_stock_scan import (
     read_detail_card_truth as _read_detail_card_truth,
     scan_factory_green_cells_with_badge_digits,
 )
-from backend.engine.modules.island._supply_helpers import (
-    capture_frame,
-    ocr_roi,
+from backend.engine.shared.time_utils import (
     parse_duration_seconds,
     parse_duration_seconds_optional,
     parse_named_counts,
+)
+from backend.engine.shared.vision_io import (
+    capture_frame,
+    ocr_roi,
     raise_if_interrupted,
     sleep_interruptible,
 )
-from backend.engine.modules.island._vision_helpers import sleep_preemptible
+from backend.engine.shared.vision_io import sleep_preemptible
 from backend.engine.recipe_dag import (
     DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS,
     RecipeNode,

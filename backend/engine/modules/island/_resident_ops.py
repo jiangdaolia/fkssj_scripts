@@ -7,9 +7,7 @@ from dataclasses import dataclass
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
-from backend.engine.modules.island._fulfillment_helpers import (
-    resolve_demand_recheck_cooldown_ms,
-)
+from backend.engine.shared.fulfillment import resolve_demand_recheck_cooldown_ms
 from backend.engine.modules.island._resident_vision import (
     RESIDENT_COOLDOWN_WAKE_BUFFER_MS,
     RESIDENT_MILESTONE_BAG_PT,
@@ -22,11 +20,9 @@ from backend.engine.modules.island._resident_vision import (
     read_resident_cooldown_remaining_s,
     read_resident_order_snapshot,
 )
-from backend.engine.modules.island._shortage_modal import (
-    dismiss_congrats_modal_if_present,
-)
-from backend.engine.modules.island._supply_helpers import live_now_ms
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.modals import dismiss_congrats_modal_if_present
+from backend.engine.shared.time_utils import live_now_ms
+from backend.engine.shared.vision_io import (
     capture_frame,
     frame_mad,
     post_click_settle_s,

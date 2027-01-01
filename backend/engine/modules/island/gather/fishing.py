@@ -25,7 +25,7 @@ from backend.engine.core.contracts import (
     TaskRole,
 )
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
-from backend.engine.modules.island._supply_helpers import (
+from backend.engine.shared.vision_io import (
     ocr_roi,
     require_ports,
 )

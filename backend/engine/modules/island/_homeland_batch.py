@@ -86,7 +86,7 @@ from backend.engine.modules.island._homeland_vision import (
     rematch_unknown_board_cells,
 )
 from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     capture_frame,
     ocr_roi,
     raise_if_interrupted,

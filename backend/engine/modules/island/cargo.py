@@ -83,9 +83,10 @@ from backend.engine.modules.island._cargo_vision import (
     is_trade_crate_checked,
     parse_shortage_modal_deficits,
 )
-from backend.engine.modules.island._shortage_modal import read_shortage_modal_deficits
-from backend.engine.modules.island._fulfillment_helpers import (
+from backend.engine.shared.modals import read_shortage_modal_deficits
+from backend.engine.shared.fulfillment import (
     build_demand_recheck_waiting_draft,
+    build_modal_table_demands,
     clear_consumer_demands,
     compute_consumer_forbidden_items,
     record_consumer_stock_spent,
@@ -93,8 +94,8 @@ from backend.engine.modules.island._fulfillment_helpers import (
     resolve_demand_table,
     set_consumer_demands,
 )
-from backend.engine.modules.island._supply_helpers import live_now_ms
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.time_utils import live_now_ms
+from backend.engine.shared.vision_io import (
     capture_frame,
     click_verified_modal_control,
     frame_mad as _frame_mad,
@@ -181,23 +182,6 @@ async def _clear_stored_berth_return_if_present(
     key = _berth_return_cooldown_key(berth_idx)
     if key in ctx.get_module_cooldowns(module_id):
         await ctx.update_module_cooldowns(module_id, {key: None})
-
-
-def _build_trade_modal_table_demands(
-    ctx: TaskExecutionContext,
-    deficits: Mapping[str, int],
-) -> dict[str, int]:
-    """贸易一键装货缺货弹窗过渡口径：已知物理库存时按 `stock + deficit` 折算总需量，未知则写 `deficit`。"""
-    stock_map = ctx.ledger.stock if ctx.ledger is not None else {}
-    totals: dict[str, int] = {}
-    for raw_item, raw_def in deficits.items():
-        item = str(raw_item or "").strip()
-        deficit_qty = max(0, int(raw_def))
-        if not item or deficit_qty <= 0:
-            continue
-        known_stock = max(0, int(stock_map.get(item, 0) or 0))
-        totals[item] = known_stock + deficit_qty if known_stock > 0 else deficit_qty
-    return totals
 
 
 def _earliest_returning_arrival_ms(
@@ -648,7 +632,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             deficits, invalid_rows, latest_frame = _parse_and_close_shortage(post_frame, "p1")
             remaining_missing = max(0, 4 - len(before_checked))
             if deficits:
-                table_demands = _build_trade_modal_table_demands(ctx, deficits)
+                table_demands = build_modal_table_demands(ctx, deficits)
                 set_consumer_demands(
                     ctx,
                     berth_tid,
@@ -893,7 +877,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                     record_consumer_stock_spent(ctx, "trade", item_name, int(prev_qty))
 
         if deficits:
-            table_demands = _build_trade_modal_table_demands(ctx, deficits)
+            table_demands = build_modal_table_demands(ctx, deficits)
             set_consumer_demands(
                 ctx,
                 berth_tid,

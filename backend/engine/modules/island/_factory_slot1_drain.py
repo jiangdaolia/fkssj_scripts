@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from backend.engine.factory_progress_ledger import needs_instant_probe
-from backend.engine.modules.island._vision_helpers import sleep_preemptible
+from backend.engine.shared.vision_io import sleep_preemptible
 from backend.engine.recipe_dag import DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS
 from backend.vision.ports import CapturedFrame
 

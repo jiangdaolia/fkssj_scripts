@@ -29,7 +29,7 @@ from backend.engine.modules.island._supply_helpers import (
     invalidate_stage1_camera_reset,
     reset_stage1_equip_camera,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     SAFE_MODAL_DISMISS_PT,
     capture_frame,

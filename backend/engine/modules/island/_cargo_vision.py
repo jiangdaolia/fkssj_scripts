@@ -13,12 +13,12 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
-from backend.engine.modules.island._shortage_modal import (
+from backend.engine.shared.modals import (
     CONGRATS_DISMISS_PT as TRADE_CONGRATS_DISMISS_PT,
     CONGRATS_HINT_ROI as TRADE_CONGRATS_HINT_ROI,
     CONGRATS_TITLE_ROI as TRADE_CONGRATS_TITLE_ROI,
     SHORTAGE_LIST_ROI as TRADE_SHORTAGE_LIST_ROI,
-    _SHORTAGE_TRAD_TO_SIMP,
+    SHORTAGE_TRAD_TO_SIMP,
     close_shortage_modal_verified as _shared_close_shortage_modal_verified,
     dismiss_congrats_modal_if_present as _shared_dismiss_congrats_modal_if_present,
     is_congrats_modal as _shared_is_congrats_modal,
@@ -26,9 +26,9 @@ from backend.engine.modules.island._shortage_modal import (
     parse_shortage_modal_deficits,
     save_unknown_item_crop_best_effort as _save_unknown_item_crop_best_effort,
 )
-from backend.engine.modules.island._supply_helpers import parse_duration_seconds
-from backend.engine.modules.island._vision_helpers import (
-    dismiss_shortage_modal_if_present,
+from backend.engine.shared.time_utils import parse_duration_seconds
+from backend.engine.shared.modals import dismiss_shortage_modal_if_present
+from backend.engine.shared.vision_io import (
     ocr_roi,
     post_click_settle_s as _settle_s,
 )
@@ -257,7 +257,7 @@ def _parse_trade_crate_card(
         if frac is not None:
             owned, need = frac
         elif not item_name and "需要" not in txt:
-            item_name = re.sub(r"[\s:：]+", "", txt).translate(_SHORTAGE_TRAD_TO_SIMP)
+            item_name = re.sub(r"[\s:：]+", "", txt).translate(SHORTAGE_TRAD_TO_SIMP)
     return item_name, owned, need
 
 

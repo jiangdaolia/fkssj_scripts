@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.vision_io import (
     capture_frame,
     ocr_roi,
     safe_click,

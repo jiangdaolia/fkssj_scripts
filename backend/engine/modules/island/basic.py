@@ -36,19 +36,21 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.core.fact_store import FACT_HUD_TOP_BAR
-from backend.engine.mock_engine import (
+from backend.engine.shared.time_utils import (
     SHANGHAI_TZ,
-    _parse_hhmm_to_minutes,
     format_shanghai_day,
+    parse_hhmm_to_minutes as _parse_hhmm_to_minutes,
 )
-from backend.engine.modules.island._supply_helpers import (
+from backend.engine.shared.time_utils import (
+    format_shanghai_hhmmss,
+    live_now_ms,
+    parse_duration_seconds,
+)
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     SAFE_MODAL_DISMISS_PT,
     capture_frame,
-    format_shanghai_hhmmss,
-    live_now_ms,
     ocr_roi,
-    parse_duration_seconds,
     raise_if_interrupted,
     require_ports,
     safe_click,

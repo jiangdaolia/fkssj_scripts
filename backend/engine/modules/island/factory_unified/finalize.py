@@ -17,7 +17,7 @@ from backend.engine.factory_progress_bridge import persist_factory_progress_stat
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
 )
-from backend.engine.modules.island._supply_helpers import live_now_ms
+from backend.engine.shared.time_utils import live_now_ms
 from backend.engine.modules.island.factory_unified.click_ops import (
     _FactoryRingNavigator,
 )

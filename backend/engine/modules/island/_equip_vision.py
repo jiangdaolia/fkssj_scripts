@@ -21,7 +21,7 @@ import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.modules.island._supply_helpers import EQUIP_SHORTCUT_PT
-from backend.engine.modules.island._vision_helpers import ocr_roi
+from backend.engine.shared.vision_io import ocr_roi
 from backend.vision.hud_gate import MODAL_UPPER_HEADER_ROI
 from backend.vision.ports import CapturedFrame, OcrLine
 

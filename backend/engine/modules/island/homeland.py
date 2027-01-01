@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
@@ -38,7 +37,7 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.shared.time_utils import format_shanghai_md_hhmm, live_now_ms
 from backend.engine.modules.island._homeland_batch import (
     HomelandBatchTimings,
     resolve_homeland_icon_store,
@@ -56,8 +55,11 @@ from backend.engine.modules.island._homeland_safety import (
 )
 from backend.engine.modules.island._homeland_templates import HomelandIconStore
 from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
-from backend.engine.modules.island._supply_helpers import live_now_ms
-from backend.engine.modules.island._vision_helpers import capture_frame, raise_if_interrupted
+from backend.engine.shared.vision_io import (
+    capture_frame,
+    raise_if_interrupted,
+    sync_runtime_state_to_ctx,
+)
 from backend.vision.ports import CapturedFrame
 
 HOMELAND_MODULE_ID: str = "island.homeland"
@@ -243,10 +245,7 @@ async def persist_homeland_workshop_cooldown(
     cooldowns[namespaced_key] = int(next_due_at_ms)
     updated_rt = dict(ctx.runtime_state)
     updated_rt["cooldowns"] = cooldowns
-    ctx.runtime_state = updated_rt
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
+    sync_runtime_state_to_ctx(ctx, updated_rt)
 
     if hasattr(ctx, "update_module_cooldowns"):
         if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
@@ -254,13 +253,6 @@ async def persist_homeland_workshop_cooldown(
                 module_id,
                 {HOMELAND_WORKSHOP_COOLDOWN_KEY: int(next_due_at_ms)},
             )
-
-
-def _format_shanghai_time(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%m-%d %H:%M")
 
 
 class IslandHomelandWorkshopTask(BaseAutonomousTask):
@@ -566,7 +558,7 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
                 module="家园工坊",
                 title="家园工坊满盘死锁安全撤退",
                 desc=(
-                    f"{reason}（下次唤醒 {_format_shanghai_time(next_due_ms)}）"
+                    f"{reason}（下次唤醒 {format_shanghai_md_hhmm(next_due_ms)}）"
                     if next_due_ms
                     else reason
                 ),
@@ -643,7 +635,7 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
                 module="家园工坊",
                 title="家园工坊本轮闭环收尾",
                 desc=(
-                    f"{effective_summary}（下次唤醒 {_format_shanghai_time(next_due_ms)}）"
+                    f"{effective_summary}（下次唤醒 {format_shanghai_md_hhmm(next_due_ms)}）"
                     if next_due_ms
                     else effective_summary
                 ),
@@ -658,7 +650,7 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
             return TaskExecutionDraft.waiting_schedule(
                 int(next_due_ms),
                 persistent=True,
-                wait_summary=f"家园工坊等待下一轮 10 小时周期（{_format_shanghai_time(next_due_ms)}）",
+                wait_summary=f"家园工坊等待下一轮 10 小时周期（{format_shanghai_md_hhmm(next_due_ms)}）",
                 claimed_made_progress=True,
                 action_evidences=evidences,
                 event=event,
@@ -735,11 +727,11 @@ class IslandHomelandModule(BaseGameplayModule):
         elif result is not None and result.made_progress:
             status = "success"
             title = "家园工坊本轮已完成"
-            desc = result.summary or f"下次 10 小时周期：{_format_shanghai_time(next_due_ms)}"
+            desc = result.summary or f"下次 10 小时周期：{format_shanghai_md_hhmm(next_due_ms)}"
             alert = None
         elif in_cooldown:
             status = "waiting"
-            title = f"家园工坊休眠中（下次 {_format_shanghai_time(next_due_ms)}）"
+            title = f"家园工坊休眠中（下次 {format_shanghai_md_hhmm(next_due_ms)}）"
             desc = "固定 10 小时持久化周期冷却中，满 10 小时自动进场"
             alert = None
         else:
@@ -759,7 +751,7 @@ class IslandHomelandModule(BaseGameplayModule):
                 "label": "回体唤醒",
                 "value": f"满 {HOMELAND_WORKSHOP_WAKE_TARGET_STAMINA} 点（{HOMELAND_STAMINA_REGEN_MINUTES_PER_POINT} 分钟/点）",
             },
-            {"label": "下次唤醒", "value": _format_shanghai_time(next_due_ms)},
+            {"label": "下次唤醒", "value": format_shanghai_md_hhmm(next_due_ms)},
         ]
         if "latestStamina" in metrics or "latestCoins" in metrics:
             st_val = metrics.get("latestStamina")
@@ -802,7 +794,7 @@ class IslandHomelandModule(BaseGameplayModule):
             header_stats=[
                 {
                     "label": "家园工坊",
-                    "value": _format_shanghai_time(next_due_ms) if in_cooldown else "待巡检",
+                    "value": format_shanghai_md_hhmm(next_due_ms) if in_cooldown else "待巡检",
                     "color": "blue" if in_cooldown else "green",
                 }
             ],

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
-from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.time_utils import (
+    format_duration_hhmmss,
+    format_shanghai_hhmmss,
+)
+from backend.engine.shared.weekly_policy import (
     evaluate_weekly_gating,
     format_shanghai_window_label,
     format_weekly_score_display,
@@ -33,22 +35,6 @@ from backend.engine.modules.island._pet_breed_vision import (
 )
 
 PET_CARD_NAME = "海兽"
-
-
-def _format_hhmmss(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
-
-
-def _format_remaining(remaining_s: int | None) -> str:
-    if remaining_s is None or remaining_s <= 0:
-        return "--"
-    h = remaining_s // 3600
-    m = (remaining_s % 3600) // 60
-    s = remaining_s % 60
-    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 def _restore_cached_snapshot(
@@ -265,14 +251,14 @@ def build_pet_breed_card(
     elif breeding_cnt > 0:
         status = "ok"
         title = f"培育中（{breeding_cnt}/{max(1, unlocked_cnt)} 槽）"
-        summary = f"最早成熟倒计时 {_format_remaining(rem_s)}，预计 {_format_hhmmss(next_due_ms)} 唤醒领取"
+        summary = f"最早成熟倒计时 {format_duration_hhmmss(rem_s)}，预计 {format_shanghai_hhmmss(next_due_ms)} 唤醒领取"
     else:
         status = "info"
         title = "海兽培育室待命中"
         summary = (
             result.skipped_reason
             if (result is not None and result.skipped_reason)
-            else f"下次复检 {_format_hhmmss(next_due_ms)}"
+            else f"下次复检 {format_shanghai_hhmmss(next_due_ms)}"
         )
 
     slot_summary = (
@@ -298,7 +284,7 @@ def build_pet_breed_card(
             "value": (
                 format_shanghai_window_label(next_due_ms)
                 if is_weekly_suppressed
-                else _format_hhmmss(next_due_ms)
+                else format_shanghai_hhmmss(next_due_ms)
             ),
         },
         {"label": "培育等级", "value": lv_text},
@@ -359,7 +345,7 @@ def build_pet_breed_card(
         slot_desc_parts = []
         for s in raw_slots:
             if s.state == "breeding":
-                slot_desc_parts.append(f"槽{s.slot_index}: 培育中({_format_remaining(s.remaining_s)})")
+                slot_desc_parts.append(f"槽{s.slot_index}: 培育中({format_duration_hhmmss(s.remaining_s)})")
             elif s.state == "empty":
                 slot_desc_parts.append(f"槽{s.slot_index}: 空闲")
             elif s.state == "locked":
@@ -381,7 +367,7 @@ def build_pet_breed_card(
             slot_grid_items.append(
                 {
                     "title": f"槽位 {s.slot_index}",
-                    "subtitle": f"培育中 · {_format_remaining(s.remaining_s)}",
+                    "subtitle": f"培育中 · {format_duration_hhmmss(s.remaining_s)}",
                     "status": "running",
                 }
             )

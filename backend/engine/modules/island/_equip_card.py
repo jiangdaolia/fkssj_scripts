@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
-from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.activity.weekly_policy import (
+from backend.engine.shared.time_utils import format_shanghai_hhmmss
+from backend.engine.shared.weekly_policy import (
     evaluate_weekly_gating,
     format_shanghai_window_label,
     format_weekly_score_display,
@@ -28,13 +27,6 @@ from backend.engine.modules.island._equip_vision import (
 
 EQUIP_CARD_NAME = "装备厂"
 EQUIP_RUNTIME_SNAPSHOT_KEY = "equipFactorySnapshot"
-
-
-def _format_hhmmss(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
 
 
 def _build_material_matrix_rows(
@@ -308,7 +300,7 @@ def build_equip_card(
             "title": forging_title,
             "status": "busy",
             "countdown": next_due_ms,
-            "subtitle": f"预计 {_format_hhmmss(next_due_ms)} 完工",
+            "subtitle": f"预计 {format_shanghai_hhmmss(next_due_ms)} 完工",
         }
     else:
         queue_item = {
@@ -317,7 +309,7 @@ def build_equip_card(
             "status": "taken",
             "countdown": None,
             "subtitle": (
-                f"下次检查 {_format_hhmmss(next_due_ms)}"
+                f"下次检查 {format_shanghai_hhmmss(next_due_ms)}"
                 if in_cooldown
                 else "可安排打造"
             ),
@@ -346,7 +338,7 @@ def build_equip_card(
                 "value": (
                     format_shanghai_window_label(next_due_ms)
                     if is_weekly_suppressed
-                    else _format_hhmmss(next_due_ms)
+                    else format_shanghai_hhmmss(next_due_ms)
                 ),
             }
         )
@@ -395,10 +387,10 @@ def build_equip_card(
         else:
             latest_status = "waiting" if in_cooldown else "info"
             latest_title = (
-                f"锻造中，预计 {_format_hhmmss(next_due_ms)} 完工"
+                f"锻造中，预计 {format_shanghai_hhmmss(next_due_ms)} 完工"
                 if is_forging
                 else (
-                    f"等待复检（{_format_hhmmss(next_due_ms)}）"
+                    f"等待复检（{format_shanghai_hhmmss(next_due_ms)}）"
                     if in_cooldown
                     else "等待本轮进入装备厂巡检"
                 )
@@ -422,7 +414,7 @@ def build_equip_card(
         parts.append(f"开始锻造 {q_label}{result.forged_type or ''}{univ_note}")
         latest_title = "装备厂：" + "，".join(parts)
         latest_desc = (
-            f"预计 {_format_hhmmss(next_due_ms)} 完工"
+            f"预计 {format_shanghai_hhmmss(next_due_ms)} 完工"
             if next_due_ms
             else "锻造已启动"
         )
@@ -430,11 +422,11 @@ def build_equip_card(
         latest_status = "success"
         latest_title = f"装备厂：已领取完工装备 {result.collected_count} 件"
         latest_desc = result.skipped_reason or (
-            f"下次检查 {_format_hhmmss(next_due_ms)}" if next_due_ms else "本轮已完成"
+            f"下次检查 {format_shanghai_hhmmss(next_due_ms)}" if next_due_ms else "本轮已完成"
         )
     elif is_forging:
         latest_status = "info"
-        latest_title = f"装备厂锻造进行中（预计 {_format_hhmmss(next_due_ms)} 完工）"
+        latest_title = f"装备厂锻造进行中（预计 {format_shanghai_hhmmss(next_due_ms)} 完工）"
         latest_desc = "已按实测剩余倒计时排程，完工后自动领取并续造"
     else:
         latest_status = "info"

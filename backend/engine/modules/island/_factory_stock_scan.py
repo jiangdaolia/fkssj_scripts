@@ -31,7 +31,10 @@ from backend.engine.modules.island._factory_icon_learner import (
     is_item_icon_missing,
     maybe_learn_factory_item_icon,
 )
-from backend.engine.modules.island._supply_helpers import capture_frame, ocr_roi
+from backend.engine.shared.vision_io import (
+    capture_frame,
+    ocr_roi,
+)
 from backend.engine.recipe_dag import RecipeNode
 from backend.vision.factory_badge_digits import (
     BadgeDigitReadResult,

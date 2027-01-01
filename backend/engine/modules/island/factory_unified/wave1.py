@@ -18,10 +18,10 @@ from backend.engine.factory_progress_ledger import (
     decay_slot1_remaining_s,
     project_building_progress,
 )
-from backend.engine.modules.island._supply_helpers import (
+from backend.engine.shared.time_utils import parse_duration_seconds_optional
+from backend.engine.shared.vision_io import (
     capture_frame,
     ocr_roi,
-    parse_duration_seconds_optional,
     raise_if_interrupted,
 )
 from backend.engine.modules.island.factory_unified.click_ops import (

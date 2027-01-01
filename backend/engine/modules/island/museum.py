@@ -39,11 +39,12 @@ from backend.engine.modules.island._museum_card import (
     MUSEUM_CARD_NAME,
     build_museum_card,
 )
-from backend.engine.modules.island._fulfillment_helpers import (
+from backend.engine.shared.fulfillment import (
+    build_modal_table_demands,
     clear_consumer_demands,
     set_consumer_demands,
 )
-from backend.engine.modules.island._shortage_modal import (
+from backend.engine.shared.modals import (
     close_shortage_modal_verified,
     read_shortage_modal_deficits,
 )
@@ -87,8 +88,8 @@ from backend.engine.modules.island._museum_vision import (
     read_museum_retry_interval_ms,
     reset_cargo_camera_for_museum,
 )
-from backend.engine.modules.island._supply_helpers import live_now_ms
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.time_utils import live_now_ms
+from backend.engine.shared.vision_io import (
     capture_frame,
     frame_mad,
     is_clean_hud_frame,
@@ -97,6 +98,7 @@ from backend.engine.modules.island._vision_helpers import (
     raise_if_interrupted,
     safe_click,
     sleep_interruptible,
+    sync_runtime_state_to_ctx,
 )
 from backend.vision.ports import CapturedFrame
 
@@ -188,14 +190,7 @@ async def _persist_museum_cooldown(
     cooldowns[namespaced_key] = int(next_due_at_ms)
     updated_rt = dict(ctx.runtime_state)
     updated_rt["cooldowns"] = cooldowns
-    ctx.runtime_state = updated_rt
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
+    sync_runtime_state_to_ctx(ctx, updated_rt)
 
     if hasattr(ctx, "update_module_cooldowns"):
         if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
@@ -203,23 +198,6 @@ async def _persist_museum_cooldown(
                 module_id,
                 {MUSEUM_COOLDOWN_KEY: int(next_due_at_ms)},
             )
-
-
-def _build_museum_modal_table_demands(
-    ctx: TaskExecutionContext,
-    deficits: Mapping[str, int],
-) -> dict[str, int]:
-    """博物馆「所需产品不足」缺货弹窗过渡口径：已知物理库存时按 `stock + deficit` 折算总需量，未知则写 `deficit`。"""
-    stock_map = ctx.ledger.stock if ctx.ledger is not None else {}
-    totals: dict[str, int] = {}
-    for raw_item, raw_def in deficits.items():
-        item = str(raw_item or "").strip()
-        deficit_qty = max(0, int(raw_def))
-        if not item or deficit_qty <= 0:
-            continue
-        known_stock = max(0, int(stock_map.get(item, 0) or 0))
-        totals[item] = known_stock + deficit_qty if known_stock > 0 else deficit_qty
-    return totals
 
 
 def _extract_min_remaining_s(
@@ -1114,7 +1092,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
 
         # 同步共享模块需求表（`demand_source="museum"`）：缺料写表驱动工厂/农田按 `demandPriority` 优先供货，无缺料清行
         if museum_deficits:
-            table_demands = _build_museum_modal_table_demands(ctx, museum_deficits)
+            table_demands = build_modal_table_demands(ctx, museum_deficits)
             set_consumer_demands(
                 ctx,
                 self.descriptor.task_id,

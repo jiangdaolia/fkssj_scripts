@@ -21,7 +21,19 @@ import numpy as np
 
 from backend.engine.core.contracts import EntryVerificationResult
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.world import _io
+from backend.engine.shared.vision_io import (
+    WORLD_POST_CLICK_SETTLE_SCALE,
+    capture_frame,
+    crop_roi,
+    is_clean_hud_frame,
+    match_ui_anchor,
+    ocr_lines_abs,
+    post_click_settle_s,
+    raise_if_interrupted,
+    require_ports,
+    safe_click_pt,
+    sleep_interruptible,
+)
 from backend.engine.modules.world.layout import (
     RADAR_CLAIM_BADGE_ROI,
     RADAR_RED_BACK_PT,
@@ -100,7 +112,7 @@ class WorldNavigator:
     def has_radar_claim_badge(frame: CapturedFrame | np.ndarray) -> bool:
         """左下快捷入口 `(95, 1222)` 绿勾角标探针（纯像素、零点击、单向：无绿勾不代表无可派任务）。"""
         img = frame.frame_bgr if isinstance(frame, CapturedFrame) else frame
-        patch = _io.crop(img, RADAR_CLAIM_BADGE_ROI)
+        patch = crop_roi(img, RADAR_CLAIM_BADGE_ROI)
         if patch.size == 0:
             return False
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
@@ -109,21 +121,21 @@ class WorldNavigator:
 
     @staticmethod
     def _verify_radar(ctx: TaskExecutionContext, frame: CapturedFrame) -> RadarMapVerification | None:
-        verifier = getattr(_io.require_ports(ctx).vision, "verify_radar_fullscreen_map", None)
+        verifier = getattr(require_ports(ctx).vision, "verify_radar_fullscreen_map", None)
         if not callable(verifier):
             return None
         return verifier(frame.frame_bgr, frame_id=frame.frame_id)
 
     @staticmethod
     def _classify_overlay(ctx: TaskExecutionContext, frame: CapturedFrame) -> Any:
-        classifier = getattr(_io.require_ports(ctx).vision, "classify_world_overlay", None)
+        classifier = getattr(require_ports(ctx).vision, "classify_world_overlay", None)
         if not callable(classifier):
             return None
         return classifier(frame.frame_bgr, frame_id=frame.frame_id)
 
     def is_world_map(self, ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
         """世界大地图（无浮层）：命中右下回基地锚点且非基地 clean_hud、非海图、无世界浮层。"""
-        if _io.is_clean_hud(ctx, frame) or not _io.anchor_matched(ctx, frame, "hud_return_to_base"):
+        if is_clean_hud_frame(ctx, frame) or not match_ui_anchor(ctx, frame, "hud_return_to_base"):
             return False
         radar = self._verify_radar(ctx, frame)
         if radar is not None and radar.verified:
@@ -138,7 +150,7 @@ class WorldNavigator:
         self, ctx: TaskExecutionContext, frame: CapturedFrame, verification: RadarMapVerification, origin: RadarOrigin
     ) -> RadarEntry:
         title = " ".join(
-            ln.compact for ln in _io.ocr_lines(ctx, frame, RADAR_TITLE_ROI, roi_name="radar_title") if ln.compact
+            ln.compact for ln in ocr_lines_abs(ctx, frame, RADAR_TITLE_ROI, roi_name="radar_title") if ln.compact
         )
         result = EntryVerificationResult.ok(
             RADAR_TARGET_NAME,
@@ -156,12 +168,12 @@ class WorldNavigator:
 
     def enter_radar_map(self, ctx: TaskExecutionContext) -> RadarEntry:
         """从基地干净主界面（或世界大地图）单击 `(65, 1255)` 一步直达全屏海图并正交验真。"""
-        first = _io.capture(ctx)
+        first = capture_frame(ctx)
         radar = self._verify_radar(ctx, first)
         if radar is not None and radar.verified:
             return self._entry_ok(ctx, first, radar, "radar")
         origin: RadarOrigin
-        if _io.is_clean_hud(ctx, first):
+        if is_clean_hud_frame(ctx, first):
             origin = "base"
         elif self.is_world_map(ctx, first):
             origin = "world"
@@ -180,21 +192,21 @@ class WorldNavigator:
         for attempt in range(_ENTRY_MAX_ATTEMPTS):
             if attempt > 0:
                 # 仅当仍停留在基地干净 HUD（或原世界大地图入口）时才允许第 2 次重试，绝不盲点未识别界面
-                still_at_origin = (origin == "base" and _io.is_clean_hud(ctx, last)) or (
+                still_at_origin = (origin == "base" and is_clean_hud_frame(ctx, last)) or (
                     origin == "world" and self.is_world_map(ctx, last)
                 )
                 if not still_at_origin:
                     break
-                _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+                sleep_interruptible(ctx, post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE))
             attempts += 1
-            base_settle = _io.settle_s(ctx)
+            base_settle = post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE)
             # 真机首次点开全屏海图时图钉存在淡入动画；按提速 2x 首拍 0.35s + 多拍快轮询兼顾响应与稳定
             open_settle = max(base_settle, 0.35) if base_settle > 0.0 else 0.0
-            _io.click(ctx, RADAR_SHORTCUT_PT, label="world_nav:open_radar_shortcut", settle=open_settle)
+            safe_click_pt(ctx, RADAR_SHORTCUT_PT, label="world_nav:open_radar_shortcut", settle_s=open_settle)
             for poll in range(_ENTRY_POLLS):
                 if poll:
-                    _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
-                last = _io.capture(ctx)
+                    sleep_interruptible(ctx, post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE))
+                last = capture_frame(ctx)
                 last_verification = self._verify_radar(ctx, last)
                 if last_verification is not None and last_verification.verified:
                     return self._entry_ok(ctx, last, last_verification, origin)
@@ -213,7 +225,7 @@ class WorldNavigator:
 
     def enter_world_map(self, ctx: TaskExecutionContext) -> WorldMapEntry:
         """从基地干净主界面点击右下安全区（`y >= 1630`）切至世界大地图并正交验真。"""
-        first = _io.capture(ctx)
+        first = capture_frame(ctx)
         if self.is_world_map(ctx, first):
             return WorldMapEntry(
                 result=EntryVerificationResult.ok(
@@ -225,7 +237,7 @@ class WorldNavigator:
                 frame=first,
                 already_in_world=True,
             )
-        if not _io.is_clean_hud(ctx, first):
+        if not is_clean_hud_frame(ctx, first):
             return WorldMapEntry(
                 result=EntryVerificationResult.failed(
                     "未处于基地干净主界面或世界大地图，拒绝盲点世界切换入口",
@@ -238,17 +250,17 @@ class WorldNavigator:
         attempts = 0
         for attempt in range(_ENTRY_MAX_ATTEMPTS):
             if attempt > 0:
-                if not _io.is_clean_hud(ctx, last):
+                if not is_clean_hud_frame(ctx, last):
                     break
-                _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+                sleep_interruptible(ctx, post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE))
             attempts += 1
-            base_settle = _io.settle_s(ctx)
+            base_settle = post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE)
             open_settle = max(base_settle, 0.40) if base_settle > 0.0 else 0.0
-            _io.click(ctx, WORLD_RETURN_TO_BASE_PT, label="world_nav:enter_world_map", settle=open_settle)
+            safe_click_pt(ctx, WORLD_RETURN_TO_BASE_PT, label="world_nav:enter_world_map", settle_s=open_settle)
             for poll in range(max(_ENTRY_POLLS, 6)):
                 if poll:
-                    _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.20) if base_settle > 0.0 else 0.0)
-                last = _io.capture(ctx)
+                    sleep_interruptible(ctx, max(post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE), 0.20) if base_settle > 0.0 else 0.0)
+                last = capture_frame(ctx)
                 if self.is_world_map(ctx, last):
                     return WorldMapEntry(
                         result=EntryVerificationResult.ok(
@@ -278,8 +290,8 @@ class WorldNavigator:
         self, ctx: TaskExecutionContext, pin: tuple[float, float], *, frame: CapturedFrame | None = None
     ) -> PinSelection:
         """凭当前实时帧签发的 `radar_fullscreen_map` 证明单次点击图钉，并复核底卡是否展开。"""
-        frm = frame if frame is not None else _io.capture(ctx)
-        ports = _io.require_ports(ctx)
+        frm = frame if frame is not None else capture_frame(ctx)
+        ports = require_ports(ctx)
         issuer = getattr(ports.vision, "issue_radar_fullscreen_map_proof", None)
         clicker = getattr(ports.input_driver, "click_with_context_proof", None)
         if not callable(issuer) or not callable(clicker):
@@ -287,10 +299,10 @@ class WorldNavigator:
         proof = issuer(frm.frame_bgr, frame_id=frm.frame_id, target=(float(pin[0]), float(pin[1])))
         if proof is None:
             return PinSelection(selected=False, frame=frm, reason="当前帧未能签发全屏海图强上下文证明")
-        _io.raise_if_interrupted(ctx)
+        raise_if_interrupted(ctx)
         clicker(proof, label=f"world_nav:select_pin:{int(pin[0])},{int(pin[1])}")
-        _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
-        after = _io.capture(ctx)
+        sleep_interruptible(ctx, post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE))
+        after = capture_frame(ctx)
         verification = self._verify_radar(ctx, after)
         opened = bool(verification is not None and verification.verified and verification.bottom_card_open)
         return PinSelection(
@@ -314,9 +326,9 @@ class WorldNavigator:
                 return f"检出高危付费子卡（{overlay.detail}），绝不盲点关闭，交由 exit_gate 兜底"
             return (str(overlay.kind), (float(overlay.dismiss_pt[0]), float(overlay.dismiss_pt[1])))
         radar = self._verify_radar(ctx, frame)
-        if (radar is not None and radar.verified) or _io.anchor_matched(ctx, frame, "red_back_btn"):
+        if (radar is not None and radar.verified) or match_ui_anchor(ctx, frame, "red_back_btn"):
             return ("red_back", RADAR_RED_BACK_PT)
-        if _io.anchor_matched(ctx, frame, "hud_return_to_base"):
+        if match_ui_anchor(ctx, frame, "hud_return_to_base"):
             return ("world_to_base", WORLD_RETURN_TO_BASE_PT)
         return "未识别界面，停止撤退交由 exit_gate 强验真兜底"
 
@@ -327,9 +339,9 @@ class WorldNavigator:
         attempts: Counter[str] = Counter()
         frame_id = ""
         for _ in range(max(1, int(max_steps))):
-            frame = _io.capture(ctx)
+            frame = capture_frame(ctx)
             frame_id = frame.frame_id
-            if _io.is_clean_hud(ctx, frame):
+            if is_clean_hud_frame(ctx, frame):
                 return WithdrawReport(
                     clean=True, clicks=tuple(clicks), last_frame_id=frame_id, steps=tuple(steps)
                 )
@@ -351,7 +363,7 @@ class WorldNavigator:
             label = f"world_nav:withdraw:{key}"
             clicked_verified = False
             if key == "city_war_modal":
-                ports = _io.require_ports(ctx)
+                ports = require_ports(ctx)
                 issuer = getattr(ports.vision, "issue_modal_control_proof", None)
                 click_verified = getattr(ports.input_driver, "click_verified_anchor", None)
                 if callable(issuer) and callable(click_verified):
@@ -363,26 +375,26 @@ class WorldNavigator:
                         panel_verified=True,
                     )
                     if proof is not None:
-                        _io.raise_if_interrupted(ctx)
+                        raise_if_interrupted(ctx)
                         click_verified(proof, label=label)
-                        _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+                        sleep_interruptible(ctx, post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE))
                         clicked_verified = True
             if not clicked_verified:
-                _io.click(ctx, pt, label=label)
+                safe_click_pt(ctx, pt, label=label, settle_scale=WORLD_POST_CLICK_SETTLE_SCALE)
             clicks.append(label)
             steps.append(f"{frame_id}->{key}")
-            if key == "world_to_base" and _io.settle_s(ctx) > 0.0:
+            if key == "world_to_base" and post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE) > 0.0:
                 # 实机世界大地图切回主城基地过场动画约 0.8~1.5s，缩短步长加快命中同时保持总等待窗口
                 for _ in range(6):
-                    probe = _io.capture(ctx)
-                    if _io.is_clean_hud(ctx, probe):
+                    probe = capture_frame(ctx)
+                    if is_clean_hud_frame(ctx, probe):
                         return WithdrawReport(
                             clean=True,
                             clicks=tuple(clicks),
                             last_frame_id=probe.frame_id,
                             steps=tuple(steps),
                         )
-                    _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.20))
+                    sleep_interruptible(ctx, max(post_click_settle_s(ctx, scale=WORLD_POST_CLICK_SETTLE_SCALE), 0.20))
         return WithdrawReport(
             clean=False,
             clicks=tuple(clicks),

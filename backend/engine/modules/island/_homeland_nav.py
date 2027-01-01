@@ -25,7 +25,8 @@ from backend.engine.modules.island._homeland_safety import (
     homeland_context_click,
     verify_workshop_frame,
 )
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.navigation import has_red_back_button
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     capture_frame,
     is_clean_hud_frame,
@@ -76,17 +77,6 @@ _MAX_PAN_ATTEMPTS: int = 2
 _MAX_WITHDRAW_STEPS: int = 6
 
 
-def _has_red_back(ctx: CycleContext, frame: CapturedFrame) -> bool:
-    ports = getattr(ctx, "ports", None)
-    if ports is None:
-        return False
-    try:
-        hud = ports.vision.check_clean_hud(frame.frame_bgr)
-        return bool(hud.has_red_back_button)
-    except RuntimeError:
-        return False
-
-
 def _ocr_has_keyword(lines: list[OcrLine], keywords: tuple[str, ...]) -> tuple[bool, str]:
     joined = " ".join(ln.text.strip() for ln in lines if ln.text.strip())
     norm = normalize_ocr_text(joined)
@@ -120,7 +110,7 @@ def is_shelter_home_frame(ctx: CycleContext, frame: CapturedFrame) -> tuple[bool
     left_ok, left_text = _ocr_has_keyword(left_lines, _SHELTER_LEFT_KEYWORDS)
     if not left_ok:
         return False, left_text
-    if _has_red_back(ctx, frame):
+    if has_red_back_button(ctx, frame):
         return True, left_text
     ws_lines = ocr_roi(
         ctx, frame, SHELTER_WORKSHOP_BTN_ROI, roi_name="homeland_shelter_workshop_btn"
@@ -167,7 +157,7 @@ def _reset_camera_via_resident(
         ctx, res_frame, RESIDENT_TITLE_ROI, roi_name="homeland_resident_title"
     )
     res_ok, res_text = _ocr_has_keyword(title_lines, _RESIDENT_KEYWORDS)
-    if not res_ok and not _has_red_back(ctx, res_frame):
+    if not res_ok and not has_red_back_button(ctx, res_frame):
         return False, f"居民需求视口复位未验真（OCR={res_text!r}）", res_frame
 
     safe_click(
@@ -214,7 +204,7 @@ def _recover_misclick_to_clean_base(
 ) -> CapturedFrame:
     """误触非指挥中心建筑面板或无关气泡后，安全退回基地干净主界面以继续尝试备选落点。"""
     raise_if_interrupted(ctx)
-    if not is_clean_hud_frame(ctx, frame) and _has_red_back(ctx, frame):
+    if not is_clean_hud_frame(ctx, frame) and has_red_back_button(ctx, frame):
         safe_click(
             ctx,
             RED_BACK_PT[0],
@@ -266,7 +256,7 @@ def _pan_and_open_command_center_bubble(
         last_frame = pan_frame
 
         # 若拖移后指挥中心气泡已处于展开态，直接短路返回
-        if not _has_red_back(ctx, pan_frame):
+        if not has_red_back_button(ctx, pan_frame):
             pre_bubble_lines = ocr_roi(
                 ctx, pan_frame, COMMAND_CENTER_BUBBLE_ROI, roi_name="homeland_command_bubble"
             )
@@ -290,7 +280,7 @@ def _pan_and_open_command_center_bubble(
             )
             bubble_frame = capture_frame(ctx)
             last_frame = bubble_frame
-            if _has_red_back(ctx, bubble_frame):
+            if has_red_back_button(ctx, bubble_frame):
                 last_frame = _recover_misclick_to_clean_base(
                     ctx,
                     bubble_frame,
@@ -541,7 +531,7 @@ def withdraw_from_homeland_workshop(ctx: CycleContext) -> None:
             )
             continue
 
-        if _has_red_back(ctx, frame):
+        if has_red_back_button(ctx, frame):
             # 4. 处于庇护所或居民广场：点击左下红返回回基地干净主界面
             safe_click(
                 ctx,

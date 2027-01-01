@@ -26,7 +26,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 import logging
 from typing import Any
 
@@ -52,9 +51,9 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.island._supply_helpers import live_now_ms
-from backend.engine.modules.island._vision_helpers import (
+from backend.engine.shared.navigation import has_red_back_button
+from backend.engine.shared.time_utils import format_shanghai_hhmmss, live_now_ms
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     capture_frame,
     is_clean_hud_frame,
@@ -325,10 +324,6 @@ def _read_stored_next_due_ms(
     return val if val > 0 else None
 
 
-def _format_op_time(now_ms: int) -> str:
-    return datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%H:%M:%S")
-
-
 def _resolve_player_nickname(ctx: TaskExecutionContext) -> str:
     rt = ctx.runtime_state if isinstance(ctx.runtime_state, Mapping) else {}
     for key in ("playerNickname", "nickname", "roleName"):
@@ -336,16 +331,6 @@ def _resolve_player_nickname(ctx: TaskExecutionContext) -> str:
         if val:
             return val
     return ""
-
-
-def _has_red_back_button(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
-    ports = getattr(ctx, "ports", None)
-    if ports is None:
-        return False
-    try:
-        return bool(ports.vision.check_clean_hud(frame.frame_bgr).has_red_back_button)
-    except RuntimeError:
-        return False
 
 
 def _is_world_map_frame(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
@@ -1688,7 +1673,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                 recent_ops.insert(
                     0,
                     {
-                        "time": _format_op_time(live_now_ms(ctx)),
+                        "time": format_shanghai_hhmmss(live_now_ms(ctx)),
                         "action": "抢船出征",
                         "detail": f"{target_obs.name} · 舰队 {fleets_detail}{repair_suffix}{reward_suffix}",
                     },
@@ -1704,7 +1689,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     recent_ops.insert(
                         0,
                         {
-                            "time": _format_op_time(live_now_ms(ctx)),
+                            "time": format_shanghai_hhmmss(live_now_ms(ctx)),
                             "action": "中途维修",
                             "detail": f"{target_obs.name} · 选队直修舰队 {repaired_detail}",
                         },
@@ -2287,7 +2272,7 @@ class WorldTreasureLootTask(BaseAutonomousTask):
                     label=f"treasure_loot:withdraw_dismiss_target_{step + 1}",
                     settle_s=settle,
                 )
-            elif _has_red_back_button(ctx, frame):
+            elif has_red_back_button(ctx, frame):
                 safe_click(
                     ctx,
                     RED_BACK_PT[0],

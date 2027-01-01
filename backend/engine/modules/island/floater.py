@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
@@ -41,12 +40,13 @@ from backend.engine.core.time_window import (
     SECOND_HALF_HOUR_WINDOW_REASON,
     align_to_second_half_hour_ms,
 )
-from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.shared.time_utils import format_shanghai_hhmmss
 from backend.engine.modules.island._floater_patrol import run_sea_patrol_salvage
-from backend.engine.modules.island._supply_helpers import (
+from backend.engine.shared.vision_io import (
     ocr_roi,
     raise_if_interrupted,
     require_ports,
+    sync_runtime_state_to_ctx,
 )
 from backend.engine.modules.island.gather.materials import (
     RAW_MATERIAL_BAR_ROI,
@@ -68,13 +68,6 @@ FLOATER_STREAM_TIMEOUT_S = 0.5
 FLOATER_CLICK_SETTLE_S = 0.05
 FLOATER_SEA_ANCHOR = "full_sea"
 BASIC_RAW_MATERIAL_COUNT = 7
-
-
-def _format_shanghai_hhmmss(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
 
 
 def _is_floater_enabled_from_config(desired_config: Mapping[str, Any] | None) -> bool:
@@ -246,7 +239,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             return TaskExecutionDraft.waiting_schedule(
                 next_due,
                 persistent=True,
-                wait_summary=f"下次 {_format_shanghai_hhmmss(next_due)}",
+                wait_summary=f"下次 {format_shanghai_hhmmss(next_due)}",
                 claimed_made_progress=False,
             )
 
@@ -264,7 +257,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             return TaskExecutionDraft.waiting_schedule(
                 window_start,
                 persistent=True,
-                wait_summary=f"避开前半小时抢船，下次 {_format_shanghai_hhmmss(window_start)}",
+                wait_summary=f"避开前半小时抢船，下次 {format_shanghai_hhmmss(window_start)}",
                 claimed_made_progress=False,
             )
 
@@ -361,9 +354,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             rt_copy["floaterLastScannedAt"] = scanned_at
             rt_copy["floaterNextDueAt"] = new_next_due
             ctx.runtime_state = rt_copy
-        legacy = ctx.as_legacy_cycle_context()
-        if legacy is not None:
-            legacy.runtime_state = dict(ctx.runtime_state)
+        sync_runtime_state_to_ctx(ctx, ctx.runtime_state)
 
         res = FloaterScanResult(
             enabled=True,
@@ -380,7 +371,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             return TaskExecutionDraft.waiting_schedule(
                 new_next_due,
                 persistent=True,
-                wait_summary=f"外海巡扫无漂浮物，下次 {_format_shanghai_hhmmss(new_next_due)}",
+                wait_summary=f"外海巡扫无漂浮物，下次 {format_shanghai_hhmmss(new_next_due)}",
                 claimed_made_progress=False,
                 verified_noop=True,
                 verified_noop_reason="no_floater_detected",
@@ -399,7 +390,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
         return TaskExecutionDraft.waiting_schedule(
             int(new_next_due),
             persistent=True,
-            wait_summary=f"下次 {_format_shanghai_hhmmss(new_next_due)}",
+            wait_summary=f"下次 {format_shanghai_hhmmss(new_next_due)}",
             claimed_made_progress=True,
             action_evidences=patrol.evidences,
             event=TaskEventContribution(
@@ -477,13 +468,13 @@ class IslandFloaterModule(BaseGameplayModule):
                 )
                 latest_desc = (
                     f"处理 {res.frames_processed} 帧 · 检出 {res.floaters_detected} 个 · "
-                    f"下次巡海 {_format_shanghai_hhmmss(next_due)}"
+                    f"下次巡海 {format_shanghai_hhmmss(next_due)}"
                 )
             elif res.skipped_reason:
                 floater_label = f"已跳过({res.skipped_reason})"
                 latest_title = f"外海漂浮物本轮已跳过（{res.skipped_reason}）"
                 latest_desc = (
-                    f"下次巡海 {_format_shanghai_hhmmss(next_due)}"
+                    f"下次巡海 {format_shanghai_hhmmss(next_due)}"
                     if next_due
                     else f"外海漂浮物：{floater_label}"
                 )
@@ -507,10 +498,10 @@ class IslandFloaterModule(BaseGameplayModule):
                 {
                     "label": "外海漂浮物冷却",
                     "value": (
-                        f"上次 {_format_shanghai_hhmmss(last_scanned)} · 下次巡海 {_format_shanghai_hhmmss(next_due)}"
+                        f"上次 {format_shanghai_hhmmss(last_scanned)} · 下次巡海 {format_shanghai_hhmmss(next_due)}"
                         if (last_scanned and next_due)
                         else (
-                            f"下次巡海 {_format_shanghai_hhmmss(next_due)}"
+                            f"下次巡海 {format_shanghai_hhmmss(next_due)}"
                             if next_due
                             else floater_label
                         )

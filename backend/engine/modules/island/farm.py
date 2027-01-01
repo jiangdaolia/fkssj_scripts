@@ -56,7 +56,7 @@ from backend.engine.farm_replant_planner import (
     FarmReplantPlan,
     plan_farm_replant,
 )
-from backend.engine.mock_engine import format_shanghai_datetime
+from backend.engine.shared.time_utils import format_shanghai_datetime
 from backend.engine.modules.island._farm_demand import (
     compute_farm_crop_demands_from_table as _compute_farm_crop_demands_from_table,
     extract_physical_stock_farm as _extract_physical_stock_farm,
@@ -128,22 +128,30 @@ from backend.engine.modules.island._farm_vision import (
 from backend.engine.modules.island._supply_helpers import (
     FACTORY_TITLE_ROI,
     FARM_WAVE_STATE_KEY,
+    parse_factory_title,
+    reset_stage1_equip_camera,
+)
+from backend.engine.shared.time_utils import (
+    format_shanghai_hhmmss,
+    live_now_ms,
+    parse_duration_seconds,
+    parse_named_counts,
+)
+from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
     click_verified_modal_control,
-    format_shanghai_hhmmss,
-    live_now_ms,
+    is_clean_hud_frame,
+    match_ui_anchor,
     ocr_roi,
-    parse_duration_seconds,
-    parse_factory_title,
-    parse_named_counts,
     raise_if_interrupted,
     require_ports,
-    reset_stage1_equip_camera,
     safe_click,
     safe_drag,
     sleep_interruptible,
+    sync_daily_ledger_to_ctx,
+    sync_runtime_state_to_ctx,
 )
 from backend.engine.pipeline_types import (
     FactoryBuildingSnapshot,
@@ -212,15 +220,6 @@ def parse_topleft_crop_bar(lines: list[OcrLine]) -> dict[str, int]:
     """解析点开农田后左上角头像下方自动切换的农作物库存栏（按行槽位映射到 canonical 顺序）。"""
     counts, _full_flags = parse_topleft_crop_bar_with_full_flags(None, lines)
     return counts
-
-
-def _legacy_ctx(ctx: TaskExecutionContext | CycleContext) -> CycleContext | None:
-    if isinstance(ctx, CycleContext):
-        return ctx
-    getter = getattr(ctx, "as_legacy_cycle_context", None)
-    if callable(getter):
-        return getter()
-    return None
 
 
 def _post_click_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
@@ -394,10 +393,7 @@ async def _persist_farm_plots(
         for pidx, payload in upsert_map.items():
             plots[str(pidx)] = dict(payload)
         saved["farmPlots"] = plots
-    ctx.runtime_state = saved
-    legacy = _legacy_ctx(ctx)
-    if legacy is not None and legacy is not ctx:
-        legacy.runtime_state = saved
+    sync_runtime_state_to_ctx(ctx, saved)
     return saved
 
 
@@ -421,13 +417,6 @@ def invalidate_farm_progress_on_human_yield(
             {"invalidated": True, "invalidated_reason": str(reason or "human_yield")},
         )
     ctx.set_module_output(_FARM_FRESH_PLANTED_META_KEY, {})
-    legacy = _legacy_ctx(ctx)
-    if legacy is not None and legacy is not ctx:
-        legacy.set_module_output(
-            _FARM_SKIP_GATE_KEY,
-            {"invalidated": True, "invalidated_reason": str(reason or "human_yield")},
-        )
-        legacy.set_module_output(_FARM_FRESH_PLANTED_META_KEY, {})
 
 
 def _load_observed_crop_durations_s(
@@ -478,10 +467,7 @@ async def _persist_observed_crop_durations_s(
     farm_st["observedCropDurationsS"] = clean
     ms["island.farm"] = farm_st
     dl["moduleStates"] = ms
-    ctx.daily_ledger = dl
-    legacy = _legacy_ctx(ctx)
-    if legacy is not None and legacy is not ctx:
-        legacy.daily_ledger = dl
+    sync_daily_ledger_to_ctx(ctx, dl)
 
 
 def _compute_farm_cfg_sig(farm_cfg: Any) -> int:
@@ -627,10 +613,7 @@ async def _apply_farm_cooldown_updates(
     mod_cds["island.farm"] = farm_cd
     rt["moduleCooldowns"] = mod_cds
     rt["cooldowns"] = cds_flat
-    ctx.runtime_state = rt
-    legacy = _legacy_ctx(ctx)
-    if legacy is not None and legacy is not ctx:
-        legacy.runtime_state = rt
+    sync_runtime_state_to_ctx(ctx, rt)
 
 
 async def _persist_farm_cooldowns(
@@ -993,22 +976,13 @@ def _evaluate_farm_plant_evidence(
 def _is_frame_clean_hud(
     ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
 ) -> bool:
-    ports = require_ports(ctx)  # type: ignore[arg-type]
-    try:
-        return bool(ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud)
-    except RuntimeError:
-        return False
+    return is_clean_hud_frame(ctx, frame)
 
 
 def _has_red_back_anchor(
     ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
 ) -> bool:
-    ports = require_ports(ctx)  # type: ignore[arg-type]
-    try:
-        m = ports.vision.match_ui_anchor(frame.frame_bgr, "red_back_btn")
-        return bool(m is not None and m.matched)
-    except RuntimeError:
-        return False
+    return match_ui_anchor(ctx, frame, "red_back_btn")
 
 
 def _drag_z_sweep_from(
@@ -1115,10 +1089,7 @@ async def _load_farm_runtime_state(
 ) -> dict[str, Any]:
     if ctx.sink is not None:
         rs = dict(await ctx.sink.get_runtime_state(ctx.account_id))
-        ctx.runtime_state = rs
-        legacy = _legacy_ctx(ctx)
-        if legacy is not None and legacy is not ctx:
-            legacy.runtime_state = rs
+        sync_runtime_state_to_ctx(ctx, rs)
         return rs
     return dict(ctx.runtime_state or {})
 
@@ -4054,9 +4025,8 @@ class FarmReplantTask(BaseAutonomousTask):
         elif skip_stale_runtime_mature:
             earliest_mature_ms = None
         else:
-            legacy = _legacy_ctx(ctx)
             earliest_mature_ms = resolve_earliest_farm_mature_ms(
-                legacy if legacy is not None else ctx,  # type: ignore[arg-type]
+                ctx,  # type: ignore[arg-type]
                 runtime_state=ctx.runtime_state
                 if isinstance(ctx.runtime_state, Mapping)
                 else None,
