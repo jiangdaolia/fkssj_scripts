@@ -1,0 +1,149 @@
+"""跨玩法域共享的底栏安全坐标、红返回键检测与规范撤退导航原语（ADR-0039）。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from backend.engine.shared.vision_io import (
+    RED_BACK_PT,
+    SAFE_MODAL_DISMISS_PT,
+    AnyExecutionContext,
+    capture_frame,
+    is_clean_hud_frame,
+    post_click_settle_s,
+    raise_if_interrupted,
+    safe_click,
+)
+from backend.vision.ports import CapturedFrame
+
+# 主界面底栏与通用导航安全坐标（894×1674 基准，零重叠付费硬黑名单）
+STAGE_BOTTOM_TAB_PT: tuple[float, float] = (85.0, 1610.0)
+HERO_BOTTOM_TAB_PT: tuple[float, float] = (220.0, 1610.0)
+COLLECTION_BOTTOM_TAB_PT: tuple[float, float] = (355.0, 1635.0)
+
+
+def _probe_hud_flags(ctx: AnyExecutionContext, frame: CapturedFrame) -> tuple[bool, bool]:
+    """单次调用 `check_clean_hud` 返回 `(is_clean_hud, has_red_back_button)`，避免同帧重复匹配。"""
+    ports = getattr(ctx, "ports", None)
+    if ports is None:
+        return False, False
+    try:
+        hud = ports.vision.check_clean_hud(frame.frame_bgr)
+        return bool(getattr(hud, "is_clean_hud", False)), bool(
+            getattr(hud, "has_red_back_button", False)
+        )
+    except RuntimeError:
+        return False, False
+
+
+def has_red_back_button(ctx: AnyExecutionContext, frame: CapturedFrame) -> bool:
+    """无点击检测当前帧左下角是否存在红色返回箭头按钮。"""
+    _, has_back = _probe_hud_flags(ctx, frame)
+    return has_back
+
+
+def withdraw_via_red_back_to_clean_hud(
+    ctx: AnyExecutionContext,
+    *,
+    label_prefix: str,
+    max_steps: int = 4,
+    back_pt: tuple[float, float] = RED_BACK_PT,
+    require_red_back: bool = False,
+    safe_radius_px: float | None = 4.0,
+    settle_s: float | None = None,
+    before_click_hook: Callable[[CapturedFrame, int], bool] | None = None,
+) -> tuple[bool, CapturedFrame | None]:
+    """经红返回键幂等执行规范撤退直至回到干净主界面。
+
+    参数说明：
+    - `require_red_back=True` 时，仅当画面明确检测到红返回按钮才点击，避免在干净主界面或未知浮层误点；
+    - `before_click_hook(frame, step_idx)` 返回 `True` 时立刻停止撤退循环（如检出激励广告顶栏，交由 `HudGate` 收敛）。
+    返回 `(reached_clean_hud, last_captured_frame)`。
+    """
+    if getattr(ctx, "ports", None) is None:
+        return False, None
+    wait_s = post_click_settle_s(ctx) if settle_s is None else float(settle_s)
+    steps = max(1, int(max_steps))
+
+    for step_idx in range(steps):
+        raise_if_interrupted(ctx)
+        frame = capture_frame(ctx)
+        clean_hud, has_back = _probe_hud_flags(ctx, frame)
+        if clean_hud:
+            return True, frame
+        if before_click_hook is not None and before_click_hook(frame, step_idx):
+            return False, frame
+        if require_red_back and not has_back:
+            return False, frame
+        safe_click(
+            ctx,
+            back_pt[0],
+            back_pt[1],
+            label=f"{label_prefix}_back_{step_idx}",
+            safe_radius_px=safe_radius_px,
+            settle_s=wait_s,
+        )
+
+    raise_if_interrupted(ctx)
+    final_frame = capture_frame(ctx)
+    return is_clean_hud_frame(ctx, final_frame), final_frame
+
+
+def dismiss_and_withdraw_to_clean_hud(
+    ctx: AnyExecutionContext,
+    *,
+    label_prefix: str,
+    dismiss_pt: tuple[float, float] = SAFE_MODAL_DISMISS_PT,
+    back_pt: tuple[float, float] = RED_BACK_PT,
+    max_steps: int = 6,
+    safe_radius_px: float | None = 4.0,
+    settle_s: float | None = None,
+    stop_if: Callable[[CapturedFrame, int], bool] | None = None,
+) -> tuple[bool, CapturedFrame | None]:
+    """混合浮层消解与红返回键规范撤退闭环：有红返回点红返回，无红返回点安全空白消解。"""
+    if getattr(ctx, "ports", None) is None:
+        return False, None
+    wait_s = post_click_settle_s(ctx) if settle_s is None else float(settle_s)
+    steps = max(1, int(max_steps))
+
+    for step_idx in range(steps):
+        raise_if_interrupted(ctx)
+        frame = capture_frame(ctx)
+        clean_hud, has_back = _probe_hud_flags(ctx, frame)
+        if clean_hud:
+            return True, frame
+        if stop_if is not None and stop_if(frame, step_idx):
+            return False, frame
+        if has_back:
+            safe_click(
+                ctx,
+                back_pt[0],
+                back_pt[1],
+                label=f"{label_prefix}_back_{step_idx}",
+                safe_radius_px=safe_radius_px,
+                settle_s=wait_s,
+            )
+        else:
+            safe_click(
+                ctx,
+                dismiss_pt[0],
+                dismiss_pt[1],
+                label=f"{label_prefix}_dismiss_{step_idx}",
+                safe_radius_px=safe_radius_px,
+                settle_s=wait_s,
+            )
+
+    raise_if_interrupted(ctx)
+    final_frame = capture_frame(ctx)
+    return is_clean_hud_frame(ctx, final_frame), final_frame
+
+
+__all__ = [
+    "COLLECTION_BOTTOM_TAB_PT",
+    "HERO_BOTTOM_TAB_PT",
+    "RED_BACK_PT",
+    "STAGE_BOTTOM_TAB_PT",
+    "dismiss_and_withdraw_to_clean_hud",
+    "has_red_back_button",
+    "withdraw_via_red_back_to_clean_hud",
+]

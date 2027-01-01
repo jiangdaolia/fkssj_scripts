@@ -726,11 +726,11 @@ def _is_subtask_enabled_in_config(
     return bool(sub.get("enabled", True)) if isinstance(sub, Mapping) else True
 
 
-def _read_recheck_due_from_runtime_state(
+def read_ad_recheck_due_at_ms(
     runtime_state: Mapping[str, Any] | None,
     module_id: str,
 ) -> int | None:
-    """只读读取 `runtime_state` 中的激励广告 12 小时复检到期时间戳。"""
+    """只读读取激励广告模块的 12 小时周期复检到期时间戳（`cooldowns_json` 持久化，并对齐至后半小时）。"""
     if not isinstance(runtime_state, Mapping):
         return None
     raw: Any = None
@@ -750,6 +750,10 @@ def _read_recheck_due_from_runtime_state(
     except (TypeError, ValueError):
         return None
     return align_to_second_half_hour_ms(val) if val > 0 else None
+
+
+# 兼容旧私有函数名
+_read_recheck_due_from_runtime_state = read_ad_recheck_due_at_ms
 
 
 def build_rewarded_ad_card_section(
@@ -1073,5 +1077,6 @@ __all__ = [
     "extract_rewarded_ad_config",
     "is_ad_external_jump_exception",
     "normalize_ad_status",
+    "read_ad_recheck_due_at_ms",
     "resolve_ad_external_jump_fault_code",
 ]
