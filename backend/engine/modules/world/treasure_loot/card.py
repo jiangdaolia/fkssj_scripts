@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
 from backend.engine.shared.time_utils import format_shanghai_hhmmss
-from backend.engine.modules.world.treasure_loot_vision import (
+from backend.engine.modules.world.treasure_loot.vision import (
     LOOT_COOLDOWN_KEY,
     TreasureLootResult,
 )

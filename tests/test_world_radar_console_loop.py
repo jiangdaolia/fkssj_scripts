@@ -30,8 +30,8 @@ from backend.engine.modules.world.radar import (
     WorldRadarOutput,
     WorldRadarTask,
 )
-from backend.engine.modules.world.radar_vision import RadarPinState, RadarQuality
-from backend.engine.modules.world.radar_wait import (
+from backend.engine.modules.world.radar.vision import RadarPinState, RadarQuality
+from backend.engine.modules.world.radar.wait import (
     RADAR_NEXT_REFRESH_CFG_SIG_KEY,
     RADAR_NEXT_REFRESH_COOLDOWN_KEY,
     RADAR_REFRESH_JITTER_MAX_MS,

@@ -52,12 +52,12 @@ from backend.engine.modules.world.radar import (
     WorldRadarModule,
     WorldRadarOutput,
 )
-from backend.engine.modules.world.radar_vision import (
+from backend.engine.modules.world.radar.vision import (
     ICON_BITMAPS,
     RadarPinState,
     RadarQuality,
 )
-from backend.engine.modules.world.radar_wait import (
+from backend.engine.modules.world.radar.wait import (
     RADAR_REFRESH_JITTER_MAX_MS,
     RADAR_REFRESH_JITTER_MIN_MS,
 )
@@ -502,7 +502,7 @@ def _mount_sim(
     )
     sim._clock = bundle.clock
     if sim.refresh_text:
-        from backend.engine.modules.world.radar_vision import parse_refresh_countdown_s
+        from backend.engine.modules.world.radar.vision import parse_refresh_countdown_s
 
         init_cd = parse_refresh_countdown_s(sim.refresh_text)
         if init_cd is not None:

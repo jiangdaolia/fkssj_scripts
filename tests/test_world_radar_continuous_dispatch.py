@@ -10,8 +10,8 @@ import pytest
 from backend.engine.core.contracts import TaskOutcomeStatus
 from backend.engine.modules.world.fleet_state import FleetSlot, FleetState, WorldFleetStatus
 from backend.engine.modules.world.radar import WORLD_RADAR_TASK_ID
-from backend.engine.modules.world.radar_vision import RadarPinState, RadarQuality
-from backend.engine.modules.world.radar_wait import (
+from backend.engine.modules.world.radar.vision import RadarPinState, RadarQuality
+from backend.engine.modules.world.radar.wait import (
     IN_MAP_MAX_SINGLE_WAIT_S,
     MARCH_WAKE_BUFFER_S,
     POPUP_COUNTDOWN_BUFFER_S,

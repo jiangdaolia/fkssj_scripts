@@ -34,7 +34,7 @@ from backend.engine.shared.vision_io import (
 from backend.engine.modules.world.fleet_service import CheckboxState, WorldFleetService
 from backend.engine.modules.world.fleet_solver import FleetState
 from backend.engine.modules.world.fleet_state import FleetSelectSnapshot
-from backend.engine.modules.world.treasure_loot_vision import (
+from backend.engine.modules.world.layout import (
     FLEET_MAX_DURABILITY_MAX,
     FLEET_MAX_DURABILITY_MIN,
 )

@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 import pytest
 
-from backend.engine.modules.world.radar_vision import (
+from backend.engine.modules.world.radar.vision import (
     ICON_BITMAPS,
     LevelProgress,
     RadarEventType,
@@ -230,7 +230,7 @@ def test_detect_radar_pins_recognizes_siren_dolphin_rescue_as_other_event() -> N
 
 def test_detect_radar_pins_recognizes_horned_louis_pin_without_selected_false_positive() -> None:
     """实机 8 级回归：双角路易斯图钉宽 109×高 92 不得被误判为 `selected`（正圆 118×118），且直认 FIXED/路易斯的行踪。"""
-    from backend.engine.modules.world.radar_vision import _LOUIS_SKULL_BITMAP
+    from backend.engine.modules.world.radar.vision import _LOUIS_SKULL_BITMAP
 
     frame = make_radar_map_frame(STORE)
     cx, cy = 671, 1073

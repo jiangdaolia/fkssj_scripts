@@ -25,7 +25,11 @@ from backend.engine.shared.time_utils import (
     next_shanghai_midnight_ms as _shared_next_shanghai_midnight_ms,
 )
 from backend.engine.shared.vision_io import ocr_roi
-from backend.engine.modules.world.treasure_loot_rewards import (
+from backend.engine.modules.world.layout import (
+    FLEET_MAX_DURABILITY_MAX as FLEET_MAX_DURABILITY_MAX,
+    FLEET_MAX_DURABILITY_MIN as FLEET_MAX_DURABILITY_MIN,
+)
+from backend.engine.modules.world.treasure_loot.rewards import (
     TreasureLootRewardMatcher,
     default_cargo_reward_catalog,
     evaluate_reward_filter,
@@ -113,8 +117,6 @@ LOOT_REPAIR_TRIGGER_HOUR_KEY = "loot_repair_trigger_hour"
 LOOT_REPAIR_DONE_HOUR_KEY = "loot_repair_done_hour"
 LOOT_FLEET_MAX_DUR_KEY_PREFIX = "fleet_max_dur_"
 DEFAULT_FLEET_MAX_DURABILITY = 2500
-FLEET_MAX_DURABILITY_MIN = 500
-FLEET_MAX_DURABILITY_MAX = 99999
 MAX_WORLD_FLEETS = 3
 LOOT_DEFAULT_RETRY_COOLDOWN_S = 600
 LOOT_REFRESH_BUFFER_MS = 5_000

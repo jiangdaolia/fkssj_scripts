@@ -10,7 +10,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from backend.engine.modules.world.treasure_loot_vision import (
+from backend.engine.modules.world.treasure_loot.vision import (
     LOOT_LEVEL_MEDIUM,
     LOOT_LEVEL_MEGA1,
     LOOT_LEVEL_MEGA2,
@@ -329,7 +329,7 @@ def test_live_fixtures_treasure_loot_replay_and_entry_proof() -> None:
 
 def test_overview_close_pt_is_blacklist_free() -> None:
     import yaml
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_OVERVIEW_CLOSE_PT,
         LOOT_TARGET_GARRISON_BTN_PT,
         LOOT_TARGET_GO_BTN_PT,
@@ -572,7 +572,7 @@ def test_truncated_refresh_countdown_and_allowed_hour_alignment() -> None:
     from datetime import datetime
 
     from backend.engine.mock_engine import SHANGHAI_TZ
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         align_loot_wake_to_allowed_hours,
         compute_refresh_wake_at_ms,
         parse_loot_refresh_countdown_detail,
@@ -700,7 +700,7 @@ def test_verify_world_treasure_loot_entry_high_masked_consensus_low_edge() -> No
 
 def test_observe_treasure_loot_list_survives_marquee_banner_covering_title() -> None:
     """实机回归（09:05:43 现场）：全服广播横幅压住顶部「货轮列表」标题时，仍须经右侧「前往」+ 货轮行正交兜底验真，且总览排他守卫不得误判。"""
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_OPEN_LIST_BTN_PT,
         LOOT_OPEN_LIST_BTN_ROI,
         locate_open_list_button_pt,
@@ -802,7 +802,7 @@ def test_observe_treasure_loot_overview_verified_by_bottom_list_button_under_ban
     None
 ):
     """实机回归：横幅遮挡总览页顶部标题及中上部区域时，只要底部「货轮列表」按钮可见即可验真进入总览页并返回安全点击坐标。"""
-    from backend.engine.modules.world.treasure_loot_vision import (
+    from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_OPEN_LIST_BTN_ROI,
         LOOT_OPEN_LIST_BTN_SAFE_BOUNDS,
     )

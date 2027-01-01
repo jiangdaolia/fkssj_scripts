@@ -32,7 +32,7 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.shared.time_utils import live_now_ms, shanghai_hour_key
-from backend.engine.modules.world._treasure_loot_card import WORLD_CARD_NAME
+from backend.engine.modules.world.treasure_loot.card import WORLD_CARD_NAME
 from backend.engine.modules.world.fleet_repair import (
     close_world_fleet_detail_if_open,
     persist_world_module_cooldowns,
@@ -41,7 +41,7 @@ from backend.engine.modules.world.fleet_repair import (
 )
 from backend.engine.modules.world.fleet_service import WorldFleetService
 from backend.engine.modules.world.navigator import WorldNavigator
-from backend.engine.modules.world.treasure_loot_vision import (
+from backend.engine.modules.world.treasure_loot.vision import (
     DEFAULT_FLEET_MAX_DURABILITY,
     FLEET_MAX_DURABILITY_MAX,
     FLEET_MAX_DURABILITY_MIN,
