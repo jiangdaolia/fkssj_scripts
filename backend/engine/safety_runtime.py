@@ -9,7 +9,7 @@ import asyncio
 import inspect
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Literal, Mapping
 
@@ -2326,11 +2326,11 @@ class SafetyRuntime:
         *,
         fault_code: FaultCode | None,
         stage: str,
-    ) -> bool:
+    ) -> str | None:
         """对非硬安全红线（非付费/非外跳/非强制引导）的未知卡死遮挡执行有界自动重载自愈。"""
         if detect_black_screen(frame.frame_bgr).is_black_screen:
             if self.black_screen_reload_attempts >= self.config.max_black_screen_reloads:
-                return False
+                return None
             self.black_screen_reload_attempts += 1
             await self._perform_miniprogram_reload(
                 frame,
@@ -2342,13 +2342,13 @@ class SafetyRuntime:
                 attempt=self.black_screen_reload_attempts,
                 wait_for_change_from_frame=False,
             )
-            return True
+            return "black_screen_reload"
 
         if fault_code not in self._RELOAD_RECOVERABLE_HUD_FAULTS:
-            return False
+            return None
         max_reloads = self._effective_max_unknown_modal_reloads()
         if self.unknown_modal_reload_attempts >= max_reloads:
-            return False
+            return None
 
         self.unknown_modal_reload_attempts += 1
         await self._perform_miniprogram_reload(
@@ -2362,7 +2362,7 @@ class SafetyRuntime:
             attempt=self.unknown_modal_reload_attempts,
             wait_for_change_from_frame=True,
         )
-        return True
+        return "unknown_modal_reload"
 
     async def _maybe_wait_reloading_frame(
         self,
@@ -2418,12 +2418,12 @@ class SafetyRuntime:
         ref_frame = gate_res.last_frame or initial_frame
         if ref_frame is None:
             return gate_res
-        reloaded = await self._try_reload_recoverable_hud_fault(
+        reload_kind = await self._try_reload_recoverable_hud_fault(
             ref_frame,
             fault_code=gate_res.fault_code,
             stage=stage,
         )
-        if not reloaded:
+        if reload_kind is None:
             return gate_res
 
         loading_elapsed_s = 0.0
@@ -2455,7 +2455,7 @@ class SafetyRuntime:
                 self.last_clean_hud_frame = retried.last_frame
                 self.black_screen_reload_attempts = 0
                 self.unknown_modal_reload_attempts = 0
-                return retried
+                return replace(retried, recovery_kind=reload_kind)
             # 竞态防护：重载刚切出新窗口首帧尚未渲染出「初始化sdk」文案时，
             # ensure_clean_hud 防抖复检帧（retried.last_frame）可能已进入加载读条或过渡动画；
             # 非硬安全红线场景须回环继续等待加载完成，绝不把开屏读条误判为未知遮挡直接熔断。
@@ -2469,7 +2469,7 @@ class SafetyRuntime:
                 )
                 if waited_after:
                     continue
-            return retried
+            return replace(retried, recovery_kind=reload_kind)
 
     async def resolve_connectivity_and_hud(
         self,
@@ -2811,10 +2811,13 @@ class SafetyRuntime:
                     continue
 
             # 非硬安全红线（非付费/非外跳/非强制引导）未知遮挡允许有界自动重载小程序自愈一次
-            if await self._try_reload_recoverable_hud_fault(
-                gate_res.last_frame or frame,
-                fault_code=gate_res.fault_code,
-                stage=stage,
+            if (
+                await self._try_reload_recoverable_hud_fault(
+                    gate_res.last_frame or frame,
+                    fault_code=gate_res.fault_code,
+                    stage=stage,
+                )
+                is not None
             ):
                 just_reloaded = True
                 continue

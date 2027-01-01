@@ -35,6 +35,7 @@ from backend.engine.core.contracts import (
     TaskPipelineReport,
     WithdrawReason,
 )
+from backend.engine.minigame_recovery import detect_black_screen
 from backend.engine.rewarded_ad_ledger import extract_external_jump_fault
 from backend.engine.safety_runtime import (
     CircuitBreakerReport,
@@ -47,6 +48,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_WITHDRAW_TIMEOUT_S: float = 15.0
 DEFAULT_MAX_CONSECUTIVE_NO_CHANGE: int = 3
+DEFAULT_MAX_CONSECUTIVE_BLACK_SCREEN_RETRIES: int = 2
+DEFAULT_BLACK_SCREEN_RETRY_DELAY_S: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,8 @@ class TaskPipelineConfig:
     max_consecutive_no_change: int = DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
     enforce_hud_gates: bool = True
     record_degradation_on_safety: bool = True
+    max_consecutive_black_screen_retries: int = DEFAULT_MAX_CONSECUTIVE_BLACK_SCREEN_RETRIES
+    black_screen_retry_delay_s: float = DEFAULT_BLACK_SCREEN_RETRY_DELAY_S
 
     def __post_init__(self) -> None:
         if self.withdraw_timeout_s <= 0.0:
@@ -64,6 +69,15 @@ class TaskPipelineConfig:
         if self.max_consecutive_no_change < 1:
             raise ValueError(
                 f"max_consecutive_no_change 必须 >= 1: {self.max_consecutive_no_change!r}"
+            )
+        if self.max_consecutive_black_screen_retries < 0:
+            raise ValueError(
+                "max_consecutive_black_screen_retries 必须 >= 0: "
+                f"{self.max_consecutive_black_screen_retries!r}"
+            )
+        if self.black_screen_retry_delay_s <= 0.0:
+            raise ValueError(
+                f"black_screen_retry_delay_s 必须为正数: {self.black_screen_retry_delay_s!r}"
             )
 
 
@@ -287,9 +301,24 @@ _EXIT_GATE_EXTERNAL_POPUP_ACTIONS: frozenset[str] = frozenset(
 
 def _is_external_system_popup_only(gate_res: HudGateResult) -> bool:
     """判断 HudGate 兜底是否仅消解了明确的白名单外部系统级突发弹窗。"""
-    if not gate_res.passed or not gate_res.actions:
+    if not gate_res.passed or gate_res.recovery_kind or not gate_res.actions:
         return False
     return all(action.action in _EXIT_GATE_EXTERNAL_POPUP_ACTIONS for action in gate_res.actions)
+
+
+def _is_zero_click_hud_settled(gate_res: HudGateResult) -> bool:
+    """判断 HudGate 兜底是否在零点击、无重载下仅经防抖复检即自然落回干净主界面。"""
+    return bool(
+        gate_res.passed
+        and not gate_res.recovery_kind
+        and gate_res.steps_taken == 0
+        and not gate_res.actions
+    )
+
+
+def _is_black_screen_reload_recovery(gate_res: HudGateResult) -> bool:
+    """判断 exit_gate 是否由外部小游戏画布黑屏触发自动重载小程序并成功恢复干净主界面。"""
+    return bool(gate_res.passed and gate_res.recovery_kind == "black_screen_reload")
 
 
 class TaskPipelineExecutor:
@@ -305,6 +334,7 @@ class TaskPipelineExecutor:
         self.config = config if config is not None else TaskPipelineConfig()
         self._hud_gate_factory = hud_gate_factory
         self._preempt_reason_fn = preempt_reason_fn
+        self._consecutive_black_screen_retries: dict[tuple[str, str], int] = {}
 
     # ------------------------------------------------------------------
     # Interrupt, HudGate & Degradation Helpers
@@ -1151,10 +1181,21 @@ class TaskPipelineExecutor:
                     detail="in_place_noop",
                 )
             else:
-                # 规则 ①：首帧必检 check_clean_hud，已自动回主界面则零点击短路
+                # 规则 ①：首帧必检 check_clean_hud，已自动回主界面则零点击短路；
+                # 若已检出小游戏纯黑渲染崩溃且具备自动重载恢复能力，直接短路至 exit_gate 触发重载，避免盲点黑屏画布。
                 already_clean = False
+                pre_withdraw_black_screen = False
                 if self.config.enforce_hud_gates and task_ctx.ports is not None:
-                    already_clean, _ = await self.capture_and_check_clean_hud(task_ctx)
+                    already_clean, pre_withdraw_frame = await self.capture_and_check_clean_hud(
+                        task_ctx
+                    )
+                    if (
+                        not already_clean
+                        and task_ctx.safety is not None
+                        and callable(getattr(task_ctx.safety, "try_recover_hud_gate_failure", None))
+                        and detect_black_screen(pre_withdraw_frame.frame_bgr).is_black_screen
+                    ):
+                        pre_withdraw_black_screen = True
 
                 if already_clean:
                     self._record_timing(
@@ -1164,6 +1205,15 @@ class TaskPipelineExecutor:
                         ended_ms=task_ctx.now_ms(),
                         status="skipped",
                         detail="already_clean_hud_zero_click_short_circuit",
+                    )
+                elif pre_withdraw_black_screen:
+                    self._record_timing(
+                        timings,
+                        stage="withdraw",
+                        started_ms=t0,
+                        ended_ms=task_ctx.now_ms(),
+                        status="skipped",
+                        detail="black_screen_short_circuit_to_exit_gate",
                     )
                 else:
                     # 规则 ②：自内向外分层幂等撤退，全程受外层硬中断保护
@@ -1221,6 +1271,8 @@ class TaskPipelineExecutor:
             _notify_stage("exit_gate")
             t0 = task_ctx.now_ms()
             self._raise_if_hard_interrupted(task_ctx)
+            is_black_screen_recovery = False
+            black_screen_pardoned = False
             if self.config.enforce_hud_gates and task_ctx.ports is not None:
                 is_clean_after, after_frame = await self.capture_and_check_clean_hud(task_ctx)
                 if not is_clean_after:
@@ -1230,7 +1282,111 @@ class TaskPipelineExecutor:
                         initial_frame=after_frame,
                     )
                     if gate_res.passed:
-                        if _is_external_system_popup_only(gate_res):
+                        black_screen_streak_exceeded = False
+                        black_screen_streak = 0
+                        if _is_black_screen_reload_recovery(gate_res):
+                            is_black_screen_recovery = True
+                            streak_key = (task_ctx.epoch, task_id)
+                            black_screen_streak = (
+                                self._consecutive_black_screen_retries.get(streak_key, 0) + 1
+                            )
+                            if black_screen_streak <= self.config.max_consecutive_black_screen_retries:
+                                self._consecutive_black_screen_retries[streak_key] = (
+                                    black_screen_streak
+                                )
+                                if outcome.status is TaskOutcomeStatus.DEGRADED:
+                                    black_screen_pardoned = True
+                                    degraded_reason_to_report = None
+                                    degraded_snapshot_path = None
+                                    pending_daily_commit = None
+                                    pending_peer_daily_commits = []
+                                    retry_wake_at_ms = task_ctx.now_ms() + int(
+                                        round(self.config.black_screen_retry_delay_s * 1000.0)
+                                    )
+                                    retry_wait_summary = (
+                                        "执行期间遭遇小游戏黑屏并已自动重载恢复"
+                                        f"（第 {black_screen_streak}/"
+                                        f"{self.config.max_consecutive_black_screen_retries} 次），"
+                                        "稍后自动重试"
+                                    )
+                                    pardoned_peers: dict[str, TaskExecutionOutcome] = {}
+                                    for pid, p_out in outcome.peer_outcomes.items():
+                                        if p_out.status is TaskOutcomeStatus.DEGRADED:
+                                            p_retry = TaskExecutionOutcome.waiting_schedule(
+                                                wake_at_ms=retry_wake_at_ms,
+                                                persistent=False,
+                                                wait_summary=retry_wait_summary,
+                                                made_progress=p_out.made_progress,
+                                                event=p_out.event,
+                                            )
+                                            pardoned_peers[pid] = p_retry
+                                            if pid in peer_reports:
+                                                prev_pr = peer_reports[pid]
+                                                peer_reports[pid] = TaskPipelineReport(
+                                                    task_id=prev_pr.task_id,
+                                                    outcome=p_retry,
+                                                    evidence=TaskEvidenceReport(
+                                                        entry_verified=prev_pr.evidence.entry_verified,
+                                                        entry_target=prev_pr.evidence.entry_target,
+                                                        action_evidences=prev_pr.evidence.action_evidences,
+                                                        verified_noop=True,
+                                                        verified_noop_reason=retry_wait_summary,
+                                                    ),
+                                                    stage_timings=prev_pr.stage_timings,
+                                                    entry_result=prev_pr.entry_result,
+                                                    dry_run=prev_pr.dry_run,
+                                                    panel_group=prev_pr.panel_group,
+                                                )
+                                        else:
+                                            pardoned_peers[pid] = p_out
+                                    outcome = TaskExecutionOutcome.waiting_schedule(
+                                        wake_at_ms=retry_wake_at_ms,
+                                        persistent=False,
+                                        wait_summary=retry_wait_summary,
+                                        made_progress=outcome.made_progress,
+                                        event=outcome.event,
+                                        peer_outcomes=pardoned_peers,
+                                    )
+                                    evidence_report = TaskEvidenceReport(
+                                        entry_verified=entry_result.verified,
+                                        entry_target=entry_result.target_name,
+                                        action_evidences=evidence_report.action_evidences,
+                                        verified_noop=True,
+                                        verified_noop_reason=retry_wait_summary,
+                                    )
+                                    logger.info(
+                                        "任务 %s 执行期间遭遇小游戏黑屏并已自动重载恢复（第 %d/%d 次），豁免本次降级并安排稍后重试",
+                                        task_id,
+                                        black_screen_streak,
+                                        self.config.max_consecutive_black_screen_retries,
+                                    )
+                                    self._record_timing(
+                                        timings,
+                                        stage="exit_gate",
+                                        started_ms=t0,
+                                        ended_ms=task_ctx.now_ms(),
+                                        status="ok",
+                                        detail="hud_gate_recovered_black_screen_reload_retry",
+                                    )
+                                else:
+                                    logger.info(
+                                        "任务 %s 退场阶段遭遇小游戏黑屏并已自动重载恢复（第 %d/%d 次，steps=%d），保留既有执行结果且不记任务降级",
+                                        task_id,
+                                        black_screen_streak,
+                                        self.config.max_consecutive_black_screen_retries,
+                                        gate_res.steps_taken,
+                                    )
+                                    self._record_timing(
+                                        timings,
+                                        stage="exit_gate",
+                                        started_ms=t0,
+                                        ended_ms=task_ctx.now_ms(),
+                                        status="ok",
+                                        detail="hud_gate_recovered_black_screen_reload",
+                                    )
+                            else:
+                                black_screen_streak_exceeded = True
+                        elif _is_external_system_popup_only(gate_res):
                             action_names = ", ".join(a.action for a in gate_res.actions)
                             logger.info(
                                 "任务 %s 退场主界面恰逢系统级突发弹窗（%s），HudGate 已安全收起（steps=%d），不记任务降级",
@@ -1246,17 +1402,44 @@ class TaskPipelineExecutor:
                                 status="ok",
                                 detail="hud_gate_dismissed_external_system_popup",
                             )
+                        elif _is_zero_click_hud_settled(gate_res):
+                            logger.info(
+                                "任务 %s 退场首帧处于过渡动画，HudGate 零点击防抖复检已确认干净主界面，不记任务降级",
+                                task_id,
+                            )
+                            self._record_timing(
+                                timings,
+                                stage="exit_gate",
+                                started_ms=t0,
+                                ended_ms=task_ctx.now_ms(),
+                                status="ok",
+                                detail="hud_gate_zero_click_debounce_settled",
+                            )
                         else:
+                            black_screen_streak_exceeded = False
+
+                        if (
+                            (not is_black_screen_recovery or black_screen_streak_exceeded)
+                            and not _is_external_system_popup_only(gate_res)
+                            and not _is_zero_click_hud_settled(gate_res)
+                        ):
                             exit_gate_fallback_used = True
                             exit_gate_dirty_snapshot = await self._capture_degraded_snapshot(
                                 task_ctx,
                                 stage=f"exit_gate:{task_id}",
                                 frame_bgr=getattr(after_frame, "frame_bgr", None),
                             )
-                            warn_msg = (
-                                f"任务 {task_id} 撤退后未回到干净主界面，内核补跑 HudGate 收敛成功"
-                                f"（steps={gate_res.steps_taken}），已告警并记本会话任务降级"
-                            )
+                            if black_screen_streak_exceeded:
+                                warn_msg = (
+                                    f"任务 {task_id} 连续 {black_screen_streak} 次遭遇小游戏黑屏重载"
+                                    f"（超过自动重试上限 {self.config.max_consecutive_black_screen_retries}），"
+                                    "已告警并记本会话任务降级"
+                                )
+                            else:
+                                warn_msg = (
+                                    f"任务 {task_id} 撤退后未回到干净主界面，内核补跑 HudGate 收敛成功"
+                                    f"（steps={gate_res.steps_taken}），已告警并记本会话任务降级"
+                                )
                             warnings.append(warn_msg)
                             logger.warning(warn_msg)
                             resolved_snap = exit_gate_dirty_snapshot or degraded_snapshot_path
@@ -1278,7 +1461,11 @@ class TaskPipelineExecutor:
                                 started_ms=t0,
                                 ended_ms=task_ctx.now_ms(),
                                 status="degraded",
-                                detail="hud_gate_fallback_recovered_and_degraded",
+                                detail=(
+                                    "hud_gate_black_screen_retry_limit_exceeded"
+                                    if black_screen_streak_exceeded
+                                    else "hud_gate_fallback_recovered_and_degraded"
+                                ),
                             )
                     else:
                         self._record_timing(
@@ -1348,6 +1535,7 @@ class TaskPipelineExecutor:
                     and recoverable_exc is None
                     and entry_result.verified
                     and not exit_gate_fallback_used
+                    and not black_screen_pardoned
                     and outcome.status is not TaskOutcomeStatus.DEGRADED
                 ):
                     post_outcome, post_evidence, post_should_commit_daily = judge_task_draft(
@@ -1415,6 +1603,9 @@ class TaskPipelineExecutor:
                         maybe_p_commit = p_commit_fn()
                         if inspect.isawaitable(maybe_p_commit):
                             await maybe_p_commit
+
+            if not is_black_screen_recovery and outcome.status is not TaskOutcomeStatus.DEGRADED:
+                self._consecutive_black_screen_retries.pop((task_ctx.epoch, task_id), None)
 
             if degraded_reason_to_report is not None:
                 await self._record_degraded(

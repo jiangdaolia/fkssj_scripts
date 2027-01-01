@@ -792,6 +792,7 @@ async def test_try_recover_hud_gate_failure_waits_through_splash_loading() -> No
 
     recovered = await runtime.try_recover_hud_gate_failure(failed_gate, stage="entry_gate")
     assert recovered.passed is True
+    assert recovered.recovery_kind == "unknown_modal_reload"
     assert runtime.unknown_modal_reload_attempts == 0
 
 

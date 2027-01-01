@@ -236,6 +236,7 @@ class HudGateResult:
     reason: str = ""
     last_frame: CapturedFrame | None = None
     hud_check: HudAnchorCheckResult | None = None
+    recovery_kind: str = ""
 
 
 def compute_canvas_frame_mad(

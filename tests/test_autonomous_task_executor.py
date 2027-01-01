@@ -1129,6 +1129,444 @@ async def test_executor_exit_gate_does_not_degrade_task_on_cross_day_poster_popu
     assert any(t.detail == "hud_gate_dismissed_external_system_popup" for t in rep.stage_timings)
 
 
+@pytest.mark.asyncio
+async def test_executor_black_screen_during_enter_pardons_degradation_with_bounded_retries() -> None:
+    """复现 2027-01-01 12:46:14 事故：任务进场撞上小游戏渲染黑屏并由 SafetyRuntime 自动重载恢复时，
+    短路撤退盲点、豁免本会话误降级并安排定时重试；同一任务连续超限时仍按降级兜底，中间一旦正常执行则重置计数。"""
+    from backend.engine.core.contracts import BaseAutonomousTask, TaskOutcomeStatus
+    from backend.engine.core.executor import TaskPipelineConfig, TaskPipelineExecutor
+    from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+
+    store = VisionTemplateStore()
+    clean_frame = _synthesize_clean_hud_frame(store)
+    black_frame = np.zeros((REF_WIN_H, REF_WIN_W, 3), dtype=np.uint8)
+    executor = TaskPipelineExecutor(
+        config=TaskPipelineConfig(
+            max_consecutive_black_screen_retries=2,
+            black_screen_retry_delay_s=30.0,
+        )
+    )
+
+    def _run_case(
+        *,
+        frames: list[tuple[str, np.ndarray]],
+        enter_ok: bool,
+        epoch: str = "ep-black-screen-enter",
+    ):
+        bundle = build_offline_platform_ports(
+            frames=frames,
+            template_store=store,
+            jitter_scale=0.0,
+            repeat_last=True,
+        )
+        safety = SafetyRuntime(
+            ports=bundle.ports,
+            account_id=2,
+            epoch=epoch,
+            config=SafetyRuntimeConfig(
+                max_black_screen_reloads=3,
+                black_screen_menu_settle_s=0.01,
+                black_screen_reload_poll_s=0.01,
+                black_screen_reload_wait_s=0.05,
+                loading_poll_s=0.01,
+                reconnect_jitter_ratio=0.0,
+            ),
+        )
+        ctx = TaskExecutionContext.standalone(
+            account_id=2,
+            epoch=epoch,
+            ports=bundle.ports,
+            safety=safety,
+            now_ms=1_798_778_784_000,
+        )
+        withdraw_hits: list[str] = []
+
+        class _GuildTask(BaseAutonomousTask):
+            descriptor = TaskDescriptor(
+                task_id="guild.order:recruit",
+                display_name="联盟募兵",
+                role=TaskRole.CONSUMER,
+                default_tier=PriorityTier.P1,
+                demand_source="guild",
+                finish_scope=FinishScope.DAILY,
+                leaves_clean_hud=True,
+            )
+
+            async def enter(
+                self, task_ctx: TaskExecutionContext, *, session=None
+            ) -> EntryVerificationResult:
+                if enter_ok:
+                    return EntryVerificationResult.ok("联盟募兵弹窗")
+                return EntryVerificationResult.failed("联盟大厅/城市列表未通过正交进场验真")
+
+            async def execute(
+                self,
+                task_ctx: TaskExecutionContext,
+                *,
+                entry: EntryVerificationResult,
+                session=None,
+            ) -> TaskExecutionDraft:
+                return TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.CYCLE,
+                    claimed_made_progress=False,
+                    verified_noop=True,
+                    verified_noop_reason="当前无可提交募兵订单",
+                )
+
+            async def withdraw(
+                self,
+                task_ctx: TaskExecutionContext,
+                *,
+                reason: WithdrawReason,
+                session=None,
+            ) -> None:
+                withdraw_hits.append(reason.value)
+
+        return executor.run_task_unit(_GuildTask(), ctx), safety, withdraw_hits, bundle.ports.clock
+
+    black_frames = [
+        ("entry_clean", clean_frame),
+        ("pre_withdraw_black", black_frame),
+        ("exit_black", black_frame),
+        ("recheck_black", black_frame),
+        ("reload_probe_clean", clean_frame),
+        ("post_reload_clean", clean_frame),
+    ]
+
+    # 第 1 次黑屏重载：跳过盲点撤退、免降级并安排 30s 后重试
+    coro1, safety1, wd1, clock1 = _run_case(frames=black_frames, enter_ok=False)
+    rep1 = await coro1
+    assert wd1 == []
+    assert rep1.withdraw_called is False
+    assert rep1.exit_gate_fallback_used is False
+    assert rep1.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep1.outcome.persistent_schedule is False
+    assert rep1.outcome.wake_at_ms == int(clock1.now_ms()) + 30_000
+    assert "自动重载恢复" in rep1.outcome.wait_summary
+    assert safety1.degradation.is_task_degraded("guild.order:recruit") is False
+    assert any(t.detail == "black_screen_short_circuit_to_exit_gate" for t in rep1.stage_timings)
+    assert any(
+        t.detail == "hud_gate_recovered_black_screen_reload_retry" for t in rep1.stage_timings
+    )
+
+    # 第 2 次连续黑屏重载：仍在 2 次容忍预算内，同样免降级
+    coro2, safety2, _, _ = _run_case(frames=black_frames, enter_ok=False)
+    rep2 = await coro2
+    assert rep2.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert safety2.degradation.is_task_degraded("guild.order:recruit") is False
+
+    # 中间正常成功一次：连续黑屏计数清零
+    coro_ok, safety_ok, _, _ = _run_case(
+        frames=[("entry_clean", clean_frame), ("wd_clean", clean_frame), ("exit_clean", clean_frame)],
+        enter_ok=True,
+    )
+    rep_ok = await coro_ok
+    assert rep_ok.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert safety_ok.degradation.is_task_degraded("guild.order:recruit") is False
+
+    # 清零后再连撞 2 次仍免降级，第 3 次超限后触发正常本会话降级防止死循环
+    for _ in range(2):
+        coro_r, safety_r, _, _ = _run_case(frames=black_frames, enter_ok=False)
+        rep_r = await coro_r
+        assert rep_r.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+        assert safety_r.degradation.is_task_degraded("guild.order:recruit") is False
+
+    coro3, safety3, _, _ = _run_case(frames=black_frames, enter_ok=False)
+    rep3 = await coro3
+    assert rep3.outcome.status is TaskOutcomeStatus.DEGRADED
+    assert rep3.exit_gate_fallback_used is True
+    assert safety3.degradation.is_task_degraded("guild.order:recruit") is True
+    assert any(
+        t.detail == "hud_gate_black_screen_retry_limit_exceeded" for t in rep3.stage_timings
+    )
+
+
+@pytest.mark.asyncio
+async def test_executor_black_screen_after_clean_execute_preserves_daily_commit() -> None:
+    """任务主体已完成并拿到正向当日耗尽证据，仅在退场瞬间遇小游戏黑屏且自动重载恢复（含重载后跨天海报）时，
+    保留既有 COMPLETED(DAILY) 结果与日台账落盘，绝不误降级。"""
+    from backend.engine.core.contracts import BaseAutonomousTask, TaskOutcomeStatus
+    from backend.engine.core.executor import TaskPipelineExecutor
+    from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+    from backend.vision.ports import OcrLine
+
+    store = VisionTemplateStore()
+    clean_frame = _synthesize_clean_hud_frame(store)
+    black_frame = np.zeros((REF_WIN_H, REF_WIN_W, 3), dtype=np.uint8)
+    poster_frame = np.full((REF_WIN_H, REF_WIN_W, 3), (42, 48, 62), dtype=np.uint8)
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("entry_clean", clean_frame),
+            ("pre_withdraw_black", black_frame),
+            ("exit_black", black_frame),
+            ("recheck_black", black_frame),
+            ("reload_probe_poster", poster_frame),
+            ("post_reload_poster", poster_frame),
+            ("after_poster_clean", clean_frame),
+        ],
+        template_store=store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    bundle.ocr.register(
+        "post_reload_poster",
+        "cross_day_checkbox",
+        [OcrLine("今日不再弹出", 0.96, (100, 70, 260, 100))],
+    )
+
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=2,
+        epoch="ep-black-after-execute",
+        config=SafetyRuntimeConfig(
+            max_black_screen_reloads=3,
+            black_screen_menu_settle_s=0.01,
+            black_screen_reload_poll_s=0.01,
+            black_screen_reload_wait_s=0.05,
+            loading_poll_s=0.01,
+            reconnect_jitter_ratio=0.0,
+        ),
+    )
+    ctx = TaskExecutionContext.standalone(
+        account_id=2,
+        epoch="ep-black-after-execute",
+        ports=bundle.ports,
+        safety=safety,
+    )
+    committed: list[str] = []
+
+    class _DailyTask(BaseAutonomousTask):
+        descriptor = TaskDescriptor(
+            task_id="battle.trial:sweep",
+            display_name="试炼副本免费扫荡",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P2,
+            leaves_clean_hud=True,
+        )
+
+        async def enter(
+            self, task_ctx: TaskExecutionContext, *, session=None
+        ) -> EntryVerificationResult:
+            return EntryVerificationResult.ok("试炼副本")
+
+        async def execute(
+            self,
+            task_ctx: TaskExecutionContext,
+            *,
+            entry: EntryVerificationResult,
+            session=None,
+        ) -> TaskExecutionDraft:
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.DAILY,
+                claimed_made_progress=True,
+                action_evidences=(ActionEvidence(kind="trial_sweep", before=1, after=0, delta=1),),
+                daily_exhaustion=DailyExhaustionEvidence(
+                    kind="trial_zero",
+                    observed_text="剩余次数 0/3",
+                    remaining=0,
+                    verified_on_target=True,
+                ),
+                daily_commit_fn=lambda: committed.append("battle.trial:sweep"),
+            )
+
+        async def withdraw(
+            self,
+            task_ctx: TaskExecutionContext,
+            *,
+            reason: WithdrawReason,
+            session=None,
+        ) -> None:
+            return None
+
+    rep = await TaskPipelineExecutor().run_task_unit(_DailyTask(), ctx)
+    assert rep.exit_gate_fallback_used is False
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep.outcome.finish_scope is FinishScope.DAILY
+    assert committed == ["battle.trial:sweep"]
+    assert safety.degradation.is_task_degraded("battle.trial:sweep") is False
+    assert any(t.detail == "hud_gate_recovered_black_screen_reload" for t in rep.stage_timings)
+
+
+@pytest.mark.asyncio
+async def test_executor_exit_gate_zero_click_debounce_settle_does_not_degrade() -> None:
+    """退场首帧恰逢短暂过渡动画、HudGate 零点击仅凭防抖复检即确认干净主界面时，不误记本会话任务降级。"""
+    from backend.engine.core.contracts import BaseAutonomousTask, TaskOutcomeStatus
+    from backend.engine.core.executor import TaskPipelineExecutor
+    from backend.engine.safety_runtime import SafetyRuntime
+
+    store = VisionTemplateStore()
+    clean_frame = _synthesize_clean_hud_frame(store)
+    transition_frame = np.full((REF_WIN_H, REF_WIN_W, 3), (88, 72, 102), dtype=np.uint8)
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("entry_clean", clean_frame),
+            ("withdraw_transition", transition_frame),
+            ("exit_transition", transition_frame),
+            ("debounce_recheck_clean", clean_frame),
+        ],
+        template_store=store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    safety = SafetyRuntime(ports=bundle.ports, account_id=2, epoch="ep-zero-click-debounce")
+    ctx = TaskExecutionContext.standalone(
+        account_id=2,
+        epoch="ep-zero-click-debounce",
+        ports=bundle.ports,
+        safety=safety,
+    )
+    committed: list[str] = []
+
+    class _CleanTask(BaseAutonomousTask):
+        descriptor = TaskDescriptor(
+            task_id="demo.debounce:clean",
+            display_name="过渡动画退场任务",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P2,
+            leaves_clean_hud=True,
+        )
+
+        async def enter(
+            self, task_ctx: TaskExecutionContext, *, session=None
+        ) -> EntryVerificationResult:
+            return EntryVerificationResult.ok("演示界面")
+
+        async def execute(
+            self,
+            task_ctx: TaskExecutionContext,
+            *,
+            entry: EntryVerificationResult,
+            session=None,
+        ) -> TaskExecutionDraft:
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.DAILY,
+                claimed_made_progress=True,
+                action_evidences=(ActionEvidence(kind="demo_act", before=0, after=1, delta=1),),
+                daily_exhaustion=DailyExhaustionEvidence(
+                    kind="demo_cap",
+                    observed_text="0/1",
+                    remaining=0,
+                    verified_on_target=True,
+                ),
+                daily_commit_fn=lambda: committed.append("demo.debounce:clean"),
+            )
+
+        async def withdraw(
+            self,
+            task_ctx: TaskExecutionContext,
+            *,
+            reason: WithdrawReason,
+            session=None,
+        ) -> None:
+            return None
+
+    rep = await TaskPipelineExecutor().run_task_unit(_CleanTask(), ctx)
+    assert rep.exit_gate_fallback_used is False
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep.outcome.finish_scope is FinishScope.DAILY
+    assert committed == ["demo.debounce:clean"]
+    assert safety.degradation.is_task_degraded("demo.debounce:clean") is False
+    assert any(t.detail == "hud_gate_zero_click_debounce_settled" for t in rep.stage_timings)
+
+
+@pytest.mark.asyncio
+async def test_executor_unknown_modal_reload_still_degrades_task() -> None:
+    """反向守门：若任务真实遗留未知非黑屏卡死弹窗，靠 unknown_modal_reload 重载小程序兜底后仍必须降级该任务且禁止落盘日台账。"""
+    from backend.engine.core.contracts import BaseAutonomousTask, TaskOutcomeStatus
+    from backend.engine.core.executor import TaskPipelineExecutor
+    from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+
+    store = VisionTemplateStore()
+    clean_frame = _synthesize_clean_hud_frame(store)
+    unknown_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (88, 72, 102), dtype=np.uint8)
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("entry_clean", clean_frame),
+            ("withdraw_unknown", unknown_modal),
+            ("exit_unknown_1", unknown_modal),
+            ("exit_unknown_2", unknown_modal),
+            ("reload_probe_clean", clean_frame),
+            ("post_reload_clean", clean_frame),
+        ],
+        template_store=store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=2,
+        epoch="ep-unknown-modal-reload",
+        config=SafetyRuntimeConfig(
+            max_unknown_modal_reloads=1,
+            black_screen_menu_settle_s=0.01,
+            black_screen_reload_poll_s=0.01,
+            black_screen_reload_wait_s=0.05,
+            loading_poll_s=0.01,
+            reconnect_jitter_ratio=0.0,
+        ),
+    )
+    ctx = TaskExecutionContext.standalone(
+        account_id=2,
+        epoch="ep-unknown-modal-reload",
+        ports=bundle.ports,
+        safety=safety,
+    )
+    committed: list[str] = []
+
+    class _LeakyUnknownTask(BaseAutonomousTask):
+        descriptor = TaskDescriptor(
+            task_id="demo.leaky:unknown",
+            display_name="遗留未知弹窗任务",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P2,
+            leaves_clean_hud=True,
+        )
+
+        async def enter(
+            self, task_ctx: TaskExecutionContext, *, session=None
+        ) -> EntryVerificationResult:
+            return EntryVerificationResult.ok("未知面板")
+
+        async def execute(
+            self,
+            task_ctx: TaskExecutionContext,
+            *,
+            entry: EntryVerificationResult,
+            session=None,
+        ) -> TaskExecutionDraft:
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.DAILY,
+                claimed_made_progress=True,
+                action_evidences=(ActionEvidence(kind="demo_act", before=0, after=1, delta=1),),
+                daily_exhaustion=DailyExhaustionEvidence(
+                    kind="demo_cap",
+                    observed_text="0/1",
+                    remaining=0,
+                    verified_on_target=True,
+                ),
+                daily_commit_fn=lambda: committed.append("demo.leaky:unknown"),
+            )
+
+        async def withdraw(
+            self,
+            task_ctx: TaskExecutionContext,
+            *,
+            reason: WithdrawReason,
+            session=None,
+        ) -> None:
+            return None
+
+    rep = await TaskPipelineExecutor().run_task_unit(_LeakyUnknownTask(), ctx)
+    assert rep.exit_gate_fallback_used is True
+    assert rep.outcome.status is TaskOutcomeStatus.DEGRADED
+    assert committed == []
+    assert safety.degradation.is_task_degraded("demo.leaky:unknown") is True
+    assert any(t.detail == "hud_gate_fallback_recovered_and_degraded" for t in rep.stage_timings)
+
+
 # ---------------------------------------------------------------------------
 # Slice 5: dry_run 零业务点击与 panel_group 同面板批处理隔离
 # ---------------------------------------------------------------------------
