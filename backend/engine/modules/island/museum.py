@@ -33,11 +33,16 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.modules.island._museum_card import (
     MUSEUM_CARD_NAME,
     build_museum_card,
+)
+from backend.engine.modules.island._wakeup_helpers import (
+    resolve_module_cooldown_due_ms,
 )
 from backend.engine.shared.fulfillment import (
     build_modal_table_demands,
@@ -243,6 +248,28 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
 
     def __init__(self, *, module_id: str = MUSEUM_MODULE_ID) -> None:
         self._module_id = module_id
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        if not view.is_task_allowed(self._module_id, self.descriptor.task_id):
+            return None
+        if not _is_museum_explore_enabled(view):
+            return None
+        due = resolve_module_cooldown_due_ms(
+            view,
+            module_id=self._module_id,
+            output_key=_MUSEUM_OUTPUT_KEY,
+            cooldown_key=MUSEUM_COOLDOWN_KEY,
+            filter_future=True,
+        )
+        if due is None:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=due,
+            source="museum_due",
+            reason="博物馆探宝冷却到期唤醒",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         if not _is_museum_explore_enabled(view):

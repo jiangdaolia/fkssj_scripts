@@ -298,7 +298,7 @@ async def handle_step0_short_circuit(
         and next_wakeup_ms is not None
         and int(next_wakeup_ms) > now_ms
     ):
-        from backend.engine.three_module_loop import (
+        from backend.engine.modules.island._wakeup_helpers import (
             DEFAULT_FACTORY_MAX_SINGLE_CHECK_WAIT_S,
         )
 
