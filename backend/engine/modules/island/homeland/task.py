@@ -45,11 +45,14 @@ from backend.engine.modules.island.homeland.safety import (
 )
 from backend.engine.modules.island.homeland.templates import HomelandIconStore
 from backend.engine.modules.island.homeland.web_cache import HomelandCobwebCache
+from backend.engine.shared.module_state import (
+    persist_module_cooldowns,
+    read_module_cooldown_ms,
+)
 from backend.engine.shared.time_utils import format_shanghai_md_hhmm, live_now_ms
 from backend.engine.shared.vision_io import (
     capture_frame,
     raise_if_interrupted,
-    sync_runtime_state_to_ctx,
 )
 from backend.vision.ports import CapturedFrame
 
@@ -172,35 +175,7 @@ def read_homeland_workshop_next_due_ms(
     module_id: str = HOMELAND_MODULE_ID,
 ) -> int | None:
     """读取持久化的 10 小时冷却到期时间戳（兼容扁平 `cooldowns` 与嵌套 `moduleCooldowns` 双源）。"""
-    if not isinstance(runtime_state, Mapping):
-        return None
-    candidates: list[int] = []
-
-    flat_cds = runtime_state.get("cooldowns")
-    if isinstance(flat_cds, Mapping):
-        raw = flat_cds.get(f"{module_id}:{HOMELAND_WORKSHOP_COOLDOWN_KEY}")
-        if raw is not None and not isinstance(raw, bool):
-            try:
-                val = int(raw)
-                if val > 0:
-                    candidates.append(val)
-            except (TypeError, ValueError):
-                pass
-
-    mod_cds = runtime_state.get("moduleCooldowns")
-    if isinstance(mod_cds, Mapping):
-        entry = mod_cds.get(module_id)
-        if isinstance(entry, Mapping):
-            raw_nested = entry.get(HOMELAND_WORKSHOP_COOLDOWN_KEY)
-            if raw_nested is not None and not isinstance(raw_nested, bool):
-                try:
-                    val = int(raw_nested)
-                    if val > 0:
-                        candidates.append(val)
-                except (TypeError, ValueError):
-                    pass
-
-    return max(candidates) if candidates else None
+    return read_module_cooldown_ms(runtime_state, module_id, HOMELAND_WORKSHOP_COOLDOWN_KEY)
 
 
 def compute_homeland_workshop_next_due_ms(
@@ -231,19 +206,11 @@ async def persist_homeland_workshop_cooldown(
     next_due_at_ms: int,
 ) -> None:
     """仅在本轮完整收尾后，将 10 小时周期时间戳持久化写入 `real_engine_runtime_state.cooldowns_json`。"""
-    namespaced_key = f"{module_id}:{HOMELAND_WORKSHOP_COOLDOWN_KEY}"
-    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
-    cooldowns[namespaced_key] = int(next_due_at_ms)
-    updated_rt = dict(ctx.runtime_state)
-    updated_rt["cooldowns"] = cooldowns
-    sync_runtime_state_to_ctx(ctx, updated_rt)
-
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(
-                module_id,
-                {HOMELAND_WORKSHOP_COOLDOWN_KEY: int(next_due_at_ms)},
-            )
+    await persist_module_cooldowns(
+        ctx,
+        module_id,
+        {HOMELAND_WORKSHOP_COOLDOWN_KEY: int(next_due_at_ms)},
+    )
 
 
 class IslandHomelandWorkshopTask(BaseAutonomousTask):

@@ -45,66 +45,27 @@ def has_red_back_button(ctx: AnyExecutionContext, frame: CapturedFrame) -> bool:
 def withdraw_via_red_back_to_clean_hud(
     ctx: AnyExecutionContext,
     *,
-    label_prefix: str,
+    label_prefix: str = "",
     max_steps: int = 4,
     back_pt: tuple[float, float] = RED_BACK_PT,
     require_red_back: bool = False,
     safe_radius_px: float | None = 4.0,
     settle_s: float | None = None,
     before_click_hook: Callable[[CapturedFrame, int], bool] | None = None,
+    on_non_clean_frame: Callable[[CapturedFrame, int], bool] | None = None,
+    label_fn: Callable[[int], str] | None = None,
+    verify_final_frame: bool = True,
 ) -> tuple[bool, CapturedFrame | None]:
     """经红返回键幂等执行规范撤退直至回到干净主界面。
 
     参数说明：
     - `require_red_back=True` 时，仅当画面明确检测到红返回按钮才点击，避免在干净主界面或未知浮层误点；
-    - `before_click_hook(frame, step_idx)` 返回 `True` 时立刻停止撤退循环（如检出激励广告顶栏，交由 `HudGate` 收敛）。
+    - `before_click_hook(frame, step_idx)` 返回 `True` 时立刻停止撤退循环（如检出激励广告顶栏，交由 `HudGate` 收敛）；
+    - `on_non_clean_frame(frame, step_idx)` 返回 `True` 时表示本步已由调用方消解内层弹窗/浮层，跳过点击红返回并进入下一轮复检；
+    - `label_fn(step_idx)` 可覆盖默认点击标签 `f"{label_prefix}_back_{step_idx}"`；
+    - `verify_final_frame=False` 时循环满步后不再追加末尾二次抓帧检查。
     返回 `(reached_clean_hud, last_captured_frame)`。
     """
-    if getattr(ctx, "ports", None) is None:
-        return False, None
-    wait_s = post_click_settle_s(ctx) if settle_s is None else float(settle_s)
-    steps = max(1, int(max_steps))
-
-    for step_idx in range(steps):
-        raise_if_interrupted(ctx)
-        frame = capture_frame(ctx)
-        clean_hud, has_back = _probe_hud_flags(ctx, frame)
-        if clean_hud:
-            return True, frame
-        if before_click_hook is not None and before_click_hook(frame, step_idx):
-            return False, frame
-        if require_red_back and not has_back:
-            return False, frame
-        safe_click(
-            ctx,
-            back_pt[0],
-            back_pt[1],
-            label=f"{label_prefix}_back_{step_idx}",
-            safe_radius_px=safe_radius_px,
-            settle_s=wait_s,
-        )
-
-    raise_if_interrupted(ctx)
-    final_frame = capture_frame(ctx)
-    return is_clean_hud_frame(ctx, final_frame), final_frame
-
-
-def dismiss_and_withdraw_to_clean_hud(
-    ctx: AnyExecutionContext,
-    *,
-    label_prefix: str,
-    dismiss_pt: tuple[float, float] = SAFE_MODAL_DISMISS_PT,
-    back_pt: tuple[float, float] = RED_BACK_PT,
-    max_steps: int = 6,
-    safe_radius_px: float | None = 4.0,
-    settle_s: float | None = None,
-    stop_if: Callable[[CapturedFrame, int], bool] | None = None,
-    back_label_suffix: str = "back",
-    dismiss_label_suffix: str = "dismiss",
-    step_index_base: int = 0,
-    verify_final_frame: bool = True,
-) -> tuple[bool, CapturedFrame | None]:
-    """混合浮层消解与红返回键规范撤退闭环：有红返回点红返回，无红返回点安全空白消解。"""
     if getattr(ctx, "ports", None) is None:
         return False, None
     wait_s = post_click_settle_s(ctx) if settle_s is None else float(settle_s)
@@ -118,24 +79,97 @@ def dismiss_and_withdraw_to_clean_hud(
         clean_hud, has_back = _probe_hud_flags(ctx, frame)
         if clean_hud:
             return True, frame
+        if before_click_hook is not None and before_click_hook(frame, step_idx):
+            return False, frame
+        if on_non_clean_frame is not None and on_non_clean_frame(frame, step_idx):
+            continue
+        if require_red_back and not has_back:
+            return False, frame
+        click_label = (
+            label_fn(step_idx) if label_fn is not None else f"{label_prefix}_back_{step_idx}"
+        )
+        safe_click(
+            ctx,
+            back_pt[0],
+            back_pt[1],
+            label=click_label,
+            safe_radius_px=safe_radius_px,
+            settle_s=wait_s,
+        )
+
+    if not verify_final_frame:
+        return False, last_frame
+    raise_if_interrupted(ctx)
+    final_frame = capture_frame(ctx)
+    return is_clean_hud_frame(ctx, final_frame), final_frame
+
+
+def dismiss_and_withdraw_to_clean_hud(
+    ctx: AnyExecutionContext,
+    *,
+    label_prefix: str = "",
+    dismiss_pt: tuple[float, float] = SAFE_MODAL_DISMISS_PT,
+    back_pt: tuple[float, float] = RED_BACK_PT,
+    max_steps: int = 6,
+    safe_radius_px: float | None = 4.0,
+    settle_s: float | None = None,
+    stop_if: Callable[[CapturedFrame, int], bool] | None = None,
+    back_label_suffix: str = "back",
+    dismiss_label_suffix: str = "dismiss",
+    step_index_base: int = 0,
+    verify_final_frame: bool = True,
+    initial_frame: CapturedFrame | None = None,
+    has_red_back_fn: Callable[[CapturedFrame], bool] | None = None,
+    back_label_fn: Callable[[int], str] | None = None,
+    dismiss_label_fn: Callable[[int], str] | None = None,
+) -> tuple[bool, CapturedFrame | None]:
+    """混合浮层消解与红返回键规范撤退闭环：有红返回点红返回，无红返回点安全空白消解。"""
+    if getattr(ctx, "ports", None) is None:
+        return False, None
+    wait_s = post_click_settle_s(ctx) if settle_s is None else float(settle_s)
+    steps = max(1, int(max_steps))
+    last_frame: CapturedFrame | None = initial_frame
+
+    for step_idx in range(steps):
+        raise_if_interrupted(ctx)
+        if step_idx == 0 and initial_frame is not None:
+            frame = initial_frame
+        else:
+            frame = capture_frame(ctx)
+        last_frame = frame
+        clean_hud, has_back = _probe_hud_flags(ctx, frame)
+        if clean_hud:
+            return True, frame
         if stop_if is not None and stop_if(frame, step_idx):
             return False, frame
+        if not has_back and has_red_back_fn is not None:
+            has_back = bool(has_red_back_fn(frame))
         label_idx = step_idx + int(step_index_base)
         if has_back:
+            b_label = (
+                back_label_fn(label_idx)
+                if back_label_fn is not None
+                else f"{label_prefix}_{back_label_suffix}_{label_idx}"
+            )
             safe_click(
                 ctx,
                 back_pt[0],
                 back_pt[1],
-                label=f"{label_prefix}_{back_label_suffix}_{label_idx}",
+                label=b_label,
                 safe_radius_px=safe_radius_px,
                 settle_s=wait_s,
             )
         else:
+            d_label = (
+                dismiss_label_fn(label_idx)
+                if dismiss_label_fn is not None
+                else f"{label_prefix}_{dismiss_label_suffix}_{label_idx}"
+            )
             safe_click(
                 ctx,
                 dismiss_pt[0],
                 dismiss_pt[1],
-                label=f"{label_prefix}_{dismiss_label_suffix}_{label_idx}",
+                label=d_label,
                 safe_radius_px=safe_radius_px,
                 settle_s=wait_s,
             )

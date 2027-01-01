@@ -59,6 +59,12 @@ from backend.engine.modules.battle._trial_layout import (
     CHALLENGE_BOTTOM_TAB_PT,
     RED_BACK_PT,
 )
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.module_state import (
+    extract_positive_int as _extract_positive_int,
+    persist_module_cooldowns,
+    read_module_cooldown_ms,
+)
 from backend.engine.shared.navigation import withdraw_via_red_back_to_clean_hud
 from backend.engine.shared.time_utils import (
     format_shanghai_hhmmss as _format_shanghai_hhmmss,
@@ -381,40 +387,13 @@ def _read_arena_keep_tickets(cfg_source: Any) -> int:
         return 0
 
 
-def _extract_positive_int(raw: Any) -> int | None:
-    if isinstance(raw, bool) or raw is None:
-        return None
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if val > 0 else None
-
-
 def read_arena_sweep_next_due_ms(
     runtime_state: Mapping[str, Any] | None,
     *,
     module_id: str = ARENA_MODULE_ID,
 ) -> int | None:
     """读取持久化或内存态中的竞技场扫荡下次到期时间戳（ms）。"""
-    if not isinstance(runtime_state, Mapping):
-        return None
-    candidates: list[int] = []
-    cooldowns = runtime_state.get("cooldowns")
-    if isinstance(cooldowns, Mapping):
-        val = _extract_positive_int(cooldowns.get(f"{module_id}:{ARENA_SWEEP_COOLDOWN_KEY}"))
-        if val is not None:
-            candidates.append(val)
-    mod_cds = runtime_state.get("moduleCooldowns")
-    if isinstance(mod_cds, Mapping):
-        arena_cd = mod_cds.get(module_id)
-        if isinstance(arena_cd, Mapping):
-            val = _extract_positive_int(arena_cd.get(ARENA_SWEEP_COOLDOWN_KEY))
-            if val is not None:
-                candidates.append(val)
-    if not candidates:
-        return None
-    return max(candidates)
+    return read_module_cooldown_ms(runtime_state, module_id, ARENA_SWEEP_COOLDOWN_KEY)
 
 
 async def _persist_arena_sweep_cooldown(
@@ -424,31 +403,11 @@ async def _persist_arena_sweep_cooldown(
     next_due_at_ms: int,
 ) -> None:
     """将下次竞技场扫荡冷却时间戳持久化写入 `cooldowns_json` 并同步上下文。"""
-    namespaced_key = f"{module_id}:{ARENA_SWEEP_COOLDOWN_KEY}"
-    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
-    cooldowns[namespaced_key] = int(next_due_at_ms)
-    mod_cds = dict(ctx.runtime_state.get("moduleCooldowns") or {})
-    arena_cd = dict(mod_cds.get(module_id) or {})
-    arena_cd[ARENA_SWEEP_COOLDOWN_KEY] = int(next_due_at_ms)
-    mod_cds[module_id] = arena_cd
-
-    updated_rt = dict(ctx.runtime_state)
-    updated_rt["cooldowns"] = cooldowns
-    updated_rt["moduleCooldowns"] = mod_cds
-    ctx.runtime_state = updated_rt
-
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(
-                module_id,
-                {ARENA_SWEEP_COOLDOWN_KEY: int(next_due_at_ms)},
-            )
-            if ctx.sink is None:
-                rt_after = dict(ctx.runtime_state)
-                flat_after = dict(rt_after.get("cooldowns") or {})
-                flat_after[namespaced_key] = int(next_due_at_ms)
-                rt_after["cooldowns"] = flat_after
-                ctx.runtime_state = rt_after
+    await persist_module_cooldowns(
+        ctx,
+        module_id,
+        {ARENA_SWEEP_COOLDOWN_KEY: int(next_due_at_ms)},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1093,24 +1052,18 @@ def _build_arena_card(
     )
 
     if not enabled:
-        return CardContribution(
-            card_name=ARENA_CARD_NAME,
-            module_id=module_id,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": "waiting",
-                "title": "竞技场定时扫荡未开启",
-                "desc": "可在「挑战 → 竞技场」开启总开关与「自动扫荡」（每 9 小时扫荡完所有挑战券）",
-            },
-            header_stats=[
-                {"label": "自动扫荡", "value": "已关闭", "color": "gray"},
-                {"label": "付费门禁", "value": "零钻石纯扫荡"},
-            ],
-            kv_list=[
-                {"label": "自动扫荡", "value": "关闭"},
-                {"label": "扫荡周期", "value": f"每 {ARENA_SWEEP_INTERVAL_HOURS} 小时"},
-            ],
+        return (
+            CardBuilder(ARENA_CARD_NAME, module_id=module_id, updated_at=now_ms)
+            .latest(
+                "waiting",
+                "竞技场定时扫荡未开启",
+                "可在「挑战 → 竞技场」开启总开关与「自动扫荡」（每 9 小时扫荡完所有挑战券）",
+            )
+            .add_header_stat("自动扫荡", "已关闭", color="gray")
+            .add_header_stat("付费门禁", "零钻石纯扫荡")
+            .add_kv("自动扫荡", "关闭")
+            .add_kv("扫荡周期", f"每 {ARENA_SWEEP_INTERVAL_HOURS} 小时")
+            .build()
         )
 
     in_cooldown = next_due is not None and now_ms < next_due
@@ -1123,32 +1076,26 @@ def _build_arena_card(
         ticket_label = "--"
 
     if result is None:
-        return CardContribution(
-            card_name=ARENA_CARD_NAME,
-            module_id=module_id,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": "waiting" if in_cooldown else "info",
-                "title": (
+        return (
+            CardBuilder(ARENA_CARD_NAME, module_id=module_id, updated_at=now_ms)
+            .latest(
+                "waiting" if in_cooldown else "info",
+                (
                     f"冷却中，下次扫荡 {_format_shanghai_hhmmss(next_due)}"
                     if in_cooldown
                     else "等待本轮进入竞技场扫荡挑战券"
                 ),
-                "desc": f"每 {ARENA_SWEEP_INTERVAL_HOURS} 小时自动扫荡完所有挑战券（零钻石、不买票、不点挑战）",
-            },
-            header_stats=[
-                {
-                    "label": "下次扫荡",
-                    "value": _format_shanghai_hhmmss(next_due) if in_cooldown else "待巡检",
-                    "color": "blue" if in_cooldown else "gray",
-                },
-                {"label": "付费门禁", "value": "零钻石纯扫荡"},
-            ],
-            kv_list=[
-                {"label": "扫荡周期", "value": f"每 {ARENA_SWEEP_INTERVAL_HOURS} 小时"},
-                {"label": "下次扫荡", "value": _format_shanghai_hhmmss(next_due)},
-            ],
+                f"每 {ARENA_SWEEP_INTERVAL_HOURS} 小时自动扫荡完所有挑战券（零钻石、不买票、不点挑战）",
+            )
+            .add_header_stat(
+                "下次扫荡",
+                _format_shanghai_hhmmss(next_due) if in_cooldown else "待巡检",
+                color="blue" if in_cooldown else "gray",
+            )
+            .add_header_stat("付费门禁", "零钻石纯扫荡")
+            .add_kv("扫荡周期", f"每 {ARENA_SWEEP_INTERVAL_HOURS} 小时")
+            .add_kv("下次扫荡", _format_shanghai_hhmmss(next_due))
+            .build()
         )
 
     if result.sweeps_done > 0 and not result.preempted and not result.skipped_reason:
@@ -1201,13 +1148,12 @@ def _build_arena_card(
     if result.daily_reward_progress:
         kv_list.insert(3, {"label": "今日奖励次数", "value": result.daily_reward_progress})
 
-    return CardContribution(
-        card_name=ARENA_CARD_NAME,
-        module_id=module_id,
-        updated_at=now_ms,
-        latest=latest,
-        header_stats=header_stats,
-        kv_list=kv_list,
+    return (
+        CardBuilder(ARENA_CARD_NAME, module_id=module_id, updated_at=now_ms)
+        .set_latest(latest)
+        .set_header_stats(header_stats)
+        .set_kv_list(kv_list)
+        .build()
     )
 
 

@@ -54,6 +54,7 @@ from backend.engine.modules.hero.sunday_cultivation import (
     read_sunday_hero_daily_state,
     run_hero_starup_pass,
 )
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.shared.recruit import (
     HERO_BOTTOM_TAB_PT,
     HERO_MAIN_RECRUIT_BTN_ROI,
@@ -562,13 +563,16 @@ class HeroGrowthModule(BaseGameplayModule):
         if snap is not None and snap.next_due_at_ms is not None and now_ms < snap.next_due_at_ms:
             kv_list.append({"label": "升星复检", "value": _fmt_hhmm(snap.next_due_at_ms)})
 
-        return CardContribution(
-            card_name=self.descriptor.target_card,
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            latest=latest,
-            header_stats=header_stats,
-            kv_list=kv_list,
+        return (
+            CardBuilder(
+                self.descriptor.target_card,
+                module_id=self.descriptor.module_id,
+                updated_at=now_ms,
+            )
+            .set_latest(latest)
+            .set_header_stats(header_stats)
+            .set_kv_list(kv_list)
+            .build()
         )
 
 

@@ -13,6 +13,7 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.modules.antique._cultivation_policy import (
     ANTIQUE_CORE_MODULE_ID,
     ANTIQUE_CULTIVATION_TASK_ID,
@@ -66,22 +67,16 @@ def build_antique_cultivation_card(
     snap = raw_out if isinstance(raw_out, AntiqueCultivationOutcomeSnapshot) else None
 
     if not enabled and snap is None:
-        return CardContribution(
-            card_name=ANTIQUE_CARD_NAME,
-            module_id=module_id,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": "waiting",
-                "title": "藏品升星与激活未开启",
-                "desc": "可在「藏品 › 藏品」开启自动升星/自动激活（绝不消耗藏品经验或触碰套装）",
-            },
-            header_stats=[
-                {"label": "藏品培养", "value": "已关闭", "color": "gray"},
-            ],
-            kv_list=[
-                {"label": "藏品培养", "value": "关闭（零万能碎片 · 禁碰经验与套装）"},
-            ],
+        return (
+            CardBuilder(ANTIQUE_CARD_NAME, module_id=module_id, updated_at=now_ms)
+            .latest(
+                "waiting",
+                "藏品升星与激活未开启",
+                "可在「藏品 › 藏品」开启自动升星/自动激活（绝不消耗藏品经验或触碰套装）",
+            )
+            .add_header_stat("藏品培养", "已关闭", color="gray")
+            .add_kv("藏品培养", "关闭（零万能碎片 · 禁碰经验与套装）")
+            .build()
         )
 
     decision = evaluate_weekly_gating("antique", now_ms=now_ms, ctx=ctx)
@@ -192,20 +187,21 @@ def build_antique_cultivation_card(
                     "desc": snap.summary,
                 }
 
-    return CardContribution(
-        card_name=ANTIQUE_CARD_NAME,
-        module_id=module_id,
-        updated_at=now_ms,
-        latest=latest,
-        header_stats=header_stats,
-        kv_list=kv_list,
-        meta={
-            "zeroUniversalGuard": True,
-            "forbidAntiqueExp": True,
-            "forbidAntiqueSuit": True,
-            "weeklyPhase": decision.phase,
-            "scoreSource": decision.score_source,
-        },
+    return (
+        CardBuilder(ANTIQUE_CARD_NAME, module_id=module_id, updated_at=now_ms)
+        .set_latest(latest)
+        .set_header_stats(header_stats)
+        .set_kv_list(kv_list)
+        .update_meta(
+            {
+                "zeroUniversalGuard": True,
+                "forbidAntiqueExp": True,
+                "forbidAntiqueSuit": True,
+                "weeklyPhase": decision.phase,
+                "scoreSource": decision.score_source,
+            }
+        )
+        .build()
     )
 
 

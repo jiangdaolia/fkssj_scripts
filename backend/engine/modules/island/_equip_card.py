@@ -7,6 +7,8 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.module_state import read_module_cooldown_ms
 from backend.engine.shared.time_utils import format_shanghai_hhmmss
 from backend.engine.shared.weekly_policy import (
     evaluate_weekly_gating,
@@ -130,17 +132,7 @@ def build_equip_card(
     if result is not None and result.material_slots:
         slots.update(result.material_slots)
 
-    cooldowns = ctx.runtime_state.get("cooldowns")
-    stored_due_raw = (
-        cooldowns.get(f"{module_id}:{EQUIP_COOLDOWN_KEY}")
-        if isinstance(cooldowns, Mapping)
-        else None
-    )
-    stored_due_ms = (
-        int(stored_due_raw)
-        if isinstance(stored_due_raw, (int, float)) and not isinstance(stored_due_raw, bool)
-        else None
-    )
+    stored_due_ms = read_module_cooldown_ms(ctx.runtime_state, module_id, EQUIP_COOLDOWN_KEY)
     next_due_ms = (
         result.next_due_at_ms
         if (result is not None and result.next_due_at_ms is not None)
@@ -178,22 +170,16 @@ def build_equip_card(
     )
 
     if not enabled:
-        return CardContribution(
-            card_name=EQUIP_CARD_NAME,
-            module_id=module_id,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": "waiting",
-                "title": "装备厂自动打造未开启",
-                "desc": "可在「基地 → 装备厂」启用自动领取与自动打造",
-            },
-            header_stats=[
-                {"label": "状态", "value": "已关闭", "color": "gray"},
-            ],
-            kv_list=[
-                {"label": "总开关", "value": "关闭"},
-            ],
+        return (
+            CardBuilder(EQUIP_CARD_NAME, module_id=module_id, updated_at=now_ms)
+            .latest(
+                "waiting",
+                "装备厂自动打造未开启",
+                "可在「基地 → 装备厂」启用自动领取与自动打造",
+            )
+            .add_header_stat("状态", "已关闭", color="gray")
+            .add_kv("总开关", "关闭")
+            .build()
         )
 
     weekly_decision = evaluate_weekly_gating("equipment", now_ms=now_ms, ctx=ctx)
@@ -433,24 +419,20 @@ def build_equip_card(
         latest_title = "当前状态"
         latest_desc = result.skipped_reason or "所选装备的打造材料或金币不足"
 
-    return CardContribution(
-        card_name=EQUIP_CARD_NAME,
-        module_id=module_id,
-        updated_at=now_ms,
-        latest={
-            "ts": now_ms,
-            "status": latest_status,
-            "title": latest_title,
-            "desc": latest_desc,
-        },
-        header_stats=header_stats,
-        kv_list=kv_list,
-        grid={
-            "label": "打造队列",
-            "columns": 1,
-            "items": [queue_item],
-        },
-        tables=tables,
+    return (
+        CardBuilder(EQUIP_CARD_NAME, module_id=module_id, updated_at=now_ms)
+        .latest(latest_status, latest_title, latest_desc)
+        .set_header_stats(header_stats)
+        .set_kv_list(kv_list)
+        .set_grid(
+            {
+                "label": "打造队列",
+                "columns": 1,
+                "items": [queue_item],
+            }
+        )
+        .set_tables(tables)
+        .build()
     )
 
 

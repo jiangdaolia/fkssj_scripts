@@ -6,16 +6,18 @@ from collections.abc import Mapping
 from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
+from backend.engine.shared.module_state import (
+    persist_module_cooldowns,
+    persist_module_daily_state,
+    read_module_cooldown_ms,
+    read_module_daily_state,
+)
 from backend.engine.shared.time_utils import (
     format_shanghai_hhmmss as format_op_time,
     next_shanghai_midnight_ms as _shared_next_shanghai_midnight_ms,
     today_shanghai_str,
 )
-from backend.engine.shared.vision_io import sync_runtime_state_to_ctx
-from backend.engine.shared.weekly_policy import (
-    WeeklyGatingDecision,
-    read_module_cooldown_ms,
-)
+from backend.engine.shared.weekly_policy import WeeklyGatingDecision
 from backend.engine.modules.island._pet_breed_vision import (
     PET_BREED_COOLDOWN_KEY,
     PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY,
@@ -78,70 +80,17 @@ def read_daily_state_dict(
     ctx: Any = None,
 ) -> dict[str, Any]:
     """按优先级从 `daily_ledger`（SQLite 持久化真值）与 `runtime_state` 读取海兽培育室当日状态。"""
-    if isinstance(daily_ledger, Mapping):
-        ledger_day = str(daily_ledger.get("dayKey") or "").strip()
-        if not day_key or not ledger_day or ledger_day == day_key:
-            mod_states = daily_ledger.get("moduleStates")
-            if isinstance(mod_states, Mapping):
-                mod_ds = mod_states.get(module_id)
-                if isinstance(mod_ds, Mapping) and mod_ds:
-                    return dict(mod_ds)
-
-    if view is not None:
-        view_day = str(getattr(view, "day_key", "") or "").strip()
-        if not day_key or not view_day or view_day == day_key:
-            getter = getattr(view, "get_module_daily_state", None)
-            if callable(getter):
-                mod_ds = getter(module_id)
-                if isinstance(mod_ds, Mapping) and mod_ds:
-                    return dict(mod_ds)
-        v_ledger = getattr(view, "daily_ledger", None)
-        if isinstance(v_ledger, Mapping):
-            ledger_day = str(v_ledger.get("dayKey") or "").strip()
-            if not day_key or not ledger_day or ledger_day == day_key:
-                mod_states = v_ledger.get("moduleStates")
-                if isinstance(mod_states, Mapping):
-                    mod_ds = mod_states.get(module_id)
-                    if isinstance(mod_ds, Mapping) and mod_ds:
-                        return dict(mod_ds)
-
-    if ctx is not None:
-        c_ledger = getattr(ctx, "daily_ledger", None)
-        if isinstance(c_ledger, Mapping):
-            ledger_day = str(c_ledger.get("dayKey") or "").strip()
-            if not day_key or ledger_day == day_key:
-                mod_states = c_ledger.get("moduleStates")
-                if isinstance(mod_states, Mapping):
-                    mod_ds = mod_states.get(module_id)
-                    if isinstance(mod_ds, Mapping) and mod_ds:
-                        return dict(mod_ds)
-        sink = getattr(ctx, "sink", None)
-        store = getattr(sink, "store", None) if sink is not None else None
-        if store is not None and hasattr(store, "get_module_daily_state") and day_key:
-            try:
-                raw = store.get_module_daily_state(
-                    int(getattr(ctx, "account_id", 0)),
-                    module_id,
-                    day_key=day_key,
-                )
-                if isinstance(raw, Mapping) and raw:
-                    return dict(raw)
-            except Exception:
-                pass
-        if isinstance(c_ledger, Mapping) and not str(c_ledger.get("dayKey") or "").strip():
-            mod_states = c_ledger.get("moduleStates")
-            if isinstance(mod_states, Mapping):
-                mod_ds = mod_states.get(module_id)
-                if isinstance(mod_ds, Mapping) and mod_ds:
-                    return dict(mod_ds)
-
-    if isinstance(runtime_state, Mapping):
-        ds = runtime_state.get("daily_state")
-        if isinstance(ds, Mapping):
-            mod_ds = ds.get(module_id)
-            if isinstance(mod_ds, Mapping) and mod_ds:
-                return dict(mod_ds)
-    return {}
+    return dict(
+        read_module_daily_state(
+            module_id,
+            day_key=str(day_key or ""),
+            daily_ledger=daily_ledger,
+            view=view,
+            ctx=ctx,
+            runtime_state=runtime_state,
+            allow_store_fallback=bool(day_key),
+        )
+    )
 
 
 def is_pet_daily_breed_done_today(
@@ -317,8 +266,6 @@ async def persist_pet_breed_state(
     weekly_aligned_mode: str | None = None,
 ) -> None:
     """持久化海兽培育室冷却时间戳、`dailyBreed` 当日计数与轮换游标。"""
-    namespaced_key = f"{module_id}:{PET_BREED_COOLDOWN_KEY}"
-    aligned_key = f"{module_id}:{PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY}"
     had_aligned_before = read_weekly_aligned_due_ms(ctx.runtime_state, module_id) is not None
 
     snap_dict = dict(snapshot_payload)
@@ -352,43 +299,23 @@ async def persist_pet_breed_state(
     elif had_aligned_before:
         cooldown_patch[PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY] = None
 
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(module_id, cooldown_patch)
+    await persist_module_cooldowns(
+        ctx,
+        module_id,
+        cooldown_patch,
+        runtime_extras={
+            "daily_state": daily_state_all,
+            PET_BREED_RUNTIME_SNAPSHOT_KEY: snap_dict,
+        },
+    )
     if ctx.sink is not None and hasattr(ctx.sink, "update_module_daily_state"):
-        await ctx.sink.update_module_daily_state(
-            ctx.account_id,
+        await persist_module_daily_state(
+            ctx,
             module_id,
             daily_payload,
+            day_key=today,
             now_ms=now_ms,
         )
-        if hasattr(ctx.sink, "get_daily_ledger"):
-            refreshed_ledger = await ctx.sink.get_daily_ledger(
-                ctx.account_id,
-                day_key=today,
-                now_ms=now_ms,
-            )
-            ctx.day_key = today
-            ctx.daily_ledger = refreshed_ledger
-        else:
-            ledger = dict(getattr(ctx, "daily_ledger", None) or {})
-            ledger["dayKey"] = today
-            mod_states = dict(ledger.get("moduleStates") or {})
-            mod_states[module_id] = dict(daily_payload)
-            ledger["moduleStates"] = mod_states
-            ctx.daily_ledger = ledger
-
-    updated_rt = dict(ctx.runtime_state)
-    merged_cooldowns = dict(updated_rt.get("cooldowns") or {})
-    merged_cooldowns[namespaced_key] = int(next_due_at_ms)
-    if weekly_aligned_due_at is not None:
-        merged_cooldowns[aligned_key] = int(weekly_aligned_due_at)
-    else:
-        merged_cooldowns.pop(aligned_key, None)
-    updated_rt["cooldowns"] = merged_cooldowns
-    updated_rt["daily_state"] = daily_state_all
-    updated_rt[PET_BREED_RUNTIME_SNAPSHOT_KEY] = snap_dict
-    sync_runtime_state_to_ctx(ctx, updated_rt)
 
 
 def update_gene_slots_from_obs(

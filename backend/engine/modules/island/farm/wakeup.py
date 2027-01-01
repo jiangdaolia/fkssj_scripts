@@ -26,11 +26,15 @@ from backend.engine.recipe_dag import (
     DEFAULT_NATIVE_STOCK_CAP,
 )
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.engine.shared.time_utils import format_shanghai_hhmmss, live_now_ms
-from backend.engine.shared.vision_io import (
-    sync_daily_ledger_to_ctx,
-    sync_runtime_state_to_ctx,
+from backend.engine.shared.module_state import (
+    persist_module_cooldowns,
+    persist_module_daily_state,
+    read_module_cooldown_ms,
+    read_module_cooldown_value,
+    read_module_daily_state,
 )
+from backend.engine.shared.time_utils import format_shanghai_hhmmss, live_now_ms
+from backend.engine.shared.vision_io import sync_runtime_state_to_ctx
 
 from . import grid as _farm_grid
 from .layout import (
@@ -116,11 +120,9 @@ def _load_observed_crop_durations_s(
     """从 `island.farm` 当日状态读取已自动观测学习的作物真实生长耗时（秒）。"""
     out: dict[str, int] = {}
     if ctx.sink is not None and hasattr(ctx.sink, "store"):
-        daily = ctx.get_module_daily_state("island.farm")
+        daily: Mapping[str, Any] = ctx.get_module_daily_state("island.farm")
     else:
-        dl = ctx.daily_ledger if isinstance(ctx.daily_ledger, Mapping) else {}
-        ms = dl.get("moduleStates") if isinstance(dl, Mapping) else None
-        daily = ms.get("island.farm") if isinstance(ms, Mapping) else {}
+        daily = read_module_daily_state("island.farm", ctx=ctx)
     raw = daily.get("observedCropDurationsS") if isinstance(daily, Mapping) else None
     if isinstance(raw, Mapping):
         for k, v in raw.items():
@@ -147,18 +149,11 @@ async def _persist_observed_crop_durations_s(
     }
     if not clean:
         return
-    if ctx.sink is not None and hasattr(ctx.sink, "update_module_daily_state"):
-        await ctx.update_module_daily_state(
-            "island.farm", {"observedCropDurationsS": clean}
-        )
-        return
-    dl = dict(ctx.daily_ledger or {})
-    ms = dict(dl.get("moduleStates") or {})
-    farm_st = dict(ms.get("island.farm") or {})
-    farm_st["observedCropDurationsS"] = clean
-    ms["island.farm"] = farm_st
-    dl["moduleStates"] = ms
-    sync_daily_ledger_to_ctx(ctx, dl)
+    await persist_module_daily_state(
+        ctx,
+        "island.farm",
+        {"observedCropDurationsS": clean},
+    )
 
 
 def _compute_farm_cfg_sig(farm_cfg: Any) -> int:
@@ -194,32 +189,15 @@ def _read_farm_cooldown_value(
     pick_max: bool = True,
 ) -> Any:
     """合并读取扁平 `cooldowns` 与嵌套 `moduleCooldowns['island.farm']` 冷却键。"""
-    if not isinstance(runtime_state, Mapping):
-        return None
-    flat_cds = runtime_state.get("cooldowns")
-    mod_cds = runtime_state.get("moduleCooldowns")
-    farm_cd = mod_cds.get("island.farm") if isinstance(mod_cds, Mapping) else None
-    flat_val = (
-        flat_cds.get(f"island.farm:{key}") if isinstance(flat_cds, Mapping) else None
+    val = read_module_cooldown_value(
+        runtime_state,
+        "island.farm",
+        key,
+        pick_max_numeric=pick_max,
     )
-    nested_val = farm_cd.get(key) if isinstance(farm_cd, Mapping) else None
-    flat_is_num = isinstance(flat_val, (int, float)) and not isinstance(flat_val, bool)
-    nested_is_num = isinstance(nested_val, (int, float)) and not isinstance(
-        nested_val, bool
-    )
-    if not pick_max:
-        if flat_is_num:
-            return int(flat_val)
-        if nested_is_num:
-            return int(nested_val)
-        return flat_val if flat_val is not None else nested_val
-    if flat_is_num:
-        if nested_is_num:
-            return max(int(flat_val), int(nested_val))
-        return int(flat_val)
-    if nested_is_num:
-        return int(nested_val)
-    return nested_val if nested_val is not None else flat_val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return int(val)
+    return val
 
 
 def compute_farm_wakeup_at_ms(
@@ -315,19 +293,9 @@ def resolve_earliest_farm_mature_ms(
                 if m_ts is not None:
                     candidates.append(m_ts)
         if not candidates:
-            mod_cds = rt_map.get("moduleCooldowns")
-            if isinstance(mod_cds, Mapping):
-                farm_cd = mod_cds.get("island.farm")
-                if isinstance(farm_cd, Mapping):
-                    cd_ts = extract_positive_int(farm_cd.get("nextMatureAt"))
-                    if cd_ts is not None:
-                        candidates.append(cd_ts)
-        if not candidates:
-            flat_cds = rt_map.get("cooldowns")
-            if isinstance(flat_cds, Mapping):
-                flat_ts = extract_positive_int(flat_cds.get("island.farm:nextMatureAt"))
-                if flat_ts is not None:
-                    candidates.append(flat_ts)
+            cd_ts = read_module_cooldown_ms(rt_map, "island.farm", "nextMatureAt")
+            if cd_ts is not None:
+                candidates.append(cd_ts)
 
     if not candidates:
         return None
@@ -416,25 +384,7 @@ async def _apply_farm_cooldown_updates(
     updates: Mapping[str, int | None],
 ) -> None:
     """统一将农田模块冷却键值写入 `sink` 或内存 `runtime_state`（扁平/嵌套双视图同步）。"""
-    if ctx.sink is not None and hasattr(ctx.sink, "update_module_cooldowns"):
-        await ctx.update_module_cooldowns("island.farm", dict(updates))
-        return
-    rt = dict(ctx.runtime_state or {})
-    mod_cds = dict(rt.get("moduleCooldowns") or {})
-    farm_cd = dict(mod_cds.get("island.farm") or {})
-    cds_flat = dict(rt.get("cooldowns") or {})
-    for k, v in updates.items():
-        flat_key = f"island.farm:{k}"
-        if v is None:
-            farm_cd.pop(k, None)
-            cds_flat.pop(flat_key, None)
-        else:
-            farm_cd[k] = v
-            cds_flat[flat_key] = v
-    mod_cds["island.farm"] = farm_cd
-    rt["moduleCooldowns"] = mod_cds
-    rt["cooldowns"] = cds_flat
-    sync_runtime_state_to_ctx(ctx, rt)
+    await persist_module_cooldowns(ctx, "island.farm", updates)
 
 
 async def _persist_farm_cooldowns(

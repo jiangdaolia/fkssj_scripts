@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.shared.time_utils import parse_duration_seconds_detail
 from backend.engine.shared.vision_io import ocr_roi
 from backend.vision.calibration import crop_ref
 from backend.vision.ports import CapturedFrame
@@ -78,12 +79,6 @@ _GRAND_PRIZE_CLAIMED_GREEN_MIN_PX = 250
 _GRAND_PRIZE_BADGE_RED_MIN_PX = 120
 
 _PROGRESS_FRACTION_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
-_CLOCK_HMS_RE = re.compile(r"(\d{1,3})\s*[:：]\s*(\d{1,2})\s*[:：]\s*(\d{1,2})")
-_CLOCK_MS_RE = re.compile(r"(\d{1,2})\s*[:：]\s*(\d{1,2})")
-_CN_DAY_RE = re.compile(r"(\d+)\s*天")
-_CN_HOUR_RE = re.compile(r"(\d+)\s*(?:小时|小時|时|時)")
-_CN_MIN_RE = re.compile(r"(\d+)\s*(?:分钟|分鐘|分)")
-_CN_SEC_RE = re.compile(r"(\d+)\s*秒")
 
 
 # ---------------------------------------------------------------------------
@@ -293,38 +288,12 @@ def parse_week_order_remaining_seconds(text: str) -> int | None:
     compact = "".join(str(text).split())
     if not compact:
         return None
-
-    m_hms = _CLOCK_HMS_RE.search(compact)
-    if m_hms:
-        hours, mins, secs = int(m_hms.group(1)), int(m_hms.group(2)), int(m_hms.group(3))
-        if mins < 60 and secs < 60:
-            return hours * 3600 + mins * 60 + secs
-        return None
-
-    m_ms = _CLOCK_MS_RE.search(compact)
-    if m_ms:
-        mins, secs = int(m_ms.group(1)), int(m_ms.group(2))
-        if secs < 60:
-            return mins * 60 + secs
-        return None
-
-    days_m = _CN_DAY_RE.search(compact)
-    hours_m = _CN_HOUR_RE.search(compact)
-    mins_m = _CN_MIN_RE.search(compact)
-    secs_m = _CN_SEC_RE.search(compact)
-    if not any((days_m, hours_m, mins_m, secs_m)):
-        return None
-
-    total = 0
-    if days_m:
-        total += int(days_m.group(1)) * 86400
-    if hours_m:
-        total += int(hours_m.group(1)) * 3600
-    if mins_m:
-        total += int(mins_m.group(1)) * 60
-    if secs_m:
-        total += int(secs_m.group(1))
-    return total
+    parsed, _ = parse_duration_seconds_detail(
+        compact,
+        allow_days=True,
+        allow_en_units=False,
+    )
+    return parsed
 
 
 def _join_ocr_text(
