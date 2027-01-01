@@ -26,7 +26,7 @@ from backend.engine.modules.island.factory import (
     _sync_factory_daily_calibration_fac,
     parse_produce_button_duration_seconds,
 )
-from backend.vision.cli import build_parser
+from backend.cli import build_parser
 from backend.vision.ports import OcrLine
 
 

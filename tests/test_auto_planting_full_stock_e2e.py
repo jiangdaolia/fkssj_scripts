@@ -1,7 +1,7 @@
 """自动种植与全品类种子满仓全链路端到端离线回放回归套件（Ticket #129 / Spec #124 / ADR-0017）。
 
 在最高层执行引擎（`RealExecutionEngine`）、扁平任务调度器（`TaskScheduler`）、
-单任务独立运行器（`StandaloneTaskRunner` + `backend.vision.cli run-task`）与
+单任务独立运行器（`StandaloneTaskRunner` + `backend.cli run-task`）与
 六端口离线回放接缝（`PlatformPorts`）下，覆盖全部 4 条核心端到端路径与安全红线全局审计：
 
 - **路径 A（控制台集成全托管闲时滚满 → 双满仓静默稳态）**：
@@ -16,7 +16,7 @@
   `island.factory:produce`）抬升至 `P1`；校验顶层 `evt-state.scheduler` 调度状态载荷中的
   `effectiveTier: "P1"` 与 `inheritedFrom`，以及交付清零缺口后自动回落 `P3` 并重新补回双满仓稳态；
 - **路径 C（CLI / StandaloneTaskRunner 独立单跑自给闭环）**：
-  通过 `StandaloneTaskRunner` 与 `backend.vision.cli.main(["run-task", "island.farm:replant", ...])`
+  通过 `StandaloneTaskRunner` 与 `backend.cli.main(["run-task", "island.farm:replant", ...])`
   覆盖 `--dry-run`、`--persist`、`--inject-demands`，验证自动完成「仅访问选种厂 1 座建筑领种建账
   → 农田收割混种 → 选种厂三层回填」，严格断言零触碰另外 12 座生产建筑，且 `--inject-demands`
   确能将指定作物排最先；
@@ -69,7 +69,7 @@ from backend.vision.calibration import (
     REF_WIN_W,
     REQUIRED_FORBIDDEN_ZONE_NAMES,
 )
-from backend.vision.cli import main as cli_main
+from backend.cli import main as cli_main
 from backend.vision.ports import OcrLine, OperationInterruptedError
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import OfflinePlatformBundle, build_offline_platform_ports

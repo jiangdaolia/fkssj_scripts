@@ -59,7 +59,7 @@ from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import load_static_asset_bundle
 from backend.store.database import StateStore
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
-from backend.vision.cli import main as cli_main
+from backend.cli import main as cli_main
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports

@@ -2,7 +2,7 @@
 
 核心职责：
 1. 通过 OS 文件锁（`fcntl.flock`）与可选 SQLite 只读活跃会话探测，防止托管主控引擎与
-   `python -m backend.vision.cli run-task`（或多个独立单跑进程）争抢同一微信小游戏窗口；
+   `python -m backend.cli run-task`（或多个独立单跑进程）争抢同一微信小游戏窗口；
 2. 暴露 `WindowLockProbe` 统一协议与 `FakeWindowLockProbe` 离线可控替身，支持 pytest
    100% 离线确定性测试单窗口互斥拒跑逻辑。
 """
