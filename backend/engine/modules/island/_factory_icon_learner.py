@@ -17,9 +17,11 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.modules.island._vision_helpers import (
+    should_persist_learned_item_template,
+)
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.vision.calibration import crop_ref
-from backend.vision.templates import DEFAULT_OVERRIDE_DIR
 
 # 工厂详情区左下角大预览框（基准 894×1674，含 6px 外框裕量，内缩 6px 后为 142×142 完整内容）
 FACTORY_PREVIEW_ICON_ROI: tuple[int, int, int, int] = (70, 1272, 224, 1426)
@@ -134,29 +136,6 @@ def is_item_icon_missing(
     return str(getattr(tpl, "reference_panel", "factory")) == "resident"
 
 
-def _should_persist_factory_template(
-    ctx: TaskExecutionContext | CycleContext,
-    store: Any,
-) -> bool:
-    """隔离覆盖目录允许落盘校验；默认覆盖目录在离线夹具下禁止落盘以免污染宿主机目录。"""
-    override_dir = getattr(store, "override_dir", None)
-    if override_dir is not None:
-        try:
-            if override_dir.resolve() != DEFAULT_OVERRIDE_DIR.resolve():
-                return True
-        except Exception:
-            pass
-    ports = getattr(ctx, "ports", None)
-    is_offline_fixture = bool(
-        ports is not None
-        and (
-            hasattr(ports.window, "_frames")
-            or bool(getattr(getattr(ports, "clock", None), "is_virtual", False))
-        )
-    )
-    return not is_offline_fixture
-
-
 def maybe_learn_factory_item_icon(
     ctx: TaskExecutionContext | CycleContext,
     frame_bgr: np.ndarray | None,
@@ -179,7 +158,7 @@ def maybe_learn_factory_item_icon(
             clean_name,
             rgba,
             reference_panel="factory",
-            persist=_should_persist_factory_template(ctx, store),
+            persist=should_persist_learned_item_template(ctx, store),
         )
     except Exception:
         return False

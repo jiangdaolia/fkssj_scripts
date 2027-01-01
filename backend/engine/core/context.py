@@ -209,6 +209,7 @@ class CycleContext:
     rewarded_ad_ledger: Any = None
     # 基础原料低水位补采占比阈值（ADR-0024；None 表示不施加占比门槛）
     gather_trigger_ratio_threshold: float | None = None
+    dry_run: bool = False
     _preempt_check_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _dwell_start_fn: Callable[[int | None], None] | None = field(default=None, repr=False)
     _resume_ctx_fn: Callable[[str | None], dict[str, Any]] | None = field(
@@ -761,6 +762,7 @@ class TaskExecutionContext:
             rewarded_ad_ledger=cycle_ctx.rewarded_ad_ledger,
             gather_trigger_ratio_threshold=cycle_ctx.gather_trigger_ratio_threshold,
             current_task_id=cycle_ctx.current_task_id,
+            dry_run=bool(getattr(cycle_ctx, "dry_run", False)),
             _preempt_check_fn=cycle_ctx._preempt_check_fn,
             _dwell_start_fn=cycle_ctx._dwell_start_fn,
             _resume_ctx_fn=cycle_ctx._resume_ctx_fn,

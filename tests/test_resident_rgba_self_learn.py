@@ -400,6 +400,8 @@ async def _run_resident_e2e_self_learn_scenario(
     tab_orders: dict[int, list[dict[str, Any]]],
     blocked_materials: list[str] | None = None,
     popup_behavior: dict[str, str | None] | None = None,
+    dismiss_fails_in_loop: bool = False,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     from backend.engine.core.context import CycleContext
     from backend.engine.core.demand_table import ModuleDemandTable
@@ -513,12 +515,16 @@ async def _run_resident_e2e_self_learn_scenario(
             else:
                 state["popup_open"] = True
                 state["popup_item_spec"] = spec
-        elif "resident:dismiss_item_popup" in label:
+        elif "resident:dismiss_item_popup" in label or "resident:withdraw_item_popup" in label:
             assert abs(x - RESIDENT_ITEM_POPUP_DISMISS_PT[0]) <= 8.0
             assert abs(y - RESIDENT_ITEM_POPUP_DISMISS_PT[1]) <= 8.0
             state["dismiss_clicks"].append((state["active_tab"], x, y))
-            state["popup_open"] = False
-            state["popup_item_spec"] = None
+            if dismiss_fails_in_loop and "withdraw_item_popup" not in label:
+                # 模拟执行循环内连续关闭失败，浮层仍停留在画面上
+                state["popup_open"] = True
+            else:
+                state["popup_open"] = False
+                state["popup_item_spec"] = None
         elif "resident:submit_tab_" in label:
             assert state["popup_open"] is False
             t = state["active_tab"]
@@ -628,9 +634,10 @@ async def _run_resident_e2e_self_learn_scenario(
         demand_table=ModuleDemandTable(),
     )
     ctx.post_click_settle_s = 0.0
+    ctx.dry_run = bool(dry_run)
 
     report = await StandaloneTaskRunner(registry=reg).run_task_unit(
-        mod.task_units()[0], ctx, no_deps=True
+        mod.task_units()[0], ctx, no_deps=True, dry_run=bool(dry_run)
     )
     return {
         "report": report,
@@ -815,10 +822,11 @@ async def test_resident_unknown_item_learn_failure_and_missing_popup_degrade_to_
         "t1_popup_not_opened",
     ]
 
-    # 未知图标裁图按内容哈希留存至待核查目录（且覆盖库未被非法名称污染）
-    saved_crops = sorted(unknown_dir.glob("resident_tab*_slot*_*.png"))
-    assert len(saved_crops) == 2
-    # 验证同槽位相同未知图标内容哈希严格去重（重复留存不产生多余文件）
+    # 未知图标裁图按内容哈希跨槽位严格去重留存（固定 tag="resident_unknown"，Tab 0 与 Tab 1 相同未知图标仅落盘 1 份）
+    saved_crops = sorted(unknown_dir.glob("resident_unknown_*.png"))
+    assert len(saved_crops) == 1
+    assert list(unknown_dir.glob("resident_tab*")) == []
+    # 验证再次保存同一未知图标不产生多余文件
     from backend.engine.modules.island._shortage_modal import save_unknown_item_crop_best_effort
 
     dup_frame = _make_resident_card_frame_with_custom_items(
@@ -829,10 +837,46 @@ async def test_resident_unknown_item_learn_failure_and_missing_popup_degrade_to_
         item_specs=("__unknown_mystery__",),
     )
     save_unknown_item_crop_best_effort(
-        dup_frame, resident_item_icon_roi(431), tag="resident_tab0_slot0"
+        dup_frame, resident_item_icon_roi(431), tag="resident_unknown"
     )
-    assert sorted(unknown_dir.glob("resident_tab*_slot*_*.png")) == saved_crops
+    assert sorted(unknown_dir.glob("resident_unknown_*.png")) == saved_crops
     assert not store.has_item_template("非法未收录名字")
+
+    # dry_run=True 下严格禁止将未知图标裁图落盘到待核查目录（直调自学习接缝与端到端均零污染）
+    dry_unknown_dir = tmp_path / "unknown_items_dry_run"
+    monkeypatch.setattr(shortage_modal_mod, "_UNKNOWN_ITEM_ARTIFACT_DIR", dry_unknown_dir)
+    from backend.engine.modules.island._resident_item_learner import (
+        learn_unknown_resident_items,
+    )
+    from backend.engine.modules.island._resident_vision import ResidentOrderSnapshot
+    from backend.vision.ports import CapturedFrame
+    from backend.vision.testing import build_offline_platform_ports
+
+    dry_bundle = build_offline_platform_ports(
+        frames=[("dry_card", dup_frame), ("dry_card_after", dup_frame)],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    dry_ctx = ctx
+    dry_ctx.ports = dry_bundle.ports
+    dry_ctx.dry_run = True
+    dry_geo = dry_bundle.window.capture_frame().geometry
+    dry_snap = ResidentOrderSnapshot(
+        items=((None, 30, 1, False),),
+        green_btn=True,
+        blue_btn=False,
+        active_tab=0,
+        item_xs=(431,),
+    )
+    dry_outcome = learn_unknown_resident_items(
+        dry_ctx,
+        CapturedFrame(dup_frame, 0.0, "dry_card", dry_geo, False),
+        dry_snap,
+        tab_idx=0,
+        wait_s=0.0,
+    )
+    assert dry_outcome.failed_slots == (0,)
+    assert not dry_unknown_dir.exists() or list(dry_unknown_dir.glob("*.png")) == []
 
     # 全程零非法黑名单与浮层付费区点击
     bundle.raw_input.assert_no_forbidden_clicks(store.calibration)
@@ -845,8 +889,8 @@ def test_resident_learner_never_persists_to_default_dir_in_dry_run_or_offline_an
 ) -> None:
     """干跑与默认覆盖目录离线夹具严禁落盘污染宿主机；模拟无实机夹具 CI 路径同样 0 skipped 全绿。"""
     from backend.engine.core.registry import ModuleRegistry
-    from backend.engine.modules.island._resident_item_learner import (
-        _should_persist_override_template,
+    from backend.engine.modules.island._vision_helpers import (
+        should_persist_learned_item_template,
     )
     from backend.engine.modules.island.resident import IslandResidentModule
     from tests.helpers.task_contract_matrix import build_contract_offline_context
@@ -858,7 +902,7 @@ def test_resident_learner_never_persists_to_default_dir_in_dry_run_or_offline_an
         registry=ModuleRegistry([IslandResidentModule()]),
         template_store=default_store,
     )
-    assert _should_persist_override_template(harness_default.ctx, default_store) is False
+    assert should_persist_learned_item_template(harness_default.ctx, default_store) is False
 
     # 2. 隔离覆盖目录 + dry_run=True -> 同样禁止落盘；dry_run=False -> 允许落盘隔离目录
     iso_store = VisionTemplateStore(override_dir=tmp_path / "iso")
@@ -868,9 +912,9 @@ def test_resident_learner_never_persists_to_default_dir_in_dry_run_or_offline_an
         template_store=iso_store,
     )
     harness_iso.ctx.dry_run = True
-    assert _should_persist_override_template(harness_iso.ctx, iso_store) is False
+    assert should_persist_learned_item_template(harness_iso.ctx, iso_store) is False
     harness_iso.ctx.dry_run = False
-    assert _should_persist_override_template(harness_iso.ctx, iso_store) is True
+    assert should_persist_learned_item_template(harness_iso.ctx, iso_store) is True
 
     # 3. 模拟无实机夹具 CI 环境：RGBA 匹配与浮层/抠图测试 0 skipped 全绿
     monkeypatch.setattr(
@@ -879,6 +923,51 @@ def test_resident_learner_never_persists_to_default_dir_in_dry_run_or_offline_an
     )
     test_resident_rgba_cross_background_matching_and_false_positive_rejection()
     test_resident_slot_rgba_keyer_popup_parser_and_live_fixture_extraction(tmp_path / "ci_sim")
+
+
+@pytest.mark.asyncio
+async def test_resident_popup_dismiss_stuck_aborts_cycle_without_stale_clicks(
+    tmp_path: Path,
+) -> None:
+    """物品详情浮层 2 次关闭失败仍在场时，立即标记 popup_stuck 并安全中止本轮循环，绝不继续点提交/刷新/下槽。"""
+    tab_orders: dict[int, list[dict[str, Any]]] = {
+        0: [
+            {
+                "id": "t0_two_unknowns_stuck",
+                "btn": "green",
+                "fracs": [("30/1", 200), ("30/1", 400)],
+                "specs": ("__unknown_pumpkin__", "__unknown_soybean__"),
+                "cooldown_text": "2分10秒",
+                "jump": 1,
+            }
+        ],
+        1: [{"id": "t1_cd", "initial_cooldown": "2分20秒"}],
+        2: [{"id": "t2_cd", "initial_cooldown": "2分30秒"}],
+        3: [{"id": "t3_cd", "initial_cooldown": "2分40秒"}],
+    }
+
+    res = await _run_resident_e2e_self_learn_scenario(
+        tmp_path,
+        tab_orders=tab_orders,
+        dismiss_fails_in_loop=True,
+    )
+    state = res["state"]
+    bundle = res["bundle"]
+    ctx = res["ctx"]
+
+    # 1. 仅点查第 1 个未知物品，关闭重试 2 次仍未消退后立刻中止，绝不点查第 2 个槽位
+    assert len(state["inspect_clicks"]) == 1
+    assert state["submits"] == []
+    assert state["refreshes"] == []
+    # 2. 不得在浮层卡住时继续执行 4 槽冷却切签扫描或写入持久化冷却
+    scan_clicks = [c for c in bundle.raw_input.clicks if "scan_cooldown_tab" in c.label]
+    assert scan_clicks == []
+    assert "island.resident:refresh_next_due_at" not in (ctx.runtime_state.get("cooldowns") or {})
+    # 3. 安全撤退至干净主界面，并记录 item_popup_dismiss_failed
+    assert state["screen"] == "hud"
+    mod_out = ctx.get_module_output("island.resident")
+    assert mod_out is not None
+    assert any(r.skipped_reason == "item_popup_dismiss_failed" for r in mod_out.records)
 
 
 

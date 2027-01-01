@@ -30,6 +30,7 @@ from backend.vision.resident_safety import (
     RESIDENT_COOLDOWN_TIMER_ROI,
     RESIDENT_HEADER_ROI,
     RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI,
+    RESIDENT_ITEM_POPUP_BUY_ORANGE_THRESHOLD,
     RESIDENT_PROGRESS_TITLE_ROI,
     RESIDENT_REFRESH_BRIGHT_BLUE_THRESHOLD,
     RESIDENT_REFRESH_BTN_PT,
@@ -40,12 +41,13 @@ from backend.vision.resident_safety import (
     bright_blue_pixel_ratio,
     has_cooldown_speedup_button_visual,
     has_free_refresh_button_visual,
+    has_resident_item_popup_visual,
     orange_pixel_ratio,
     white_pixel_ratio,
 )
 
 # ---------------------------------------------------------------------------
-# 居民订单专属 ROI 与安全点击坐标（基准 894×1674，严禁点击物品图标，100% 避开 10 类付费硬黑名单）
+# 居民订单专属 ROI 与安全点击坐标（基准 894×1674；已知物品 0 点击，未知物品仅一次性安全点查图标底缘 y=1362，100% 避开 10 类付费硬黑名单）
 # ---------------------------------------------------------------------------
 
 RESIDENT_SHORTCUT_PT: tuple[float, float] = (65.0, 1125.0)
@@ -515,6 +517,7 @@ __all__ = [
     "RESIDENT_ITEM_INSPECT_CLICK_Y",
     "RESIDENT_ITEM_POPUP_BOTTOM_HAZARD_ROI",
     "RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI",
+    "RESIDENT_ITEM_POPUP_BUY_ORANGE_THRESHOLD",
     "RESIDENT_ITEM_POPUP_DISMISS_PT",
     "RESIDENT_ITEM_POPUP_FRAME_ROI",
     "RESIDENT_ITEM_POPUP_GOTO_AVOID_ROI",
@@ -547,6 +550,7 @@ __all__ = [
     "detect_resident_cooldown_slot",
     "has_cooldown_speedup_button_visual",
     "has_free_refresh_button_visual",
+    "has_resident_item_popup_visual",
     "has_resident_shortcut_ready_badge",
     "identify_resident_item_in_roi",
     "is_milestone_bag_claimable",

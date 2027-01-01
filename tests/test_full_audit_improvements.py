@@ -173,15 +173,21 @@ def test_free_recruit_cooldown_picks_max_and_resident_comma_and_filter_guard() -
         projection=project_scheduling_config({}),
         sink=None,
     )
+    from backend.engine.scheduling_projector import ResidentOrderProjection
+
     can_sub, reason, _, _ = _evaluate_order_snapshot(
         ctx,
         snap,
-        {
-            "blocked_materials": frozenset({"玉米"}),
-            "skip_crop_orders": False,
-            "skip_metal_orders": False,
-            "stock_threshold": 0,
-        },
+        ResidentOrderProjection(
+            enabled=True,
+            order_reward=True,
+            daily_cap=0,
+            stock_threshold=0,
+            skip_crop_orders=False,
+            skip_metal_orders=False,
+            skip_production_required_orders=False,
+            blocked_materials=("玉米",),
+        ),
         forbidden_items=frozenset(),
     )
     assert can_sub is False and reason == "unidentified_item_filter_guard"

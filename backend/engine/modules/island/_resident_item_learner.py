@@ -26,13 +26,13 @@ from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.modules.island._resident_vision import (
     RESIDENT_ITEM_INSPECT_CLICK_RADIUS_PX,
     RESIDENT_ITEM_INSPECT_CLICK_Y,
-    RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI,
+    RESIDENT_ITEM_POPUP_BUY_ORANGE_THRESHOLD,
     RESIDENT_ITEM_POPUP_DISMISS_PT,
     RESIDENT_ITEM_POPUP_TITLE_ROI,
     RESIDENT_ITEM_XS_BY_COUNT,
     ResidentOrderSnapshot,
+    has_resident_item_popup_visual,
     identify_resident_item_in_roi,
-    orange_pixel_ratio,
     resident_item_icon_roi,
 )
 from backend.engine.modules.island._shortage_modal import save_unknown_item_crop_best_effort
@@ -43,13 +43,13 @@ from backend.engine.modules.island._vision_helpers import (
     raise_if_interrupted,
     require_ports,
     safe_click,
+    should_persist_learned_item_template,
 )
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.vision.calibration import crop_ref
 from backend.vision.ports import CapturedFrame, OcrLine
-from backend.vision.templates import DEFAULT_OVERRIDE_DIR
 
-RESIDENT_POPUP_BUY_ORANGE_THRESHOLD: float = 0.25
+RESIDENT_POPUP_BUY_ORANGE_THRESHOLD: float = RESIDENT_ITEM_POPUP_BUY_ORANGE_THRESHOLD
 RESIDENT_SLOT_RENDERED_STD_MIN: float = 8.0
 _POPUP_STRIP_CHARS = " \t\r\n:：·•-—()（）【】[]《》\"'“”‘’,，.。!！?？"
 
@@ -63,6 +63,7 @@ class ResidentItemLearnOutcome:
     learned_items: tuple[str, ...] = ()
     failed_slots: tuple[int, ...] = ()
     popup_inspected_count: int = 0
+    popup_stuck: bool = False
 
 
 def has_rendered_resident_slot_icon(
@@ -156,11 +157,8 @@ def extract_resident_slot_rgba(
 
 
 def is_resident_item_popup_open(frame_bgr: np.ndarray | None) -> bool:
-    """判定居民物品详情浮层是否在场（正交检测底部黄色钻石购买禁区像素占比）。"""
-    if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
-        return False
-    buy_roi = crop_ref(frame_bgr, *RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI)
-    return orange_pixel_ratio(buy_roi) >= RESIDENT_POPUP_BUY_ORANGE_THRESHOLD
+    """判定居民物品详情浮层是否在场（委托单一共享视觉阈值 0.25 判据）。"""
+    return has_resident_item_popup_visual(frame_bgr)
 
 
 def parse_resident_popup_item_name(
@@ -234,31 +232,6 @@ def dismiss_resident_item_popup(
     return current
 
 
-def _should_persist_override_template(
-    ctx: TaskExecutionContext | CycleContext,
-    store: Any,
-) -> bool:
-    """决定自学习模板是否落盘：隔离覆盖目录始终落盘；默认目录在干跑或离线夹具下禁止落盘。"""
-    if getattr(ctx, "dry_run", False):
-        return False
-    override_dir = getattr(store, "override_dir", None)
-    if override_dir is not None:
-        try:
-            if override_dir.resolve() != DEFAULT_OVERRIDE_DIR.resolve():
-                return True
-        except Exception:
-            pass
-    ports = getattr(ctx, "ports", None)
-    is_offline_fixture = bool(
-        ports is not None
-        and (
-            hasattr(ports.window, "_frames")
-            or bool(getattr(getattr(ports, "clock", None), "is_virtual", False))
-        )
-    )
-    return not is_offline_fixture
-
-
 def _resolve_slot_x(snap: ResidentOrderSnapshot, idx: int) -> int:
     if idx < len(snap.item_xs):
         return int(snap.item_xs[idx])
@@ -290,6 +263,7 @@ def learn_unknown_resident_items(
     learned_items: list[str] = []
     failed_slots: list[int] = []
     inspected_count = 0
+    popup_stuck = False
 
     for idx, (item_name, owned, need, red) in enumerate(snap.items):
         if item_name is not None:
@@ -344,6 +318,8 @@ def learn_unknown_resident_items(
                 label_prefix=f"task:resident:dismiss_item_popup_tab{tab_idx}_slot{idx}",
                 wait_s=wait_s,
             )
+            if is_resident_item_popup_open(current_frame.frame_bgr):
+                popup_stuck = True
         else:
             current_frame = popup_frame
 
@@ -355,7 +331,7 @@ def learn_unknown_resident_items(
                 and store is not None
                 and hasattr(store, "register_learned_item_template")
             ):
-                should_persist = _should_persist_override_template(ctx, store)
+                should_persist = should_persist_learned_item_template(ctx, store)
                 try:
                     store.register_learned_item_template(
                         learned_name,
@@ -368,12 +344,16 @@ def learn_unknown_resident_items(
             updated_items[idx] = (learned_name, owned, need, red)
             learned_items.append(learned_name)
         else:
-            save_unknown_item_crop_best_effort(
-                card_frame.frame_bgr,
-                icon_roi,
-                tag=f"resident_tab{tab_idx}_slot{idx}",
-            )
+            if not getattr(ctx, "dry_run", False):
+                save_unknown_item_crop_best_effort(
+                    card_frame.frame_bgr,
+                    icon_roi,
+                    tag="resident_unknown",
+                )
             failed_slots.append(idx)
+
+        if popup_stuck:
+            break
 
     updated_snap = ResidentOrderSnapshot(
         items=tuple(updated_items),
@@ -391,6 +371,7 @@ def learn_unknown_resident_items(
         learned_items=tuple(learned_items),
         failed_slots=tuple(failed_slots),
         popup_inspected_count=inspected_count,
+        popup_stuck=popup_stuck,
     )
 
 

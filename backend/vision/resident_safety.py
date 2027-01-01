@@ -48,8 +48,9 @@ RESIDENT_COOLDOWN_TIMER_ROI: tuple[int, int, int, int] = (240, 1165, 650, 1295)
 RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI: tuple[int, int, int, int] = (320, 1510, 570, 1605)
 RESIDENT_COOLDOWN_ORANGE_THRESHOLD: float = 0.40
 
-# 3. 物品详情浮层底部黄色「购买 💎」禁区（用于在场互斥排斥）
+# 3. 物品详情浮层底部黄色「购买 💎」禁区（用于在场互斥排斥，与浮层检测共用保守阈值 0.25）
 RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI: tuple[int, int, int, int] = (196, 1086, 438, 1208)
+RESIDENT_ITEM_POPUP_BUY_ORANGE_THRESHOLD: float = 0.25
 
 _REFRESH_FORBIDDEN_OCR_TOKENS: tuple[str, ...] = (
     "钻",
@@ -138,6 +139,14 @@ def has_cooldown_speedup_button_visual(frame_bgr: np.ndarray) -> bool:
         return False
     roi = crop_ref(frame_bgr, *RESIDENT_COOLDOWN_SPEEDUP_FORBIDDEN_ROI)
     return orange_pixel_ratio(roi) >= RESIDENT_COOLDOWN_ORANGE_THRESHOLD
+
+
+def has_resident_item_popup_visual(frame_bgr: np.ndarray | None) -> bool:
+    """纯图像判据：判定居民物品详情浮层底部黄色钻石购买禁区是否在场（统一保守阈值 0.25）。"""
+    if frame_bgr is None or frame_bgr.size == 0 or frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
+        return False
+    roi = crop_ref(frame_bgr, *RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI)
+    return orange_pixel_ratio(roi) >= RESIDENT_ITEM_POPUP_BUY_ORANGE_THRESHOLD
 
 
 def _submit_btn_green_or_blue_ratio(frame_bgr: np.ndarray) -> tuple[float, float]:
@@ -251,7 +260,7 @@ class ResidentSafetyContextMixin:
             crop_ref(frame_bgr, *RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI)
         )
         diag["popup_buy_orange"] = round(popup_buy_orange, 4)
-        if popup_buy_orange >= 0.40:
+        if has_resident_item_popup_visual(frame_bgr):
             diag["reason"] = "item_popup_buy_hazard"
             return None
 
@@ -389,6 +398,7 @@ __all__ = [
     "RESIDENT_COOLDOWN_TIMER_ROI",
     "RESIDENT_HEADER_ROI",
     "RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI",
+    "RESIDENT_ITEM_POPUP_BUY_ORANGE_THRESHOLD",
     "RESIDENT_PROGRESS_TITLE_ROI",
     "RESIDENT_REFRESH_BRIGHT_BLUE_THRESHOLD",
     "RESIDENT_REFRESH_BTN_PT",
@@ -400,6 +410,7 @@ __all__ = [
     "bright_blue_pixel_ratio",
     "has_cooldown_speedup_button_visual",
     "has_free_refresh_button_visual",
+    "has_resident_item_popup_visual",
     "orange_pixel_ratio",
     "white_pixel_ratio",
 ]

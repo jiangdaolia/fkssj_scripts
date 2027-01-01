@@ -231,6 +231,39 @@ def test_resident_free_refresh_rejects_clean_hud_cooldown_paid_ad_and_popup_fram
     assert vis.verify_resident_free_refresh(f_popup, frame_id="neg_popup") is None
 
 
+def test_resident_free_refresh_and_popup_detector_share_025_threshold_no_blind_spot() -> None:
+    """浮层黄色购买按钮占比处于 [0.25, 0.40) 时，浮层检测与免费刷新安全门禁统一拒签，零盲区。"""
+    from backend.engine.modules.island._resident_item_learner import (
+        RESIDENT_POPUP_BUY_ORANGE_THRESHOLD,
+        is_resident_item_popup_open,
+    )
+    from backend.engine.modules.island._resident_vision import (
+        RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI,
+    )
+
+    assert RESIDENT_POPUP_BUY_ORANGE_THRESHOLD == pytest.approx(0.25)
+
+    store = VisionTemplateStore()
+    ocr = FixtureOcrBackend()
+    vis = OpenCVVisionPipeline(template_store=store, ocr_backend=ocr)
+
+    # 构造正常免费刷新帧，并在浮层黄色购买按钮 ROI 内填充约 30% 橙黄色像素（落入旧 [0.25, 0.40) 盲区）
+    f_borderline = _build_normal_plaza_frame(store, mode="normal_green", active_tab=0)
+    x1, y1, x2, y2 = RESIDENT_ITEM_POPUP_BUY_DIAMOND_FORBIDDEN_ROI
+    w = x2 - x1
+    h = y2 - y1
+    fill_h = int(round(h * 0.30))
+    f_borderline[y1 : y1 + fill_h, x1 : x1 + w] = (30, 200, 245)  # 高饱和橙黄
+
+    _register_normal_free_refresh_ocr(ocr, frame_id="neg_popup_030")
+    assert is_resident_item_popup_open(f_borderline) is True
+    assert vis.verify_resident_free_refresh(f_borderline, frame_id="neg_popup_030") is None
+    assert (
+        vis.get_last_resident_free_refresh_diagnostics().get("reason")
+        == "item_popup_buy_hazard"
+    )
+
+
 def test_resident_free_refresh_live_21_frame_replay_zero_skipped() -> None:
     """基于 21 帧脱敏实机夹具 + 入库 OCR 转录全量回放（无实机 PNG 的 CI 走合成等价回放，0 skipped）。"""
     store = VisionTemplateStore()

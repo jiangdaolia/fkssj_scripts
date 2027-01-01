@@ -19,7 +19,51 @@ from backend.engine.scheduling_projector import (
 RESIDENT_MODULE_ID = "island.resident"
 RESIDENT_DELIVER_TASK_ID = "island.resident:deliver"
 RESIDENT_COOLDOWN_KEY = "refresh_next_due_at"
+RESIDENT_FINAL_REWARD_PENDING_DAY_KEY = "final_reward_pending_day"
 RESIDENT_RUNTIME_SNAPSHOT_KEY = "residentCooldownSnapshot"
+
+_UNSET: Any = object()
+
+
+def _sync_runtime_state(
+    ctx: TaskExecutionContext | CycleContext,
+    rt: dict[str, Any],
+) -> None:
+    """将更新后的 `runtime_state` 同步写入当前上下文与旧 `CycleContext` 镜像。"""
+    ctx.runtime_state = rt
+    legacy = (
+        ctx.as_legacy_cycle_context()
+        if hasattr(ctx, "as_legacy_cycle_context")
+        else None
+    )
+    if legacy is not None:
+        legacy.runtime_state = dict(rt)
+
+
+def _encode_day_key_int(day_key: str) -> int | None:
+    """将 `YYYY-MM-DD` 转为与 `cooldowns_json` 整型契约兼容的正整数 `YYYYMMDD`。"""
+    digits = "".join(ch for ch in str(day_key or "") if ch.isdigit())
+    if len(digits) != 8:
+        return None
+    return int(digits)
+
+
+def _normalize_day_token(raw: Any) -> str | None:
+    """将整型 `YYYYMMDD` 或字符串 `'YYYY-MM-DD'` 统一归一化为 `'YYYY-MM-DD'`。"""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        s = str(raw)
+        if len(s) == 8:
+            return f"{s[0:4]}-{s[4:6]}-{s[6:8]}"
+        return None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if len(cleaned) == 10 and cleaned[4] == "-" and cleaned[7] == "-":
+            return cleaned
+        if len(cleaned) == 8 and cleaned.isdigit():
+            return f"{cleaned[0:4]}-{cleaned[4:6]}-{cleaned[6:8]}"
+    return None
 
 
 def _format_hhmmss(ts_ms: int | None) -> str:
@@ -53,23 +97,47 @@ def is_resident_final_reward_pending(
     *,
     day_key: str,
     order_reward_enabled: bool,
+    module_id: str = RESIDENT_MODULE_ID,
 ) -> bool:
-    """判断当日 40/40 最终里程碑外卖袋是否仍待补领（防止未领完终奖前误判 FINISHED_DAILY）。"""
+    """判断当日 40/40 最终里程碑外卖袋是否仍待补领（同时兼容持久化 `cooldowns_json` 与内存快照，跨自然日自动失效）。"""
     if not order_reward_enabled or not isinstance(runtime_state, Mapping):
         return False
-    snap = runtime_state.get(RESIDENT_RUNTIME_SNAPSHOT_KEY)
-    if not isinstance(snap, Mapping):
+    clean_day = _normalize_day_token(day_key)
+    if not clean_day:
         return False
-    return bool(snap.get("finalRewardPendingDay") == day_key)
+
+    cooldowns = runtime_state.get("cooldowns")
+    if isinstance(cooldowns, Mapping):
+        stored = _normalize_day_token(
+            cooldowns.get(f"{module_id}:{RESIDENT_FINAL_REWARD_PENDING_DAY_KEY}")
+        )
+        if stored == clean_day:
+            return True
+
+    mod_cds = runtime_state.get("moduleCooldowns")
+    if isinstance(mod_cds, Mapping):
+        mod_bucket = mod_cds.get(module_id)
+        if isinstance(mod_bucket, Mapping):
+            stored = _normalize_day_token(
+                mod_bucket.get(RESIDENT_FINAL_REWARD_PENDING_DAY_KEY)
+            )
+            if stored == clean_day:
+                return True
+
+    snap = runtime_state.get(RESIDENT_RUNTIME_SNAPSHOT_KEY)
+    if isinstance(snap, Mapping):
+        if _normalize_day_token(snap.get("finalRewardPendingDay")) == clean_day:
+            return True
+    return False
 
 
 def set_resident_runtime_progress_meta(
     ctx: TaskExecutionContext | CycleContext,
     *,
     stage_progress: tuple[int, int] | None = None,
-    final_reward_pending_day: str | None = None,
+    final_reward_pending_day: str | None = _UNSET,
 ) -> None:
-    """更新 `runtime_state` 中居民订单的阶段进度与当日终奖待领标记（同步旧镜像上下文）。"""
+    """更新 `runtime_state` 中居民订单的阶段进度（仅在显式传参时才修改当日终奖待领标记）。"""
     rt = dict(ctx.runtime_state) if isinstance(ctx.runtime_state, Mapping) else {}
     snap = (
         dict(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY))
@@ -78,22 +146,69 @@ def set_resident_runtime_progress_meta(
     )
     if stage_progress is not None:
         snap["stageProgress"] = [int(stage_progress[0]), int(stage_progress[1])]
-    if final_reward_pending_day:
-        snap["finalRewardPendingDay"] = str(final_reward_pending_day)
-    else:
-        snap.pop("finalRewardPendingDay", None)
+    if final_reward_pending_day is not _UNSET:
+        if final_reward_pending_day:
+            snap["finalRewardPendingDay"] = str(final_reward_pending_day)
+        else:
+            snap.pop("finalRewardPendingDay", None)
     if snap:
         rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = snap
     else:
         rt.pop(RESIDENT_RUNTIME_SNAPSHOT_KEY, None)
-    ctx.runtime_state = rt
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
+    _sync_runtime_state(ctx, rt)
+
+
+async def persist_resident_final_reward_pending_day(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    day_key: str | None,
+    module_id: str = RESIDENT_MODULE_ID,
+    stage_progress: tuple[int, int] | None = None,
+) -> None:
+    """将当日 40/40 终奖待领标记以正整数 `YYYYMMDD` 持久化写入 `cooldowns_json` 并同步运行态快照。"""
+    day_int = _encode_day_key_int(day_key) if day_key else None
+    if hasattr(ctx, "update_module_cooldowns"):
+        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
+            await ctx.update_module_cooldowns(
+                module_id,
+                {RESIDENT_FINAL_REWARD_PENDING_DAY_KEY: day_int},
+            )
+
+    namespaced_key = f"{module_id}:{RESIDENT_FINAL_REWARD_PENDING_DAY_KEY}"
+    rt = dict(ctx.runtime_state) if isinstance(ctx.runtime_state, Mapping) else {}
+    cooldowns = dict(rt.get("cooldowns") or {})
+    mod_cds = dict(rt.get("moduleCooldowns") or {})
+    mod_bucket = (
+        dict(mod_cds.get(module_id) or {})
+        if isinstance(mod_cds.get(module_id), Mapping)
+        else {}
     )
-    if legacy is not None:
-        legacy.runtime_state = dict(rt)
+    snap = (
+        dict(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY))
+        if isinstance(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY), Mapping)
+        else {}
+    )
+
+    if day_int is not None and day_key:
+        cooldowns[namespaced_key] = day_int
+        mod_bucket[RESIDENT_FINAL_REWARD_PENDING_DAY_KEY] = day_int
+        snap["finalRewardPendingDay"] = str(day_key)
+    else:
+        cooldowns.pop(namespaced_key, None)
+        mod_bucket.pop(RESIDENT_FINAL_REWARD_PENDING_DAY_KEY, None)
+        snap.pop("finalRewardPendingDay", None)
+
+    if stage_progress is not None:
+        snap["stageProgress"] = [int(stage_progress[0]), int(stage_progress[1])]
+
+    rt["cooldowns"] = cooldowns
+    mod_cds[module_id] = mod_bucket
+    rt["moduleCooldowns"] = mod_cds
+    if snap:
+        rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = snap
+    else:
+        rt.pop(RESIDENT_RUNTIME_SNAPSHOT_KEY, None)
+    _sync_runtime_state(ctx, rt)
 
 
 async def persist_resident_cooldown(
@@ -101,12 +216,10 @@ async def persist_resident_cooldown(
     *,
     module_id: str = RESIDENT_MODULE_ID,
     next_due_at_ms: int,
-    now_ms: int,
     slot_refresh_at_ms: Mapping[int, int] | None = None,
     stage_progress: tuple[int, int] | None = None,
 ) -> None:
     """将居民订单 4 槽最小冷却 + 10s 唤醒时间持久化写入 `cooldowns_json` 并同步运行时快照。"""
-    _ = now_ms
     due_i = int(next_due_at_ms)
     if hasattr(ctx, "update_module_cooldowns"):
         if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
@@ -127,6 +240,11 @@ async def persist_resident_cooldown(
     mod_cds[module_id] = mod_bucket
     rt["moduleCooldowns"] = mod_cds
 
+    prev_snap = (
+        rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY)
+        if isinstance(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY), Mapping)
+        else {}
+    )
     snap_payload: dict[str, Any] = {
         "nextWakeAt": due_i,
         "slotRefreshAt": {
@@ -135,15 +253,12 @@ async def persist_resident_cooldown(
     }
     if stage_progress is not None:
         snap_payload["stageProgress"] = [int(stage_progress[0]), int(stage_progress[1])]
+    elif "stageProgress" in prev_snap:
+        snap_payload["stageProgress"] = prev_snap["stageProgress"]
+    if prev_snap.get("finalRewardPendingDay"):
+        snap_payload["finalRewardPendingDay"] = prev_snap["finalRewardPendingDay"]
     rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = snap_payload
-    ctx.runtime_state = rt
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(rt)
+    _sync_runtime_state(ctx, rt)
 
 
 async def clear_resident_persisted_cooldown(
@@ -151,42 +266,53 @@ async def clear_resident_persisted_cooldown(
     *,
     module_id: str = RESIDENT_MODULE_ID,
     keep_stage_progress: tuple[int, int] | None = None,
+    clear_final_reward_pending: bool = False,
 ) -> None:
-    """清除居民订单持久化刷新冷却（用于配置热更穿透、达当日上限或手动重算）。"""
+    """清除居民订单持久化刷新冷却与槽位冷却缓存；默认保留 `finalRewardPendingDay` 防止热更误清。"""
+    patch: dict[str, int | None] = {RESIDENT_COOLDOWN_KEY: None}
+    if clear_final_reward_pending:
+        patch[RESIDENT_FINAL_REWARD_PENDING_DAY_KEY] = None
     if hasattr(ctx, "update_module_cooldowns"):
         if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(
-                module_id,
-                {RESIDENT_COOLDOWN_KEY: None},
-            )
+            await ctx.update_module_cooldowns(module_id, patch)
 
     namespaced_key = f"{module_id}:{RESIDENT_COOLDOWN_KEY}"
+    pending_ns_key = f"{module_id}:{RESIDENT_FINAL_REWARD_PENDING_DAY_KEY}"
     rt = dict(ctx.runtime_state) if isinstance(ctx.runtime_state, Mapping) else {}
     cooldowns = dict(rt.get("cooldowns") or {})
     cooldowns.pop(namespaced_key, None)
+    if clear_final_reward_pending:
+        cooldowns.pop(pending_ns_key, None)
     rt["cooldowns"] = cooldowns
 
     mod_cds = dict(rt.get("moduleCooldowns") or {})
     if isinstance(mod_cds.get(module_id), Mapping):
         mod_bucket = dict(mod_cds[module_id])
         mod_bucket.pop(RESIDENT_COOLDOWN_KEY, None)
+        if clear_final_reward_pending:
+            mod_bucket.pop(RESIDENT_FINAL_REWARD_PENDING_DAY_KEY, None)
         mod_cds[module_id] = mod_bucket
         rt["moduleCooldowns"] = mod_cds
 
+    prev_snap = (
+        dict(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY))
+        if isinstance(rt.get(RESIDENT_RUNTIME_SNAPSHOT_KEY), Mapping)
+        else {}
+    )
+    prev_snap.pop("nextWakeAt", None)
+    prev_snap.pop("slotRefreshAt", None)
+    if clear_final_reward_pending:
+        prev_snap.pop("finalRewardPendingDay", None)
     if keep_stage_progress is not None:
-        rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = {
-            "stageProgress": [int(keep_stage_progress[0]), int(keep_stage_progress[1])]
-        }
+        prev_snap["stageProgress"] = [
+            int(keep_stage_progress[0]),
+            int(keep_stage_progress[1]),
+        ]
+    if prev_snap:
+        rt[RESIDENT_RUNTIME_SNAPSHOT_KEY] = prev_snap
     else:
         rt.pop(RESIDENT_RUNTIME_SNAPSHOT_KEY, None)
-    ctx.runtime_state = rt
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(rt)
+    _sync_runtime_state(ctx, rt)
 
 
 def _format_order_entry(rec: ResidentOrderRecord) -> dict[str, Any]:
@@ -382,12 +508,14 @@ def build_resident_card(
 __all__ = [
     "RESIDENT_COOLDOWN_KEY",
     "RESIDENT_DELIVER_TASK_ID",
+    "RESIDENT_FINAL_REWARD_PENDING_DAY_KEY",
     "RESIDENT_MODULE_ID",
     "RESIDENT_RUNTIME_SNAPSHOT_KEY",
     "build_resident_card",
     "clear_resident_persisted_cooldown",
     "is_resident_final_reward_pending",
     "persist_resident_cooldown",
+    "persist_resident_final_reward_pending_day",
     "read_resident_stored_next_due_ms",
     "set_resident_runtime_progress_meta",
 ]
