@@ -6,6 +6,7 @@ from collections.abc import Collection, Sequence
 import hashlib
 from pathlib import Path
 import re
+from typing import Any
 
 import cv2
 import numpy as np
@@ -213,6 +214,16 @@ def save_unknown_item_crop_best_effort(
         return
 
 
+def detect_shortage_modal_on_vision(
+    vision: Any,
+    frame_ref: np.ndarray,
+    *,
+    frame_id: str | None = None,
+) -> tuple[bool, str]:
+    """通过共享弹窗原语查询底层视觉管线是否命中「所需产品不足」缺货弹窗。"""
+    return vision.detect_shortage_modal(frame_ref, frame_id=frame_id)
+
+
 def is_shortage_modal_open(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
@@ -220,8 +231,8 @@ def is_shortage_modal_open(
     """判定当前帧是否已打开「所需产品不足」弹窗。"""
     ports = require_ports(ctx)
     try:
-        triggered, _ = ports.vision.detect_shortage_modal(
-            frame.frame_bgr, frame_id=frame.frame_id
+        triggered, _ = detect_shortage_modal_on_vision(
+            ports.vision, frame.frame_bgr, frame_id=frame.frame_id
         )
         return bool(triggered)
     except RuntimeError:
@@ -330,6 +341,7 @@ __all__ = [
     "SHORTAGE_TEXT_ROI",
     "SHORTAGE_TRAD_TO_SIMP",
     "close_shortage_modal_verified",
+    "detect_shortage_modal_on_vision",
     "dismiss_congrats_modal_if_present",
     "dismiss_shortage_modal_if_present",
     "is_congrats_modal",

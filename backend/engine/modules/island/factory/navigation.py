@@ -599,20 +599,6 @@ def enter_factory_ring_to_building(
     return frame, level, raw_title, f"未定位到{target_official_name}"
 
 
-def withdraw_factory_panel(
-    ctx: TaskExecutionContext | CycleContext,
-    *,
-    shortage_label: str,
-    close_label: str,
-) -> None:
-    """公共幂等规范撤退回干净主界面。"""
-    withdraw_factory_panel_common(
-        ctx,
-        shortage_label=shortage_label,
-        close_label=close_label,
-    )
-
-
 def click_factory_recipe_slot(
     ctx: TaskExecutionContext | CycleContext,
     col: int,

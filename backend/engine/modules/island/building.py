@@ -55,10 +55,7 @@ from backend.engine.shared.vision_io import (
     safe_click,
     sync_runtime_state_to_ctx,
 )
-from backend.engine.modules.island.gather.materials import (
-    RAW_MATERIAL_BAR_ROI,
-    parse_basic_material_bar,
-)
+from backend.engine.modules.island.hud_facts import sample_raw_owned_map
 from backend.engine.pipeline_types import CollectorSnapshot, FacilityBubbleResult
 from backend.vision.calibration import check_forbidden_click, crop_ref
 from backend.vision.pipeline import has_red_back_btn
@@ -117,30 +114,6 @@ def _compute_roi_mad(
     if roi_a.shape != roi_b.shape:
         return 255.0
     return float(np.mean(np.abs(roi_a.astype(np.int16) - roi_b.astype(np.int16))))
-
-
-def _click_with_tuning(
-    ctx: TaskExecutionContext | CycleContext,
-    x: float,
-    y: float,
-    *,
-    label: str,
-    safe_radius_px: float | None = None,
-    settle_s: float | None = None,
-) -> None:
-    resolved_settle = (
-        float(ctx.tuning.post_click_settle_s)
-        if settle_s is None
-        else float(settle_s)
-    )
-    safe_click(
-        ctx,  # type: ignore[arg-type]
-        x,
-        y,
-        label=label,
-        safe_radius_px=safe_radius_px,
-        settle_s=resolved_settle,
-    )
 
 
 def _has_calibrated_bubble_template(ports: Any, bubble_name: str = "building_bubble") -> bool:
@@ -235,25 +208,6 @@ def _detect_facility_bubble(
     return False, FACILITY_BUBBLE_FALLBACK_PT
 
 
-def _sample_raw_owned_map(
-    ctx: TaskExecutionContext, frame: CapturedFrame
-) -> dict[str, int]:
-    bar_lines = ocr_roi(ctx, frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar")
-    if not bar_lines:
-        return {}
-    cached_caps = ctx.material_cap_cache.get_caps(epoch=ctx.epoch)
-    statuses = parse_basic_material_bar(
-        bar_lines,
-        frame_bgr=frame.frame_bgr,
-        cached_caps=cached_caps,
-    )
-    return {
-        mat: int(st.owned)
-        for mat, st in statuses.items()
-        if st.owned is not None
-    }
-
-
 def _record_collector_snapshot(ctx: TaskExecutionContext, snap: CollectorSnapshot) -> None:
     ctx.set_output(_COLLECTOR_OUTPUT_KEY, snap)
     if ctx.fact_store is not None and hasattr(ctx.fact_store, "set_fact"):
@@ -335,8 +289,8 @@ class IslandBuildingCollectorTask(BaseAutonomousTask):
                 verified_noop_reason="海湾资源收集器当前无可收气泡",
             )
 
-        before_owned = _sample_raw_owned_map(ctx, before_frame)
-        _click_with_tuning(
+        before_owned = sample_raw_owned_map(ctx, before_frame)
+        safe_click(
             ctx,
             RESOURCE_COLLECTOR_PT[0],
             RESOURCE_COLLECTOR_PT[1],
@@ -368,7 +322,7 @@ class IslandBuildingCollectorTask(BaseAutonomousTask):
 
         # 点击后正交状态跃迁验真：气泡消失 / 基础原料库存净增 / 气泡区域画面显著变化
         bubble_after = _detect_collector_bubble(ctx, after_frame)
-        after_owned = _sample_raw_owned_map(ctx, after_frame)
+        after_owned = sample_raw_owned_map(ctx, after_frame)
         stock_deltas = {
             mat: after_owned[mat] - before_owned[mat]
             for mat in after_owned
@@ -535,7 +489,7 @@ class IslandBuildingFacilityBubblesTask(BaseAutonomousTask):
             if check_forbidden_click(click_pt[0], click_pt[1]) is not None:
                 break
 
-            _click_with_tuning(
+            safe_click(
                 ctx,
                 click_pt[0],
                 click_pt[1],

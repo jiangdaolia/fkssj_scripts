@@ -5,6 +5,7 @@ from __future__ import annotations
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
 from backend.engine.modules.island.museum.nav import dismiss_museum_modal_if_open
+from backend.engine.modules.island.museum.safety import MuseumSafetyVerifier
 from backend.engine.modules.island.museum.vision import (
     MUSEUM_COMPLETE_CLAIM_BTN_PT,
     MUSEUM_COOLDOWN_KEY,
@@ -259,11 +260,15 @@ def click_form_team_duration_option(
     ports = ctx.ports
     if ports is None:
         return False
+    clicker = getattr(ports.input_driver, "click_with_context_proof", None)
+    if not callable(clicker):
+        return False
     museum_safety = getattr(ports.vision, "museum_safety", None)
     issuer = getattr(museum_safety, "issue_form_team_duration_proof", None)
-    clicker = getattr(ports.input_driver, "click_with_context_proof", None)
-    if not callable(issuer) or not callable(clicker):
-        return False
+    if not callable(issuer):
+        if not callable(getattr(ports.vision, "issue_strong_context_proof", None)):
+            return False
+        issuer = MuseumSafetyVerifier(ports.vision).issue_form_team_duration_proof
     proof = issuer(frame.frame_bgr, frame_id=frame.frame_id, factor=eff)
     if proof is None:
         return False

@@ -14,7 +14,10 @@ from backend.engine.runtime.session import (
     extract_hosting_time,
     set_session_startup_buffer,
 )
-from backend.engine.runtime.session_lifecycle import SessionLifecycleManager
+from backend.engine.runtime.session_lifecycle import (
+    SessionLifecycleDeps,
+    SessionLifecycleManager,
+)
 from backend.engine.runtime.snapshot_wave_streamer import SnapshotWaveStreamer
 from backend.engine.runtime.wakeup_aggregator import WakeupAggregator
 from backend.engine.runtime.window_mutex import (
@@ -41,6 +44,7 @@ __all__ = [
     "PlatformOverlayBridge",
     "RealAccountSession",
     "RealSchedulerConfig",
+    "SessionLifecycleDeps",
     "SessionLifecycleManager",
     "SnapshotWaveStreamer",
     "WakeupAggregator",

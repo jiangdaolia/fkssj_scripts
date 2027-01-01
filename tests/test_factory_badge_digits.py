@@ -25,7 +25,7 @@ from backend.engine.modules.island.factory.click_ops import (
 )
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.schema.assets import load_static_asset_bundle
-from backend.vision.factory_badge_digits import (
+from backend.engine.shared.factory_badge_digits import (
     DigitTemplate,
     FactoryBadgeDigitRecognizer,
     extract_recipe_cell_badge_roi,

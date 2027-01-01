@@ -15,8 +15,10 @@ import numpy as np
 
 from backend.vision.calibration import (
     StrongContextProof,
+    StrongContextRule,
     _issue_strong_context_proof,
     crop_ref,
+    register_strong_context_rule,
 )
 from backend.vision.primitives import (
     DIAMOND_BUY_KEYWORDS,
@@ -31,6 +33,8 @@ from backend.vision.primitives import (
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
     from backend.vision.ports import VisionSafetyHost
+
+register_strong_context_rule(StrongContextRule(kind="resident_free_refresh"))
 
 # ---------------------------------------------------------------------------
 # 居民广场免费刷新、冷却禁区与浮层标定常量（单源定义，894×1674 基准）

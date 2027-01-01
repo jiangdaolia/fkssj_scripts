@@ -50,7 +50,7 @@ from backend.engine.shared.vision_io import (
 from backend.engine.pipeline_types import TradeBerthSnapshot, TradeCrateSnapshot
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.vision.calibration import crop_ref
-from backend.vision.factory_badge_digits import (
+from backend.engine.shared.factory_badge_digits import (
     DEFAULT_FACTORY_DIGIT_ASSET_DIR,
     load_factory_digit_templates,
 )

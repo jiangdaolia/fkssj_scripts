@@ -803,34 +803,6 @@ def update_slots_from_obs(
         )
 
 
-def sync_universal_for_quality(
-    slots: dict[tuple[str, str], EquipMaterialSlot],
-    *,
-    quality_code: str,
-    universal_stock: int | None,
-) -> None:
-    """同一品质档的万能图纸在枪械/防具/兵刃之间共享，读取一次即可同步补齐。"""
-    if universal_stock is None:
-        return
-    for equip_type in EQUIP_TYPES:
-        key = (equip_type, quality_code)
-        slot = slots.get(key)
-        if slot is not None and slot.universal_stock is None:
-            slots[key] = EquipMaterialSlot(
-                equip_type=slot.equip_type,
-                quality_code=slot.quality_code,
-                material_name=slot.material_name,
-                material_stock=slot.material_stock,
-                material_need=slot.material_need,
-                universal_stock=universal_stock,
-                gold_cost=slot.gold_cost,
-                duration_text=slot.duration_text,
-                unlocked=slot.unlocked,
-                unlock_text=slot.unlock_text,
-                card_center=slot.card_center,
-            )
-
-
 def is_equip_level_up_overlay(
     ctx: TaskExecutionContext, frame: CapturedFrame
 ) -> bool:
@@ -904,6 +876,5 @@ __all__ = [
     "resolve_card_center",
     "resolve_ordered_equip_qualities",
     "resolve_rotated_equip_types",
-    "sync_universal_for_quality",
     "update_slots_from_obs",
 ]

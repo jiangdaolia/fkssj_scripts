@@ -7,14 +7,15 @@
 3. 0.5x 粗搜 + 原图局部精搜的多尺度建筑/资源收集器气泡匹配；
 4. 可插拔 OCR 后端抽象、同帧 ROI OCR 缓存与全局 `所需产品不足` 实时熔断检测；
 5. 单一权威外海动态漂浮物检测与时空冷却去重（委托 `floater_vision.FloaterDetector`）；
-6. 显式组合各业务安全上下文验真协作者（`world_safety` / `homeland_safety` / `resident_safety` /
-   `right_col` / `museum_safety`），根类零 Mixin 继承、零业务验真透传方法。
+6. 显式组合跨玩法视觉安全上下文验真协作者（`world_safety` / `homeland_safety` / `resident_safety` /
+   `right_col`），根类零 Mixin 继承、零业务验真透传方法；单玩法专属验真器由各自业务模块组合。
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import time
-from typing import Any, Sequence
+from typing import Any
 
 import cv2
 import numpy as np
@@ -23,8 +24,10 @@ from backend.vision.calibration import (
     DIRECT_PAID_FORBIDDEN_ZONES,
     MODAL_RIGHT_COL_ANCHOR_NAMES,
     LayerAHazardBoard,
+    StrongContextProof,
     VerifiedAnchorProof,
     VisionCalibration,
+    _issue_strong_context_proof,
     _issue_verified_anchor_proof,
     crop_ref,
     forbidden_zone_layer,
@@ -36,7 +39,6 @@ from backend.vision.floater_vision import (
     locate_buoy_salvage_button,
 )
 from backend.vision.homeland_safety import HomelandSafetyVerifier
-from backend.vision.museum_safety import MuseumSafetyVerifier
 from backend.vision.ports import (
     FloaterDetection,
     HudAnchorCheckResult,
@@ -229,12 +231,37 @@ class OpenCVVisionPipeline:
             ]
         ] = []
 
-        # 显式组合业务安全上下文验真协作者（调用方直访子验真器，根类零透传）
+        # 显式组合跨玩法安全上下文验真协作者（调用方直访子验真器，根类零透传）
         self.world_safety = WorldSafetyVerifier(self)
         self.homeland_safety = HomelandSafetyVerifier(self)
         self.resident_safety = ResidentSafetyVerifier(self)
         self.right_col = RightColumnEntryVerifier(self)
-        self.museum_safety = MuseumSafetyVerifier(self)
+
+    def issue_strong_context_proof(
+        self,
+        *,
+        context_kind: str,
+        frame_id: str,
+        x: float,
+        y: float,
+        anchor_scores: Mapping[str, float],
+        exempted_zones: frozenset[str],
+        action_word: str = "",
+        end_x: float | None = None,
+        end_y: float | None = None,
+    ) -> StrongContextProof:
+        """供组合安全验真器在同帧多锚点正向验真后签发强上下文证明（底层通用宿主原语）。"""
+        return _issue_strong_context_proof(
+            context_kind=context_kind,
+            frame_id=frame_id,
+            x=x,
+            y=y,
+            anchor_scores=anchor_scores,
+            exempted_zones=exempted_zones,
+            action_word=action_word,
+            end_x=end_x,
+            end_y=end_y,
+        )
 
     @property
     def calibration(self) -> VisionCalibration:

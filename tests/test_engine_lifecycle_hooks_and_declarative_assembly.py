@@ -655,8 +655,12 @@ def test_ast_architecture_guards_zero_legacy_context_include_flags_and_hardcoded
 
     # 3. 核心编排与驱动层零玩法名/专属清理硬编码
     forbidden_names = {
+        "CITY_WAR_WINDOW_START_MIN",
+        "CITY_WAR_WINDOW_END_MIN",
+        "is_within_city_war_window",
         "is_city_war_exclusive_active",
         "current_city_war_window_end_ms",
+        "resolve_enabled_city_war_fleet_indices",
         "invalidate_farm_progress_on_human_yield",
         "invalidate_factory_progress_on_human_yield",
         "invalidate_factory_progress_on_restart",
@@ -672,6 +676,7 @@ def test_ast_architecture_guards_zero_legacy_context_include_flags_and_hardcoded
         "battle.arena",
         "battle.league",
         "cityWar.",
+        "cityWar",
     }
     checked_files = (
         "backend/engine/core/card_assembler.py",
@@ -679,6 +684,7 @@ def test_ast_architecture_guards_zero_legacy_context_include_flags_and_hardcoded
         "backend/engine/core/scheduler_coordination.py",
         "backend/engine/core/scheduler.py",
         "backend/engine/core/context.py",
+        "backend/engine/core/time_window.py",
         "backend/engine/runtime/duty_cycle_driver.py",
         "backend/engine/runtime/wakeup_aggregator.py",
         "backend/engine/runtime/session.py",
@@ -689,7 +695,9 @@ def test_ast_architecture_guards_zero_legacy_context_include_flags_and_hardcoded
         py_path = repo_root / rel
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
         for node in ast.walk(tree):
-            if isinstance(node, ast.Name) and node.id in forbidden_names:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in forbidden_names:
+                hardcode_hits.append(f"{rel}:{node.lineno} Def({node.name})")
+            elif isinstance(node, ast.Name) and node.id in forbidden_names:
                 hardcode_hits.append(f"{rel}:{node.lineno} Name({node.id})")
             elif isinstance(node, ast.Attribute) and node.attr in forbidden_names:
                 hardcode_hits.append(f"{rel}:{node.lineno} Attr({node.attr})")

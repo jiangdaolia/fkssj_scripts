@@ -1,27 +1,18 @@
-"""共享时间窗口对齐、托管时间窗判定与独占时间窗工具（Asia/Shanghai）。
+"""共享时间窗口对齐与托管时间窗工具（Asia/Shanghai，100% 业务无关）。
 
 统一收口：
 - 上海时区（`SHANGHAI_TZ`）自然日、日期时间与时分秒格式化及 `HH:MM` 分钟解析；
 - `basic.hostingTime` 托管活跃时间窗判定（`is_within_hosting_window`）与下一次开窗时刻计算（`next_hosting_window_open_ms`）；
-- 避开每小时整点（`:00~:29`）万吨货轮抢船与高优刷新高峰，
-  将外海漂浮物打捞、激励广告等耗时/非高优任务对齐至每小时后半小时（`:30~:59`）执行；
-- 联盟城战每日固定独占时间窗（北京时间 19:58–21:00）纯时间与配置判据，
-  供调度内核、运行时值守驱动与业务模块单向复用，切断对模拟引擎与具体玩法模块的反向依赖。
+- 避开每小时前半小时整点（`:00~:29`）刷新高峰，将耗时/低优任务对齐至每小时后半小时（`:30~:59`）执行。
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
-from typing import Any
 from zoneinfo import ZoneInfo
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 SECOND_HALF_HOUR_WINDOW_REASON: str = "second_half_hour_window"
-
-# 联盟城战开放时间窗（北京时间 19:58–21:00 准时结束，避免耽误 21:00 整点抢货轮）
-CITY_WAR_WINDOW_START_MIN: int = 19 * 60 + 58
-CITY_WAR_WINDOW_END_MIN: int = 21 * 60
 
 
 def format_shanghai_day(ts_ms: int) -> str:
@@ -180,75 +171,16 @@ def is_in_second_half_hour(ts_ms: int) -> bool:
     return align_to_second_half_hour_ms(ts_ms) <= int(ts_ms)
 
 
-def resolve_enabled_city_war_fleet_indices(
-    city_war_cfg: Mapping[str, Any] | None,
-) -> tuple[int, ...]:
-    """解析 `world.cityWar.fleets.{0,1,2}.enabled` 启用的舰队槽位索引（升序）。"""
-    if not isinstance(city_war_cfg, Mapping):
-        return ()
-    raw_fleets = city_war_cfg.get("fleets")
-    if not isinstance(raw_fleets, Sequence) or isinstance(raw_fleets, (str, bytes)):
-        return ()
-    indices: list[int] = []
-    for idx, item in enumerate(raw_fleets[:3]):
-        if isinstance(item, Mapping) and bool(item.get("enabled", False)):
-            indices.append(idx)
-    return tuple(indices)
-
-
-def is_within_city_war_window(now_ms: int) -> bool:
-    """判断当前北京时间是否处于城战活跃时间窗（19:58:00–20:59:59，21:00 准时结束）。"""
-    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
-    minute_of_day = dt.hour * 60 + dt.minute
-    return CITY_WAR_WINDOW_START_MIN <= minute_of_day < CITY_WAR_WINDOW_END_MIN
-
-
-def is_city_war_exclusive_active(
-    desired_config: Mapping[str, Any] | None, now_ms: int
-) -> bool:
-    """城战独占期判据：已开启城战（含在线宝箱或任一舰队）且当前处于城战活跃时间窗（19:58–21:00）。
-
-    城战期间其他一切日常/采集/生产/联盟情报任务全部暂停，21:00:00 准时释放独占权。
-    """
-    if not isinstance(desired_config, Mapping) or not is_within_city_war_window(now_ms):
-        return False
-    world = desired_config.get("world")
-    cw = world.get("cityWar") if isinstance(world, Mapping) else None
-    if not isinstance(cw, Mapping) or not bool(cw.get("enabled", False)):
-        return False
-    return bool(cw.get("online", False)) or bool(
-        resolve_enabled_city_war_fleet_indices(cw)
-    )
-
-
-def current_city_war_window_end_ms(now_ms: int) -> int:
-    """返回当前城战独占窗口结束并恢复常态任务的时刻（当日北京时间 21:00:00）。"""
-    dt = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=SHANGHAI_TZ)
-    end_min = CITY_WAR_WINDOW_END_MIN
-    target = dt.replace(
-        hour=end_min // 60, minute=end_min % 60, second=0, microsecond=0
-    )
-    if target <= dt:
-        target = target + timedelta(days=1)
-    return int(target.timestamp() * 1000)
-
-
 __all__ = [
-    "CITY_WAR_WINDOW_END_MIN",
-    "CITY_WAR_WINDOW_START_MIN",
     "SECOND_HALF_HOUR_WINDOW_REASON",
     "SHANGHAI_TZ",
     "align_to_second_half_hour_ms",
-    "current_city_war_window_end_ms",
     "format_shanghai_datetime",
     "format_shanghai_day",
     "format_shanghai_hhmmss",
-    "is_city_war_exclusive_active",
     "is_in_second_half_hour",
-    "is_within_city_war_window",
     "is_within_hosting_window",
     "next_hosting_window_open_ms",
     "next_shanghai_midnight_ms",
     "parse_hhmm_to_minutes",
-    "resolve_enabled_city_war_fleet_indices",
 ]

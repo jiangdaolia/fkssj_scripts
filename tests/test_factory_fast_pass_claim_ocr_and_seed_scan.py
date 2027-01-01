@@ -31,7 +31,7 @@ from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.engine.safety_runtime import SafetyRuntime
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
-from backend.vision.factory_badge_digits import BadgeDigitReadResult
+from backend.engine.shared.factory_badge_digits import BadgeDigitReadResult
 from backend.vision.macos.activity_monitor import MacOSHumanActivityMonitor
 from backend.vision.macos.runtime import SystemRuntimeClock
 from backend.vision.ports import CapturedFrame, OcrLine, WindowGeometry

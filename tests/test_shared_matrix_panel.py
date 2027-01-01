@@ -357,3 +357,56 @@ def test_matrix_card_rows_weekly_stats_restore_and_card_builder_composition() ->
     assert len(card.tables[0]["rows"]) == 2
     assert card.tables[1]["label"] == "最近操作"
     assert len(card.tables[1]["rows"]) == 1
+
+
+def test_shared_read_weekly_aligned_due_ms_and_sync_universal_for_quality() -> None:
+    """`matrix_panel` 统一收口的周对齐唤醒读取与同品质万能图纸同步原语。"""
+    from backend.engine.shared.matrix_panel import (
+        read_weekly_aligned_due_ms,
+        sync_universal_for_quality,
+    )
+
+    # 1. 优先读 moduleCooldowns，其次回退快照镜像，非法/<=0/bool 返回 None
+    rt_cd = {
+        "moduleCooldowns": {"island.equip": {"weekly_aligned": 1_765_000_000_000}},
+        "equipSnap": {"weeklyGatingAlignedDueAt": 1_764_000_000_000},
+    }
+    assert (
+        read_weekly_aligned_due_ms(
+            rt_cd,
+            "island.equip",
+            cooldown_key="weekly_aligned",
+            snapshot_key="equipSnap",
+        )
+        == 1_765_000_000_000
+    )
+    rt_snap_only = {"equipSnap": {"weeklyGatingAlignedDueAt": 1_764_000_000_000}}
+    assert (
+        read_weekly_aligned_due_ms(
+            rt_snap_only,
+            "island.equip",
+            cooldown_key="weekly_aligned",
+            snapshot_key="equipSnap",
+        )
+        == 1_764_000_000_000
+    )
+    assert (
+        read_weekly_aligned_due_ms(
+            {"equipSnap": {"weeklyGatingAlignedDueAt": True}},
+            "island.equip",
+            cooldown_key="weekly_aligned",
+            snapshot_key="equipSnap",
+        )
+        is None
+    )
+
+    # 2. 同品质万能图纸跨类别同步补齐（仅补 None 槽位，不覆盖已有实测值，且不影响其他品质）
+    slots: dict[tuple[str, str], _DemoSlot] = {
+        ("枪械", "BLUE"): _DemoSlot("稀有枪械", 10, 40, 18, 2_000, "0:30:00"),
+        ("防具", "BLUE"): _DemoSlot("稀有防具", 20, 40, None, 2_000, "0:30:00"),
+        ("防具", "PURPLE"): _DemoSlot("史诗防具", 20, 160, None, 10_000, "1:00:00"),
+    }
+    sync_universal_for_quality(slots, quality_code="BLUE", universal_stock=25)
+    assert slots[("枪械", "BLUE")].universal_stock == 18
+    assert slots[("防具", "BLUE")].universal_stock == 25
+    assert slots[("防具", "PURPLE")].universal_stock is None

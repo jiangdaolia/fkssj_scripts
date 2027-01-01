@@ -2005,6 +2005,7 @@ def test_museum_factor_normalization_and_radio_dot_observation() -> None:
 
 def test_museum_form_team_duration_proof_safety_matrix() -> None:
     """强上下文证明 `museum_form_team_duration` 正反例矩阵：合法组建小队放行 8h/12h，缺货/付费/主界面 100% 拒签。"""
+    from backend.engine.modules.island.museum.safety import MuseumSafetyVerifier
     from backend.vision.calibration import STRONG_CONTEXT_KINDS, StrongContextProof
     from backend.vision.humanized_input import ForbiddenClickError
     from backend.vision.testing import build_offline_platform_ports
@@ -2030,6 +2031,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
         jitter_scale=0.0,
         context_audit_sink=audit,
     )
+    museum_safety = MuseumSafetyVerifier(bundle.vision)
 
     # 1. 普通直接点击 8 小时单选圆钮（落在 Layer C shortage_modal_buy_diamond 内）必须 100% 硬拦截
     with pytest.raises(ForbiddenClickError):
@@ -2051,7 +2053,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
     for roi_k, lines_v in ocr_map.items():
         bundle.ocr.register(None, roi_k, lines_v)
 
-    proof_8h = bundle.vision.museum_safety.issue_form_team_duration_proof(
+    proof_8h = museum_safety.issue_form_team_duration_proof(
         modal_img, frame_id="modal_ok", factor=2
     )
     assert isinstance(proof_8h, StrongContextProof)
@@ -2069,7 +2071,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
 
     # 3. 反例 A：干净主界面 -> 拒签
     assert (
-        bundle.vision.museum_safety.issue_form_team_duration_proof(
+        museum_safety.issue_form_team_duration_proof(
             hud_img, frame_id="hud_neg", factor=2
         )
         is None
@@ -2082,7 +2084,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
         [OcrLine("所需产品不足", 0.99, (330, 405, 560, 455))],
     )
     assert (
-        bundle.vision.museum_safety.issue_form_team_duration_proof(
+        museum_safety.issue_form_team_duration_proof(
             modal_img, frame_id="shortage_neg", factor=2
         )
         is None
@@ -2096,7 +2098,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
         [OcrLine("钻石购买", 0.99, (345, 1320, 540, 1385))],
     )
     assert (
-        bundle.vision.museum_safety.issue_form_team_duration_proof(
+        museum_safety.issue_form_team_duration_proof(
             modal_img, frame_id="paid_neg", factor=2
         )
         is None
@@ -2110,7 +2112,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
     # 6. 反例 D：缺少标题或时长行锚点 -> 拒签
     bundle.ocr.register(None, "museum_form_team_duration", [])
     assert (
-        bundle.vision.museum_safety.issue_form_team_duration_proof(
+        museum_safety.issue_form_team_duration_proof(
             modal_img, frame_id="no_duration_neg", factor=2
         )
         is None
@@ -2145,7 +2147,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
         "museum_form_team_start_btn_2x",
         [OcrLine("开始探险", 1.0, (140, 88, 524, 198))],
     )
-    proof_2x = bundle.vision.museum_safety.issue_form_team_duration_proof(
+    proof_2x = museum_safety.issue_form_team_duration_proof(
         textured_modal, frame_id="modal_1x_fallback_ok", factor=2
     )
     assert isinstance(proof_2x, StrongContextProof)
@@ -2158,7 +2160,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
         [OcrLine("钻石购买", 0.99, (345, 1320, 540, 1385))],
     )
     assert (
-        bundle.vision.museum_safety.issue_form_team_duration_proof(
+        museum_safety.issue_form_team_duration_proof(
             textured_modal, frame_id="modal_1x_paid_blocked", factor=2
         )
         is None

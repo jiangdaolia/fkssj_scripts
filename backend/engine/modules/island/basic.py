@@ -157,30 +157,6 @@ def _has_reduction_panel_semantics(lines: list[OcrLine]) -> bool:
     return False
 
 
-def _click_with_tuning(
-    ctx: TaskExecutionContext | CycleContext,
-    x: float,
-    y: float,
-    *,
-    label: str,
-    safe_radius_px: float | None = None,
-    settle_s: float | None = None,
-) -> None:
-    resolved_settle = (
-        float(ctx.tuning.post_click_settle_s)
-        if settle_s is None
-        else float(settle_s)
-    )
-    safe_click(
-        ctx,  # type: ignore[arg-type]
-        x,
-        y,
-        label=label,
-        safe_radius_px=safe_radius_px,
-        settle_s=resolved_settle,
-    )
-
-
 def _resolve_top_bar_from_ctx(ctx: TaskExecutionContext | CycleContext) -> TopBarObservation:
     fact_store = getattr(ctx, "fact_store", None)
     if fact_store is not None and hasattr(fact_store, "get_value"):
@@ -309,13 +285,13 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
             )
 
         ports = require_ports(ctx)
-        _click_with_tuning(
+        safe_click(
             ctx,
             COMMAND_CENTER_ENTRY_PT[0],
             COMMAND_CENTER_ENTRY_PT[1],
             label="stage0:open_command_center",
         )
-        _click_with_tuning(
+        safe_click(
             ctx,
             COMMAND_CENTER_APPOINT_TAB_PT[0],
             COMMAND_CENTER_APPOINT_TAB_PT[1],
@@ -430,7 +406,7 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
 
         # 1. 解析进场已验真的指挥中心委任 OCR 并关闭指挥中心
         cmd_secs, cmd_speed = parse_reduction_bonus_lines(self._pending_cmd_lines)
-        _click_with_tuning(
+        safe_click(
             ctx,
             RED_BACK_PT[0],
             RED_BACK_PT[1],
@@ -438,13 +414,13 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
         )
 
         # 2. 进入藏品 -> [i] 并执行正交界面验真与 OCR 采样
-        _click_with_tuning(
+        safe_click(
             ctx,
             COLLECTION_BOTTOM_TAB_PT[0],
             COLLECTION_BOTTOM_TAB_PT[1],
             label="stage0:open_collection_tab",
         )
-        _click_with_tuning(
+        safe_click(
             ctx,
             COLLECTION_INFO_BTN_PT[0],
             COLLECTION_INFO_BTN_PT[1],
@@ -495,13 +471,13 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
             )
 
         coll_secs, coll_speed = parse_reduction_bonus_lines(coll_lines)
-        _click_with_tuning(
+        safe_click(
             ctx,
             SAFE_MODAL_DISMISS_PT[0],
             SAFE_MODAL_DISMISS_PT[1],
             label="stage0:dismiss_collection_info",
         )
-        _click_with_tuning(
+        safe_click(
             ctx,
             RED_BACK_PT[0],
             RED_BACK_PT[1],

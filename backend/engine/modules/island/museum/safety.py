@@ -1,7 +1,9 @@
-"""博物馆「组建小队」时长单选强上下文视觉验真协作者（ADR-0013 / ADR-0040 / #362）。
+"""博物馆「组建小队」时长单选强上下文视觉验真协作者（ADR-0013 / ADR-0040 / Spec #356）。
 
-从 `OpenCVVisionPipeline` 根类解耦单玩法专属强上下文证明签发逻辑，以显式组合协作者
-`pipeline.museum_safety` 暴露。
+归属博物馆探宝业务域（`backend/engine/modules/island/museum/`），从 `backend/vision/` 与
+`OpenCVVisionPipeline` 根装配彻底解耦：
+- 通过 `register_strong_context_rule()` 声明式注册 `museum_form_team_duration` 规则与允许动作词；
+- 仅依赖 `backend.vision` 公开协议与原语（`VisionSafetyHost.issue_strong_context_proof`），零私有符号导入。
 """
 
 from __future__ import annotations
@@ -13,10 +15,12 @@ from typing import TYPE_CHECKING, Any
 import cv2
 import numpy as np
 
+from backend.engine.shared.modals import detect_shortage_modal_on_vision
 from backend.vision.calibration import (
     StrongContextProof,
-    _issue_strong_context_proof,
+    StrongContextRule,
     crop_ref,
+    register_strong_context_rule,
 )
 from backend.vision.primitives import (
     DIAMOND_BUY_KEYWORDS,
@@ -25,6 +29,16 @@ from backend.vision.primitives import (
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
     from backend.vision.ports import OcrLine, VisionSafetyHost
+
+MUSEUM_FORM_TEAM_DURATION_CONTEXT_KIND: str = "museum_form_team_duration"
+MUSEUM_FORM_TEAM_ALLOWED_ACTION_WORDS: tuple[str, ...] = ("4小时", "8小时", "12小时")
+
+register_strong_context_rule(
+    StrongContextRule(
+        kind=MUSEUM_FORM_TEAM_DURATION_CONTEXT_KIND,
+        allowed_action_words=MUSEUM_FORM_TEAM_ALLOWED_ACTION_WORDS,
+    )
+)
 
 # 博物馆「组建小队」时长单选强上下文证明 ROI 与圆钮坐标（894×1674 基准，实机 10_form_team_modal.png 标定）
 MUSEUM_FORM_TEAM_TITLE_ROI: tuple[int, int, int, int] = (240, 265, 650, 385)
@@ -45,7 +59,7 @@ MUSEUM_DURATION_PAID_KEYWORDS: tuple[str, ...] = (
 
 
 class MuseumSafetyVerifier:
-    """博物馆「组建小队」时长单选强上下文验真协作者（显式组合于 `pipeline.museum_safety`）。"""
+    """博物馆「组建小队」时长单选强上下文验真协作者（由博物馆业务域按需组合底层 `VisionSafetyHost`）。"""
 
     def __init__(self, pipeline: VisionSafetyHost) -> None:
         self._pipeline = pipeline
@@ -102,7 +116,9 @@ class MuseumSafetyVerifier:
             return lines_1x, text_1x, raw_both
 
         try:
-            shortage, _ = self._pipeline.detect_shortage_modal(frame_ref, frame_id=fid)
+            shortage, _ = detect_shortage_modal_on_vision(
+                self._pipeline, frame_ref, frame_id=fid
+            )
             if shortage:
                 return None
             title_lines = self._pipeline.ocr_roi(
@@ -115,7 +131,7 @@ class MuseumSafetyVerifier:
             duration_lines, duration_text, duration_all = _ocr_with_2x_fallback(
                 MUSEUM_FORM_TEAM_DURATION_ROI,
                 "museum_form_team_duration",
-                lambda t: any(lbl in t for lbl in ("4小时", "8小时", "12小时")),
+                lambda t: any(lbl in t for lbl in MUSEUM_FORM_TEAM_ALLOWED_ACTION_WORDS),
             )
             start_lines, start_text, start_all = _ocr_with_2x_fallback(
                 MUSEUM_FORM_TEAM_START_BTN_ROI,
@@ -135,7 +151,7 @@ class MuseumSafetyVerifier:
 
         hours = int(factor) * 4
         target_label = f"{hours}小时"
-        if not any(lbl in duration_text for lbl in ("4小时", "8小时", "12小时")):
+        if not any(lbl in duration_text for lbl in MUSEUM_FORM_TEAM_ALLOWED_ACTION_WORDS):
             return None
 
         tx, ty = MUSEUM_FORM_TEAM_DURATION_PTS[int(factor)]
@@ -149,8 +165,8 @@ class MuseumSafetyVerifier:
             ]
             return round(max(confs), 4) if confs else 0.9
 
-        return _issue_strong_context_proof(
-            context_kind="museum_form_team_duration",
+        return self._pipeline.issue_strong_context_proof(
+            context_kind=MUSEUM_FORM_TEAM_DURATION_CONTEXT_KIND,
             frame_id=fid,
             x=tx,
             y=ty,
@@ -166,6 +182,8 @@ class MuseumSafetyVerifier:
 
 __all__ = [
     "MUSEUM_DURATION_PAID_KEYWORDS",
+    "MUSEUM_FORM_TEAM_ALLOWED_ACTION_WORDS",
+    "MUSEUM_FORM_TEAM_DURATION_CONTEXT_KIND",
     "MUSEUM_FORM_TEAM_DURATION_PTS",
     "MUSEUM_FORM_TEAM_DURATION_ROI",
     "MUSEUM_FORM_TEAM_START_BTN_ROI",

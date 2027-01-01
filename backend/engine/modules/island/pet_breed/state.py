@@ -18,6 +18,7 @@ from backend.engine.modules.island.pet_breed.vision import (
     resolve_pet_card_center,
 )
 from backend.engine.shared.matrix_panel import compute_deducted_stock
+from backend.engine.shared.matrix_panel import read_weekly_aligned_due_ms
 from backend.engine.shared.module_state import (
     persist_module_cooldowns,
     persist_module_daily_state,
@@ -50,26 +51,6 @@ def read_snapshot_dict(runtime_state: Mapping[str, Any] | None) -> dict[str, Any
         return {}
     raw = runtime_state.get(PET_BREED_RUNTIME_SNAPSHOT_KEY)
     return dict(raw) if isinstance(raw, Mapping) else {}
-
-
-def read_weekly_aligned_due_ms(
-    runtime_state: Mapping[str, Any] | None,
-    module_id: str,
-) -> int | None:
-    from_cd = read_module_cooldown_ms(
-        runtime_state, module_id, PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY
-    )
-    if from_cd is not None:
-        return from_cd
-    snap = read_snapshot_dict(runtime_state)
-    raw = snap.get("weeklyGatingAlignedDueAt")
-    if not isinstance(raw, bool) and raw is not None:
-        try:
-            val = int(raw)
-            return val if val > 0 else None
-        except (TypeError, ValueError):
-            return None
-    return None
 
 
 def read_daily_state_dict(
@@ -270,7 +251,15 @@ async def persist_pet_breed_state(
     weekly_aligned_mode: str | None = None,
 ) -> None:
     """持久化海兽培育室冷却时间戳、`dailyBreed` 当日计数与轮换游标。"""
-    had_aligned_before = read_weekly_aligned_due_ms(ctx.runtime_state, module_id) is not None
+    had_aligned_before = (
+        read_weekly_aligned_due_ms(
+            ctx.runtime_state,
+            module_id,
+            cooldown_key=PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY,
+            snapshot_key=PET_BREED_RUNTIME_SNAPSHOT_KEY,
+        )
+        is not None
+    )
 
     snap_dict = dict(snapshot_payload)
     if weekly_aligned_due_at is not None:
@@ -397,30 +386,6 @@ def update_gene_slots_from_obs(
             duration_text=obs.duration_text or spec.default_duration_text,
             card_center=resolve_pet_card_center(q_code, obs.card_fractions),
         )
-
-
-def sync_universal_for_quality(
-    gene_slots: dict[tuple[str, str], PetGeneStockSlot],
-    *,
-    quality_code: str,
-    universal_stock: int | None,
-) -> None:
-    """同品质万能海兽图纸跨品种共享，读取一次后同步补齐。"""
-    if universal_stock is None:
-        return
-    for key, slot in list(gene_slots.items()):
-        if key[1] == quality_code and slot.universal_stock is None:
-            gene_slots[key] = PetGeneStockSlot(
-                species=slot.species,
-                quality_code=slot.quality_code,
-                material_name=slot.material_name,
-                material_stock=slot.material_stock,
-                material_need=slot.material_need,
-                universal_stock=universal_stock,
-                gold_cost=slot.gold_cost,
-                duration_text=slot.duration_text,
-                card_center=slot.card_center,
-            )
 
 
 def deduct_gene_slot_after_breed(
@@ -563,8 +528,6 @@ __all__ = [
     "read_pending_claim_pets",
     "read_snapshot_dict",
     "read_stored_next_due_ms",
-    "read_weekly_aligned_due_ms",
-    "sync_universal_for_quality",
     "today_shanghai_str",
     "update_gene_slots_from_obs",
 ]

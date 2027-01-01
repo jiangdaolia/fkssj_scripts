@@ -51,6 +51,7 @@ from backend.engine.runtime import (
     PlatformOverlayBridge,
     RealAccountSession,
     RealSchedulerConfig,
+    SessionLifecycleDeps,
     SessionLifecycleManager,
     SnapshotWaveStreamer,
     default_platform_ports_factory,
@@ -220,28 +221,30 @@ class RealExecutionEngine:
 
         # 4. 会话启停与安全运行时生命周期协作者
         self._lifecycle = SessionLifecycleManager(
-            sink=self._sink,
-            module_registry=self._module_registry,
-            platform_bridge=self._platform_bridge,
-            snapshot_streamer=self._snapshot_streamer,
-            duty_driver=self._duty_driver,
-            window_lock=self._window_lock,
-            get_scheduler_config=lambda: self._scheduler_config,
-            rng=self._rng,
-            runtime_artifacts_dir=self._runtime_artifacts_dir,
-            factory_progress_state_dir=self._factory_progress_state_dir,
-            auto_bind_platform_ports=self._auto_bind_platform_ports,
-            enable_background_loop=self._enable_background_loop,
-            project_for_config=self._project_for_config,
-            now_ms=self._now_ms,
-            refresh_context_for_snapshot=lambda sess, *, now_ms: (
-                self._refresh_context_for_snapshot(sess, now_ms=now_ms)
-            ),
-            push_session_snapshot=lambda sess, *, now_ms: self._push_session_snapshot(
-                sess, now_ms=now_ms
-            ),
-            start_duty_loop=lambda aid, ep: self._duty_loop(aid, ep),
-            get_sessions=lambda: self._sessions,
+            SessionLifecycleDeps(
+                sink=self._sink,
+                module_registry=self._module_registry,
+                platform_bridge=self._platform_bridge,
+                snapshot_streamer=self._snapshot_streamer,
+                duty_driver=self._duty_driver,
+                window_lock=self._window_lock,
+                get_scheduler_config=lambda: self._scheduler_config,
+                rng=self._rng,
+                runtime_artifacts_dir=self._runtime_artifacts_dir,
+                factory_progress_state_dir=self._factory_progress_state_dir,
+                auto_bind_platform_ports=self._auto_bind_platform_ports,
+                enable_background_loop=self._enable_background_loop,
+                project_for_config=self._project_for_config,
+                now_ms=self._now_ms,
+                refresh_context_for_snapshot=lambda sess, *, now_ms: (
+                    self._refresh_context_for_snapshot(sess, now_ms=now_ms)
+                ),
+                push_session_snapshot=lambda sess, *, now_ms: self._push_session_snapshot(
+                    sess, now_ms=now_ms
+                ),
+                start_duty_loop=lambda aid, ep: self._duty_loop(aid, ep),
+                get_sessions=lambda: self._sessions,
+            )
         )
 
         # 5. 外部命令控制面协作者

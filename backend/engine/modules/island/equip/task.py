@@ -42,6 +42,7 @@ from backend.engine.modules.island.equip.ops import (
 )
 from backend.engine.modules.island.equip.state import (
     EQUIP_CARD_NAME,
+    EQUIP_RUNTIME_SNAPSHOT_KEY,
     MAX_RECENT_OPS,
     build_equip_snapshot_payload,
     deduct_forged_slot_stock,
@@ -51,7 +52,6 @@ from backend.engine.modules.island.equip.state import (
     persist_equip_state,
     read_snapshot_dict,
     read_stored_next_due_ms,
-    read_weekly_aligned_due_ms,
 )
 from backend.engine.modules.island.equip.vision import (
     EQUIP_COOLDOWN_KEY,
@@ -70,8 +70,11 @@ from backend.engine.modules.island.equip.vision import (
     parse_equip_countdown_s,
     resolve_ordered_equip_qualities,
     resolve_rotated_equip_types,
-    sync_universal_for_quality,
     update_slots_from_obs,
+)
+from backend.engine.shared.matrix_panel import (
+    read_weekly_aligned_due_ms,
+    sync_universal_for_quality,
 )
 from backend.engine.shared.navigation import dismiss_and_withdraw_to_clean_hud
 from backend.engine.shared.time_utils import format_shanghai_hhmmss, live_now_ms
@@ -167,7 +170,12 @@ class IslandEquipForgeTask(BaseAutonomousTask):
             )
 
         next_due = read_stored_next_due_ms(view.runtime_state, self._module_id)
-        aligned_due = read_weekly_aligned_due_ms(view.runtime_state, self._module_id)
+        aligned_due = read_weekly_aligned_due_ms(
+            view.runtime_state,
+            self._module_id,
+            cooldown_key=EQUIP_WEEKLY_ALIGNED_COOLDOWN_KEY,
+            snapshot_key=EQUIP_RUNTIME_SNAPSHOT_KEY,
+        )
         if next_due is not None and aligned_due is not None and next_due == aligned_due:
             next_due = None
 

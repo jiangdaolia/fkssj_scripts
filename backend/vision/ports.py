@@ -836,7 +836,21 @@ class VisionSafetyHost(Protocol):
         *,
         end_x: float | None = None,
         end_y: float | None = None,
-    ) -> frozenset[str]: ...
+    ) -> frozenset[str] | None: ...
+
+    def issue_strong_context_proof(
+        self,
+        *,
+        context_kind: str,
+        frame_id: str,
+        x: float,
+        y: float,
+        anchor_scores: Mapping[str, float],
+        exempted_zones: frozenset[str],
+        action_word: str = "",
+        end_x: float | None = None,
+        end_y: float | None = None,
+    ) -> Any: ...
 
     def match_ui_anchor(
         self,

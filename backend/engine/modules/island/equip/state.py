@@ -56,26 +56,6 @@ def read_snapshot_dict(runtime_state: Mapping[str, Any] | None) -> dict[str, Any
     return dict(raw) if isinstance(raw, Mapping) else {}
 
 
-def read_weekly_aligned_due_ms(
-    runtime_state: Mapping[str, Any] | None,
-    module_id: str,
-) -> int | None:
-    from_cd = read_module_cooldown_ms(
-        runtime_state, module_id, EQUIP_WEEKLY_ALIGNED_COOLDOWN_KEY
-    )
-    if from_cd is not None:
-        return from_cd
-    snap = read_snapshot_dict(runtime_state)
-    raw = snap.get("weeklyGatingAlignedDueAt")
-    if not isinstance(raw, bool) and raw is not None:
-        try:
-            val = int(raw)
-            return val if val > 0 else None
-        except (TypeError, ValueError):
-            return None
-    return None
-
-
 def build_equip_snapshot_payload(
     *,
     result: EquipForgeResult,
@@ -228,5 +208,4 @@ __all__ = [
     "persist_equip_state",
     "read_snapshot_dict",
     "read_stored_next_due_ms",
-    "read_weekly_aligned_due_ms",
 ]
