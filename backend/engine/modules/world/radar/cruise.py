@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import FinishScope, TaskExecutionDraft
-from backend.engine.modules.world.fleet_service import WorldFleetService
-from backend.engine.modules.world.fleet_solver import FleetState
-from backend.engine.modules.world.navigator import WorldNavigator
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.fleet_solver import FleetState
+from backend.engine.shared.world_fleet.navigator import WorldNavigator
 from backend.engine.modules.world.radar.claim_scan import (
     drain_claimable_pins,
     scan_unknown_idle_pins,

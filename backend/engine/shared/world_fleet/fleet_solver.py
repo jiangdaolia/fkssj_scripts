@@ -16,7 +16,7 @@ from enum import Enum
 from itertools import combinations
 from typing import Iterable, Mapping, Sequence
 
-from backend.engine.modules.world.fleet_ocr import PETROL_PER_FLEET
+from backend.engine.shared.world_fleet.fleet_ocr import PETROL_PER_FLEET
 
 DEFAULT_POWER_MARGIN_PCT: int = 115
 

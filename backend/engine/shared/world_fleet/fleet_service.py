@@ -36,14 +36,14 @@ from backend.engine.shared.vision_io import (
     safe_click_pt,
     sleep_interruptible,
 )
-from backend.engine.modules.world.fleet_ocr import (
+from backend.engine.shared.world_fleet.fleet_ocr import (
     DEFAULT_MAX_FLEETS,
     PETROL_PER_FLEET,
     parse_coarse_gasoline,
     parse_fleet_power,
     parse_gasoline_ratio,
 )
-from backend.engine.modules.world.fleet_solver import (
+from backend.engine.shared.world_fleet.fleet_solver import (
     DEFAULT_POWER_MARGIN_PCT,
     DispatchMission,
     DispatchPlan,
@@ -52,7 +52,7 @@ from backend.engine.modules.world.fleet_solver import (
     precheck_dispatch,
     solve_dispatch,
 )
-from backend.engine.modules.world.fleet_state import (
+from backend.engine.shared.world_fleet.fleet_state import (
     CheckboxState,
     FleetIntelCache,
     FleetSelectRow,
@@ -62,7 +62,7 @@ from backend.engine.modules.world.fleet_state import (
     build_fleet_snapshot_items,
     default_fleet_name,
 )
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.layout import (
     FLEET_SELECT_CHECKBOX_DY,
     FLEET_SELECT_CHECKBOX_X,
     FLEET_SELECT_DEPART_PT,
@@ -722,4 +722,5 @@ __all__ = [
     "RecallAssessment",
     "WorldFleetService",
     "classify_checkbox",
+    "estimate_fleet_select_durability_ratio",
 ]

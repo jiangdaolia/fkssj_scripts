@@ -7,14 +7,14 @@ from typing import Sequence
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import TaskExecutionDraft
-from backend.engine.modules.world.fleet_service import WorldFleetService
-from backend.engine.modules.world.fleet_solver import (
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.fleet_solver import (
     DispatchKind,
     DispatchMission,
     FleetState,
 )
-from backend.engine.modules.world.fleet_state import WorldFleetStatus
-from backend.engine.modules.world.navigator import WorldNavigator
+from backend.engine.shared.world_fleet.fleet_state import WorldFleetStatus
+from backend.engine.shared.world_fleet.navigator import WorldNavigator
 from backend.engine.modules.world.radar.claim_scan import handle_unopened_pin_selection
 from backend.engine.modules.world.radar.io_ops import (
     classify_overlay,

@@ -8,7 +8,7 @@ from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
-from backend.engine.modules.world.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
 from backend.engine.modules.world.treasure_loot.dispatch import (
     dispatch_eligible_fleets,
     read_personal_progress_via_rank,
