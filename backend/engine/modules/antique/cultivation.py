@@ -38,6 +38,8 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.modules.antique._cultivation_card import (
@@ -58,6 +60,7 @@ from backend.engine.modules.antique._cultivation_policy import (
     read_antique_cultivation_next_due_ms,
     read_antique_cultivation_weekly_aligned_due_ms,
     read_antique_weekly_daily_state,
+    resolve_antique_cultivation_due_ms,
 )
 from backend.engine.modules.antique._cultivation_vision import (
     ANTIQUE_DETAIL_ACTION_BTN_SAFE_PT,
@@ -567,6 +570,26 @@ class AntiqueCultivationTask(BaseAutonomousTask):
             )
 
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        """只读申报藏品培养下次最早唤醒时刻（含周三活动日门控、16,000 止损结案与常规冷却）。"""
+        due_ms = resolve_antique_cultivation_due_ms(
+            view.ctx,
+            runtime_state=view.runtime_state,
+            desired_config=view.desired_config,
+            daily_ledger=view.daily_ledger,
+            view=view,
+            now_ms=view.now_ms,
+        )
+        if due_ms is None or due_ms <= view.now_ms:
+            return None
+        return WakeupCandidate(
+            wake_at_ms=due_ms,
+            source="antique_cultivation_due",
+            reason="藏品培养冷却/周活动唤醒",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     async def enter(
         self,

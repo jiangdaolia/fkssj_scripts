@@ -397,6 +397,8 @@ def resolve_antique_cultivation_due_ms(
     *,
     runtime_state: Mapping[str, Any] | None = None,
     desired_config: Mapping[str, Any] | None = None,
+    daily_ledger: Mapping[str, Any] | None = None,
+    view: Any = None,
     now_ms: int | None = None,
 ) -> int | None:
     """计算藏品培养任务（`antique.core:cultivate`）的下一次最早唤醒时刻（多等待源取 `min(...)`）。"""
@@ -418,6 +420,8 @@ def resolve_antique_cultivation_due_ms(
             "antique",
             now_ms=int(now_ms),
             desired_config=cfg,
+            daily_ledger=daily_ledger,
+            view=view,
             ctx=ctx,
         )
         if decision.gating_active and decision.suppressed:
@@ -428,6 +432,8 @@ def resolve_antique_cultivation_due_ms(
             wed_state = read_antique_weekly_daily_state(
                 day_key=decision.day_key,
                 desired_config=cfg,
+                daily_ledger=daily_ledger,
+                view=view,
                 ctx=ctx,
             )
             if wed_state is not None and (

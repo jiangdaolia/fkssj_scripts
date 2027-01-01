@@ -39,6 +39,8 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskRole,
+    WakeupCandidate,
+    WakeupQueryView,
     WithdrawReason,
 )
 from backend.engine.shared.navigation import (
@@ -61,6 +63,9 @@ from backend.engine.modules.island._equip_card import (
     EQUIP_CARD_NAME,
     EQUIP_RUNTIME_SNAPSHOT_KEY,
     build_equip_card,
+)
+from backend.engine.modules.island._wakeup_helpers import (
+    resolve_module_cooldown_due_ms,
 )
 from backend.engine.modules.island._equip_vision import (
     EQUIP_COOLDOWN_KEY,
@@ -319,6 +324,73 @@ class IslandEquipForgeTask(BaseAutonomousTask):
                 persistent=True,
             )
         return TaskEligibility.runnable()
+
+    def resolve_next_wakeup(self, view: WakeupQueryView) -> WakeupCandidate | None:
+        if not view.is_task_allowed(self._module_id, self.descriptor.task_id):
+            return None
+        if not is_equip_enabled(view):
+            return None
+
+        weekly_decision = evaluate_weekly_gating(
+            "equipment",
+            now_ms=int(view.now_ms),
+            desired_config=view.desired_config,
+            view=view,
+            ctx=view.ctx,
+            daily_ledger=view.daily_ledger,
+        )
+        if weekly_decision.gating_active and weekly_decision.suppressed:
+            if (
+                weekly_decision.wake_at_ms is not None
+                and int(weekly_decision.wake_at_ms) > int(view.now_ms)
+            ):
+                return WakeupCandidate(
+                    wake_at_ms=int(weekly_decision.wake_at_ms),
+                    source="equip_due",
+                    reason=weekly_decision.reason or "周活动装备锻造窗口唤醒",
+                    module_id=self._module_id,
+                    task_id=self.descriptor.task_id,
+                )
+            return None
+
+        raw_due = resolve_module_cooldown_due_ms(
+            view,
+            module_id=self._module_id,
+            output_key=_EQUIP_OUTPUT_KEY,
+            cooldown_key=EQUIP_COOLDOWN_KEY,
+            filter_future=True,
+        )
+        if raw_due is None:
+            return None
+
+        aligned_due = resolve_module_cooldown_due_ms(
+            view,
+            module_id=self._module_id,
+            output_key="",
+            cooldown_key=EQUIP_WEEKLY_ALIGNED_COOLDOWN_KEY,
+            filter_future=False,
+        )
+        if aligned_due is not None and raw_due == aligned_due:
+            return None
+
+        effective_due = raw_due
+        if (
+            weekly_decision.gating_active
+            and weekly_decision.window_end_ms is not None
+            and weekly_decision.next_window_start_ms is not None
+            and raw_due >= int(weekly_decision.window_end_ms)
+        ):
+            effective_due = int(weekly_decision.next_window_start_ms)
+
+        if effective_due <= int(view.now_ms):
+            return None
+        return WakeupCandidate(
+            wake_at_ms=effective_due,
+            source="equip_due",
+            reason="装备厂锻造冷却到期唤醒",
+            module_id=self._module_id,
+            task_id=self.descriptor.task_id,
+        )
 
     async def enter(
         self,
