@@ -112,7 +112,7 @@ class IslandFishingModule(BaseActiveGatherModule):
             display_name="钓鱼主动补采",
             role=TaskRole.GATHERER,
             default_tier=PriorityTier.P3,
-            default_order=110,
+            default_order=80,
             finish_scope=FinishScope.CYCLE,
             supplies_categories=("gatherable",),
             gather_method="钓鱼",

@@ -164,7 +164,7 @@ async def _run_flat_guarded_cycle(
             now_ms=now_ms,
             registered_module_ids=registry.module_ids,
         )
-        ctx.ship_depart_settle_s = ship_depart_settle_s
+        ctx.set_module_param("island.cargo.ship_depart_settle_s", ship_depart_settle_s)
         ctx.ledger = ledger
         await scheduler.hydrate(ctx)
         steps = await scheduler.drain_until_quiescent(ctx)
@@ -447,7 +447,7 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
     assert bundle.clock.now_ms() - t_before >= 1500
 
     # 2. 模块需求表登记与多级配方净需（贸易运行时尚无前置库存快照，过渡口径写入弹窗净缺额 酒精×2；零数字预留）
-    from backend.engine.core.demand_table import compute_priority_deducted_demands
+    from backend.engine.demand_deduction_planner import compute_priority_deducted_demands
 
     trade_out_s1 = ctx_done.get_module_output("island.cargo")
     assert trade_out_s1 is not None and trade_out_s1.crates_loaded_now == 2
@@ -1189,7 +1189,7 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
         "guild.order:recruit",
         "island.resident:deliver",
     ]
-    from backend.engine.core.demand_table import compute_priority_deducted_demands
+    from backend.engine.demand_deduction_planner import compute_priority_deducted_demands
 
     assert ctx_done.demand_table is not None
     assert not ctx_done.demand_table.has_source("museum")
@@ -1882,8 +1882,8 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
         enable_background_loop=False,
         scheduler_config=RealSchedulerConfig(
             startup_delay_s=0.0,
-            ship_depart_settle_s=0.0,
             post_click_settle_s=0.01,
+            module_params={"island.cargo.ship_depart_settle_s": 0.0},
         ),
     )
     app.state.engines["wechat_vision"] = real_engine

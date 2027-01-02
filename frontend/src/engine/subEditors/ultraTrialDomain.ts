@@ -1,4 +1,5 @@
 import type { CatalogPayload } from '../../types/desiredConfig'
+import { deepClone } from '../../utils/shared'
 
 export type UltraTrialDifficultyKey = '0' | '1' | '2'
 
@@ -61,10 +62,6 @@ export interface UltraTrialDifficultyView {
   totalScore: number | null
   inactiveSelectedCount: number
   unknownAffixIds: number[]
-}
-
-function cloneJson<T>(val: T): T {
-  return JSON.parse(JSON.stringify(val)) as T
 }
 
 function dedupPositiveInts(raw: unknown): number[] {
@@ -205,7 +202,7 @@ export function moveUltraTrialGroupOrder(
   groupId: number,
   delta: -1 | 1
 ): UltraTrialDifficultyPlan {
-  const next = cloneJson(plan)
+  const next = deepClone(plan)
   const fullOrder = resolveOrderedGroupIds(next, catalog)
   const idx = fullOrder.indexOf(groupId)
   const target = idx + delta
@@ -224,7 +221,7 @@ export function selectUltraTrialGroupStar(
   group: UltraTrialAffixGroup,
   levelIdOrZero: number
 ): UltraTrialDifficultyPlan {
-  const next = cloneJson(plan)
+  const next = deepClone(plan)
   const groupLevelSet = new Set<number>(group.levels.map((l) => l.id))
   const remaining = (next.affixIds || []).filter((id) => !groupLevelSet.has(Number(id)))
   if (levelIdOrZero > 0 && groupLevelSet.has(levelIdOrZero)) {
@@ -237,7 +234,7 @@ export function selectUltraTrialGroupStar(
 export function resetUltraTrialDifficultyStars(
   plan: UltraTrialDifficultyPlan
 ): UltraTrialDifficultyPlan {
-  const next = cloneJson(plan)
+  const next = deepClone(plan)
   // 严格仅清零已选词条星级，100% 保留词条组优先级顺序 affixPriority 与 incremental
   next.affixIds = []
   return next

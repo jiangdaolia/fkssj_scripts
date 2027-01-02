@@ -248,8 +248,8 @@ async def test_instant_craft_completion_wakes_whole_trade_ship_and_guild_order_o
         sink=sink,
         ports=bundle.ports,
         safety=safety,
-        ship_depart_settle_s=0.0,
         registered_module_ids=frozenset(registry.module_ids),
+        module_params={"island.cargo.ship_depart_settle_s": 0.0},
     )
     ctx.ledger = ledger
     await ctx.hydrate_persisted_state()

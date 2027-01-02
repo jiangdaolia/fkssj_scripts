@@ -21,3 +21,4 @@
 - AST 分层守护测试落地后，任何新增玩法模块若试图跨包寄生导入私有 helper、反向穿透 `vision/`/`core/` 或引入 `_fac_module()` 式延迟循环，将在本地与 CI 门禁阶段直接拦截。
 - 演进并局部收口 [ADR-0009](./0009-modular-gameplay-engine-registry-and-shared-capabilities.md)（补充 `backend/engine/shared/` 共享层、单向依赖守卫与 `FactStore` 注入接缝）与 [ADR-0025](./0025-single-module-independent-loops-and-post-factory-gather-threshold.md)（唤醒计算由集中式 `three_module_loop.py` 下沉至 `TaskUnit`/`GameplayModule` 标准接口并退役旧文件）。
 - 本次决策聚焦工程分层与模块接缝，未新增或变更业务领域概念，`GLOSSARY.md` 保持纯净不变。
+- **后续演进修订（全仓单向分层、资产驱动跨栈真相源与视觉显式组合，[ADR-0040](./0040-full-stack-unidirectional-layering-asset-sot-and-vision-composition.md)）**：将本 ADR 确立的单向分层守卫由 `engine`/`vision` 扩展至全后端（清零 `store`/`schema`/`core`/`runtime` 越层与 `core/registry.py` 白名单，并抽离 `world_fleet` 共享底座）、退役 `as_legacy_cycle_context()` 与 19 个 `include_*` 开关、收口 `backend/assets/*.json` 作为跨栈静态注册表唯一真相源，并将 `OpenCVVisionPipeline` 4,177 行 Mixin 树拆解为显式组合协作者。

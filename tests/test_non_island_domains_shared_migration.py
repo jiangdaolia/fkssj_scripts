@@ -2,15 +2,21 @@
 
 验证范围（非 `island/`、非 `world/` 的七大玩法域）：
 - `activity`、`antique`、`battle`、`city_war`、`guild`、`hero`、`welfare`
-- 断言域内所有文件均不再存在寄生依赖、跨业务域私有导入或重复上海时区实现。
+- 断言域内所有文件均不再存在寄生依赖、跨业务域直连/私有导入或重复上海时区实现（复用统一 AST 守护辅助模块）。
 """
 
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 
-MODULES_ROOT = Path("backend/engine/modules")
+from tests.helpers.ast_architecture import (
+    REPO_ROOT,
+    find_cross_domain_import_violations,
+    iter_import_records,
+    module_name_for_path,
+)
+
+MODULES_ROOT = REPO_ROOT / "backend" / "engine" / "modules"
 
 
 def _iter_active_domain_files(domain: str) -> list[Path]:
@@ -21,68 +27,37 @@ def _collect_import_violations(domain: str) -> list[str]:
     violations: list[str] = []
     for path in _iter_active_domain_files(domain):
         source = path.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                names = [alias.name for alias in node.names]
-                if mod.startswith("backend.engine.modules."):
-                    parts = mod.split(".")
-                    target_domain = parts[3] if len(parts) > 3 else ""
-                    if target_domain.startswith("_"):
-                        violations.append(
-                            f"{path}:{node.lineno}: forbids modules._* import ({mod})"
-                        )
-                    elif target_domain != domain:
-                        has_priv_mod = any(p.startswith("_") for p in parts[3:])
-                        has_priv_sym = any(n.startswith("_") for n in names)
-                        if has_priv_mod or has_priv_sym:
-                            violations.append(
-                                f"{path}:{node.lineno}: forbids cross-domain private import "
-                                f"from {mod} import {', '.join(names)}"
-                            )
-                        elif target_domain == "activity" and parts[4:5] == ["weekly_policy"]:
-                            violations.append(
-                                f"{path}:{node.lineno}: use backend.engine.shared.weekly_policy "
-                                f"instead of {mod}"
-                            )
-                        elif target_domain in ("hero", "antique") and domain in (
-                            "hero",
-                            "antique",
-                        ):
-                            violations.append(
-                                f"{path}:{node.lineno}: forbids hero<->antique cross-domain import "
-                                f"from {mod} import {', '.join(names)}"
-                            )
-                        elif target_domain == "island":
-                            violations.append(
-                                f"{path}:{node.lineno}: forbids cross-domain island import "
-                                f"from {mod} import {', '.join(names)}"
-                            )
-                if mod == "backend.engine.mock_engine" and any(
-                    name in {"SHANGHAI_TZ", "format_shanghai_day"} for name in names
-                ):
-                    violations.append(
-                        f"{path}:{node.lineno}: use backend.engine.shared.time_utils "
-                        f"instead of backend.engine.mock_engine ({', '.join(names)})"
-                    )
-                if mod == "zoneinfo" and "ZoneInfo" in names:
-                    violations.append(
-                        f"{path}:{node.lineno}: use SHANGHAI_TZ from backend.engine.shared.time_utils "
-                        f"instead of local ZoneInfo"
-                    )
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.startswith("backend.engine.modules."):
-                        parts = alias.name.split(".")
-                        target_domain = parts[3] if len(parts) > 3 else ""
-                        if target_domain.startswith("_") or (
-                            target_domain != domain
-                            and any(p.startswith("_") for p in parts[3:])
-                        ):
-                            violations.append(
-                                f"{path}:{node.lineno}: forbids import {alias.name}"
-                            )
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        mod_name = module_name_for_path(path)
+        is_init = path.name == "__init__.py"
+        violations.extend(
+            find_cross_domain_import_violations(
+                source,
+                module_name=mod_name,
+                is_package_init=is_init,
+                filename=rel,
+                forbid_all_cross_domain=True,
+            )
+        )
+        for lineno, _scope, target, sym in iter_import_records(
+            source,
+            module_name=mod_name,
+            is_package_init=is_init,
+            filename=rel,
+        ):
+            if target == "backend.engine.mock_engine" and sym in {
+                "SHANGHAI_TZ",
+                "format_shanghai_day",
+            }:
+                violations.append(
+                    f"{rel}:{lineno}: use backend.engine.shared.time_utils "
+                    f"instead of backend.engine.mock_engine ({sym})"
+                )
+            if target == "zoneinfo" and sym == "ZoneInfo":
+                violations.append(
+                    f"{rel}:{lineno}: use SHANGHAI_TZ from backend.engine.shared.time_utils "
+                    f"instead of local ZoneInfo"
+                )
     return violations
 
 
@@ -130,7 +105,8 @@ def test_recruit_tasks_inherit_explicit_public_shared_bases() -> None:
 
 def test_rewarded_ad_recheck_and_stage_afk_5h_cooldown_are_single_source() -> None:
     from backend.engine.modules.battle import stage_ad_afk
-    from backend.engine.modules.welfare import ad_shop, daily
+    from backend.engine.modules.welfare import ad_shop
+    from backend.engine.modules.welfare.daily import idle_chest
     from backend.engine.rewarded_ad_ledger import (
         read_ad_recheck_due_at_ms as ledger_read_ad_recheck_due_at_ms,
     )
@@ -142,4 +118,4 @@ def test_rewarded_ad_recheck_and_stage_afk_5h_cooldown_are_single_source() -> No
     assert shared_read_ad_recheck_due_at_ms is ledger_read_ad_recheck_due_at_ms
     assert ad_shop.read_ad_recheck_due_at_ms is ledger_read_ad_recheck_due_at_ms
     assert stage_ad_afk.sample_5h_cooldown_ms is sample_5h_cooldown_ms
-    assert daily._sample_5h_cooldown_ms is sample_5h_cooldown_ms
+    assert idle_chest.sample_5h_cooldown_ms is sample_5h_cooldown_ms

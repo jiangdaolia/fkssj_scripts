@@ -23,7 +23,7 @@ from backend.engine.modules.island.factory import (
     DEFAULT_INSTANT_STAY_INTERVAL_S,
     FACT_BASIC_FIXED_REDUCTION,
     FACTORY_PRODUCE_DURATION_ROI,
-    _sync_factory_daily_calibration_fac,
+    sync_factory_daily_calibration_fac,
     parse_produce_button_duration_seconds,
 )
 from backend.cli import build_parser
@@ -34,7 +34,7 @@ def _ctx(account_id: int = 1, *, store: FactoryProgressStore | None = None) -> T
     return TaskExecutionContext.standalone(
         account_id=account_id,
         now_ms=1_765_872_000_000,
-        factory_progress_store=store,
+        module_services={"island.factory.progress_store": store},
     )
 
 
@@ -74,7 +74,7 @@ def test_resolve_progress_state_in_memory_and_rollover() -> None:
     assert isinstance(state, AccountFactoryProgressState)
     assert state.account_id == 7
     assert state.dynamic.calibrated is False
-    assert ctx.factory_progress_state is state
+    assert ctx.get_module_service("island.factory.progress_state") is state
 
     # 跨日自动清空动态账本
     state.dynamic.calibrated = True
@@ -147,7 +147,7 @@ def test_sync_daily_calibration_preserves_zero_reduction() -> None:
             return {"total_fixed_reduction_secs": 0.0, "speed_bonus_ratio": 0.0}
 
     ctx.fact_store = _FactStore()
-    _sync_factory_daily_calibration_fac(ctx, state)
+    sync_factory_daily_calibration_fac(ctx, state)
     assert state.daily.fixed_reduction_secs == 0.0
     assert state.daily.speed_bonus_ratio == 0.0
     assert state.daily.reduction_calibrated is True
@@ -220,7 +220,7 @@ def test_apply_external_consumption_ignores_missing_state() -> None:
     ctx = _ctx(account_id=1)
     # 未解析状态时（factory_progress_state 为 None）安全空转
     apply_factory_progress_external_consumption(ctx, {"布匹": 3})
-    assert ctx.factory_progress_state is None
+    assert ctx.get_module_service("island.factory.progress_state") is None
 
 
 def test_human_yield_invalidation_clears_next_claim_and_preserves_permanent_and_daily_persisted(

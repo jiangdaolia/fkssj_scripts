@@ -24,12 +24,13 @@ from backend.engine.core.demand_table import (
     ModuleDemandTable,
 )
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FactStore
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.modules.island.factory import IslandFactoryModule
 from backend.engine.modules.island.farm import (
     FACT_FARM_PLOTS,
     IslandFarmModule,
-    _compute_farm_crop_demands_from_table,
+    compute_farm_crop_demands_from_table,
 )
 from backend.engine.modules.island.gather import (
     IslandDivingModule,
@@ -126,7 +127,7 @@ def test_farm_reads_demand_table_directly_expanding_multilevel_crafted_recipes_a
     # 已有 1 个成品面包（仅需再造 1 个面包 -> 展开小麦×5），在田已有 1 块番茄（5 份）
     harness.ledger.set_inventory_snapshot(stock={"面包": 1}, in_progress={})
 
-    rigid_gaps, item_rank = _compute_farm_crop_demands_from_table(
+    rigid_gaps, item_rank = compute_farm_crop_demands_from_table(
         harness.ctx,
         proj,
         crop_stock={"小麦": 0, "卷心菜": 0, "番茄": 0},
@@ -427,7 +428,7 @@ def test_active_gather_ignores_high_priority_demand_table_and_follows_80pct_thre
                 producer_task_id="test",
             )
         },
-        gather_trigger_ratio_threshold=0.80,
+        module_params={"island.gather.trigger_ratio_threshold": 0.80},
     )
     elig_above = unit.evaluate_eligibility(view_above)
     assert elig_above.status is TaskEligibilityStatus.FINISHED_CYCLE
@@ -439,7 +440,7 @@ def test_active_gather_ignores_high_priority_demand_table_and_follows_80pct_thre
         fact_store=fs_above,
         demand_table=harness.demand_table,
     )
-    ctx_above.gather_trigger_ratio_threshold = 0.80
+    ctx_above.set_module_param("island.gather.trigger_ratio_threshold", 0.80)
     assert unit.has_idle_work(ctx_above) is False
 
     # Case B: 任一负责原料 < 80%（399/500），正常触发低水位补采
@@ -471,7 +472,7 @@ def test_active_gather_ignores_high_priority_demand_table_and_follows_80pct_thre
                 producer_task_id="test",
             )
         },
-        gather_trigger_ratio_threshold=0.80,
+        module_params={"island.gather.trigger_ratio_threshold": 0.80},
     )
     elig_below = unit.evaluate_eligibility(view_below)
     assert elig_below.status is TaskEligibilityStatus.RUNNABLE
@@ -489,7 +490,7 @@ def test_active_gather_ignores_high_priority_demand_table_and_follows_80pct_thre
         fact_store=fs_below,
         demand_table=harness.demand_table,
     )
-    ctx_below.gather_trigger_ratio_threshold = 0.80
+    ctx_below.set_module_param("island.gather.trigger_ratio_threshold", 0.80)
     assert unit.has_idle_work(ctx_below) is True
 
 

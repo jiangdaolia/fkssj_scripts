@@ -91,27 +91,7 @@ def create_app(
     resolved_real_scheduler_config = (
         real_scheduler_config
         if real_scheduler_config is not None
-        else RealSchedulerConfig.for_single_module_loop(
-            include_rewarded_ad=True,
-            include_museum=True,
-            include_equip=True,
-            include_pet_breed=True,
-            include_treasure_loot=True,
-            include_free_recruit=True,
-            include_antique_core=True,
-            include_hero_growth=True,
-            include_stage_afk=True,
-            include_league=True,
-            include_arena=True,
-            include_homeland=True,
-            include_radar=True,
-            include_floater=True,
-            include_city_war=True,
-            include_trial=True,
-            include_order_modules=True,
-            include_building=True,
-            include_daily_tasks=True,
-        )
+        else RealSchedulerConfig.for_single_module_loop()
     )
     default_real_engine = RealExecutionEngine(
         sink,

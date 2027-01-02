@@ -3,22 +3,24 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from backend.catalog.provider import CatalogProvider
 from backend.engine.core.task_control import TaskControlConflictError
-from backend.engine.lifecycle import AccountLifecycleScheduler
-from backend.engine.protocol import ExecutionEngine
-from backend.schema.assets import StaticAssetBundle
+from backend.routes.deps import (
+    get_assets,
+    get_catalog,
+    get_engine,
+    get_lifecycle,
+    get_store,
+)
 from backend.schema.normalizer import (
     collect_unknown_catalog_refs,
     enforce_locked_schema_fields,
 )
-from backend.store.database import EngineWindowConflictError, StateStore
+from backend.store.database import EngineWindowConflictError
 
 router = APIRouter(prefix="/api/game-accounts", tags=["game-accounts"])
 
@@ -189,27 +191,10 @@ class TriggerTaskPayload(BaseModel):
         return self
 
 
-def _get_store(request: Request) -> StateStore:
-    return request.app.state.store
-
-
-def _get_assets(request: Request) -> StaticAssetBundle:
-    return request.app.state.assets
-
-
-def _get_engine(request: Request, engine_type: str) -> ExecutionEngine:
-    engines: dict[str, ExecutionEngine] = request.app.state.engines
-    return engines.get(engine_type) or engines["mock"]
-
-
-def _get_lifecycle(request: Request) -> AccountLifecycleScheduler:
-    return request.app.state.lifecycle
-
-
 @router.get("")
 @router.get("/list")
 async def list_game_accounts(request: Request) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     return {
         "code": 200,
         "success": True,
@@ -222,7 +207,7 @@ async def get_player_records(
     request: Request,
     ids: str = Query(default="", description="逗号分隔的角色档案正整数 ID（最多 100 个）"),
 ) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     parsed_ids: list[int] = []
     seen: set[int] = set()
     for token in ids.split(","):
@@ -254,7 +239,7 @@ async def get_player_records(
 async def reorder_game_accounts(
     payload: ReorderAccountsPayload, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     try:
         updated = store.reorder_accounts(payload.orderedIds)
     except ValueError as exc:
@@ -268,7 +253,7 @@ async def reorder_game_accounts(
 
 @router.get("/{account_id:int}")
 async def get_game_account(account_id: int, request: Request) -> dict[str, Any]:
-    account = _get_store(request).get_account(account_id)
+    account = get_store(request).get_account(account_id)
     if account is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
     return {"code": 200, "success": True, "data": account}
@@ -276,8 +261,8 @@ async def get_game_account(account_id: int, request: Request) -> dict[str, Any]:
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_game_account(payload: CreateAccountPayload, request: Request) -> dict[str, Any]:
-    store = _get_store(request)
-    assets = _get_assets(request)
+    store = get_store(request)
+    assets = get_assets(request)
 
     binding_model = payload.engineBinding or payload.engine_binding or EngineBindingPayload()
     server_name = (
@@ -311,7 +296,7 @@ async def create_game_account(payload: CreateAccountPayload, request: Request) -
 async def update_game_account(
     account_id: int, payload: UpdateAccountPayload, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     existing = store.get_account(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
@@ -338,9 +323,9 @@ async def update_game_account(
     was_started = bool(existing["isStarted"])
 
     if engine_type_changed:
-        await _get_lifecycle(request).stop_and_wait(
+        await get_lifecycle(request).stop_and_wait(
             account_id,
-            _get_engine(request, old_engine_type),
+            get_engine(request, old_engine_type),
             was_started=was_started,
         )
 
@@ -370,7 +355,7 @@ async def update_game_account(
 
 @router.post("/{account_id}/start")
 async def start_game_account(account_id: int, request: Request) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     existing = store.get_account(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
@@ -383,8 +368,8 @@ async def start_game_account(account_id: int, request: Request) -> dict[str, Any
         accepted = store.begin_account_start(account_id)
     except EngineWindowConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
-    _get_lifecycle(request).schedule_start(
+    engine = get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    get_lifecycle(request).schedule_start(
         account_id,
         engine,
         cfg["desiredConfig"],
@@ -397,7 +382,7 @@ async def start_game_account(account_id: int, request: Request) -> dict[str, Any
 
 @router.post("/{account_id}/stop")
 async def stop_game_account(account_id: int, request: Request) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     existing = store.get_account(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
@@ -406,15 +391,15 @@ async def stop_game_account(account_id: int, request: Request) -> dict[str, Any]
         return {"code": 200, "success": True, "data": updated}
 
     accepted = store.begin_account_stop(account_id)
-    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
-    _get_lifecycle(request).schedule_stop(account_id, engine)
+    engine = get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    get_lifecycle(request).schedule_stop(account_id, engine)
     await asyncio.sleep(0)
     return {"code": 200, "success": True, "data": accepted}
 
 
 @router.post("/{account_id}/pause")
 async def pause_game_account(account_id: int, request: Request) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     existing = store.get_account(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
@@ -429,8 +414,8 @@ async def pause_game_account(account_id: int, request: Request) -> dict[str, Any
             detail=f"角色档案「{existing['nickname']}」正在启动同步中，请稍后再暂停",
         )
 
-    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
-    await _get_lifecycle(request).pause_and_wait(account_id, engine)
+    engine = get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    await get_lifecycle(request).pause_and_wait(account_id, engine)
     updated = store.get_account(account_id)
     assert updated is not None
     return {"code": 200, "success": True, "data": updated}
@@ -438,7 +423,7 @@ async def pause_game_account(account_id: int, request: Request) -> dict[str, Any
 
 @router.post("/{account_id}/resume")
 async def resume_game_account(account_id: int, request: Request) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     existing = store.get_account(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
@@ -453,8 +438,8 @@ async def resume_game_account(account_id: int, request: Request) -> dict[str, An
             detail=f"角色档案「{existing['nickname']}」正在启动同步中，请稍后再继续",
         )
 
-    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
-    await _get_lifecycle(request).resume_and_wait(account_id, engine)
+    engine = get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    await get_lifecycle(request).resume_and_wait(account_id, engine)
     updated = store.get_account(account_id)
     assert updated is not None
     return {"code": 200, "success": True, "data": updated}
@@ -465,14 +450,14 @@ async def set_game_account_task_paused(
     account_id: int, payload: TaskPausePayload, request: Request
 ) -> dict[str, Any]:
     """单任务/折叠分组轻量暂停与恢复（不修改期望配置、不递增配置修订号、停机/休眠/休息期均可预设）。"""
-    store = _get_store(request)
+    store = get_store(request)
     existing = store.get_account(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
-    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    engine = get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
     assert payload.targetId is not None
     try:
-        result = await _get_lifecycle(request).set_task_paused_and_wait(
+        result = await get_lifecycle(request).set_task_paused_and_wait(
             account_id,
             engine,
             payload.targetId,
@@ -488,14 +473,14 @@ async def clear_game_account_task_degradation(
     account_id: int, payload: ClearTaskDegradationPayload, request: Request
 ) -> dict[str, Any]:
     """解除当前会话内指定子任务（含单个贸易泊位、整组或 bootstrap）的任务降级（不修改期望配置）。"""
-    store = _get_store(request)
+    store = get_store(request)
     existing = store.get_account(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
-    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    engine = get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
     assert payload.taskId is not None
     try:
-        result = await _get_lifecycle(request).clear_task_degradation_and_wait(
+        result = await get_lifecycle(request).clear_task_degradation_and_wait(
             account_id,
             engine,
             payload.taskId,
@@ -510,7 +495,7 @@ async def trigger_game_account_task_now(
     account_id: int, payload: TriggerTaskPayload, request: Request
 ) -> dict[str, Any]:
     """活跃调度队列单任务一键直接启动（仅执行该单任务及必要前置建账，倒计时按本次执行结果重算，不修改期望配置）。"""
-    store = _get_store(request)
+    store = get_store(request)
     existing = store.get_account(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
@@ -530,10 +515,10 @@ async def trigger_game_account_task_now(
             detail=f"角色档案「{existing['nickname']}」当前处于手动暂停状态，请先继续运行后再直接启动单任务",
         )
 
-    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    engine = get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
     assert payload.taskId is not None
     try:
-        result = await _get_lifecycle(request).trigger_task_now_and_wait(
+        result = await get_lifecycle(request).trigger_task_now_and_wait(
             account_id,
             engine,
             payload.taskId,
@@ -547,13 +532,13 @@ async def trigger_game_account_task_now(
 
 @router.delete("/{account_id}")
 async def delete_game_account(account_id: int, request: Request) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     existing = store.get_account(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
 
-    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
-    await _get_lifecycle(request).stop_and_wait(
+    engine = get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    await get_lifecycle(request).stop_and_wait(
         account_id,
         engine,
         was_started=bool(existing["isStarted"]),
@@ -572,16 +557,16 @@ async def delete_game_account(account_id: int, request: Request) -> dict[str, An
 
 @router.get("/{account_id}/config")
 async def get_game_account_config(account_id: int, request: Request) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     cfg = store.get_account_config(account_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
-    assets = _get_assets(request)
-    catalog_provider: CatalogProvider = request.app.state.catalog
-    desired_cfg = copy.deepcopy(cfg["desiredConfig"])
+    assets = get_assets(request)
+    catalog_provider = get_catalog(request)
+    desired_cfg = cfg["desiredConfig"]
     enforce_locked_schema_fields(desired_cfg, assets)
     unknown_refs = collect_unknown_catalog_refs(
-        desired_cfg, assets, catalog_provider.get_catalog()
+        desired_cfg, assets, catalog_provider.get_catalog_readonly()
     )
     return {
         "code": 200,
@@ -596,7 +581,7 @@ async def get_game_account_config(account_id: int, request: Request) -> dict[str
 
 @router.get("/{account_id}/config/revisions")
 async def list_game_account_config_revisions(account_id: int, request: Request) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     revs = store.list_config_revisions(account_id)
     if revs is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
@@ -609,7 +594,7 @@ async def list_game_account_config_revisions(account_id: int, request: Request) 
 
 @router.get("/{account_id}/card-prefs")
 async def get_game_account_card_prefs(account_id: int, request: Request) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     prefs = store.get_account_card_prefs(account_id)
     if prefs is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
@@ -624,7 +609,7 @@ async def get_game_account_card_prefs(account_id: int, request: Request) -> dict
 async def update_game_account_card_prefs(
     account_id: int, payload: CardPreferencesPayload, request: Request
 ) -> dict[str, Any]:
-    store = _get_store(request)
+    store = get_store(request)
     saved = store.save_account_card_prefs(
         account_id,
         {

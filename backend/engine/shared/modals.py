@@ -6,6 +6,7 @@ from collections.abc import Collection, Sequence
 import hashlib
 from pathlib import Path
 import re
+from typing import Any
 
 import cv2
 import numpy as np
@@ -213,6 +214,16 @@ def save_unknown_item_crop_best_effort(
         return
 
 
+def detect_shortage_modal_on_vision(
+    vision: Any,
+    frame_ref: np.ndarray,
+    *,
+    frame_id: str | None = None,
+) -> tuple[bool, str]:
+    """通过共享弹窗原语查询底层视觉管线是否命中「所需产品不足」缺货弹窗。"""
+    return vision.detect_shortage_modal(frame_ref, frame_id=frame_id)
+
+
 def is_shortage_modal_open(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
@@ -220,8 +231,8 @@ def is_shortage_modal_open(
     """判定当前帧是否已打开「所需产品不足」弹窗。"""
     ports = require_ports(ctx)
     try:
-        triggered, _ = ports.vision.detect_shortage_modal(
-            frame.frame_bgr, frame_id=frame.frame_id
+        triggered, _ = detect_shortage_modal_on_vision(
+            ports.vision, frame.frame_bgr, frame_id=frame.frame_id
         )
         return bool(triggered)
     except RuntimeError:
@@ -233,8 +244,10 @@ def close_shortage_modal_verified(
     frame: CapturedFrame,
     *,
     label: str = "task:shortage_modal_close",
+    settle_s: float | None = None,
 ) -> bool:
     """基于实时帧签发 `VerifiedAnchorProof` 后安全点击右上角 `shortage_modal_close_x` 关闭弹窗。"""
+    eff_settle = post_click_settle_s(ctx) if settle_s is None else max(0.0, float(settle_s))
     return click_verified_modal_control(
         ctx,
         frame,
@@ -243,7 +256,7 @@ def close_shortage_modal_verified(
         panel_verified=True,
         label=label,
         safe_radius_px=4.0,
-        settle_s=post_click_settle_s(ctx),
+        settle_s=eff_settle,
     )
 
 
@@ -252,11 +265,12 @@ def dismiss_shortage_modal_if_present(
     frame: CapturedFrame,
     *,
     label: str = "stage_shortage_modal_close",
+    settle_s: float | None = None,
 ) -> bool:
     """实时防误触熔断：若检测到「所需产品不足」标题，立即签发锚点证明点击右上角安全 ✕ 关闭。"""
     if not is_shortage_modal_open(ctx, frame):
         return False
-    return close_shortage_modal_verified(ctx, frame, label=label)
+    return close_shortage_modal_verified(ctx, frame, label=label, settle_s=settle_s)
 
 
 def is_congrats_modal(
@@ -327,6 +341,7 @@ __all__ = [
     "SHORTAGE_TEXT_ROI",
     "SHORTAGE_TRAD_TO_SIMP",
     "close_shortage_modal_verified",
+    "detect_shortage_modal_on_vision",
     "dismiss_congrats_modal_if_present",
     "dismiss_shortage_modal_if_present",
     "is_congrats_modal",

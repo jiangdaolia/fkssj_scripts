@@ -191,6 +191,31 @@ class HudBaselineFactProvider:
         }
 
 
+def sample_raw_owned_map(
+    ctx: Any,
+    frame: CapturedFrame | None,
+) -> dict[str, int]:
+    """零点击采样基地 7 行基础原料当前物理库存映射（供资源收集器与外海漂浮物共享复用）。"""
+    if frame is None:
+        return {}
+    bar_lines = ocr_roi(
+        ctx, frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
+    )
+    if not bar_lines:
+        return {}
+    cached_caps = ctx.material_cap_cache.get_caps(epoch=ctx.epoch)
+    statuses = parse_basic_material_bar(
+        bar_lines,
+        frame_bgr=frame.frame_bgr,
+        cached_caps=cached_caps,
+    )
+    return {
+        mat: int(st.owned)
+        for mat, st in statuses.items()
+        if st.owned is not None
+    }
+
+
 def register_island_hud_fact_providers(fact_store: FactStore) -> FactStore:
     """向指定 `FactStore` 注入基地顶栏与基础原料零点击前置事实提供者。"""
     fact_store.register_provider(HudBaselineFactProvider())
@@ -217,4 +242,5 @@ __all__ = [
     "build_island_hud_fact_store",
     "parse_top_bar_lines",
     "register_island_hud_fact_providers",
+    "sample_raw_owned_map",
 ]

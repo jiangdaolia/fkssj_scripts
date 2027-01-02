@@ -272,9 +272,8 @@ async def _run_stage3_with_modules(
         ports=bundle.ports,
         safety=safety,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=gather_poll_interval_s,
-        gather_max_dwell_s=gather_max_dwell_s,
         registered_module_ids=frozenset(registry.module_ids),
+        module_params={"island.gather.poll_interval_s": gather_poll_interval_s, "island.gather.max_dwell_s": gather_max_dwell_s},
     )
     ctx.ledger = ledger
     ctx.demand_table = demand_table

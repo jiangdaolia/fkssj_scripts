@@ -997,8 +997,8 @@ async def test_full_scheduler_downstream_hard_consumers_pull_single_atomic_produ
     cycle_ctx.post_click_settle_s = 0.0
     cycle_ctx.fact_store = harness.ctx.fact_store
     cycle_ctx.ledger = harness.ledger
-    cycle_ctx.factory_progress_state = resolve_factory_progress_state(harness.ctx)
-    fp = cycle_ctx.factory_progress_state
+    cycle_ctx.set_module_service("island.factory.progress_state", resolve_factory_progress_state(harness.ctx))
+    fp = cycle_ctx.get_module_service("island.factory.progress_state")
     fp.permanent.permanent_instant_items.add("布匹")
     fp.daily.day_key = cycle_ctx.day_key
     fp.daily.non_instant_calibrated_day_key = cycle_ctx.day_key
@@ -1438,7 +1438,7 @@ def test_observe_building_panel_queue_parses_zero_countdown_as_zero_not_none_and
     """PR #184 Spec #10 & Standards #4: 00:00 倒计时必须解析为 0.0 而非 None；死函数 fill_non_empty_building_instant_slots 已移除。"""
     from backend.engine.modules.island.factory import instant_ops
     from backend.engine.modules.island.factory.click_ops import (
-        _observe_building_panel_queue,
+        observe_building_panel_queue,
     )
 
     assert not hasattr(instant_ops, "fill_non_empty_building_instant_slots")
@@ -1470,7 +1470,7 @@ def test_observe_building_panel_queue_parses_zero_countdown_as_zero_not_none_and
     frame = harness.bundle.window.capture_frame()
 
     # 1. "00:00" -> 0.0（绝不可丢弃为 None 误触发 5s 兜底）
-    res_zero = _observe_building_panel_queue(
+    res_zero = observe_building_panel_queue(
         harness.ctx,
         frame,
         official_name="材料厂",
@@ -1484,7 +1484,7 @@ def test_observe_building_panel_queue_parses_zero_countdown_as_zero_not_none_and
 
     # 2. "00:00:00" -> 0.0
     cd_override = "00:00:00"
-    res_zero_hms = _observe_building_panel_queue(
+    res_zero_hms = observe_building_panel_queue(
         harness.ctx,
         frame,
         official_name="材料厂",
@@ -1499,7 +1499,7 @@ def test_observe_building_panel_queue_parses_zero_countdown_as_zero_not_none_and
     # 3. 空串或非时长乱码 -> 仍返回 None（倒计时不可读）
     for unreadable in ("", "生产中"):
         cd_override = unreadable
-        res_unr = _observe_building_panel_queue(
+        res_unr = observe_building_panel_queue(
             harness.ctx,
             frame,
             official_name="材料厂",

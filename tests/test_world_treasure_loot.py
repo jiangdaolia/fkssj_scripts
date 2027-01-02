@@ -20,12 +20,12 @@ from backend.engine.modules.world.treasure_loot.card import (
     WORLD_CARD_NAME,
     build_treasure_loot_card,
 )
-from backend.engine.modules.world.fleet_service import (
+from backend.engine.shared.world_fleet.fleet_service import (
     CheckboxState,
     WorldFleetService,
 )
-from backend.engine.modules.world.fleet_solver import FleetState
-from backend.engine.modules.world.fleet_state import (
+from backend.engine.shared.world_fleet.fleet_solver import FleetState
+from backend.engine.shared.world_fleet.fleet_state import (
     FleetSelectRow,
     FleetSelectSnapshot,
 )
@@ -301,7 +301,7 @@ def _build_loot_contract_harness(
 
     h.bundle.ports.window.capture_frame = _capture  # type: ignore[method-assign]
     h.bundle.ports.vision.ocr_roi = _ocr_roi  # type: ignore[method-assign]
-    h.bundle.ports.vision.verify_world_treasure_loot_entry = _fake_verify_entry  # type: ignore[attr-defined]
+    h.bundle.ports.vision.right_col.verify_treasure_loot_entry = _fake_verify_entry  # type: ignore[method-assign]
     h.bundle.ports.input_driver.click = _wrapped_click  # type: ignore[method-assign]
     h.bundle.ports.input_driver.click_with_context_proof = _fake_click_ctx  # type: ignore[method-assign]
     fleet_svc.read_fleet_select = _fake_read_fleet_select  # type: ignore[method-assign]
@@ -426,7 +426,7 @@ def test_treasure_loot_persist_state_against_real_engine_sink(tmp_path: Path) ->
     )
 
     card = build_treasure_loot_card(
-        ctx.as_legacy_cycle_context(),
+        ctx,
         module_id=WORLD_TREASURE_LOOT_MODULE_ID,
         result=None,
         enabled=True,
@@ -579,7 +579,7 @@ def test_treasure_loot_withdraw_clicks_overview_red_x_and_list_dismiss() -> None
         # 点左侧空白 (32, 800) 在总览页上故意不关闭，复现实机行为
 
     # 场景 A：无 verify_world_treasure_loot_list_close 时退化走空白关闭列表，再点红 X 关总览
-    h.bundle.ports.vision.verify_world_treasure_loot_list_close = None  # type: ignore[attr-defined]
+    h.bundle.ports.vision.right_col.verify_treasure_loot_list_close = None  # type: ignore[assignment]
     h.bundle.ports.input_driver.click = _strict_click  # type: ignore[method-assign]
     asyncio.run(unit.withdraw(h.ctx, reason=WithdrawReason.COMPLETED))
     assert state["screen"] == "hud"
@@ -592,7 +592,7 @@ def test_treasure_loot_withdraw_clicks_overview_red_x_and_list_dismiss() -> None
     # 场景 B：当 vision 提供 verify_world_treasure_loot_list_close 时，优先走 StrongContextProof 点白 X (825, 323)
     state["screen"] = "list"
     proof_clicks: list[tuple[float, float, str]] = []
-    h.bundle.ports.vision.verify_world_treasure_loot_list_close = (  # type: ignore[attr-defined]
+    h.bundle.ports.vision.right_col.verify_treasure_loot_list_close = (  # type: ignore[method-assign]
         lambda frame_bgr, **kw: SimpleNamespace(
             x=825.0, y=323.0, context_kind="world_treasure_loot_entry"
         )
@@ -615,7 +615,7 @@ def test_treasure_loot_withdraw_returns_to_base_via_anchor_when_ocr_drops_char()
 ):
     """实机回归：世界大地图右下角「基地」OCR 漏字为「地」或空时，须凭 hud_return_to_base 模板锚点直接点回基地。"""
     from backend.engine.core.contracts import WithdrawReason
-    from backend.engine.modules.world.layout import WORLD_RETURN_TO_BASE_PT
+    from backend.engine.shared.world_fleet.layout import WORLD_RETURN_TO_BASE_PT
     from backend.vision.ports import OcrLine
 
     unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
@@ -666,7 +666,7 @@ def test_treasure_loot_withdraw_returns_to_base_via_anchor_when_ocr_drops_char()
 def test_treasure_loot_withdraw_dismisses_target_popup_before_returning_to_base() -> None:
     """实机回归：世界大地图上叠加货轮详情弹窗时，withdraw 须自内向外先关详情再点回基地。"""
     from backend.engine.core.contracts import WithdrawReason
-    from backend.engine.modules.world.layout import WORLD_RETURN_TO_BASE_PT
+    from backend.engine.shared.world_fleet.layout import WORLD_RETURN_TO_BASE_PT
     from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_MODAL_SAFE_DISMISS_PT,
     )
@@ -796,14 +796,14 @@ def test_farm_growing_plot_info_clamps_absurd_ocr_duration() -> None:
     from backend.engine.modules.island.farm import (
         FARM_COOLDOWN_NEXT_MATURE_AT_KEY,
         FARM_MAX_SINGLE_CHECK_WAIT_S,
-        _parse_growing_plot_info,
+        parse_growing_plot_info,
         resolve_stored_farm_wake_at_ms,
     )
 
-    crop_ok, rem_ok = _parse_growing_plot_info("胡萝卜 49分26秒 加速")
+    crop_ok, rem_ok = parse_growing_plot_info("胡萝卜 49分26秒 加速")
     assert crop_ok == "胡萝卜" and rem_ok == 49 * 60 + 26
 
-    crop_bad, rem_bad = _parse_growing_plot_info("小麦 500小时12分 加速")
+    crop_bad, rem_bad = parse_growing_plot_info("小麦 500小时12分 加速")
     assert crop_bad == "小麦" and rem_bad == 0
 
     now_ms = 1_798_334_000_000
@@ -1085,7 +1085,7 @@ def test_treasure_loot_dispatch_uses_world_fleet_bar_march_countdown_for_repeat_
     None
 ):
     """实机改进：出征后零弹窗调用真实 WorldFleetService.read_world_status 读大地图舰队单程倒计时 T，按 2*T+5s 唤醒补刀并落事件。"""
-    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.shared.world_fleet.fleet_state import FleetSlot, WorldFleetStatus
 
     assert hasattr(WorldFleetService, "read_world_status")
     unit, _reg, h, state = _build_loot_contract_harness(mode="dispatch_normal")
@@ -1197,11 +1197,11 @@ def test_treasure_loot_repair_task_repairs_idle_and_waits_for_marching_fleet() -
     """实机回归：货轮后修船通过 read_world_status 跳过返航舰队并按倒计时补修，且跨整点补修按原始触发小时记完成不污染新整点。"""
     from datetime import datetime
     from backend.engine.mock_engine import SHANGHAI_TZ
-    from backend.engine.modules.world.fleet_repair import (
+    from backend.engine.shared.world_fleet.fleet_repair import (
         FLEET_DETAIL_REPAIR_SAFE_PT,
         FLEET_DETAIL_SAFE_DISMISS_PT,
     )
-    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.shared.world_fleet.fleet_state import FleetSlot, WorldFleetStatus
     from backend.engine.modules.world.treasure_loot.repair import (
         WorldTreasureLootRepairTask,
         shanghai_hour_key,
@@ -1378,7 +1378,9 @@ def test_treasure_loot_default_tier_is_p0_and_manual_trigger_preempts_same_tier(
                 _DummyTask("dummy.preempt:p2", PriorityTier.P2),
             )
 
-    reg = ModuleRegistry([_DummyMod()])
+    from backend.engine.modules.city_war.task import CityWarModule
+
+    reg = ModuleRegistry([_DummyMod(), CityWarModule()])
     now_ms = int(datetime(2026, 12, 27, 13, 15, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
     cw_cfg = {
         "world": {
@@ -1601,7 +1603,7 @@ def test_treasure_loot_repair_contract_matrix_6_invariants(case_id: str) -> None
 def test_estimate_fleet_select_durability_ratio_on_live_fixture_and_synthetic() -> None:
     """实机标定回归：选队弹窗每行船下耐久血条比例解析精准，纯黑合成帧保守返回 None 绝不假阳性。"""
     import cv2
-    from backend.engine.modules.world.fleet_service import (
+    from backend.engine.shared.world_fleet.fleet_service import (
         estimate_fleet_select_durability_ratio,
     )
     from tests.helpers.world_radar_fixtures import resolve_world_radar_fixture_root
@@ -1624,11 +1626,11 @@ def test_estimate_fleet_select_durability_ratio_on_live_fixture_and_synthetic() 
 
 def test_treasure_loot_midrun_threshold_splits_healthy_dispatch_and_damaged_repair() -> None:
     """实机需求：按 world.fleet.repairThresholds=[2100,2100,2100]（84%）过滤残血舰队；健康队照常出征，残血队经位掩码精准中途修船、持久化满耐久且不误修健康空闲队、不写 done_hour。"""
-    from backend.engine.modules.world.fleet_repair import (
+    from backend.engine.shared.world_fleet.fleet_repair import (
         FLEET_DETAIL_REPAIR_SAFE_PT,
         FLEET_DETAIL_SAFE_DISMISS_PT,
     )
-    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.shared.world_fleet.fleet_state import FleetSlot, WorldFleetStatus
     from backend.engine.modules.world.treasure_loot.repair import (
         WORLD_TREASURE_LOOT_REPAIR_TASK_ID,
         WorldTreasureLootRepairTask,
@@ -1795,7 +1797,7 @@ def test_treasure_loot_repair_never_wakes_on_loot_next_and_waits_for_garrisoned_
     None
 ):
     """实机回归（14:01/14:14 现场）：未武装时 repair 绝不借用 loot_next 误醒；清空后遇交战舰队或详情未验真须等待补修不误写 done_hour。"""
-    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.shared.world_fleet.fleet_state import FleetSlot, WorldFleetStatus
     from backend.engine.modules.world.treasure_loot.repair import (
         WorldTreasureLootRepairTask,
     )
@@ -1879,7 +1881,7 @@ def test_treasure_loot_repair_never_wakes_on_loot_next_and_waits_for_garrisoned_
 def test_fleet_repair_safe_pt_never_hits_forbidden_zone_under_jitter() -> None:
     """实机回归（15:08 现场）：大世界修船蓝钮安全点收紧 safe_radius_px=2.0 后，在完整拟人抖动下 100% 落入蓝钮且 0 命中禁区。"""
     import random
-    from backend.engine.modules.world.fleet_repair import (
+    from backend.engine.shared.world_fleet.fleet_repair import (
         FLEET_DETAIL_REPAIR_SAFE_PT,
         FLEET_DETAIL_REPAIR_SAFE_RADIUS_PX,
         repair_world_fleets_on_map,
@@ -1934,7 +1936,7 @@ def test_fleet_repair_safe_pt_never_hits_forbidden_zone_under_jitter() -> None:
 
 def test_treasure_loot_battle_polls_every_5s_on_world_map_until_return_countdown() -> None:
     """实机优化：多舰队混合态（一队打仗、一队行军）须进入大地图原位 5s 快查，且部分槽位漏识时不提前退出，全员进返航后精准卡点。"""
-    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.shared.world_fleet.fleet_state import FleetSlot, WorldFleetStatus
     from backend.engine.modules.world.treasure_loot.vision import (
         LOOT_BATTLE_POLL_INTERVAL_S,
     )
@@ -2047,7 +2049,7 @@ def test_treasure_loot_battle_polls_every_5s_on_world_map_until_return_countdown
 
 def test_treasure_loot_battle_poll_wakes_promptly_on_idle_and_propagates_hard_interrupt() -> None:
     """原位 5s 快查期间舰队归港转 IDLE 时按防活锁最小退避（2s）唤醒，且硬中断在底栏读数期间原样穿透绝不被吞。"""
-    from backend.engine.modules.world.fleet_state import FleetSlot, WorldFleetStatus
+    from backend.engine.shared.world_fleet.fleet_state import FleetSlot, WorldFleetStatus
     from backend.engine.modules.world.treasure_loot.vision import LOOT_IDLE_RECHECK_MIN_S
     from backend.vision.ports import OperationInterruptedError
 
@@ -2146,7 +2148,7 @@ def test_treasure_loot_dispatch_event_includes_observed_durability_pcts() -> Non
 def test_fleet_repair_uses_left_arrow_to_switch_fleets_without_reopening_detail() -> None:
     """实机提速：多队维修从最大编号舰队点开一次详情后，复用零黑名单左侧 `<` 箭头倒序连切 3->2->1（含跳过中间非目标队与异常回退兜底）。"""
     import random
-    from backend.engine.modules.world.fleet_repair import (
+    from backend.engine.shared.world_fleet.fleet_repair import (
         FLEET_DETAIL_PREV_FLEET_PT,
         FLEET_DETAIL_REPAIR_SAFE_PT,
         FLEET_DETAIL_SAFE_DISMISS_PT,
@@ -2430,9 +2432,9 @@ def test_enter_right_col_scroll_uses_narrow_bend_retries_stuck_drag_and_skips_sc
 
     h_a.bundle.ports.window.capture_frame = _capture_a  # type: ignore[method-assign]
     h_a.bundle.ports.vision.ocr_roi = _ocr_a  # type: ignore[method-assign]
-    h_a.bundle.ports.vision.verify_world_treasure_loot_entry = _verify_entry_a  # type: ignore[attr-defined]
-    h_a.bundle.ports.vision.verify_world_right_col_scroll = _verify_scroll_a  # type: ignore[attr-defined]
-    h_a.bundle.ports.vision.get_last_treasure_loot_entry_diagnostics = lambda: {  # type: ignore[attr-defined]
+    h_a.bundle.ports.vision.right_col.verify_treasure_loot_entry = _verify_entry_a  # type: ignore[method-assign]
+    h_a.bundle.ports.vision.right_col.verify_scroll = _verify_scroll_a  # type: ignore[method-assign]
+    h_a.bundle.ports.vision.right_col.get_last_treasure_loot_diagnostics = lambda: {  # type: ignore[method-assign]
         "max_b": 0.27,
         "max_m": 0.26,
         "edge_at_m": 0.02,
@@ -2460,9 +2462,9 @@ def test_enter_right_col_scroll_uses_narrow_bend_retries_stuck_drag_and_skips_sc
         frame_bgr=synthesize_clean_hud_frame(), timestamp_s=1.0, frame_id="sc_b"
     )
     h_b.bundle.ports.vision.ocr_roi = lambda frame_bgr, roi, **kw: []  # type: ignore[method-assign]
-    h_b.bundle.ports.vision.verify_world_treasure_loot_entry = lambda frame_bgr, **kw: None  # type: ignore[attr-defined]
-    h_b.bundle.ports.vision.verify_world_right_col_scroll = _verify_scroll_a  # type: ignore[attr-defined]
-    h_b.bundle.ports.vision.get_last_treasure_loot_entry_diagnostics = lambda: {  # type: ignore[attr-defined]
+    h_b.bundle.ports.vision.right_col.verify_treasure_loot_entry = lambda frame_bgr, **kw: None  # type: ignore[method-assign]
+    h_b.bundle.ports.vision.right_col.verify_scroll = _verify_scroll_a  # type: ignore[method-assign]
+    h_b.bundle.ports.vision.right_col.get_last_treasure_loot_diagnostics = lambda: {  # type: ignore[method-assign]
         "max_b": 0.25,
         "max_m": 0.26,
         "edge_at_m": 0.01,
@@ -2502,7 +2504,7 @@ def test_enter_right_col_scroll_uses_narrow_bend_retries_stuck_drag_and_skips_sc
             else []
         )
     )
-    h_c.bundle.ports.vision.verify_world_treasure_loot_entry = (  # type: ignore[attr-defined]
+    h_c.bundle.ports.vision.right_col.verify_treasure_loot_entry = (  # type: ignore[method-assign]
         lambda frame_bgr, **kw: (
             _issue_strong_context_proof(
                 context_kind="world_treasure_loot_entry",
@@ -2517,8 +2519,8 @@ def test_enter_right_col_scroll_uses_narrow_bend_retries_stuck_drag_and_skips_sc
             else None
         )
     )
-    h_c.bundle.ports.vision.verify_world_right_col_scroll = _verify_scroll_a  # type: ignore[attr-defined]
-    h_c.bundle.ports.vision.get_last_treasure_loot_entry_diagnostics = lambda: {  # type: ignore[attr-defined]
+    h_c.bundle.ports.vision.right_col.verify_scroll = _verify_scroll_a  # type: ignore[method-assign]
+    h_c.bundle.ports.vision.right_col.get_last_treasure_loot_diagnostics = lambda: {  # type: ignore[method-assign]
         "max_b": 0.21,
         "max_m": 0.22,
         "edge_at_m": 0.01,
@@ -2799,8 +2801,8 @@ def test_treasure_loot_inline_repair_repairs_damaged_and_dispatches_healthy_in_s
         state["hazard_refreshes"] += 1
         return ()
 
-    h.bundle.ports.vision.issue_fleet_free_repair_proof = _issue_proof  # type: ignore[attr-defined]
-    h.bundle.ports.vision.detect_layer_a_hazards = _detect_hazards  # type: ignore[attr-defined]
+    h.bundle.ports.vision.world_safety.issue_fleet_free_repair_proof = _issue_proof  # type: ignore[method-assign]
+    h.bundle.ports.vision.world_safety.detect_layer_a_hazards = _detect_hazards  # type: ignore[method-assign]
     h.bundle.ports.input_driver.click_with_context_proof = _click_proof  # type: ignore[method-assign]
 
     def _fleet_select(ctx: Any, frame: Any) -> FleetSelectSnapshot:
@@ -2892,7 +2894,7 @@ def test_treasure_loot_inline_repair_all_idle_damaged_schedules_by_min_countdown
     state["repaired_rows"] = set()
     state["proof_clicks"] = []
 
-    h.bundle.ports.vision.issue_fleet_free_repair_proof = (  # type: ignore[attr-defined]
+    h.bundle.ports.vision.world_safety.issue_fleet_free_repair_proof = (  # type: ignore[method-assign]
         lambda _img, *, frame_id, row_index, require_low_durability_text=True: (
             {"kind": "world_fleet_free_repair", "row": row_index, "frame_id": frame_id}
             if row_index not in state["repaired_rows"]
@@ -2994,7 +2996,7 @@ def test_treasure_loot_inline_repair_partial_failure_falls_back_only_unrepaired(
         }
     state["repaired_rows"] = set()
     # 仅放行第 0 行，第 1 行返回 None 模拟弹窗直修失败
-    h.bundle.ports.vision.issue_fleet_free_repair_proof = (  # type: ignore[attr-defined]
+    h.bundle.ports.vision.world_safety.issue_fleet_free_repair_proof = (  # type: ignore[method-assign]
         lambda _img, *, frame_id, row_index, require_low_durability_text=True: (
             {"kind": "world_fleet_free_repair", "row": row_index, "frame_id": frame_id}
             if row_index == 0 and row_index not in state["repaired_rows"]

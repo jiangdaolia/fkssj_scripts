@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import copy
 from typing import Any
 
@@ -93,6 +93,10 @@ class CardBuilder:
         self._latest = entry
         return self
 
+    def set_latest(self, latest: Mapping[str, Any] | None) -> CardBuilder:
+        self._latest = copy.deepcopy(dict(latest)) if latest is not None else None
+        return self
+
     def add_header_stat(
         self,
         label: str,
@@ -109,6 +113,10 @@ class CardBuilder:
         self._header_stats.append(item)
         return self
 
+    def set_header_stats(self, items: Sequence[Mapping[str, Any]]) -> CardBuilder:
+        self._header_stats = [copy.deepcopy(dict(item)) for item in items]
+        return self
+
     def add_kv(
         self,
         label: str,
@@ -120,6 +128,10 @@ class CardBuilder:
         if extra:
             item.update(dict(extra))
         self._kv_list.append(item)
+        return self
+
+    def set_kv_list(self, items: Sequence[Mapping[str, Any]]) -> CardBuilder:
+        self._kv_list = [copy.deepcopy(dict(item)) for item in items]
         return self
 
     def add_countdown_kv(
@@ -151,8 +163,16 @@ class CardBuilder:
         self._sections.append(copy.deepcopy(dict(section)))
         return self
 
+    def set_sections(self, sections: Sequence[Mapping[str, Any]]) -> CardBuilder:
+        self._sections = [copy.deepcopy(dict(s)) for s in sections]
+        return self
+
     def add_table(self, table: Mapping[str, Any]) -> CardBuilder:
         self._tables.append(copy.deepcopy(dict(table)))
+        return self
+
+    def set_tables(self, tables: Sequence[Mapping[str, Any]]) -> CardBuilder:
+        self._tables = [copy.deepcopy(dict(t)) for t in tables]
         return self
 
     def set_grid(self, grid: Mapping[str, Any] | None) -> CardBuilder:
@@ -170,6 +190,10 @@ class CardBuilder:
             self._overview_kind = str(kind)
         return self
 
+    def set_overview_kind(self, kind: str) -> CardBuilder:
+        self._overview_kind = str(kind)
+        return self
+
     def set_alert(
         self,
         level: str,
@@ -182,6 +206,10 @@ class CardBuilder:
         if extra:
             payload.update({str(k): str(v) for k, v in extra.items()})
         self._alert = payload
+        return self
+
+    def set_alert_dict(self, alert: Mapping[str, str] | None) -> CardBuilder:
+        self._alert = {str(k): str(v) for k, v in alert.items()} if alert is not None else None
         return self
 
     def clear_alert(self) -> CardBuilder:

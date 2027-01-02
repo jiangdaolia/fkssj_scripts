@@ -16,7 +16,7 @@ from backend.engine.modules.island.factory import (
     navigation as fac_nav,
     task as fac_task,
 )
-from backend.engine.modules.island.factory.collect_ops import _FactoryRingNavigator
+from backend.engine.modules.island.factory.collect_ops import FactoryRingNavigator
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import CapturedFrame, OcrLine, WindowGeometry
@@ -223,17 +223,17 @@ def test_step_once_recaptures_after_half_second_when_live_title_contaminated(
         },
     )
     shortage_checked_frames: list[str] = []
-    monkeypatch.setattr(fac_collect_ops, "_step_factory_ring_common", lambda *_a, **_kw: True)
+    monkeypatch.setattr(fac_collect_ops, "step_factory_ring_common", lambda *_a, **_kw: True)
 
     def _fake_dismiss(_ctx: Any, frame: CapturedFrame, **_kw: Any) -> bool:
         shortage_checked_frames.append(frame.frame_id)
         return False
 
-    monkeypatch.setattr(fac_collect_ops, "_dismiss_shortage_modal_fac", _fake_dismiss)
-    monkeypatch.setattr(fac_nav, "_dismiss_shortage_modal_fac", _fake_dismiss)
+    monkeypatch.setattr(fac_collect_ops, "dismiss_shortage_modal_fac", _fake_dismiss)
+    monkeypatch.setattr(fac_nav, "dismiss_shortage_modal_fac", _fake_dismiss)
 
     init_frame = CapturedFrame(frame_bgr=bgr, timestamp_s=0.0, frame_id="f_init")
-    nav = _FactoryRingNavigator(
+    nav = FactoryRingNavigator(
         ctx,
         initial_frame=init_frame,
         initial_building="金属厂",
@@ -267,11 +267,11 @@ def test_step_once_recapture_still_unrecognized_returns_none_building_for_local_
             "f_blank_2": [],
         },
     )
-    monkeypatch.setattr(fac_collect_ops, "_step_factory_ring_common", lambda *_a, **_kw: True)
-    monkeypatch.setattr(fac_nav, "_dismiss_shortage_modal_fac", lambda *_a, **_kw: False)
+    monkeypatch.setattr(fac_collect_ops, "step_factory_ring_common", lambda *_a, **_kw: True)
+    monkeypatch.setattr(fac_nav, "dismiss_shortage_modal_fac", lambda *_a, **_kw: False)
 
     init_frame = CapturedFrame(frame_bgr=bgr, timestamp_s=0.0, frame_id="f_init")
-    nav = _FactoryRingNavigator(
+    nav = FactoryRingNavigator(
         ctx,
         initial_frame=init_frame,
         initial_building="金属厂",
@@ -312,11 +312,11 @@ def test_step_once_skips_recapture_under_virtual_clock_or_offline_frames(
             "f_clean": [OcrLine("切鱼厂 5级", 0.95)],
         },
     )
-    monkeypatch.setattr(fac_collect_ops, "_step_factory_ring_common", lambda *_a, **_kw: True)
-    monkeypatch.setattr(fac_nav, "_dismiss_shortage_modal_fac", lambda *_a, **_kw: False)
+    monkeypatch.setattr(fac_collect_ops, "step_factory_ring_common", lambda *_a, **_kw: True)
+    monkeypatch.setattr(fac_nav, "dismiss_shortage_modal_fac", lambda *_a, **_kw: False)
 
     init_frame = CapturedFrame(frame_bgr=bgr, timestamp_s=0.0, frame_id="f_init")
-    nav = _FactoryRingNavigator(
+    nav = FactoryRingNavigator(
         ctx,
         initial_frame=init_frame,
         initial_building="金属厂",
@@ -351,12 +351,12 @@ def test_open_start_factory_common_recaptures_live_toast_and_preserves_offline_r
     live_clicks: list[str] = []
     monkeypatch.setattr(
         fac_nav,
-        "_safe_click_fac",
+        "safe_click_fac",
         lambda _ctx, _x, _y, *, label, **_kw: live_clicks.append(label),
     )
-    monkeypatch.setattr(fac_nav, "_dismiss_shortage_modal_fac", lambda *_a, **_kw: False)
+    monkeypatch.setattr(fac_nav, "dismiss_shortage_modal_fac", lambda *_a, **_kw: False)
 
-    frame_live, official_live, level_live, raw_live = fac._open_start_factory_common(
+    frame_live, official_live, level_live, raw_live = fac.open_start_factory_common(
         ctx_live, stage_prefix="test_open"
     )
     assert official_live == "金属厂"
@@ -380,11 +380,11 @@ def test_open_start_factory_common_recaptures_live_toast_and_preserves_offline_r
     off_clicks: list[str] = []
     monkeypatch.setattr(
         fac_nav,
-        "_safe_click_fac",
+        "safe_click_fac",
         lambda _ctx, _x, _y, *, label, **_kw: off_clicks.append(label),
     )
 
-    frame_off, official_off, level_off, raw_off = fac._open_start_factory_common(
+    frame_off, official_off, level_off, raw_off = fac.open_start_factory_common(
         ctx_off, stage_prefix="test_open_off"
     )
     assert official_off == "金属厂"
@@ -420,11 +420,11 @@ def test_step_once_recaptures_across_multiple_frames_for_persistent_loot_banner(
             "f_clear": [OcrLine("农作物厨房 4级", 0.96)],
         },
     )
-    monkeypatch.setattr(fac_collect_ops, "_step_factory_ring_common", lambda *_a, **_kw: True)
-    monkeypatch.setattr(fac_nav, "_dismiss_shortage_modal_fac", lambda *_a, **_kw: False)
+    monkeypatch.setattr(fac_collect_ops, "step_factory_ring_common", lambda *_a, **_kw: True)
+    monkeypatch.setattr(fac_nav, "dismiss_shortage_modal_fac", lambda *_a, **_kw: False)
 
     init_frame = CapturedFrame(frame_bgr=bgr, timestamp_s=0.0, frame_id="f_init")
-    nav = _FactoryRingNavigator(
+    nav = FactoryRingNavigator(
         ctx,
         initial_frame=init_frame,
         initial_building="切鱼厂",
@@ -477,16 +477,16 @@ async def test_factory_produce_enter_retries_with_forced_camera_reset_when_cache
         runtime_state={},
         ports=bundle.ports,
     ).to_task_context(module_id="island.factory")
-    ctx.set_module_output(fac._STAGE1_CAMERA_RESET_KEY, True)
+    ctx.set_module_output(fac.STAGE1_CAMERA_RESET_KEY, True)
 
     reset_calls: list[str] = []
     open_calls: list[str] = []
 
     def _fake_reset(c: Any) -> None:
-        if c.get_module_output(fac._STAGE1_CAMERA_RESET_KEY):
+        if c.get_module_output(fac.STAGE1_CAMERA_RESET_KEY):
             return
         reset_calls.append("forced_reset")
-        c.set_module_output(fac._STAGE1_CAMERA_RESET_KEY, True)
+        c.set_module_output(fac.STAGE1_CAMERA_RESET_KEY, True)
 
     def _fake_open(_c: Any, *, stage_prefix: str) -> tuple[CapturedFrame, str | None, int | None, str]:
         open_calls.append(stage_prefix)
@@ -499,8 +499,8 @@ async def test_factory_produce_enter_retries_with_forced_camera_reset_when_cache
             "金属厂 5级",
         )
 
-    monkeypatch.setattr(fac_task, "_ensure_stage1_camera_reset_fac", _fake_reset)
-    monkeypatch.setattr(fac_task, "_open_start_factory_common", _fake_open)
+    monkeypatch.setattr(fac_task, "ensure_stage1_camera_reset_fac", _fake_reset)
+    monkeypatch.setattr(fac_task, "open_start_factory_common", _fake_open)
 
     task = fac.FactoryProduceTask()
     entry = await task.enter(ctx)

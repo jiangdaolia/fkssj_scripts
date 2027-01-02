@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -19,6 +21,7 @@ from backend.cli.common import (
     parse_roi_arg,
     write_png_file,
 )
+from backend.engine.modules.island.factory import FACTORY_TITLE_ROI
 from backend.engine.scheduling_projector import DEFAULT_RECIPE_CATALOG
 from backend.vision.calibration import crop_ref
 from backend.vision.macos.runtime import MacOSPermissionError, MacOSPlatformError
@@ -29,7 +32,6 @@ from backend.vision.templates import (
     VisionTemplateStore,
 )
 
-FACTORY_TITLE_ROI: tuple[int, int, int, int] = (200, 718, 700, 788)
 FACTORY_DETAIL_NAME_ROI: tuple[int, int, int, int] = (185, 1260, 480, 1435)
 FACTORY_ITEM_ICON_ROI: tuple[int, int, int, int] = (78, 1290, 192, 1404)
 
@@ -124,10 +126,22 @@ def _update_override_items_manifest(
     }
     data["items"] = items_map
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(
-        yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
+    serialized = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=manifest_path.parent,
+        prefix=f".{manifest_path.name}.",
+        suffix=".tmp",
     )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, manifest_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return manifest_path
 
 

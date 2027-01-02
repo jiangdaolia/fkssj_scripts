@@ -17,10 +17,10 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     ModuleRegistry,
     SharedResourceLedger,
-    build_default_module_registry,
 )
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.executor import DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
@@ -1045,8 +1045,8 @@ def test_farm_live_camera_reset_waits_1_2s_retries_back_and_pan_settles() -> Non
     from types import SimpleNamespace
 
     from backend.engine.modules.island.farm import (
-        _ensure_farm_camera_pan,
-        _ensure_stage1_camera_reset_farm,
+        ensure_farm_camera_pan,
+        ensure_stage1_camera_reset_farm,
     )
 
     tpl_store = VisionTemplateStore()
@@ -1101,8 +1101,8 @@ def test_farm_live_camera_reset_waits_1_2s_retries_back_and_pan_settles() -> Non
         notifier=harness.bundle.ports.notifier,
     )
 
-    _ensure_stage1_camera_reset_farm(harness.ctx)
-    _ensure_farm_camera_pan(harness.ctx)
+    ensure_stage1_camera_reset_farm(harness.ctx)
+    ensure_farm_camera_pan(harness.ctx)
 
     labels = [c.label for c in harness.bundle.raw_input.clicks]
     assert "stage1:equip_camera_reset" in labels

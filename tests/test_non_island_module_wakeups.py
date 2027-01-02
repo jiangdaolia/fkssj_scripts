@@ -14,8 +14,8 @@ from typing import Any
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CycleLoopPolicy, WakeupQueryView, select_earliest_wakeup
 from backend.engine.core.fact_store import FactStore
-from backend.engine.core.registry import build_default_module_registry
-from backend.engine.modules.antique._cultivation_policy import (
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.modules.antique.cultivation.policy import (
     ANTIQUE_CORE_MODULE_ID,
     ANTIQUE_CULTIVATION_COOLDOWN_KEY,
     ANTIQUE_CULTIVATION_TASK_ID,

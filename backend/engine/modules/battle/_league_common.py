@@ -13,10 +13,21 @@ from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import EntryVerificationResult
+from backend.engine.modules.battle._challenge_vision import (
+    parse_challenge_tickets,
+    parse_self_rank,
+)
 from backend.engine.modules.battle._trial_layout import (
     CHALLENGE_BOTTOM_TAB_PT,
     RED_BACK_PT,
 )
+from backend.engine.shared.module_state import (
+    extract_positive_int,
+    persist_module_cooldowns,
+    read_module_cooldown_day_token,
+    read_module_cooldown_ms,
+)
+from backend.engine.shared.navigation import withdraw_via_red_back_to_clean_hud
 from backend.engine.shared.time_utils import (
     format_shanghai_day_int,
     format_shanghai_hhmmss,
@@ -80,12 +91,10 @@ LEAGUE_CONGRATS_KEYWORDS: tuple[str, ...] = (
 
 _ACCUMULATED_LABELED_RE = re.compile(r"累积收益\s*[:：]?\s*(\d+)\s*/\s*(\d+)")
 _ACCUMULATED_RATIO_RE = re.compile(r"(?<!\d)(\d+)\s*/\s*(\d{3,})(?!\d)")
-_TICKET_RATIO_RE = re.compile(r"(?<!\d)(\d{1,2})\s*/\s*(\d{1,2})(?!\d)")
 _POWER_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(亿|万)?")
 _HOURLY_RATE_RE = re.compile(r"(\d+)\s*/\s*小时")
 _COIN_INT_RE = re.compile(r"(?<!\d)(\d{1,9})(?!\d)")
 _DAN_RE = re.compile(r"本组段位\s*[:：]\s*([^\s:：/]+)")
-_SELF_RANK_RE = re.compile(r"我的排名\s*[:：]?\s*(\d+)")
 _SELF_SCORE_RE = re.compile(r"积分\s*[:：]?\s*(\d+)")
 
 
@@ -140,15 +149,8 @@ def parse_league_accumulated(text: str) -> tuple[int, int] | None:
 
 
 def parse_league_tickets(text: str) -> tuple[int, int] | None:
-    """解析跨服积分赛挑战券比例（例如 `0/10`、`1/10`、`10/10`）。"""
-    cleaned = str(text or "").replace(",", "").replace("，", "").strip()
-    if not cleaned:
-        return None
-    for m in _TICKET_RATIO_RE.finditer(cleaned):
-        cur, cap = int(m.group(1)), int(m.group(2))
-        if 1 <= cap <= 50 and 0 <= cur <= cap:
-            return cur, cap
-    return None
+    """解析跨服积分赛挑战券比例（例如 `0/10`、`1/10`、`10/10`，委托挑战域共享解析原语）。"""
+    return parse_challenge_tickets(text, allow_overflow=False)
 
 
 def parse_league_power(text: str) -> int | None:
@@ -225,12 +227,11 @@ def parse_league_dan(text: str) -> str | None:
 
 
 def parse_league_self_rank_and_score(text: str) -> tuple[str | None, str | None]:
-    """解析底部个人栏「我的排名: 10」与「积分 1255」。"""
+    """解析底部个人栏「我的排名: 10」与「积分 1255」（排名解析委托挑战域共享原语）。"""
     cleaned = str(text or "").replace(",", "").replace("，", "").strip()
     if not cleaned:
         return None, None
-    rank_m = _SELF_RANK_RE.search(cleaned)
-    rank_text = rank_m.group(1) if rank_m else None
+    rank_text = parse_self_rank(cleaned)
     score_m = _SELF_SCORE_RE.search(cleaned)
     score_text = score_m.group(1) if score_m else None
     if score_text is None and "积分" in cleaned:
@@ -242,17 +243,6 @@ def parse_league_self_rank_and_score(text: str) -> tuple[str | None, str | None]
             score_text = tok
             break
     return rank_text, score_text
-
-
-def extract_positive_int(raw: Any) -> int | None:
-    """安全提取正整数（排除 bool）。"""
-    if isinstance(raw, bool) or raw is None:
-        return None
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if val > 0 else None
 
 
 def format_power_display(power: int | None) -> str:
@@ -278,22 +268,7 @@ def read_league_cooldown_ms(
     module_id: str = LEAGUE_MODULE_ID,
 ) -> int | None:
     """读取积分赛模块下指定冷却时间戳（ms）；双源并存时取最新值 max 避免旧值提前到期。"""
-    if not isinstance(runtime_state, Mapping):
-        return None
-    candidates: list[int] = []
-    cooldowns = runtime_state.get("cooldowns")
-    if isinstance(cooldowns, Mapping):
-        val = extract_positive_int(cooldowns.get(f"{module_id}:{cooldown_key}"))
-        if val is not None:
-            candidates.append(val)
-    mod_cds = runtime_state.get("moduleCooldowns")
-    if isinstance(mod_cds, Mapping):
-        league_cd = mod_cds.get(module_id)
-        if isinstance(league_cd, Mapping):
-            val = extract_positive_int(league_cd.get(cooldown_key))
-            if val is not None:
-                candidates.append(val)
-    return max(candidates) if candidates else None
+    return read_module_cooldown_ms(runtime_state, module_id, cooldown_key)
 
 
 def read_league_cooldown_str(
@@ -303,22 +278,7 @@ def read_league_cooldown_str(
     module_id: str = LEAGUE_MODULE_ID,
 ) -> str | None:
     """读取积分赛模块下指定自然日标记（兼容整型 `YYYYMMDD` 与字符串 `'YYYY-MM-DD'`）。"""
-    if not isinstance(runtime_state, Mapping):
-        return None
-    candidates: list[str] = []
-    cooldowns = runtime_state.get("cooldowns")
-    if isinstance(cooldowns, Mapping):
-        norm = normalize_shanghai_day_token(cooldowns.get(f"{module_id}:{cooldown_key}"))
-        if norm is not None:
-            candidates.append(norm)
-    mod_cds = runtime_state.get("moduleCooldowns")
-    if isinstance(mod_cds, Mapping):
-        league_cd = mod_cds.get(module_id)
-        if isinstance(league_cd, Mapping):
-            norm = normalize_shanghai_day_token(league_cd.get(cooldown_key))
-            if norm is not None:
-                candidates.append(norm)
-    return max(candidates) if candidates else None
+    return read_module_cooldown_day_token(runtime_state, module_id, cooldown_key)
 
 
 async def persist_league_cooldowns(
@@ -330,36 +290,7 @@ async def persist_league_cooldowns(
     """批量持久化积分赛模块冷却/状态键并同步 `cooldowns` 与 `moduleCooldowns`。"""
     if not updates:
         return
-    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
-    mod_cds = dict(ctx.runtime_state.get("moduleCooldowns") or {})
-    league_cd = dict(mod_cds.get(module_id) or {})
-
-    for key, val in updates.items():
-        namespaced_key = f"{module_id}:{key}"
-        cooldowns[namespaced_key] = val
-        league_cd[key] = val
-    mod_cds[module_id] = league_cd
-
-    updated_rt = dict(ctx.runtime_state)
-    updated_rt["cooldowns"] = cooldowns
-    updated_rt["moduleCooldowns"] = mod_cds
-    ctx.runtime_state = updated_rt
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
-
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(module_id, dict(updates))
-            if ctx.sink is None:
-                rt_after = dict(ctx.runtime_state)
-                flat_after = dict(rt_after.get("cooldowns") or {})
-                for key, val in updates.items():
-                    flat_after[f"{module_id}:{key}"] = val
-                rt_after["cooldowns"] = flat_after
-                ctx.runtime_state = rt_after
-                if legacy is not None:
-                    legacy.runtime_state = dict(rt_after)
+    await persist_module_cooldowns(ctx, module_id, updates)
 
 
 # ---------------------------------------------------------------------------
@@ -554,15 +485,11 @@ async def withdraw_league_panel(
     handle_battle_return: bool = False,
 ) -> None:
     """跨服积分赛统一幂等规范撤退：自内向外清理弹窗/结算页并经左下红返回退回干净主界面。"""
-    if ctx.ports is None:
-        return
     wait_s = _settle_s(ctx)
     modal_dismissed = False
-    for step_idx in range(max_steps):
-        raise_if_interrupted(ctx)
-        frame = capture_frame(ctx)
-        if _is_clean_hud(ctx, frame):
-            return
+
+    def _handle_inner_overlay(frame: CapturedFrame, step_idx: int) -> bool:
+        nonlocal modal_dismissed
         if handle_battle_return:
             ret_lines = ocr_roi(
                 ctx, frame, LEAGUE_BATTLE_RETURN_ROI, roi_name="league_withdraw_battle_return"
@@ -577,10 +504,8 @@ async def withdraw_league_panel(
                     safe_radius_px=4.0,
                     settle_s=wait_s,
                 )
-                continue
+                return True
             if not modal_dismissed:
-                # 若中止于「敌方阵容」或「挑战」匹配二级弹窗：优先通过合法 VerifiedAnchorProof 点右上角 X，
-                # 无证明时先点弹窗外顶部安全暗区 (447, 300) 收起遮罩，随后再走左下红返回
                 modal_hdr_lines = ocr_roi(
                     ctx, frame, (310, 385, 585, 480), roi_name="league_withdraw_modal_title"
                 )
@@ -595,7 +520,11 @@ async def withdraw_league_panel(
                             proof = issuer(frame, "modal_close_x")
                         except Exception:
                             proof = None
-                    if proof is not None and hasattr(ctx.ports.input_driver, "click_verified_anchor"):
+                    if (
+                        proof is not None
+                        and ctx.ports is not None
+                        and hasattr(ctx.ports.input_driver, "click_verified_anchor")
+                    ):
                         ctx.ports.input_driver.click_verified_anchor(
                             proof,
                             safe_radius_px=4.0,
@@ -603,7 +532,7 @@ async def withdraw_league_panel(
                         )
                         if wait_s > 0.0:
                             sleep_interruptible(ctx, wait_s)
-                        continue
+                        return True
                     safe_click(
                         ctx,
                         LEAGUE_TOOLTIP_DISMISS_PT[0],
@@ -612,7 +541,7 @@ async def withdraw_league_panel(
                         safe_radius_px=4.0,
                         settle_s=wait_s,
                     )
-                    continue
+                    return True
         overlay_lines = ocr_roi(ctx, frame, LEAGUE_OVERLAY_ROI, roi_name="league_withdraw_overlay")
         overlay_text = " ".join(ln.text.strip() for ln in overlay_lines if ln.text.strip())
         if any(kw in overlay_text for kw in LEAGUE_RULE_TOOLTIP_KEYWORDS):
@@ -624,7 +553,7 @@ async def withdraw_league_panel(
                 safe_radius_px=4.0,
                 settle_s=wait_s,
             )
-            continue
+            return True
         if any(kw in overlay_text for kw in LEAGUE_CONGRATS_KEYWORDS):
             safe_click(
                 ctx,
@@ -634,15 +563,22 @@ async def withdraw_league_panel(
                 safe_radius_px=4.0,
                 settle_s=wait_s,
             )
-            continue
-        safe_click(
-            ctx,
-            RED_BACK_PT[0],
-            RED_BACK_PT[1],
-            label=f"{label_prefix}:exit_{step_idx}" if step_idx > 0 else f"{label_prefix}:exit",
-            safe_radius_px=4.0,
-            settle_s=wait_s,
-        )
+            return True
+        return False
+
+    withdraw_via_red_back_to_clean_hud(
+        ctx,
+        label_prefix=label_prefix,
+        max_steps=max_steps,
+        back_pt=RED_BACK_PT,
+        safe_radius_px=4.0,
+        settle_s=wait_s,
+        on_non_clean_frame=_handle_inner_overlay,
+        label_fn=lambda step_idx: (
+            f"{label_prefix}:exit_{step_idx}" if step_idx > 0 else f"{label_prefix}:exit"
+        ),
+        verify_final_frame=False,
+    )
 
 
 __all__ = [

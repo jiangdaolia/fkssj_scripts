@@ -27,7 +27,6 @@ from .vision import (
     TRADE_CRATE_CARD_DISMISS_PT,
     TRADE_CRATE_DETAIL_ROI,
     TRADE_CRATE_XS,
-    _dismiss_shortage_modal,
     _parse_trade_crate_card,
     _save_unknown_item_crop_best_effort,
     count_checked_crates,
@@ -38,6 +37,7 @@ from backend.engine.shared.fulfillment import (
     compute_consumer_forbidden_items,
     set_consumer_demands,
 )
+from backend.engine.shared.modals import dismiss_shortage_modal_if_present
 from backend.engine.shared.time_utils import live_now_ms
 from backend.engine.shared.vision_io import (
     capture_frame,
@@ -50,9 +50,9 @@ from backend.engine.shared.vision_io import (
 from backend.engine.pipeline_types import TradeBerthSnapshot, TradeCrateSnapshot
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.vision.calibration import crop_ref
-from backend.vision.factory_badge_digits import (
+from backend.engine.shared.factory_badge_digits import (
     DEFAULT_FACTORY_DIGIT_ASSET_DIR,
-    _load_templates_cached,
+    load_factory_digit_templates,
 )
 from backend.vision.ports import CapturedFrame
 
@@ -163,7 +163,7 @@ def read_trade_crate_quantity_from_pill(
     norm[is_fill] = 255
 
     try:
-        tpls = _load_templates_cached(DEFAULT_FACTORY_DIGIT_ASSET_DIR.resolve())
+        tpls = load_factory_digit_templates(DEFAULT_FACTORY_DIGIT_ASSET_DIR)
     except Exception:
         return None
 
@@ -296,7 +296,9 @@ def _probe_crate_detail_readonly(
         )
         panel_state["card_open"] = True
         card_frame = capture_frame(ctx)
-        if _dismiss_shortage_modal(ctx, card_frame):
+        if dismiss_shortage_modal_if_present(
+            ctx, card_frame, label="task:trade:shortage_modal_close"
+        ):
             panel_state["card_open"] = False
             after = capture_frame(ctx)
             panel_state["latest_port_frame"] = after

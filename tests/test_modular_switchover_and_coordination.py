@@ -27,13 +27,13 @@ from backend.engine.capabilities import (
     ALL_CAPABILITY_MODULE_IDS,
     resolve_account_capabilities,
 )
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     CardAssembler,
     CycleContext,
     ModuleRegistry,
     SharedResourceLedger,
     TaskScheduler,
-    build_default_module_registry,
 )
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.protocol import EngineSink
@@ -588,7 +588,7 @@ async def test_resource_composite_card_single_module_degradation_alert_isolation
     )
     ctx.ledger = ledger
     ctx.post_click_settle_s = 0.0
-    ctx.floater_scan_frames = 3
+    ctx.set_module_param("island.floater.scan_frames", 3)
 
     async def _run_iso_body(_attempt: int) -> CycleContext:
         await scheduler.hydrate(ctx)

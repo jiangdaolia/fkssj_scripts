@@ -211,7 +211,7 @@ def count_visual_occupied_queue_slots(frame_bgr: np.ndarray | None) -> int:
     return occupied
 
 
-def _parse_fraction_with_units(txt: str) -> tuple[int, int] | None:
+def parse_fraction_with_units(txt: str) -> tuple[int, int] | None:
     """解析 `owned/need` 分数（兼容实机 `57.38万/2700` 等带「万」单位格式）。"""
     clean = str(txt or "").strip()
     if not clean:
@@ -404,7 +404,7 @@ def parse_recipe_ingredient_stocks(
         txt = line.text.strip()
         if not txt or "库存" in txt:
             continue
-        frac = _parse_fraction_with_units(txt)
+        frac = parse_fraction_with_units(txt)
         if frac is None:
             continue
         owned, need = int(frac[0]), int(frac[1])
@@ -482,7 +482,7 @@ def recipe_slot_point(
     return (FACTORY_RECIPE_SLOT_XS[col], FACTORY_RECIPE_SLOT_YS[row])
 
 
-def _read_produce_button_duration_seconds_fac(
+def read_produce_button_duration_seconds_fac(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
 ) -> float | None:
@@ -496,7 +496,7 @@ def _read_produce_button_duration_seconds_fac(
     return parse_produce_button_duration_seconds(lines)
 
 
-def _slot1_upper_icon_crop_fac(frame_bgr: np.ndarray | None) -> np.ndarray | None:
+def slot1_upper_icon_crop_fac(frame_bgr: np.ndarray | None) -> np.ndarray | None:
     """裁取第 1 槽上方图标核区域（避开底部倒计时数字条），用于队首 5s 轮询零开销变化检测。"""
     if (
         frame_bgr is None
@@ -513,7 +513,7 @@ def _slot1_upper_icon_crop_fac(frame_bgr: np.ndarray | None) -> np.ndarray | Non
     return frame_bgr[y1:y2, x1:x2]
 
 
-def _extract_detail_fingerprint_fac(
+def extract_detail_fingerprint_fac(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
 ) -> tuple[int | None, tuple[tuple[int, int], ...]]:
@@ -527,13 +527,13 @@ def _extract_detail_fingerprint_fac(
         txt = line.text.strip()
         if not txt or "库存" in txt:
             continue
-        frac = _parse_fraction_with_units(txt)
+        frac = parse_fraction_with_units(txt)
         if frac is not None:
             fracs.append((int(frac[0]), int(frac[1])))
     return qty, tuple(fracs)
 
 
-def _count_occupied_queue_slots_visual_fac(frame_bgr: np.ndarray | None) -> int:
+def count_occupied_queue_slots_visual_fac(frame_bgr: np.ndarray | None) -> int:
     """基于上方 6 个浅灰队列槽框（四角亮度 >= 165）与内部像素方差（`std >= 12.0`）的零 OCR 占用槽计数。"""
     if (
         frame_bgr is None
@@ -566,7 +566,7 @@ def _count_occupied_queue_slots_visual_fac(frame_bgr: np.ndarray | None) -> int:
     return occ
 
 
-def _has_visual_queue_slot_cards_fac(frame_bgr: np.ndarray | None) -> bool:
+def has_visual_queue_slot_cards_fac(frame_bgr: np.ndarray | None) -> bool:
     """检测画面上方是否存在真机工厂 6 槽浅灰底框（四角亮度 >= 165），区分真机图形队列与离线纯文字桩。"""
     if (
         frame_bgr is None

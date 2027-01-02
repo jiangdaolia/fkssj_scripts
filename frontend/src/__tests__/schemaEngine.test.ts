@@ -542,4 +542,148 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
 
     expect(buildFallbackAccountCapabilities('mock').logCards['世界']).toBe('mock')
   })
+
+  it('前端配置迁移完整清理全部 8 条废弃字段并补齐后端已有旧键/字面量迁移 (#372)', () => {
+    const migrated = migrateAndNormalizeDraftConfig({
+      island: {
+        factory: {
+          rawReserve: 20,
+          demandRush: true,
+          demandSpeedUpMinStock: 5,
+          stockReserve: 12,
+        },
+        farm: {
+          stockReserve: 8,
+          demandPlant: true,
+        },
+        building: {
+          disabledBuildings: ['仓库', '仓储中心', '1'],
+        },
+      },
+      world: {
+        treasureLoot: {
+          fleets: [
+            { helpAlly: true, emptyOnly: true, avoidGuild: '太阳岛' },
+            { helpAlly: false, emptyOnly: true, avoidGuild: '铁锈湾' },
+            { helpAlly: true, emptyOnly: false },
+          ],
+        },
+        chipMine: {
+          fleets: [{ chaseGuilds: ['太阳岛', '雄水城', '峰水城'] }, {}, {}],
+        },
+        pirate: {
+          targetGuilds: ['水之都', '天水城'],
+          attackTime: ['08:00', '22:00'],
+          sweepTime: { startTime: '09:30', endTime: '23:00' },
+        },
+      },
+      battle: {
+        arena: {
+          chaseGuilds: ['风栖港', 4],
+          challengeTime: ['10:00', '21:00'],
+        },
+      },
+      hero: {
+        appointPriority: ['production', 'training', 'trade', 'farming', 'pet', 'equipment'],
+        supply: {
+          production: {
+            reserves: { WHITE: 10, ORANGE: 2 },
+          },
+          puzzle: {
+            excludedAttributes: ['attack', 'hp', 'attack'],
+            heroes: [
+              {
+                heroId: ' 101 ',
+                attributes: ['attack', 'hp', 'attack'],
+                thresholds: { attack: 500, skillPower: 999 },
+              },
+              { heroId: '101', attributes: ['hp'], thresholds: {} },
+              { heroId: '', attributes: ['attack'], thresholds: {} },
+            ],
+          },
+        },
+      },
+      welfare: {
+        luckyFlip: {
+          enabled: true,
+          buyTickets: true,
+          keepTickets: 5,
+          draw: 'gold_box',
+          prize: 'red_hero',
+        },
+      },
+      activity: {
+        ultraTrial: {
+          manual: {
+            difficulty: 1,
+            affixIds: [101, 202],
+          },
+        },
+      },
+    })
+
+    // 1. 全部 8 条废弃字段已彻底清理
+    expect('rawReserve' in migrated.island.factory).toBe(false)
+    expect('demandRush' in migrated.island.factory).toBe(false)
+    expect('demandSpeedUpMinStock' in migrated.island.factory).toBe(false)
+    expect('stockReserve' in migrated.island.factory).toBe(false)
+    expect('stockReserve' in migrated.island.farm).toBe(false)
+    expect('demandPlant' in migrated.island.farm).toBe(false)
+    for (const fleet of migrated.world.treasureLoot.fleets) {
+      expect('helpAlly' in fleet).toBe(false)
+      expect('emptyOnly' in fleet).toBe(false)
+    }
+
+    // 2. welfare.luckyFlip -> welfare.uniqueLottery
+    expect('luckyFlip' in migrated.welfare).toBe(false)
+    expect(migrated.welfare.uniqueLottery.enabled).toBe(true)
+    expect(migrated.welfare.uniqueLottery.buyTickets).toBe(true)
+    expect(migrated.welfare.uniqueLottery.keepTickets).toBe(5)
+    expect(migrated.welfare.uniqueLottery.prize).toBe('gold_box')
+    expect(migrated.welfare.uniqueLottery.reward).toBe('red_hero')
+
+    // 3. activity.ultraTrial.manual 旧 difficulty/affixIds -> difficulties
+    expect(migrated.activity.ultraTrial.manual.difficulties).toEqual({
+      '0': { affixIds: [], incremental: false, affixPriority: [] },
+      '1': { affixIds: [101, 202], incremental: false, affixPriority: [] },
+      '2': { affixIds: [], incremental: false, affixPriority: [] },
+    })
+
+    // 4. hero.appointPriority 旧六项缺 building 时插入索引 3
+    expect(migrated.hero.appointPriority).toEqual([
+      'production',
+      'training',
+      'trade',
+      'building',
+      'farming',
+      'pet',
+      'equipment',
+    ])
+
+    // 5. hero.supply.production.reserves / excludedAttributes / heroes 去重与 thresholds 键映射
+    expect(migrated.hero.supply.production.reserves).toMatchObject({
+      普通补给材料: 10,
+      传说补给材料: 2,
+    })
+    expect('WHITE' in migrated.hero.supply.production.reserves).toBe(false)
+    expect('ORANGE' in migrated.hero.supply.production.reserves).toBe(false)
+    expect(migrated.hero.supply.puzzle.excludedAttributes).toEqual([5, 4])
+    expect(migrated.hero.supply.puzzle.heroes).toEqual([
+      {
+        heroId: '101',
+        attributes: [5, 4],
+        thresholds: { '5': 500 },
+      },
+    ])
+
+    // 6. 联盟名旧字面量映射与 timeRange 归一
+    expect(migrated.world.treasureLoot.fleets[0].avoidGuild).toBe(1)
+    expect(migrated.world.treasureLoot.fleets[1].avoidGuild).toBe(2)
+    expect(migrated.world.chipMine.fleets[0].chaseGuilds).toEqual([1, 2])
+    expect(migrated.world.pirate.targetGuilds).toEqual([3, 8])
+    expect(migrated.battle.arena.chaseGuilds).toEqual([4])
+    expect(migrated.world.pirate.attackTime).toEqual({ start: '08:00', end: '22:00' })
+    expect(migrated.world.pirate.sweepTime).toEqual({ start: '09:30', end: '23:00' })
+    expect(migrated.battle.arena.challengeTime).toEqual({ start: '10:00', end: '21:00' })
+  })
 })

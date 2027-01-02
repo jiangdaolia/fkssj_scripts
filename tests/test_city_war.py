@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -27,7 +28,8 @@ from backend.engine.core.contracts import (
     EligibilityView,
     TaskEligibilityStatus,
 )
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.modules.city_war.layout import (
     CITY_WAR_BUTTON_PT,
@@ -66,7 +68,7 @@ from backend.engine.modules.city_war.vision import (
     parse_city_war_fleet_bar,
 )
 from backend.engine.shared.vision_io import WorldOcrLine
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.layout import (
     FLEET_SELECT_DEPART_PT,
     FLEET_SELECT_SAFE_CLOSE_PT,
     WORLD_RETURN_TO_BASE_PT,
@@ -360,7 +362,7 @@ def test_free_repair_proof_allows_verified_idle_low_durability_and_blocks_speedu
     pipeline.detect_shortage_modal = lambda img, **kw: (False, "")  # type: ignore[method-assign]
 
     # Row 1 (空闲 + 耐久不足 + 蓝色维修钮) -> 签发成功，且其余行（如 Row 0 的 >> 加速位）保留 Layer A 硬阻断
-    proof = pipeline.issue_fleet_free_repair_proof(
+    proof = pipeline.world_safety.issue_fleet_free_repair_proof(
         frame, frame_id="f-rep-1", row_index=1
     )
     assert isinstance(proof, StrongContextProof)
@@ -371,14 +373,14 @@ def test_free_repair_proof_allows_verified_idle_low_durability_and_blocks_speedu
 
     # Row 0 (倒计时 00:07，绝非免费维修) -> 严拒签发
     assert (
-        pipeline.issue_fleet_free_repair_proof(frame, frame_id="f-rep-2", row_index=0)
+        pipeline.world_safety.issue_fleet_free_repair_proof(frame, frame_id="f-rep-2", row_index=0)
         is None
     )
 
     # 若界面混入 `加速` 或 `💎` -> 严拒签发
     ocr_data.append(OcrLine("加速", 0.99, (500, 500, 560, 530)))
     assert (
-        pipeline.issue_fleet_free_repair_proof(frame, frame_id="f-rep-3", row_index=1)
+        pipeline.world_safety.issue_fleet_free_repair_proof(frame, frame_id="f-rep-3", row_index=1)
         is None
     )
 
@@ -407,11 +409,11 @@ def test_free_repair_proof_threshold_mode_without_low_durability_text() -> None:
 
     # 默认严格模式（城战兼容）在无「耐久不足」文案时仍拒签
     assert (
-        pipeline.issue_fleet_free_repair_proof(frame, frame_id="f-th-1", row_index=0)
+        pipeline.world_safety.issue_fleet_free_repair_proof(frame, frame_id="f-th-1", row_index=0)
         is None
     )
     # 阈值直修模式（require_low_durability_text=False）正向验明空闲 + 蓝色维修钮 -> 放行第 0 行并锁定其余行
-    proof = pipeline.issue_fleet_free_repair_proof(
+    proof = pipeline.world_safety.issue_fleet_free_repair_proof(
         frame,
         frame_id="f-th-2",
         row_index=0,
@@ -425,7 +427,7 @@ def test_free_repair_proof_threshold_mode_without_low_durability_text() -> None:
 
     # Row 1 有倒计时 00:25 -> 即使放宽文案也绝不放行（严防点到 >> 加速）
     assert (
-        pipeline.issue_fleet_free_repair_proof(
+        pipeline.world_safety.issue_fleet_free_repair_proof(
             frame,
             frame_id="f-th-3",
             row_index=1,
@@ -437,7 +439,7 @@ def test_free_repair_proof_threshold_mode_without_low_durability_text() -> None:
     # 出现钻石/加速字样 -> 一律严拒
     ocr_data.append(OcrLine("加速", 0.99, (500, 500, 560, 530)))
     assert (
-        pipeline.issue_fleet_free_repair_proof(
+        pipeline.world_safety.issue_fleet_free_repair_proof(
             frame,
             frame_id="f-th-4",
             row_index=0,
@@ -469,7 +471,7 @@ def test_free_repair_proof_live_fleet_select_fixture_replay() -> None:
         hazard_board=board,
     )
     for row_idx in (0, 1):
-        proof = pipeline.issue_fleet_free_repair_proof(
+        proof = pipeline.world_safety.issue_fleet_free_repair_proof(
             frame,
             frame_id=frame_id,
             row_index=row_idx,
@@ -617,6 +619,13 @@ class _StubCityWarHarness:
         _ = (frame_bgr, kw)
         matched = name == "hud_return_to_base" and self.screen == "world"
         return type("M", (), {"matched": matched, "score": 0.99 if matched else 0.0})()
+
+    @property
+    def world_safety(self) -> Any:
+        return SimpleNamespace(
+            classify_world_overlay=self.classify_world_overlay,
+            issue_fleet_free_repair_proof=self.issue_fleet_free_repair_proof,
+        )
 
     def classify_world_overlay(self, frame_bgr: np.ndarray, *, frame_id: str) -> Any:
         _ = (frame_bgr, frame_id)
@@ -1297,6 +1306,12 @@ def test_city_war_mixed_idle_and_garrison_dispatch_skips_garrison_repair() -> No
                 if roi_name == "fleet_select_gasoline":
                     return [_rel("943917/1000", 560, 1235, 700, 1270)]
             return []
+
+        @property
+        def world_safety(self) -> Any:
+            return SimpleNamespace(
+                issue_fleet_free_repair_proof=self.issue_fleet_free_repair_proof,
+            )
 
         def issue_fleet_free_repair_proof(
             self, frame_bgr: np.ndarray, *, frame_id: str, row_index: int

@@ -6,40 +6,28 @@
    `register_providers(...)`、`unregister_provider(...)`）反转依赖，不内置或导入任何具体玩法模块；
 2. 基地顶栏与 7 行基础原料零点击提供者 `HudBaselineFactProvider` 归位 `backend/engine/modules/island/hud_facts.py`，
    由基地模块（`IslandBasicModule.fact_providers()`）与引擎装配入口（`build_default_fact_store(...)`）在装配期注入；
-3. `backend/engine/core/` 下全部 `.py` 文件除明确最小函数级白名单
-   `("backend/engine/core/registry.py", "build_default_module_registry")` 外，
-   严禁以任何形式（顶层导入、函数内延迟导入、相对导入）导入 `backend.engine.modules.*`。
+3. `backend/engine/core/` 下全部 `.py` 文件严禁以任何形式（顶层导入、函数内延迟导入、相对导入）
+   导入 `backend.engine.modules.*`（ADR-0040 已彻底撤销 `core/registry.py` 白名单，默认装配归位 `backend/engine/assembly.py`）。
 """
 
 from __future__ import annotations
 
-import ast
 from typing import Any, Mapping
 
 import numpy as np
 
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
-    module_name_for_path as _module_name_for_path,
-    resolve_import_from_target as _resolve_import_from_target,
+    find_prefix_import_violations,
+    scan_directory_prefix_violations,
 )
 
 CORE_ROOT = REPO_ROOT / "backend" / "engine" / "core"
 
 FORBIDDEN_MODULE_PREFIX = "backend.engine.modules"
 
-# 显式最小函数级白名单：仅允许默认注册表装配函数体内延迟装配玩法模块
-CORE_MODULES_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("backend/engine/core/registry.py", "build_default_module_registry"),
-    }
-)
-
-
-def _matches_forbidden_modules(target: str) -> bool:
-    return target == FORBIDDEN_MODULE_PREFIX or target.startswith(
-        f"{FORBIDDEN_MODULE_PREFIX}."
-    )
+# ADR-0040：彻底撤销 core -> modules 导入白名单（默认装配已迁至 backend/engine/assembly.py）
+CORE_MODULES_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
 
 def find_forbidden_core_module_imports_in_source(
@@ -50,75 +38,19 @@ def find_forbidden_core_module_imports_in_source(
     filename: str = "<memory>",
     allowlist: frozenset[tuple[str, str]] = CORE_MODULES_IMPORT_ALLOWLIST,
 ) -> list[str]:
-    """静态 AST 扫描单份 core 源码，检出非白名单对 `backend.engine.modules.*` 的任何导入。"""
-    tree = ast.parse(source, filename=filename)
-    violations: list[str] = []
-
-    class _Visitor(ast.NodeVisitor):
-        def __init__(self) -> None:
-            self._scope_stack: list[str] = []
-
-        def _is_allowlisted(self) -> bool:
-            if not self._scope_stack:
-                return False
-            # 仅精确匹配顶层函数（不放行类方法或嵌套未声明作用域之外的任意位置）
-            return (filename, self._scope_stack[0]) in allowlist
-
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self._scope_stack.append(node.name)
-            self.generic_visit(node)
-            self._scope_stack.pop()
-
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self._scope_stack.append(node.name)
-            self.generic_visit(node)
-            self._scope_stack.pop()
-
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            self._scope_stack.append(f"class:{node.name}")
-            self.generic_visit(node)
-            self._scope_stack.pop()
-
-        def visit_Import(self, node: ast.Import) -> None:
-            if self._is_allowlisted():
-                return
-            for alias in node.names:
-                if _matches_forbidden_modules(alias.name):
-                    scope = ".".join(self._scope_stack) or "<module>"
-                    violations.append(
-                        f"{filename}:{node.lineno} ({scope}): import {alias.name}"
-                    )
-
-        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-            if self._is_allowlisted():
-                return
-            resolved = _resolve_import_from_target(
-                module_name,
-                is_package_init=is_package_init,
-                module=node.module,
-                level=node.level,
-            )
-            scope = ".".join(self._scope_stack) or "<module>"
-            if _matches_forbidden_modules(resolved):
-                violations.append(
-                    f"{filename}:{node.lineno} ({scope}): from {resolved} import ..."
-                )
-            else:
-                for alias in node.names:
-                    if alias.name == "*":
-                        continue
-                    candidate = f"{resolved}.{alias.name}" if resolved else alias.name
-                    if _matches_forbidden_modules(candidate):
-                        violations.append(
-                            f"{filename}:{node.lineno} ({scope}): from {resolved} import {alias.name}"
-                        )
-
-    _Visitor().visit(tree)
-    return violations
+    """静态 AST 扫描单份 core 源码，检出非白名单对 `backend.engine.modules.*` 的任何导入（复用统一 AST 守护辅助模块）。"""
+    return find_prefix_import_violations(
+        source,
+        module_name=module_name,
+        forbidden_prefixes=(FORBIDDEN_MODULE_PREFIX,),
+        is_package_init=is_package_init,
+        filename=filename,
+        allowlist=allowlist,
+    )
 
 
 def test_core_ast_guard_catches_top_level_lazy_and_relative_imports() -> None:
-    """AST 守护函数本身必须捕获绝对导入、相对导入与非白名单函数内延迟导入，且精确放行白名单函数。"""
+    """AST 守护函数本身必须捕获绝对导入、相对导入、函数内延迟导入，且不再豁免 registry.build_default_module_registry。"""
     bad_source = "\n".join(
         [
             "import backend.engine.modules.island.basic",
@@ -127,6 +59,8 @@ def test_core_ast_guard_catches_top_level_lazy_and_relative_imports() -> None:
             "from .. import modules",
             "def _lazy():",
             "    from backend.engine.modules.island.gather.materials import parse_basic_material_bar",
+            "def build_default_module_registry():",
+            "    from backend.engine.modules.island.basic import IslandBasicModule",
             "class Helper:",
             "    def build_default_module_registry(self):",
             "        from backend.engine.modules.island.basic import IslandBasicModule",
@@ -138,45 +72,22 @@ def test_core_ast_guard_catches_top_level_lazy_and_relative_imports() -> None:
         is_package_init=False,
         filename="backend/engine/core/registry.py",
     )
-    assert len(found) == 6, f"Expected 6 violations (incl. class method spoof), got: {found}"
-
-    allowed_source = "\n".join(
-        [
-            "def build_default_module_registry():",
-            "    from backend.engine.modules.island.basic import IslandBasicModule",
-            "    return IslandBasicModule",
-        ]
-    )
-    assert (
-        find_forbidden_core_module_imports_in_source(
-            allowed_source,
-            module_name="backend.engine.core.registry",
-            is_package_init=False,
-            filename="backend/engine/core/registry.py",
-        )
-        == []
-    )
+    assert len(found) == 7, f"Expected 7 violations (zero allowlist), got: {found}"
 
 
 def test_core_layer_has_zero_reverse_imports_of_gameplay_modules() -> None:
-    """backend/engine/core/ 下全部 .py 文件（除 registry.build_default_module_registry 白名单外）零导入 modules/*。"""
+    """backend/engine/core/ 下全部 .py 文件严格零导入 modules/*（零白名单）。"""
     assert CORE_ROOT.is_dir(), f"Missing core package: {CORE_ROOT}"
     py_files = sorted(CORE_ROOT.rglob("*.py"))
     assert len(py_files) >= 10, f"Unexpectedly few files under {CORE_ROOT}"
 
-    violations: list[str] = []
-    for py_path in py_files:
-        rel_str = py_path.relative_to(REPO_ROOT).as_posix()
-        violations.extend(
-            find_forbidden_core_module_imports_in_source(
-                py_path.read_text(encoding="utf-8"),
-                module_name=_module_name_for_path(py_path),
-                is_package_init=(py_path.name == "__init__.py"),
-                filename=rel_str,
-            )
-        )
+    violations = scan_directory_prefix_violations(
+        CORE_ROOT,
+        forbidden_prefixes=(FORBIDDEN_MODULE_PREFIX,),
+        allowlist=CORE_MODULES_IMPORT_ALLOWLIST,
+    )
     assert violations == [], (
-        "backend/engine/core/ 禁止直接或延迟导入 backend.engine.modules.*（仅豁免 registry.build_default_module_registry）：\n"
+        "backend/engine/core/ 禁止直接或延迟导入 backend.engine.modules.*（零白名单）：\n"
         + "\n".join(violations)
     )
 
@@ -484,16 +395,28 @@ async def test_standalone_runner_and_scheduler_use_injected_module_fact_provider
     assert ctx.fact_store.registered_provider_ids() == ("demo.custom.provider",)
 
 
-def test_core_time_window_city_war_helpers_match_module_reexports() -> None:
-    """城战纯时间窗判定已下沉至 core/time_window.py，city_war/loop_logic.py 保持完全等价重导出。"""
+def test_core_time_window_is_business_agnostic_and_city_war_owns_window_helpers() -> None:
+    """`core/time_window.py` 100% 业务无关，城战专属时间窗与配置判据归属 `city_war/loop_logic.py`。"""
     from datetime import datetime
 
     from backend.engine.core import time_window as core_tw
     from backend.engine.modules.city_war import loop_logic as cw_ll
 
-    assert cw_ll.is_city_war_exclusive_active is core_tw.is_city_war_exclusive_active
-    assert cw_ll.current_city_war_window_end_ms is core_tw.current_city_war_window_end_ms
-    assert cw_ll.is_within_city_war_window is core_tw.is_within_city_war_window
+    for forbidden_sym in (
+        "CITY_WAR_WINDOW_START_MIN",
+        "CITY_WAR_WINDOW_END_MIN",
+        "resolve_enabled_city_war_fleet_indices",
+        "is_within_city_war_window",
+        "is_city_war_exclusive_active",
+        "current_city_war_window_end_ms",
+    ):
+        assert not hasattr(core_tw, forbidden_sym), (
+            f"core/time_window.py 不得残留城战业务符号 {forbidden_sym}"
+        )
+
+    assert cw_ll.is_city_war_exclusive_active.__module__ == "backend.engine.modules.city_war.loop_logic"
+    assert cw_ll.current_city_war_window_end_ms.__module__ == "backend.engine.modules.city_war.loop_logic"
+    assert cw_ll.is_within_city_war_window.__module__ == "backend.engine.modules.city_war.loop_logic"
 
     in_window_ms = int(
         datetime(2026, 7, 1, 20, 15, 0, tzinfo=core_tw.SHANGHAI_TZ).timestamp() * 1000
@@ -506,6 +429,6 @@ def test_core_time_window_city_war_helpers_match_module_reexports() -> None:
     )
     cfg = {"world": {"cityWar": {"enabled": True, "online": True, "fleets": []}}}
 
-    assert core_tw.is_city_war_exclusive_active(cfg, in_window_ms) is True
-    assert core_tw.is_city_war_exclusive_active(cfg, out_window_ms) is False
-    assert core_tw.current_city_war_window_end_ms(in_window_ms) == expected_end_ms
+    assert cw_ll.is_city_war_exclusive_active(cfg, in_window_ms) is True
+    assert cw_ll.is_city_war_exclusive_active(cfg, out_window_ms) is False
+    assert cw_ll.current_city_war_window_end_ms(in_window_ms) == expected_end_ms

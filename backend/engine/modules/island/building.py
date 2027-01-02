@@ -36,9 +36,12 @@ from backend.engine.core.contracts import (
     TaskExecutionDraft,
     TaskRole,
 )
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.navigation import dismiss_and_withdraw_to_clean_hud
 from backend.engine.shared.time_utils import (
     format_shanghai_hhmmss,
     live_now_ms,
+    sample_jittered_cooldown_ms,
 )
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
@@ -52,10 +55,7 @@ from backend.engine.shared.vision_io import (
     safe_click,
     sync_runtime_state_to_ctx,
 )
-from backend.engine.modules.island.gather.materials import (
-    RAW_MATERIAL_BAR_ROI,
-    parse_basic_material_bar,
-)
+from backend.engine.modules.island.hud_facts import sample_raw_owned_map
 from backend.engine.pipeline_types import CollectorSnapshot, FacilityBubbleResult
 from backend.vision.calibration import check_forbidden_click, crop_ref
 from backend.vision.pipeline import has_red_back_btn
@@ -81,8 +81,9 @@ _FACILITY_BUBBLES_TASK_OUTPUT_KEY = "island.building:facility_bubbles"
 
 
 def _sample_5h_cooldown_ms(ctx: TaskExecutionContext | CycleContext) -> int:
-    factor = ctx.rng.uniform(1.0 - FIVE_HOUR_JITTER_RATIO, 1.0 + FIVE_HOUR_JITTER_RATIO)
-    return int(round(FIVE_HOUR_BASE_MS * factor))
+    return sample_jittered_cooldown_ms(
+        ctx, FIVE_HOUR_BASE_MS, jitter_ratio=FIVE_HOUR_JITTER_RATIO
+    )
 
 
 def _is_facility_bubble_enabled_from_config(desired_config: Mapping[str, Any] | None) -> bool:
@@ -113,30 +114,6 @@ def _compute_roi_mad(
     if roi_a.shape != roi_b.shape:
         return 255.0
     return float(np.mean(np.abs(roi_a.astype(np.int16) - roi_b.astype(np.int16))))
-
-
-def _click_with_tuning(
-    ctx: TaskExecutionContext | CycleContext,
-    x: float,
-    y: float,
-    *,
-    label: str,
-    safe_radius_px: float | None = None,
-    settle_s: float | None = None,
-) -> None:
-    resolved_settle = (
-        float(ctx.tuning.post_click_settle_s)
-        if settle_s is None
-        else float(settle_s)
-    )
-    safe_click(
-        ctx,  # type: ignore[arg-type]
-        x,
-        y,
-        label=label,
-        safe_radius_px=safe_radius_px,
-        settle_s=resolved_settle,
-    )
 
 
 def _has_calibrated_bubble_template(ports: Any, bubble_name: str = "building_bubble") -> bool:
@@ -188,34 +165,21 @@ def _dismiss_accidental_panel_to_clean_hud(
     否则在确认非干净 HUD 后优先命中 `red_back_btn` 点 `RED_BACK_PT`（严禁在干净 HUD
     误触左下角「闯关」按钮），无红返回时点 `SAFE_MODAL_DISMISS_PT`。
     """
-    if is_clean_hud_frame(ctx, frame):
-        return True, frame
-
-    cur_frame = frame
-    for _step in range(_MAX_ACCIDENTAL_PANEL_DISMISS_STEPS):
-        raise_if_interrupted(ctx)
-        if has_red_back_btn(cur_frame.frame_bgr) or match_ui_anchor(
-            ctx, cur_frame, "red_back_btn"
-        ):
-            _click_with_tuning(
-                ctx,
-                RED_BACK_PT[0],
-                RED_BACK_PT[1],
-                label=f"{label_prefix}:dismiss_red_back",
-                safe_radius_px=6.0,
-            )
-        else:
-            _click_with_tuning(
-                ctx,
-                SAFE_MODAL_DISMISS_PT[0],
-                SAFE_MODAL_DISMISS_PT[1],
-                label=f"{label_prefix}:dismiss_modal",
-                safe_radius_px=6.0,
-            )
-        cur_frame = capture_frame(ctx)
-        if is_clean_hud_frame(ctx, cur_frame):
-            return True, cur_frame
-    return False, cur_frame
+    reached, last_frame = dismiss_and_withdraw_to_clean_hud(
+        ctx,
+        label_prefix=label_prefix,
+        dismiss_pt=SAFE_MODAL_DISMISS_PT,
+        back_pt=RED_BACK_PT,
+        max_steps=_MAX_ACCIDENTAL_PANEL_DISMISS_STEPS,
+        safe_radius_px=6.0,
+        initial_frame=frame,
+        has_red_back_fn=lambda f: has_red_back_btn(f.frame_bgr)
+        or match_ui_anchor(ctx, f, "red_back_btn"),
+        back_label_fn=lambda _idx: f"{label_prefix}:dismiss_red_back",
+        dismiss_label_fn=lambda _idx: f"{label_prefix}:dismiss_modal",
+        verify_final_frame=True,
+    )
+    return reached, (last_frame if last_frame is not None else frame)
 
 
 def _detect_collector_bubble(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
@@ -242,25 +206,6 @@ def _detect_facility_bubble(
     if match is not None and check_forbidden_click(match.center[0], match.center[1]) is None:
         return True, (float(match.center[0]), float(match.center[1]))
     return False, FACILITY_BUBBLE_FALLBACK_PT
-
-
-def _sample_raw_owned_map(
-    ctx: TaskExecutionContext, frame: CapturedFrame
-) -> dict[str, int]:
-    bar_lines = ocr_roi(ctx, frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar")
-    if not bar_lines:
-        return {}
-    cached_caps = ctx.material_cap_cache.get_caps(epoch=ctx.epoch)
-    statuses = parse_basic_material_bar(
-        bar_lines,
-        frame_bgr=frame.frame_bgr,
-        cached_caps=cached_caps,
-    )
-    return {
-        mat: int(st.owned)
-        for mat, st in statuses.items()
-        if st.owned is not None
-    }
 
 
 def _record_collector_snapshot(ctx: TaskExecutionContext, snap: CollectorSnapshot) -> None:
@@ -344,8 +289,8 @@ class IslandBuildingCollectorTask(BaseAutonomousTask):
                 verified_noop_reason="海湾资源收集器当前无可收气泡",
             )
 
-        before_owned = _sample_raw_owned_map(ctx, before_frame)
-        _click_with_tuning(
+        before_owned = sample_raw_owned_map(ctx, before_frame)
+        safe_click(
             ctx,
             RESOURCE_COLLECTOR_PT[0],
             RESOURCE_COLLECTOR_PT[1],
@@ -377,7 +322,7 @@ class IslandBuildingCollectorTask(BaseAutonomousTask):
 
         # 点击后正交状态跃迁验真：气泡消失 / 基础原料库存净增 / 气泡区域画面显著变化
         bubble_after = _detect_collector_bubble(ctx, after_frame)
-        after_owned = _sample_raw_owned_map(ctx, after_frame)
+        after_owned = sample_raw_owned_map(ctx, after_frame)
         stock_deltas = {
             mat: after_owned[mat] - before_owned[mat]
             for mat in after_owned
@@ -544,7 +489,7 @@ class IslandBuildingFacilityBubblesTask(BaseAutonomousTask):
             if check_forbidden_click(click_pt[0], click_pt[1]) is not None:
                 break
 
-            _click_with_tuning(
+            safe_click(
                 ctx,
                 click_pt[0],
                 click_pt[1],
@@ -807,23 +752,21 @@ class IslandBuildingModule(BaseGameplayModule):
             )
         )
         has_inspected = collector is not None or facility_bubbles is not None
-        return CardContribution(
-            card_name="建筑",
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            header_stats=header_stats,
-            grid={"columns": 2, "items": grid_items},
-            kv_list=kv_list,
-            latest={
-                "ts": now_ms,
-                "status": latest_status,
-                "title": (
+        return (
+            CardBuilder("建筑", module_id=self.descriptor.module_id, updated_at=now_ms)
+            .set_header_stats(header_stats)
+            .set_grid({"columns": 2, "items": grid_items})
+            .set_kv_list(kv_list)
+            .latest(
+                latest_status,
+                (
                     "基地建筑收取与经验气泡巡检完成"
                     if has_inspected
                     else "基地建筑收取与经验气泡已接入"
                 ),
-                "desc": f"资源收集器：{collector_val} · 训练营/冶炼厂气泡：{bubble_val}",
-            },
+                f"资源收集器：{collector_val} · 训练营/冶炼厂气泡：{bubble_val}",
+            )
+            .build()
         )
 
 

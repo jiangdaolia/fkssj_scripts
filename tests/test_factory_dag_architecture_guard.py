@@ -20,11 +20,12 @@ from pathlib import Path
 
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
-    find_graph_cycles,
+    analyze_subpackage_dag,
+    find_module_import_cycles,
+    find_retired_module_import_violations,
+    find_subpackage_private_import_violations,
     has_retired_python_source,
-    iter_import_records as _iter_import_records,
     load_package_sources,
-    module_name_for_path as _module_name_for_path,
 )
 
 BACKEND_ROOT = REPO_ROOT / "backend"
@@ -33,6 +34,11 @@ FACTORY_PKG_ROOT = ISLAND_ROOT / "factory"
 FACTORY_PKG_PREFIX = "backend.engine.modules.island.factory"
 
 MAX_FACTORY_MODULE_LINES = 1500
+MAX_FACTORY_OPS_FUNCTION_LINES = 260
+DECOMPOSED_OPS_MODULES: tuple[str, ...] = (
+    "instant_ops.py",
+    "produce_ops.py",
+)
 
 RETIRED_FACTORY_LEGACY_PATHS: tuple[str, ...] = (
     "backend/engine/modules/island/factory.py",
@@ -78,48 +84,11 @@ FACTORY_DAG_LAYER_RANK: dict[str, int] = {
 }
 
 
-def _resolve_intra_factory_dep(
-    target: str,
-    sym: str | None,
-    known_modules: set[str],
-) -> str | None:
-    """将导入目标解析为工厂子包内的模块全限定名（含 `__init__` 入口 `FACTORY_PKG_PREFIX`）。"""
-    if sym and sym != "*":
-        candidate = f"{target}.{sym}" if target else sym
-        if candidate in known_modules:
-            return candidate
-    if target in known_modules:
-        return target
-    if target == FACTORY_PKG_PREFIX or target.startswith(f"{FACTORY_PKG_PREFIX}."):
-        return target
-    if sym and sym != "*":
-        candidate = f"{target}.{sym}" if target else sym
-        if candidate == FACTORY_PKG_PREFIX or candidate.startswith(
-            f"{FACTORY_PKG_PREFIX}."
-        ):
-            return candidate
-    return None
-
-
 def find_factory_import_cycles(
     module_sources: dict[str, tuple[str, bool]],
 ) -> list[list[str]]:
-    """对工厂子包内部模块依赖图执行三色 DFS 环检测，返回全部环路径。"""
-    known_modules = set(module_sources.keys())
-    graph: dict[str, set[str]] = {mod: set() for mod in known_modules}
-
-    for mod, (src, is_init) in module_sources.items():
-        for _lineno, _scope, target, sym in _iter_import_records(
-            src,
-            module_name=mod,
-            is_package_init=is_init,
-            filename=mod,
-        ):
-            dep = _resolve_intra_factory_dep(target, sym, known_modules)
-            if dep is not None and dep in known_modules:
-                graph[mod].add(dep)
-
-    return find_graph_cycles(graph)
+    """对工厂子包内部模块依赖图执行三色 DFS 环检测，返回全部环路径（复用统一 AST 守护辅助模块）。"""
+    return find_module_import_cycles(module_sources)
 
 
 def find_factory_layer_and_lazy_import_violations(
@@ -127,46 +96,15 @@ def find_factory_layer_and_lazy_import_violations(
     *,
     layer_rank: dict[str, int] = FACTORY_DAG_LAYER_RANK,
 ) -> tuple[list[str], list[str]]:
-    """检出工厂子包内的逆层/同层导入违例，以及函数/方法体内的延迟同包导入违例。"""
-    known_modules = set(module_sources.keys())
-    layer_violations: list[str] = []
-    lazy_violations: list[str] = []
-
-    for mod, (src, is_init) in sorted(module_sources.items()):
-        src_rank = layer_rank.get(mod)
-        for lineno, scope_stack, target, sym in _iter_import_records(
-            src,
-            module_name=mod,
-            is_package_init=is_init,
-            filename=mod,
-        ):
-            dep = _resolve_intra_factory_dep(target, sym, known_modules)
-            if dep is None:
-                continue
-            detail = f"from {target} import {sym}" if sym else f"import {target}"
-            scope_label = ".".join(scope_stack) or "<module>"
-
-            # 1) 严禁函数/方法体内延迟导入同包模块（彻底根治 _fac_module 与延迟回环）
-            in_function = any(not s.startswith("class:") for s in scope_stack)
-            if in_function:
-                lazy_violations.append(
-                    f"{mod}:{lineno} ({scope_label}) 禁止函数内延迟导入同包模块: {detail}"
-                )
-
-            # 2) 严禁导入包入口 __init__.py 或逆层/同层依赖
-            if dep == FACTORY_PKG_PREFIX and mod != FACTORY_PKG_PREFIX:
-                layer_violations.append(
-                    f"{mod}:{lineno} ({scope_label}) 禁止反向导入工厂入口门面 {FACTORY_PKG_PREFIX}: {detail}"
-                )
-                continue
-
-            dep_rank = layer_rank.get(dep)
-            if src_rank is not None and dep_rank is not None and dep_rank >= src_rank:
-                layer_violations.append(
-                    f"{mod}:{lineno} ({scope_label}) 违反严格单向分层 "
-                    f"(L{src_rank} -> L{dep_rank}): {detail}"
-                )
-
+    """检出工厂子包内的逆层/同层导入违例，以及函数/方法体内的延迟同包导入违例（复用统一 AST 守护辅助模块）。"""
+    _cycles, layer_violations, lazy_violations = analyze_subpackage_dag(
+        FACTORY_PKG_PREFIX,
+        module_sources,
+        layer_rank,
+        short_names=False,
+        forbid_init_reverse_import=True,
+        allow_class_scope_imports=True,
+    )
     return layer_violations, lazy_violations
 
 
@@ -227,35 +165,19 @@ def test_factory_subpackage_exists_and_legacy_files_retired() -> None:
 
 def test_repo_has_zero_retired_factory_imports_and_zero_fac_module_calls() -> None:
     """全仓 `backend/` 与 `tests/` 零旧路径导入残留，且全仓 `backend/` 零 `_fac_module` 残留。"""
-    retired_import_hits: list[str] = []
+    retired_import_hits = find_retired_module_import_violations(
+        (BACKEND_ROOT, REPO_ROOT / "tests"),
+        retired_module_names=RETIRED_FACTORY_IMPORT_PREFIXES,
+        match_prefix=True,
+    )
     fac_module_hits: list[str] = []
-
-    for base_dir in (BACKEND_ROOT, REPO_ROOT / "tests"):
-        for py_path in sorted(base_dir.rglob("*.py")):
-            rel = str(py_path.relative_to(REPO_ROOT))
-            src = py_path.read_text(encoding="utf-8")
-            mod_name = _module_name_for_path(py_path)
-            for lineno, _scope, target, sym in _iter_import_records(
-                src,
-                module_name=mod_name,
-                is_package_init=py_path.name == "__init__.py",
-                filename=rel,
-            ):
-                candidates = [target]
-                if sym and sym != "*":
-                    candidates.append(f"{target}.{sym}" if target else sym)
-                for cand in candidates:
-                    if any(
-                        cand == p or cand.startswith(f"{p}.")
-                        for p in RETIRED_FACTORY_IMPORT_PREFIXES
-                    ):
-                        retired_import_hits.append(f"{rel}:{lineno} -> {cand}")
-                        break
-
-            if base_dir == BACKEND_ROOT:
-                fac_module_hits.extend(
-                    find_fac_module_symbol_violations(src, filename=rel)
-                )
+    for py_path in sorted(BACKEND_ROOT.rglob("*.py")):
+        rel = str(py_path.relative_to(REPO_ROOT))
+        fac_module_hits.extend(
+            find_fac_module_symbol_violations(
+                py_path.read_text(encoding="utf-8"), filename=rel
+            )
+        )
 
     assert not retired_import_hits, (
         "发现已退场工厂旧路径导入残留:\n" + "\n".join(retired_import_hits)
@@ -287,6 +209,39 @@ def test_factory_subpackage_is_strict_acyclic_layered_dag_without_lazy_intra_imp
     assert not lazy_violations, "工厂子包存在函数级延迟同包导入:\n" + "\n".join(
         lazy_violations
     )
+
+
+def test_factory_subpackage_zero_cross_file_private_imports() -> None:
+    """AST 守护：`island/factory/` 子包内部零跨文件私有符号/私有子模块导入。"""
+    sources = _load_factory_package_sources()
+    assert sources, "工厂子包为空"
+    private_violations = find_subpackage_private_import_violations(
+        FACTORY_PKG_PREFIX,
+        sources,
+        short_names=False,
+    )
+    assert not private_violations, (
+        "工厂子包存在跨文件私有符号导入（包内协作契约应转为公开命名）:\n"
+        + "\n".join(private_violations)
+    )
+
+
+def test_factory_instant_and_produce_ops_decomposed_below_line_budget() -> None:
+    """AST 守护：`instant_ops.py` 与 `produce_ops.py` 已拆解超长巨石操作函数，单函数行数 <= 260。"""
+    oversized: list[str] = []
+    for fname in DECOMPOSED_OPS_MODULES:
+        py_path = FACTORY_PKG_ROOT / fname
+        src = py_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                end_line = getattr(node, "end_lineno", node.lineno)
+                span = end_line - node.lineno + 1
+                if span > MAX_FACTORY_OPS_FUNCTION_LINES:
+                    oversized.append(
+                        f"{fname}:{node.lineno} {node.name} ({span} 行 > {MAX_FACTORY_OPS_FUNCTION_LINES})"
+                    )
+    assert not oversized, "生产建筑操作模块仍存在超长单函数:\n" + "\n".join(oversized)
 
 
 # ==================== 3. 合成违例自测（确保守护不可形同虚设） ====================
@@ -341,6 +296,19 @@ def test_synthetic_factory_dag_guard_detects_cycles_reverse_layers_lazy_and_fac_
     )
     fac_hits = find_fac_module_symbol_violations(bad_fac_src, filename="synthetic.py")
     assert len(fac_hits) >= 2, f"必须检出 _fac_module 定义与调用，实际: {fac_hits}"
+
+    # 4) 合成跨文件私有符号导入
+    private_sources = {
+        f"{FACTORY_PKG_PREFIX}.wave1": (
+            f"from {FACTORY_PKG_PREFIX}.click_ops import _secret_probe\n",
+            False,
+        ),
+        f"{FACTORY_PKG_PREFIX}.click_ops": ("def _secret_probe(): pass\n", False),
+    }
+    priv_hits = find_subpackage_private_import_violations(
+        FACTORY_PKG_PREFIX, private_sources, short_names=False
+    )
+    assert len(priv_hits) == 1, f"必须检出跨文件私有符号导入，实际: {priv_hits}"
 
 
 def test_retired_directory_guard_ignores_leftover_pycache_but_rejects_python_sources(

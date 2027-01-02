@@ -5,8 +5,7 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
-from typing import TYPE_CHECKING, Iterable, Iterator
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping
 
 if TYPE_CHECKING:
     from backend.engine.core.fact_store import FactProvider
@@ -23,6 +22,7 @@ from backend.engine.core.contracts import (
     BaseAutonomousTask,
     BaseGameplayModule,
     DemandSwitchResolver,
+    ExclusiveWindowSpec,
     GameplayModule,
     ModuleDescriptor,
     TaskDescriptor,
@@ -539,134 +539,100 @@ class ModuleRegistry:
                 sources.add(tdesc.demand_source)
         return frozenset(sources)
 
+    def notify_human_yield(
+        self,
+        ctx: object,
+        *,
+        reason: str = "human_yield",
+    ) -> None:
+        """通过标准 `on_human_yield` 钩子通知全部已注册玩法模块执行人工退让/重启清理。"""
+        for mod in self._modules.values():
+            hook = getattr(mod, "on_human_yield", None)
+            if callable(hook):
+                hook(ctx, reason=reason)
 
-def build_default_module_registry(
-    modules: Iterable[GameplayModule] | None = None,
-    *,
-    extra_modules: Iterable[GameplayModule] = (),
-) -> ModuleRegistry:
-    """构造显式集中玩法模块注册表：默认装配全部已实现一等玩法模块（含不差钱商人、家园工坊、英雄/藏品纯免费倒计时、博物馆探宝、竞技场定时扫荡、积分赛挂机领奖与 5 个跨模块激励广告自治任务）。"""
-    if modules is not None:
-        reg = ModuleRegistry(modules)
-    else:
-        from backend.engine.modules.activity.week_order import ActivityWeekOrderModule
-        from backend.engine.modules.antique.ad_recruit import AntiqueAdRecruitModule
-        from backend.engine.modules.antique.cultivation import AntiqueCoreModule
-        from backend.engine.modules.antique.free_recruit import AntiqueFreeRecruitModule
-        from backend.engine.modules.battle.arena import BattleArenaModule
-        from backend.engine.modules.battle.league import BattleLeagueModule
-        from backend.engine.modules.battle.stage_ad_afk import BattleStageAdAfkModule
-        from backend.engine.modules.battle.trial import BattleTrialModule
-        from backend.engine.modules.battle.trial_ad_sweep import BattleTrialAdSweepModule
-        from backend.engine.modules.city_war.task import CityWarModule
-        from backend.engine.modules.guild.order import GuildOrderModule
-        from backend.engine.modules.hero.ad_recruit import HeroAdRecruitModule
-        from backend.engine.modules.hero.free_recruit import HeroFreeRecruitModule
-        from backend.engine.modules.hero.star_up import HeroGrowthModule
-        from backend.engine.modules.island.basic import IslandBasicModule
-        from backend.engine.modules.island.building import IslandBuildingModule
-        from backend.engine.modules.island.cargo import IslandCargoModule
-        from backend.engine.modules.island.choice_event import IslandChoiceEventModule
-        from backend.engine.modules.island.equip import IslandEquipModule
-        from backend.engine.modules.island.factory import IslandFactoryModule
-        from backend.engine.modules.island.farm import IslandFarmModule
-        from backend.engine.modules.island.floater import IslandFloaterModule
-        from backend.engine.modules.island.gather import (
-            IslandDivingModule,
-            IslandFishingModule,
-            IslandSalvageModule,
+    def notify_task_degradation_cleared(
+        self,
+        ctx: object,
+        task_ids: Iterable[str],
+    ) -> None:
+        """通过标准 `on_task_degradation_cleared` / `on_degradation_cleared` 钩子通知已解除降级的任务与模块。"""
+        seen: set[str] = set()
+        for raw_tid in task_ids:
+            clean_tid = str(raw_tid or "").strip()
+            if not clean_tid or clean_tid in seen:
+                continue
+            seen.add(clean_tid)
+            mod = self.module_for_task(clean_tid)
+            if mod is not None:
+                mod_hook = getattr(mod, "on_task_degradation_cleared", None)
+                if callable(mod_hook):
+                    mod_hook(ctx, task_id=clean_tid)
+                    continue
+            unit = self.get_task_unit(clean_tid)
+            if unit is not None:
+                unit_hook = getattr(unit, "on_degradation_cleared", None)
+                if callable(unit_hook):
+                    unit_hook(ctx)
+
+    def active_exclusive_windows(
+        self,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+    ) -> tuple[ExclusiveWindowSpec, ...]:
+        """收集当前 `now_ms` 时刻由已注册玩法模块声明的全部活跃独占时间窗。"""
+        ts = int(now_ms)
+        windows: list[ExclusiveWindowSpec] = []
+        for mod in self._modules.values():
+            resolver = getattr(mod, "resolve_exclusive_window", None)
+            if not callable(resolver):
+                continue
+            spec = resolver(desired_config, ts)
+            if isinstance(spec, ExclusiveWindowSpec) and spec.window_end_ms > ts:
+                windows.append(spec)
+        return tuple(windows)
+
+    def is_exclusive_window_active(
+        self,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+        *,
+        blocking_periodic_reload_only: bool = False,
+    ) -> bool:
+        """判定当前时刻是否存在已注册模块声明的活跃独占时间窗。"""
+        windows = self.active_exclusive_windows(desired_config, now_ms)
+        if blocking_periodic_reload_only:
+            return any(w.block_periodic_reload for w in windows)
+        return bool(windows)
+
+    def is_task_suppressed_by_exclusive_window(
+        self,
+        task_id: str,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+    ) -> bool:
+        """当存在活跃独占时间窗时，压制所有未被任一活跃独占窗显式允许的任务。"""
+        windows = self.active_exclusive_windows(desired_config, now_ms)
+        if not windows:
+            return False
+        clean_tid = str(task_id or "").strip()
+        mod_id = self.module_id_for_task(clean_tid) or (
+            clean_tid.split(":", 1)[0] if ":" in clean_tid else ""
         )
-        from backend.engine.modules.island.homeland import IslandHomelandModule
-        from backend.engine.modules.island.museum import IslandMuseumModule
-        from backend.engine.modules.island.pet_breed import IslandPetBreedModule
-        from backend.engine.modules.island.resident import IslandResidentModule
-        from backend.engine.modules.welfare.ad_shop import WelfareAdShopModule
-        from backend.engine.modules.welfare.daily import WelfareDailyModule
-        from backend.engine.modules.world.radar import WorldRadarModule
-        from backend.engine.modules.world.treasure_loot import WorldTreasureLootModule
+        return not any(w.allows_task(mod_id, clean_tid) for w in windows)
 
-        reg = ModuleRegistry(
-            (
-                IslandBasicModule(),
-                IslandBuildingModule(),
-                IslandFarmModule(),
-                IslandFactoryModule(),
-                IslandSalvageModule(),
-                IslandFishingModule(),
-                IslandDivingModule(),
-                IslandFloaterModule(),
-                IslandCargoModule(),
-                IslandChoiceEventModule(),
-                GuildOrderModule(),
-                IslandResidentModule(),
-                ActivityWeekOrderModule(),
-                IslandMuseumModule(),
-                IslandEquipModule(),
-                IslandPetBreedModule(),
-                IslandHomelandModule(),
-                HeroGrowthModule(),
-                HeroFreeRecruitModule(),
-                AntiqueFreeRecruitModule(),
-                AntiqueCoreModule(),
-                WelfareDailyModule(),
-                WelfareAdShopModule(),
-                HeroAdRecruitModule(),
-                AntiqueAdRecruitModule(),
-                BattleArenaModule(),
-                BattleLeagueModule(),
-                BattleTrialModule(),
-                BattleTrialAdSweepModule(),
-                BattleStageAdAfkModule(),
-                WorldRadarModule(),
-                WorldTreasureLootModule(),
-                CityWarModule(),
-            )
-        )
-    for mod in extra_modules:
-        reg.register(mod)
-    return reg
-
-
-@lru_cache(maxsize=1)
-def _default_registry_capability_snapshot() -> tuple[
-    dict[str, CapabilityStatus],
-    frozenset[str],
-    dict[str, frozenset[str]],
-    frozenset[str],
-]:
-    reg = build_default_module_registry()
-    caps = reg.derive_capabilities()
-    all_paths = reg.derive_implemented_config_paths()
-    by_cap = reg.derive_implemented_config_paths_by_capability()
-    registered_ids = frozenset(by_cap.keys())
-    return caps, all_paths, by_cap, registered_ids
-
-
-def get_default_implemented_config_paths() -> frozenset[str]:
-    """返回默认真实玩法注册表汇总的全部已实现精确配置路径（不可变缓存）。"""
-    return _default_registry_capability_snapshot()[1]
-
-
-def get_default_implemented_config_paths_by_capability() -> dict[str, frozenset[str]]:
-    """返回默认真实玩法注册表按 module_id / capability_id 索引的精确配置路径映射。"""
-    return dict(_default_registry_capability_snapshot()[2])
-
-
-def get_default_registered_capability_ids() -> frozenset[str]:
-    """返回默认真实玩法注册表已注册的 module_id 与 effective_capability_id 集合。"""
-    return _default_registry_capability_snapshot()[3]
-
-
-def get_default_real_capabilities() -> dict[str, CapabilityStatus]:
-    """返回默认真实玩法注册表推导的模块级能力映射拷贝。"""
-    return dict(_default_registry_capability_snapshot()[0])
+    def earliest_exclusive_window_end_ms(
+        self,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+    ) -> int | None:
+        """返回当前全部活跃独占时间窗的最早结束恢复时刻（毫秒）。"""
+        windows = self.active_exclusive_windows(desired_config, now_ms)
+        if not windows:
+            return None
+        return min(w.window_end_ms for w in windows)
 
 
 __all__ = [
     "ModuleRegistry",
-    "build_default_module_registry",
-    "get_default_implemented_config_paths",
-    "get_default_implemented_config_paths_by_capability",
-    "get_default_real_capabilities",
-    "get_default_registered_capability_ids",
 ]

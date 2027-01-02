@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from backend.engine.core import demand_table as demand_table_mod
+from backend.engine import demand_deduction_planner as demand_planner_mod
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
     BaseAutonomousTask,
@@ -60,7 +60,7 @@ from backend.engine.modules.island.factory.skip_gate import (
     extract_farm_seed_demands,
     resolve_active_demand_rows as skip_gate_resolve_active_demand_rows,
 )
-from backend.engine.modules.island.farm import _compute_farm_crop_demands_from_table
+from backend.engine.modules.island.farm import compute_farm_crop_demands_from_table
 from backend.engine.modules.island.resident import IslandResidentModule
 from backend.engine.pipeline_types import (
     FactoryBuildingSnapshot,
@@ -577,7 +577,7 @@ def test_must_fix_3_defense_in_depth_paused_tasks_in_runtime_state_hidden_across
     assert fac_rows == ()
 
     # 3. 农田读表不可见已暂停的 trade 行
-    rigid_gaps, _ = _compute_farm_crop_demands_from_table(
+    rigid_gaps, _ = compute_farm_crop_demands_from_table(
         task_ctx,
         proj,
         crop_stock={"小麦": 0},
@@ -812,12 +812,12 @@ def test_smell_higher_priority_forbidden_cache_evaluates_lazily_once_per_rank() 
             demands={"面包": 3},
         ),
     )
-    cache_cls = getattr(demand_table_mod, "HigherPriorityForbiddenCache")
+    cache_cls = getattr(demand_planner_mod, "HigherPriorityForbiddenCache")
     cache = cache_cls(rows, recipes=DEFAULT_RECIPE_CATALOG)
     with patch.object(
-        demand_table_mod,
+        demand_planner_mod,
         "compute_higher_priority_forbidden_items",
-        wraps=demand_table_mod.compute_higher_priority_forbidden_items,
+        wraps=demand_planner_mod.compute_higher_priority_forbidden_items,
     ) as spy:
         first = cache.for_rank(1)
         second = cache.for_rank(1)

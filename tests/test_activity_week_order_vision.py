@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import pytest
 
-from backend.engine.modules.activity._week_order_vision import (
+from backend.engine.modules.activity.week_order.vision import (
     WEEK_ORDER_GRAND_PRIZE_BADGE_ROI,
     WEEK_ORDER_GRAND_PRIZE_PT,
     WEEK_ORDER_GRAND_PRIZE_ROI,
@@ -48,11 +48,12 @@ from backend.vision.calibration import (
     REF_WIN_W,
     STRONG_CONTEXT_KINDS,
 )
-from backend.vision.pipeline import (
-    OpenCVVisionPipeline,
-    _load_week_order_entry_template,
-)
+from backend.vision.pipeline import OpenCVVisionPipeline
 from backend.vision.ports import CapturedFrame, OcrLine
+from backend.vision.right_col_entry import (
+    WEEK_ORDER_ENTRY_SPEC,
+    load_right_col_entry_template,
+)
 from tests.helpers.world_radar_fixtures import (
     FIXTURE_RELATIVE_DIR,
     REPO_ROOT,
@@ -193,7 +194,7 @@ def test_week_order_all_safe_click_points_avoid_forbidden_zones() -> None:
 
 def test_week_order_context_kind_and_seed_template_loaded() -> None:
     assert "activity_week_order_entry" in STRONG_CONTEXT_KINDS
-    loaded = _load_week_order_entry_template()
+    loaded = load_right_col_entry_template(WEEK_ORDER_ENTRY_SPEC)
     assert loaded is not None
     tpl, edges, fg_mask = loaded
     assert tpl.ndim == 3 and tpl.shape[0] >= 50 and tpl.shape[1] >= 60
@@ -368,7 +369,7 @@ def _make_stub_ocr_backend(
 
 
 def test_verify_activity_week_order_entry_synthetic_positive_and_negative() -> None:
-    loaded = _load_week_order_entry_template()
+    loaded = load_right_col_entry_template(WEEK_ORDER_ENTRY_SPEC)
     assert loaded is not None
     tpl, _edges, fg_mask = loaded
     th, tw = tpl.shape[:2]
@@ -379,13 +380,13 @@ def test_verify_activity_week_order_entry_synthetic_positive_and_negative() -> N
     # 1. 原图模板正向匹配：放置于 (x=789..877, y=966..1036) -> 中心 (833, 1001)
     frame_pos = _make_blank_frame((150, 110, 60))
     frame_pos[966 : 966 + th, 789 : 789 + tw] = tpl
-    proof = pipeline.verify_activity_week_order_entry(frame_pos, frame_id="syn_pos")
+    proof = pipeline.right_col.verify_week_order_entry(frame_pos, frame_id="syn_pos")
     assert proof is not None
     assert proof.context_kind == "activity_week_order_entry"
     assert proof.x >= 832.0
     assert 350.0 <= proof.y <= 1140.0
     assert proof.exempted_zones == frozenset({"right_shop_and_packs_col"})
-    diag = pipeline.get_last_week_order_entry_diagnostics()
+    diag = pipeline.right_col.get_last_week_order_diagnostics()
     assert diag["reason"] == "ok"
     assert diag["matched_key"] == "week_order_entry_icon"
 
@@ -394,7 +395,7 @@ def test_verify_activity_week_order_entry_synthetic_positive_and_negative() -> N
     frame_busy = rng.integers(30, 230, size=(REF_WIN_H, REF_WIN_W, 3), dtype=np.uint8)
     patch = frame_busy[966 : 966 + th, 789 : 789 + tw]
     patch[fg_mask > 0] = tpl[fg_mask > 0]
-    proof_busy = pipeline.verify_activity_week_order_entry(frame_busy, frame_id="syn_busy")
+    proof_busy = pipeline.right_col.verify_week_order_entry(frame_busy, frame_id="syn_busy")
     assert proof_busy is not None
     assert proof_busy.context_kind == "activity_week_order_entry"
     assert proof_busy.x >= 832.0
@@ -409,12 +410,12 @@ def test_verify_activity_week_order_entry_synthetic_positive_and_negative() -> N
             OcrLine("不差钱商人", 0.98, (30, 696, 148, 726)),
         ],
     )
-    proof_ocr = pipeline.verify_activity_week_order_entry(frame_ocr, frame_id="syn_ocr")
+    proof_ocr = pipeline.right_col.verify_week_order_entry(frame_ocr, frame_id="syn_ocr")
     assert proof_ocr is not None
     assert proof_ocr.context_kind == "activity_week_order_entry"
     assert proof_ocr.x >= 832.0
     assert proof_ocr.exempted_zones == frozenset({"right_shop_and_packs_col"})
-    assert pipeline.get_last_week_order_entry_diagnostics()["matched_key"] == "week_order_ocr_label"
+    assert pipeline.right_col.get_last_week_order_diagnostics()["matched_key"] == "week_order_ocr_label"
 
     # 4. 负样本：OCR 仅含高危/排除词（商城/首充/礼包/钻石）严禁签发
     pipeline.ocr_backend = _make_stub_ocr_backend(
@@ -426,33 +427,33 @@ def test_verify_activity_week_order_entry_synthetic_positive_and_negative() -> N
             OcrLine("钻石特惠", 1.0, (30, 500, 148, 530)),
         ],
     )
-    assert pipeline.verify_activity_week_order_entry(frame_ocr, frame_id="syn_bad_ocr") is None
-    assert pipeline.get_last_week_order_entry_diagnostics()["reason"] == "no_match"
+    assert pipeline.right_col.verify_week_order_entry(frame_ocr, frame_id="syn_bad_ocr") is None
+    assert pipeline.right_col.get_last_week_order_diagnostics()["reason"] == "no_match"
 
     # 5. 负样本：缺货弹窗出现必须前置拒签
     pipeline.ocr_backend = _make_stub_ocr_backend(
         bottom_text="世界 联盟",
         shortage_text="所需产品不足",
     )
-    assert pipeline.verify_activity_week_order_entry(frame_pos, frame_id="syn_shortage") is None
-    assert pipeline.get_last_week_order_entry_diagnostics()["reason"] == "shortage_modal"
+    assert pipeline.right_col.verify_week_order_entry(frame_pos, frame_id="syn_shortage") is None
+    assert pipeline.right_col.get_last_week_order_diagnostics()["reason"] == "shortage_modal"
 
     # 6. 负样本：底栏缺失 世界/基地/联盟 必须前置拒签
     pipeline.ocr_backend = _make_stub_ocr_backend(bottom_text="全部交货 跳过动画")
-    assert pipeline.verify_activity_week_order_entry(frame_pos, frame_id="syn_no_nav") is None
-    assert pipeline.get_last_week_order_entry_diagnostics()["reason"] == "bottom_nav_missing"
+    assert pipeline.right_col.verify_week_order_entry(frame_pos, frame_id="syn_no_nav") is None
+    assert pipeline.right_col.get_last_week_order_diagnostics()["reason"] == "bottom_nav_missing"
 
     # 7. 负样本：图标偏移到左侧（tx < 832 接近 material_selectable_pack_use）或落入 trial_sweep_diamond_btn
     pipeline.ocr_backend = _make_stub_ocr_backend(bottom_text="世界 联盟")
     frame_left = _make_blank_frame((150, 110, 60))
     frame_left[966 : 966 + th, 765 : 765 + tw] = tpl  # center x = 809 < 832
-    assert pipeline.verify_activity_week_order_entry(frame_left, frame_id="syn_left") is None
-    assert pipeline.get_last_week_order_entry_diagnostics()["reason"] == "out_of_bounds"
+    assert pipeline.right_col.verify_week_order_entry(frame_left, frame_id="syn_left") is None
+    assert pipeline.right_col.get_last_week_order_diagnostics()["reason"] == "out_of_bounds"
 
     frame_trial = _make_blank_frame((150, 110, 60))
     frame_trial[610 : 610 + th, 789 : 789 + tw] = tpl  # center (833, 645) hits trial_sweep_diamond_btn
-    assert pipeline.verify_activity_week_order_entry(frame_trial, frame_id="syn_trial") is None
-    assert pipeline.get_last_week_order_entry_diagnostics()["reason"] == "zone_rejected"
+    assert pipeline.right_col.verify_week_order_entry(frame_trial, frame_id="syn_trial") is None
+    assert pipeline.right_col.get_last_week_order_diagnostics()["reason"] == "zone_rejected"
 
 
 # ---------------------------------------------------------------------------
@@ -491,7 +492,7 @@ class TestWeekOrderLiveFixtureReplay:
 
     def test_template_match_margin_positive_vs_negative_frames(self) -> None:
         fix_dir = self._fixture_dir()
-        loaded = _load_week_order_entry_template()
+        loaded = load_right_col_entry_template(WEEK_ORDER_ENTRY_SPEC)
         assert loaded is not None
         tpl, _edges, fg_mask = loaded
 
@@ -539,8 +540,8 @@ class TestWeekOrderLiveFixtureReplay:
         ):
             img = cv2.imread(str(fix_dir / fname))
             assert img is not None
-            proof = pipeline.verify_activity_week_order_entry(img, frame_id=fname)
-            assert proof is not None, f"expected proof on {fname}, diag={pipeline.get_last_week_order_entry_diagnostics()}"
+            proof = pipeline.right_col.verify_week_order_entry(img, frame_id=fname)
+            assert proof is not None, f"expected proof on {fname}, diag={pipeline.right_col.get_last_week_order_diagnostics()}"
             assert proof.context_kind == "activity_week_order_entry"
             assert proof.x >= 832.0
             assert 350.0 <= proof.y <= 1140.0
@@ -555,7 +556,7 @@ class TestWeekOrderLiveFixtureReplay:
         ):
             img = cv2.imread(str(fix_dir / fname))
             assert img is not None
-            proof = pipeline.verify_activity_week_order_entry(img, frame_id=fname)
+            proof = pipeline.right_col.verify_week_order_entry(img, frame_id=fname)
             assert proof is None, f"must reject negative frame {fname}, got {proof}"
 
     def test_observe_panel_missing_all_green_congrats_and_shortage_modal(self) -> None:

@@ -363,10 +363,10 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
 ) -> None:
     """Slice 1: 10 类原生模块快照（零 layout.metrics、零伪造 endsAt、联盟单 section、局部降级 alert）、
     实机 role_card 字段边界、单阶段至多 1 条聚合事件及下一次托管时间窗开启时刻计算。"""
+    from backend.engine.assembly import build_default_module_registry
     from backend.engine.core import (
         CardAssembler,
         CycleContext,
-        build_default_module_registry,
     )
     from backend.engine.modules.island.basic import next_hosting_window_open_ms
     from backend.engine.modules.welfare.daily import WelfareDailyOutput
@@ -918,10 +918,9 @@ async def test_slice2_real_engine_multi_round_adaptive_cooldown_hosting_window_j
         platform_ports=bundle.ports,
         runtime_artifacts_dir=artifacts_dir,
         scheduler_config=RealSchedulerConfig(
-            ship_depart_settle_s=0.0,
-            floater_scan_frames=3,
             post_click_settle_s=0.01,
             idle_poll_s=0.01,
+            module_params={"island.cargo.ship_depart_settle_s": 0.0, "island.floater.scan_frames": 3},
         ),
         enable_background_loop=False,
     )
@@ -1125,8 +1124,6 @@ async def test_slice3_background_loop_bidirectional_overlay_web_pause_resume_hot
         platform_ports=bundle.ports,
         runtime_artifacts_dir=artifacts_dir,
         scheduler_config=RealSchedulerConfig(
-            ship_depart_settle_s=0.0,
-            floater_scan_frames=2,
             post_click_settle_s=0.01,
             idle_poll_s=0.01,
             safety_config=SafetyRuntimeConfig(
@@ -1135,6 +1132,7 @@ async def test_slice3_background_loop_bidirectional_overlay_web_pause_resume_hot
                 wait_poll_step_s=0.5,
                 poll_slice_s=0.05,
             ),
+            module_params={"island.cargo.ship_depart_settle_s": 0.0, "island.floater.scan_frames": 2},
         ),
         enable_background_loop=True,
     )
@@ -1323,9 +1321,8 @@ async def test_slice4_degradation_alert_snapshot_preview_circuit_breaker_recover
         platform_ports=bundle.ports,
         runtime_artifacts_dir=artifacts_dir,
         scheduler_config=RealSchedulerConfig(
-            ship_depart_settle_s=0.0,
-            floater_scan_frames=2,
             post_click_settle_s=0.01,
+            module_params={"island.cargo.ship_depart_settle_s": 0.0, "island.floater.scan_frames": 2},
         ),
         enable_background_loop=False,
     )
@@ -1521,10 +1518,9 @@ async def test_startup_buffer_lifecycle(tmp_path: Path, action: str) -> None:
         scheduler_config=RealSchedulerConfig(
             startup_delay_s=10.0,
             resume_delay_s=3.0,
-            ship_depart_settle_s=0.0,
-            floater_scan_frames=2,
             post_click_settle_s=0.01,
             idle_poll_s=0.01,
+            module_params={"island.cargo.ship_depart_settle_s": 0.0, "island.floater.scan_frames": 2},
         ),
         enable_background_loop=False,
     )
@@ -1875,10 +1871,9 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
         scheduler_config=RealSchedulerConfig(
             startup_delay_s=10.0,
             resume_delay_s=3.0,
-            ship_depart_settle_s=0.0,
-            floater_scan_frames=2,
             post_click_settle_s=0.01,
             idle_poll_s=0.01,
+            module_params={"island.cargo.ship_depart_settle_s": 0.0, "island.floater.scan_frames": 2},
         ),
         enable_background_loop=False,
     )
@@ -2188,14 +2183,13 @@ async def test_startup_and_resume_foreground_grace_sync_and_cleanup(
         scheduler_config=RealSchedulerConfig(
             startup_delay_s=10.0,
             resume_delay_s=3.0,
-            ship_depart_settle_s=0.0,
-            floater_scan_frames=2,
             post_click_settle_s=0.01,
             idle_poll_s=0.01,
             safety_config=SafetyRuntimeConfig(
                 startup_hands_off_idle_s=3.0,
                 startup_foreground_grace_max_s=10.0,
             ),
+            module_params={"island.cargo.ship_depart_settle_s": 0.0, "island.floater.scan_frames": 2},
         ),
         enable_background_loop=False,
     )
@@ -2388,10 +2382,9 @@ async def test_default_startup_delay_is_three_seconds_for_real_clock(tmp_path: P
         platform_ports=bundle.ports,
         runtime_artifacts_dir=artifacts_dir,
         scheduler_config=RealSchedulerConfig(
-            ship_depart_settle_s=0.0,
-            floater_scan_frames=2,
             post_click_settle_s=0.01,
             idle_poll_s=0.01,
+            module_params={"island.cargo.ship_depart_settle_s": 0.0, "island.floater.scan_frames": 2},
         ),
         enable_background_loop=False,
     )

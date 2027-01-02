@@ -36,35 +36,36 @@ from backend.engine.shared.vision_io import raise_if_interrupted
 from .card import build_farm_card
 from .grid import FarmLatticeState
 from .harvest import execute_lattice_harvest
-from .harvest_legacy import (
+from .harvest_entry import (
     build_skip_gate_harvest_draft,
     enter_farm_harvest,
-    execute_legacy_panel_harvest,
 )
+from .harvest_legacy import execute_legacy_panel_harvest
 from .layout import (
     FACT_FARM_PLOTS,
-    _FARM_HARVEST_DESCRIPTOR,
-    _FARM_REPLANT_DESCRIPTOR,
-    _resolve_farm_cfg,
+    FARM_HARVEST_DESCRIPTOR,
+    FARM_REPLANT_DESCRIPTOR,
+    resolve_farm_cfg,
 )
-from .navigation import _withdraw_farm_panel_common
+from .navigation import withdraw_farm_panel_common
 from .replant import execute_replant_phase
 from .replant_plan import (
     enter_replant_phase,
     prepare_replant_plan,
 )
 from .wakeup import (
-    _compute_farm_cfg_sig,
-    _format_farm_wait_summary,
-    _persist_farm_cooldowns,
+    compute_farm_cfg_sig,
+    format_farm_wait_summary,
+    persist_farm_cooldowns,
     compute_farm_independent_wake_at_ms,
+    invalidate_farm_progress_on_human_yield,
     resolve_earliest_farm_mature_ms,
     resolve_farm_next_wakeup,
     resolve_stored_farm_wake_at_ms,
 )
 
 
-def _merge_farm_phase_events(
+def merge_farm_phase_events(
     harvest_ev: TaskEventContribution | None,
     replant_ev: TaskEventContribution | None,
 ) -> TaskEventContribution | None:
@@ -103,10 +104,10 @@ def _merge_farm_phase_events(
 class FarmHarvestTask(BaseAutonomousTask):
     """农田收割与空地/作物库存/红条满仓前置事实建账自治任务单元（`island.farm:harvest`）。"""
 
-    descriptor: TaskDescriptor = _FARM_HARVEST_DESCRIPTOR
+    descriptor: TaskDescriptor = FARM_HARVEST_DESCRIPTOR
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
-        farm_cfg = _resolve_farm_cfg(view)
+        farm_cfg = resolve_farm_cfg(view)
         if not farm_cfg.enabled:
             return TaskEligibility.disabled("网页配置农田总开关未开启")
         return TaskEligibility.runnable()
@@ -129,7 +130,7 @@ class FarmHarvestTask(BaseAutonomousTask):
     ) -> TaskExecutionDraft:
         _ = session
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
-        farm_cfg = _resolve_farm_cfg(ctx)
+        farm_cfg = resolve_farm_cfg(ctx)
         ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
         if ps.get("skip_gate_hit"):
             return build_skip_gate_harvest_draft(
@@ -162,7 +163,7 @@ class FarmHarvestTask(BaseAutonomousTask):
         if isinstance(session, Mapping) and session.get("skip_gate_hit"):
             return
         _ = reason
-        _withdraw_farm_panel_common(
+        withdraw_farm_panel_common(
             ctx,
             shortage_label="task:farm:recover_shortage",
             close_label="task:close_farm",
@@ -172,13 +173,13 @@ class FarmHarvestTask(BaseAutonomousTask):
 class FarmReplantTask(BaseAutonomousTask):
     """农田 P3 原子收割与三模式精准混种/同种全扫持久化独立循环任务单元（`island.farm:replant`，与选种厂解耦）。"""
 
-    descriptor: TaskDescriptor = _FARM_REPLANT_DESCRIPTOR
+    descriptor: TaskDescriptor = FARM_REPLANT_DESCRIPTOR
 
     def __init__(self) -> None:
         self._harvest_phase = FarmHarvestTask()
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
-        farm_cfg = _resolve_farm_cfg(view)
+        farm_cfg = resolve_farm_cfg(view)
         if not farm_cfg.enabled:
             return TaskEligibility.disabled("网页配置农田总开关未开启")
         if not (farm_cfg.harvest_enabled and farm_cfg.planting_enabled):
@@ -191,7 +192,7 @@ class FarmReplantTask(BaseAutonomousTask):
         if stored_wake_ms is not None and stored_wake_ms > view.now_ms:
             return TaskEligibility.waiting_schedule(
                 stored_wake_ms,
-                reason=_format_farm_wait_summary(stored_wake_ms, wake_tag),
+                reason=format_farm_wait_summary(stored_wake_ms, wake_tag),
                 persistent=True,
             )
         return TaskEligibility.runnable()
@@ -232,7 +233,7 @@ class FarmReplantTask(BaseAutonomousTask):
     ) -> EntryVerificationResult:
         _ = session
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
-        farm_cfg = _resolve_farm_cfg(ctx)
+        farm_cfg = resolve_farm_cfg(ctx)
 
         if not farm_cfg.enabled or not (
             farm_cfg.harvest_enabled and farm_cfg.planting_enabled
@@ -339,7 +340,7 @@ class FarmReplantTask(BaseAutonomousTask):
                 replant_out.planted_records or replant_out.persisted_farm_plots
             ):
                 effective_has_crops = True
-        wait_summary = _format_farm_wait_summary(
+        wait_summary = format_farm_wait_summary(
             wake_at_ms,
             wake_tag,
             has_planted_crops=effective_has_crops,
@@ -347,10 +348,10 @@ class FarmReplantTask(BaseAutonomousTask):
         persisted_mature_ms = (
             earliest_mature_ms if wake_tag == "farm_shortest" else None
         )
-        cfg_sig = _compute_farm_cfg_sig(farm_cfg)
+        cfg_sig = compute_farm_cfg_sig(farm_cfg)
 
         async def _commit_farm_cooldowns() -> None:
-            await _persist_farm_cooldowns(
+            await persist_farm_cooldowns(
                 ctx,
                 next_mature_at_ms=persisted_mature_ms,
                 next_wake_at_ms=wake_at_ms,
@@ -378,7 +379,7 @@ class FarmReplantTask(BaseAutonomousTask):
     ) -> TaskExecutionDraft:
         _ = session
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
-        farm_cfg = _resolve_farm_cfg(ctx)
+        farm_cfg = resolve_farm_cfg(ctx)
         ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
         atomic_mode = str(ps.get("_atomic_mode") or "replant_only")
 
@@ -465,7 +466,7 @@ class FarmReplantTask(BaseAutonomousTask):
         combined_progress = bool(
             h_draft.claimed_made_progress or r_draft.claimed_made_progress
         )
-        combined_event = _merge_farm_phase_events(h_draft.event, r_draft.event)
+        combined_event = merge_farm_phase_events(h_draft.event, r_draft.event)
 
         if r_draft.status is TaskOutcomeStatus.PREEMPTED:
             return TaskExecutionDraft.preempted(
@@ -532,7 +533,7 @@ class FarmReplantTask(BaseAutonomousTask):
         if isinstance(session, Mapping) and session.get("skip_gate_hit"):
             return
         _ = reason
-        _withdraw_farm_panel_common(
+        withdraw_farm_panel_common(
             ctx,
             shortage_label="task:farm:recover_shortage",
             close_label="task:farm:close",
@@ -548,7 +549,7 @@ class IslandFarmModule(BaseGameplayModule):
         domain="island",
         priority=10,
     )
-    tasks = (_FARM_REPLANT_DESCRIPTOR,)
+    tasks = (FARM_REPLANT_DESCRIPTOR,)
 
     def __init__(self) -> None:
         self._replant_unit = FarmReplantTask()
@@ -556,6 +557,11 @@ class IslandFarmModule(BaseGameplayModule):
 
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return self._units
+
+    def on_human_yield(
+        self, ctx: CycleContext, *, reason: str = "human_yield"
+    ) -> None:
+        invalidate_farm_progress_on_human_yield(ctx, reason=reason)
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         return build_farm_card(ctx, module_id=self.descriptor.module_id)
@@ -565,5 +571,5 @@ __all__ = [
     "FarmHarvestTask",
     "FarmReplantTask",
     "IslandFarmModule",
-    "_merge_farm_phase_events",
+    "merge_farm_phase_events",
 ]

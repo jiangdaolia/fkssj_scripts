@@ -1,5 +1,6 @@
 """执行引擎与状态推送写入协议模块。"""
 
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     BaseGameplayModule,
     CardAssembler,
@@ -24,7 +25,6 @@ from backend.engine.core import (
     TaskState,
     TaskStepRecord,
     WaitingReason,
-    build_default_module_registry,
     resolve_configured_task_priorities,
 )
 from backend.engine.farm_replant_planner import (

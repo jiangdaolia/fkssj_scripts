@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     ActionEvidence,
     AutonomousTaskUnit,
@@ -50,10 +51,9 @@ from backend.engine.core import (
     TaskRole,
     TaskScheduler,
     TaskState,
-    build_default_module_registry,
     build_static_scheduler_snapshot,
 )
-from backend.engine.core.window_mutex import FakeWindowLockProbe
+from backend.engine.runtime.window_mutex import FakeWindowLockProbe
 from backend.engine.protocol import EngineSink
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import load_static_asset_bundle

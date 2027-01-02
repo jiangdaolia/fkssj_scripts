@@ -80,7 +80,6 @@ from .vision import (
     TRADE_SHORTAGE_LIST_ROI,
     _classify_berth_state,
     _dismiss_congrats_modal_if_present,
-    _dismiss_shortage_modal,
     _is_congrats_modal,
     _is_trade_enabled,
     _parse_berth_idx,
@@ -96,6 +95,7 @@ from backend.engine.shared.fulfillment import (
     resolve_demand_recheck_cooldown_ms,
     resolve_demand_table,
 )
+from backend.engine.shared.modals import dismiss_shortage_modal_if_present
 from backend.engine.shared.time_utils import live_now_ms
 from backend.engine.shared.vision_io import (
     capture_frame,
@@ -496,7 +496,13 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             else capture_frame(ctx)
         )
         probed_btn_cache: dict[int, str] = dict(panel_state.get("probed_btn_text") or {})
-        shortage_dismissed = 1 if _dismiss_shortage_modal(ctx, port_frame) else 0
+        shortage_dismissed = (
+            1
+            if dismiss_shortage_modal_if_present(
+                ctx, port_frame, label="task:trade:shortage_modal_close"
+            )
+            else 0
+        )
 
         prev_trade = ctx.get_module_output(self._module_id)
         prev_berths: dict[int, TradeBerthSnapshot] = (
@@ -1018,7 +1024,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 )
                 continue
             # 2. 消解「所需产品不足」弹窗
-            if _dismiss_shortage_modal(
+            if dismiss_shortage_modal_if_present(
                 ctx, frame, label=f"task:trade:withdraw_shortage_{step_idx}"
             ):
                 continue
@@ -1085,6 +1091,20 @@ class IslandCargoModule(BaseGameplayModule):
 
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return self._units
+
+    def build_role_card_contribution(self, ctx: CycleContext) -> dict[str, Any]:
+        cargo_loads_today = int(ctx.daily_ledger.get("cargoLoadsCompleted", 0) or 0)
+        trade_proj = getattr(ctx.projection, "trade", None) if ctx.projection is not None else None
+        if cargo_loads_today > 0 or (trade_proj is not None and trade_proj.enabled):
+            limit = int(trade_proj.daily_load_limit) if trade_proj is not None else 0
+            cargo_text = (
+                f"今日装货 {cargo_loads_today}/{limit}"
+                if limit > 0
+                else f"今日装货 {cargo_loads_today} 次"
+            )
+        else:
+            cargo_text = "--"
+        return {"cargoRemainingText": cargo_text}
 
     def on_guard_recovered(
         self,

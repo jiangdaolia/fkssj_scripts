@@ -7,14 +7,14 @@ from typing import Sequence
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import TaskExecutionDraft
-from backend.engine.modules.world.fleet_service import WorldFleetService
-from backend.engine.modules.world.fleet_solver import (
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.fleet_solver import (
     DispatchKind,
     DispatchMission,
     FleetState,
 )
-from backend.engine.modules.world.fleet_state import WorldFleetStatus
-from backend.engine.modules.world.navigator import WorldNavigator
+from backend.engine.shared.world_fleet.fleet_state import WorldFleetStatus
+from backend.engine.shared.world_fleet.navigator import WorldNavigator
 from backend.engine.modules.world.radar.claim_scan import handle_unopened_pin_selection
 from backend.engine.modules.world.radar.io_ops import (
     classify_overlay,
@@ -436,7 +436,8 @@ def _execute_cta_dispatch(
     返回 `(dispatched_ok, timer_progressed, skip_reason, recoverable_skip, return_seed_frame)`。
     """
     ports = require_ports(ctx)
-    cta_issuer = getattr(ports.vision, "issue_world_target_cta_proof", None)
+    world_safety = getattr(ports.vision, "world_safety", None)
+    cta_issuer = getattr(world_safety, "issue_world_target_cta_proof", None)
     ctx_clicker = getattr(ports.input_driver, "click_with_context_proof", None)
     cta_proof = (
         cta_issuer(

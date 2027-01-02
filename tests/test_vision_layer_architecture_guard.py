@@ -9,15 +9,17 @@
 
 from __future__ import annotations
 
-import ast
 import subprocess
 import sys
 
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
+    find_module_import_cycles,
+    find_module_import_sccs,
+    find_prefix_import_violations,
     has_retired_python_source,
-    module_name_for_path as _module_name_for_path,
-    resolve_import_from_target as _resolve_import_from_target,
+    load_package_sources,
+    scan_directory_prefix_violations,
 )
 
 VISION_ROOT = REPO_ROOT / "backend" / "vision"
@@ -30,6 +32,8 @@ FORBIDDEN_UPPER_LAYERS: tuple[str, ...] = (
     "backend.api",
     "backend.app",
     "backend.cli",
+    "backend.schema",
+    "backend.catalog",
 )
 
 EXPECTED_CLI_SUBMODULES: frozenset[str] = frozenset(
@@ -47,13 +51,6 @@ EXPECTED_CLI_SUBMODULES: frozenset[str] = frozenset(
 )
 
 
-def _matches_forbidden_layer(target: str) -> bool:
-    for prefix in FORBIDDEN_UPPER_LAYERS:
-        if target == prefix or target.startswith(f"{prefix}."):
-            return True
-    return False
-
-
 def find_forbidden_vision_imports_in_source(
     source: str,
     *,
@@ -61,31 +58,14 @@ def find_forbidden_vision_imports_in_source(
     is_package_init: bool = False,
     filename: str = "<memory>",
 ) -> list[str]:
-    """对单份源码执行静态 AST 扫描，返回命中上层禁区的导入记录列表。"""
-    tree = ast.parse(source, filename=filename)
-    violations: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if _matches_forbidden_layer(alias.name):
-                    violations.append(f"{filename}:{node.lineno}: import {alias.name}")
-        elif isinstance(node, ast.ImportFrom):
-            resolved = _resolve_import_from_target(
-                module_name,
-                is_package_init=is_package_init,
-                module=node.module,
-                level=node.level,
-            )
-            if _matches_forbidden_layer(resolved):
-                violations.append(f"{filename}:{node.lineno}: from {resolved} import ...")
-            else:
-                for alias in node.names:
-                    if alias.name == "*":
-                        continue
-                    candidate = f"{resolved}.{alias.name}" if resolved else alias.name
-                    if _matches_forbidden_layer(candidate):
-                        violations.append(f"{filename}:{node.lineno}: from {resolved} import {alias.name}")
-    return violations
+    """对单份源码执行静态 AST 扫描，返回命中上层禁区的导入记录列表（复用统一 AST 守护辅助模块）。"""
+    return find_prefix_import_violations(
+        source,
+        module_name=module_name,
+        forbidden_prefixes=FORBIDDEN_UPPER_LAYERS,
+        is_package_init=is_package_init,
+        filename=filename,
+    )
 
 
 def test_ast_guard_catches_absolute_and_relative_reverse_imports() -> None:
@@ -136,19 +116,12 @@ def test_vision_layer_has_zero_reverse_dependencies_and_no_legacy_cli() -> None:
     py_files = sorted(VISION_ROOT.rglob("*.py"))
     assert len(py_files) >= 10, f"Unexpectedly few files under {VISION_ROOT}"
 
-    violations: list[str] = []
-    for py_path in py_files:
-        rel_str = py_path.relative_to(REPO_ROOT).as_posix()
-        violations.extend(
-            find_forbidden_vision_imports_in_source(
-                py_path.read_text(encoding="utf-8"),
-                module_name=_module_name_for_path(py_path),
-                is_package_init=(py_path.name == "__init__.py"),
-                filename=rel_str,
-            )
-        )
+    violations = scan_directory_prefix_violations(
+        VISION_ROOT,
+        forbidden_prefixes=FORBIDDEN_UPPER_LAYERS,
+    )
     assert violations == [], (
-        "backend/vision/ 禁止导入上层 engine/store/routes/api/app/cli 模块：\n"
+        "backend/vision/ 禁止导入上层 engine/store/routes/api/app/cli/schema/catalog 模块：\n"
         + "\n".join(violations)
     )
 
@@ -173,3 +146,69 @@ def test_top_level_cli_package_split_and_module_entrypoint() -> None:
     assert proc.returncode == 0, proc.stderr or proc.stdout
     for subcmd in ("doctor", "verify-anchors", "scan-factory", "capture-fixture", "run-task"):
         assert subcmd in proc.stdout, f"`python -m backend.cli --help` 缺少子命令 {subcmd}"
+
+
+def test_vision_pipeline_uses_explicit_composition_with_zero_mixins_and_single_primitives() -> None:
+    """ADR-0040 / #362 守卫：视觉管线零 Mixin 继承、零业务验真透传、退役 activity_entry.py 且共享原语单一权威。"""
+    import ast
+
+    from backend.vision.floater_vision import CooldownTracker, FloaterDetector
+    from backend.vision.pipeline import OpenCVVisionPipeline
+    from backend.vision.primitives import (
+        has_red_back_btn,
+        hsv_pixel_ratio,
+        sleep_interruptible_loop,
+    )
+
+    # 1. 彻底移除旧 activity_entry.py Mixin 壳
+    assert not has_retired_python_source(VISION_ROOT / "activity_entry.py"), (
+        "backend/vision/activity_entry.py 必须彻底退役并由 right_col_entry.RightColumnEntryVerifier 取代"
+    )
+
+    # 2. OpenCVVisionPipeline 零 Mixin 多重继承、零根类业务透传
+    assert OpenCVVisionPipeline.__bases__ == (object,)
+    pipeline_src = (VISION_ROOT / "pipeline.py").read_text(encoding="utf-8")
+    tree = ast.parse(pipeline_src, filename="backend/vision/pipeline.py")
+    class_defs = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    assert "FloaterDetector" not in class_defs, "pipeline.py 严禁回潮定义重复 FloaterDetector"
+    assert "CooldownTracker" not in class_defs, "pipeline.py 严禁回潮定义重复 CooldownTracker"
+    assert class_defs["OpenCVVisionPipeline"].bases == [], (
+        "OpenCVVisionPipeline 严禁恢复多重继承 Mixin 基类"
+    )
+
+    # 3. 四个业务安全文件严禁残留 *ContextMixin 类定义
+    for rel_name in ("world_safety.py", "homeland_safety.py", "resident_safety.py"):
+        mod_tree = ast.parse((VISION_ROOT / rel_name).read_text(encoding="utf-8"))
+        mixin_names = [
+            node.name
+            for node in mod_tree.body
+            if isinstance(node, ast.ClassDef) and node.name.endswith("Mixin")
+        ]
+        assert mixin_names == [], f"{rel_name} 严禁残留 Mixin 类：{mixin_names}"
+
+    # 4. 关键共享原语唯一权威定义在 primitives.py 与 floater_vision.py
+    assert FloaterDetector.__module__ == "backend.vision.floater_vision"
+    assert CooldownTracker.__module__ == "backend.vision.floater_vision"
+    assert has_red_back_btn.__module__ == "backend.vision.primitives"
+    assert hsv_pixel_ratio.__module__ == "backend.vision.primitives"
+    assert sleep_interruptible_loop.__module__ == "backend.vision.primitives"
+
+
+def test_vision_layer_zero_internal_cycles_and_file_size_limit() -> None:
+    """#363 / ADR-0040 守卫：`backend/vision/` 零包内循环依赖（零 SCC）且全包单文件 < 1200 行。"""
+    assert not has_retired_python_source(VISION_ROOT / "hud_gate.py"), (
+        "backend/vision/hud_gate.py 已拆解为 backend/vision/hud_gate/ 子包，禁止回潮"
+    )
+    vision_sources = load_package_sources(VISION_ROOT)
+    sccs = find_module_import_sccs(vision_sources, ignore_self_edges=True)
+    cycles = find_module_import_cycles(vision_sources, ignore_self_edges=True)
+    assert sccs == [] and cycles == [], (
+        f"backend/vision/ 存在包内循环依赖：SCCs={sccs}, Cycles={cycles}"
+    )
+    oversized = [
+        f"{p.relative_to(REPO_ROOT).as_posix()}: {len(p.read_text(encoding='utf-8').splitlines())} 行"
+        for p in sorted(VISION_ROOT.rglob("*.py"))
+        if len(p.read_text(encoding="utf-8").splitlines()) >= 1200
+    ]
+    assert oversized == [], "backend/vision/ 存在超长单文件（>=1200 行）：\n" + "\n".join(oversized)
+

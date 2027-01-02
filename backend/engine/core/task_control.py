@@ -20,33 +20,25 @@ from backend.engine.core.contracts import (
     WaitingReason,
 )
 from backend.engine.core.demand_table import ModuleDemandTable
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
-from backend.engine.core.scheduler import resolve_configured_task_priorities
+from backend.engine.core.registry import ModuleRegistry
+from backend.engine.core.scheduler_policy import resolve_configured_task_priorities
 from backend.engine.core.time_window import format_shanghai_day
 from backend.engine.scheduling_projector import (
     SchedulingProjection,
     project_scheduling_config,
 )
 
-_DEFAULT_TASK_REGISTRY: ModuleRegistry | None = None
-
-
 def _safe_dict(val: Any) -> Mapping[str, Any]:
     return val if isinstance(val, Mapping) else {}
 
 
-def _get_default_task_registry() -> ModuleRegistry:
-    global _DEFAULT_TASK_REGISTRY
-    if _DEFAULT_TASK_REGISTRY is None:
-        _DEFAULT_TASK_REGISTRY = build_default_module_registry()
-    return _DEFAULT_TASK_REGISTRY
-
-
 def resolve_effective_task_registry(registry: ModuleRegistry | None) -> ModuleRegistry:
-    """返回调用方显式注册表；未传入时直接复用默认已注册自治模块注册表（零静态副本）。"""
-    if registry is not None:
-        return registry
-    return _get_default_task_registry()
+    """返回调用方显式传入的 ModuleRegistry；内核层不隐式装配具体玩法模块。"""
+    if registry is None:
+        raise ValueError(
+            "必须显式传入 ModuleRegistry（可通过 backend.engine.assembly.get_default_module_registry() 获取默认注册表）"
+        )
+    return registry
 
 
 def resolve_pause_target(

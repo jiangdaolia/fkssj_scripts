@@ -7,9 +7,9 @@ from typing import Any
 
 import pytest
 
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     TaskScheduler,
-    build_default_module_registry,
 )
 from backend.engine.modules.island.farm.vision import (
     FARM_CAMERA_PAN_START_PT,
@@ -24,7 +24,7 @@ from backend.engine.modules.island._supply_helpers import (
 from backend.engine.shared.vision_io import RED_BACK_PT
 from backend.engine.modules.island.farm import (
     FarmHarvestTask,
-    _reset_and_enter_column_head,
+    reset_and_enter_column_head,
 )
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
@@ -89,7 +89,7 @@ async def test_reset_and_enter_column_head_failure_invalidates_camera_before_fal
     )
 
     # 先直接验证 _reset_and_enter_column_head 失败后相机缓存已失效
-    st, _fr, _pa = _reset_and_enter_column_head(harness.ctx, col=0, label_prefix="test:farm")
+    st, _fr, _pa = reset_and_enter_column_head(harness.ctx, col=0, label_prefix="test:farm")
     assert st == "wrong_building"
     assert harness.ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is False
     assert harness.ctx.get_module_output(_FARM_CAMERA_PAN_DONE_KEY) is False

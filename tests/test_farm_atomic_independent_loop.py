@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     CycleContext,
     EligibilityView,
@@ -19,7 +20,6 @@ from backend.engine.core import (
     TaskRole,
     TaskScheduler,
     TaskState,
-    build_default_module_registry,
     build_static_scheduler_snapshot,
 )
 from backend.engine.core.contracts import WakeupQueryView
@@ -34,8 +34,8 @@ from backend.engine.modules.island.farm import (
     FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY,
     FarmReplantTask,
     IslandFarmModule,
-    _compute_farm_cfg_sig,
-    _read_farm_cooldown_value,
+    compute_farm_cfg_sig,
+    read_farm_cooldown_value,
     compute_farm_wakeup_at_ms,
     resolve_stored_farm_wake_at_ms,
 )
@@ -244,7 +244,7 @@ def test_farm_persistent_eligibility_static_snapshot_and_cfg_fingerprint_bypass(
 
     now_ms = 1_800_000_000_000
     proj = project_scheduling_config(cfg, module_registry=reg)
-    cfg_sig = _compute_farm_cfg_sig(proj.farm)
+    cfg_sig = compute_farm_cfg_sig(proj.farm)
     mature_at = now_ms + 600_000  # 10 分钟后成熟 -> +2 分钟 = 12 分钟后唤醒
     expected_wake = compute_farm_wakeup_at_ms(mature_at)
     assert expected_wake == now_ms + 720_000
@@ -392,7 +392,7 @@ async def test_farm_manual_trigger_runs_atomically_during_cooldown_and_recompute
         "island.farm",
         {
             FARM_COOLDOWN_NEXT_WAKE_AT_KEY: now_ms + 3_600_000,
-            FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY: _compute_farm_cfg_sig(proj.farm),
+            FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY: compute_farm_cfg_sig(proj.farm),
         },
         now_ms=now_ms,
     )
@@ -554,7 +554,7 @@ def test_farm_due_ms_respects_cfg_sig_and_hash_reader_prefers_authoritative_flat
     cfg_custom["island"]["farm"]["enabled"] = True
     cfg_custom["island"]["farm"]["plantMode"] = "custom"
     proj_custom = project_scheduling_config(cfg_custom)
-    sig_custom = _compute_farm_cfg_sig(proj_custom.farm)
+    sig_custom = compute_farm_cfg_sig(proj_custom.farm)
 
     cfg_demand = assets.clone_default_desired_config()
     cfg_demand["island"]["farm"]["enabled"] = True
@@ -607,7 +607,7 @@ def test_farm_due_ms_respects_cfg_sig_and_hash_reader_prefers_authoritative_flat
         },
     }
     assert (
-        _read_farm_cooldown_value(
+        read_farm_cooldown_value(
             rt_split, FARM_COOLDOWN_NEXT_WAKE_CFG_SIG_KEY, pick_max=False
         )
         == sig_custom
@@ -700,10 +700,10 @@ async def test_farm_atomic_replant_enter_failure_returns_degraded_and_preempt_do
     assert preempt_draft.status is TaskOutcomeStatus.PREEMPTED
     assert preempt_draft.daily_commit_fn is None
     assert (
-        _read_farm_cooldown_value(tctx.runtime_state, FARM_COOLDOWN_NEXT_MATURE_AT_KEY)
+        read_farm_cooldown_value(tctx.runtime_state, FARM_COOLDOWN_NEXT_MATURE_AT_KEY)
         is None
     )
     assert (
-        _read_farm_cooldown_value(tctx.runtime_state, FARM_COOLDOWN_NEXT_WAKE_AT_KEY)
+        read_farm_cooldown_value(tctx.runtime_state, FARM_COOLDOWN_NEXT_WAKE_AT_KEY)
         is None
     )

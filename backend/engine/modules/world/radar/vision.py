@@ -22,21 +22,14 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
+from backend.engine.shared.time_utils import parse_duration_seconds_detail
 from backend.engine.shared.vision_io import (
     WorldOcrLine,
     crop_roi,
     ocr_lines_abs,
 )
-from backend.engine.modules.world.fleet_ocr import parse_fleet_power
-from backend.engine.modules.world.layout import (
-    RADAR_BOTTOM_CARD_OCR_ROI,
-    RADAR_COMPASS_EXCLUSION_ROI,
-    RADAR_LEVEL_PROGRESS_ROI,
-    RADAR_PIN_SCAN_ROI,
-    REFUGEE_DEMAND_DIGIT_DEFAULT_Y,
-    REFUGEE_DEMAND_HEADER_TO_DIGIT_DY,
-    REFUGEE_DEMAND_SLOT_X_BANDS,
-)
+from backend.engine.shared.world_fleet.fleet_ocr import parse_fleet_power
+from backend.engine.shared.world_fleet.overlays import is_reward_overlay
 from backend.vision.ports import CapturedFrame
 from backend.vision.world_safety import (
     RADAR_REFRESH_CENTER_ROI,
@@ -45,6 +38,20 @@ from backend.vision.world_safety import (
     WORLD_POPUP_SCAN_ROI,
     normalize_ocr_text,
 )
+
+# 联盟情报全屏海图与大地图难民弹窗专属 ROI / 点击点（894×1674 基准）
+RADAR_LEVEL_PROGRESS_ROI: tuple[int, int, int, int] = (290, 120, 690, 170)
+RADAR_BOTTOM_CARD_OCR_ROI: tuple[int, int, int, int] = (20, 1325, 874, 1660)
+RADAR_PIN_SCAN_ROI: tuple[int, int, int, int] = (80, 300, 860, 1320)
+RADAR_COMPASS_EXCLUSION_ROI: tuple[int, int, int, int] = (675, 300, 860, 395)
+RADAR_REWARD_DISMISS_PT: tuple[float, float] = (442.0, 1450.0)
+REFUGEE_DEMAND_SLOT_X_BANDS: tuple[tuple[int, int], ...] = (
+    (315, 440),
+    (455, 580),
+    (595, 720),
+)
+REFUGEE_DEMAND_DIGIT_DEFAULT_Y: tuple[int, int] = (470, 515)
+REFUGEE_DEMAND_HEADER_TO_DIGIT_DY: tuple[int, int] = (136, 181)
 
 RADAR_LEVEL_PROGRESS_ROI_NAME = "radar_level_progress"
 RADAR_BOTTOM_CARD_ROI_NAME = "radar_bottom_card"
@@ -101,9 +108,6 @@ _REFUGEE_ICON_OCCUPIED_MIN_RATIO = 0.25
 _RADAR_LEVEL_RE = re.compile(r"情报\s*([0-9]{1,2})\s*级")
 _PROGRESS_SLASH_RE = re.compile(r"(?<!\d)(\d{1,3})\s*[/／]\s*(\d{1,3})(?!\d)")
 _PROGRESS_DIGITS_RE = re.compile(r"(?<!\d)(\d{4,6})(?!\d)")
-_COUNTDOWN_RE = re.compile(
-    r"(?<![0-9])([0-9Oo]{1,2})(?:\s*[:：]\s*([0-9Oo]{2})\s*[:：.\s]\s*|\s+([0-9Oo]{2})\s*[:：]\s*)([0-9Oo]{2})(?![0-9])"
-)
 _KNOWN_PROGRESS_MAXIMA: tuple[int, ...] = (10, 20, 30, 40, 50, 60, 80, 100, 120, 150, 200)
 
 
@@ -289,19 +293,15 @@ def parse_level_progress(text: str) -> LevelProgress | None:
 
 def parse_refresh_countdown_s(text: str) -> int | None:
     """解析海图刷新倒计时（兼容顶部常规与 0 图钉正中横幅 `HH:MM:SS` 及 `O`/`0` 容错）。"""
-    clean = str(text or "").strip()
-    if not clean:
-        return None
-    m = _COUNTDOWN_RE.search(clean)
-    if m is None:
-        return None
-    h = int(m.group(1).replace("O", "0").replace("o", "0"))
-    raw_min = m.group(2) if m.group(2) is not None else m.group(3)
-    minute = int(raw_min.replace("O", "0").replace("o", "0"))
-    sec = int(m.group(4).replace("O", "0").replace("o", "0"))
-    if minute >= 60 or sec >= 60 or h > 24:
-        return None
-    return h * 3600 + minute * 60 + sec
+    parsed, _ = parse_duration_seconds_detail(
+        text,
+        allow_mmss=False,
+        allow_cn_units=False,
+        allow_en_units=False,
+        allow_ocr_letter_digits=True,
+        max_hours=24,
+    )
+    return parsed
 
 
 def classify_radar_title(raw_title: str) -> tuple[RadarEventType, str]:
@@ -622,23 +622,6 @@ def parse_bottom_card(
     )
 
 
-def is_reward_overlay(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
-    """识别领奖 `恭喜获得` 结算遮罩（兼容 Apple Vision `恭喜获锝`/`茄喜获得`/`茄喜获误` 与底部 `点击空白区域关闭`）。"""
-    scan_lines = ocr_lines_abs(ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
-    for ln in scan_lines:
-        compact = ln.compact
-        if "恭喜获" in compact or "恭喜获得" in compact or "喜获得" in compact:
-            return True
-        if "喜获" in compact and ln.center[1] < 460.0:
-            return True
-    footer_lines = ocr_lines_abs(ctx, frame, (180, 1440, 720, 1650), roi_name="modal_footer")
-    return any(
-        kw in ln.compact
-        for ln in footer_lines
-        for kw in ("点击空白区域", "空白区域关闭", "空白区域继续", "点击任意")
-    )
-
-
 def assess_refugee_popup_sufficiency(
     frame_bgr: np.ndarray,
     scan_lines: Sequence[WorldOcrLine | object],
@@ -715,11 +698,19 @@ __all__ = [
     "BottomCardInfo",
     "ICON_BITMAPS",
     "LevelProgress",
+    "RADAR_BOTTOM_CARD_OCR_ROI",
     "RADAR_BOTTOM_CARD_ROI_NAME",
+    "RADAR_COMPASS_EXCLUSION_ROI",
+    "RADAR_LEVEL_PROGRESS_ROI",
     "RADAR_LEVEL_PROGRESS_ROI_NAME",
+    "RADAR_PIN_SCAN_ROI",
     "RADAR_REFRESH_CENTER_ROI_NAME",
     "RADAR_REFRESH_TOP_ROI_NAME",
+    "RADAR_REWARD_DISMISS_PT",
     "RADAR_TITLE_ROI_NAME",
+    "REFUGEE_DEMAND_DIGIT_DEFAULT_Y",
+    "REFUGEE_DEMAND_HEADER_TO_DIGIT_DY",
+    "REFUGEE_DEMAND_SLOT_X_BANDS",
     "RadarEventType",
     "RadarMapScan",
     "RadarPin",

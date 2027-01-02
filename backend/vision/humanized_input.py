@@ -20,7 +20,6 @@ from typing import Literal
 
 from backend.vision.calibration import (
     DEFAULT_CALIBRATION,
-    RADAR_PIN_ZONE_Y_RANGE,
     REF_WIN_H,
     REF_WIN_W,
     SHADOWABLE_BACKGROUND_ZONE,
@@ -30,6 +29,7 @@ from backend.vision.calibration import (
     StrongContextProof,
     VerifiedAnchorProof,
     VisionCalibration,
+    get_strong_context_rule,
     is_valid_verified_anchor_proof,
     redeem_strong_context_proof,
 )
@@ -42,6 +42,7 @@ from backend.vision.ports import (
     OperationInterruptedError,
     RuntimeClock,
 )
+from backend.vision.primitives import sleep_clock_interruptible
 
 
 @dataclass(frozen=True)
@@ -229,10 +230,14 @@ class HumanizedInputDriver:
         )
         if hit is not None:
             return (hit, None)
-        if proof.context_kind == "radar_fullscreen_map":
-            lo, hi = RADAR_PIN_ZONE_Y_RANGE
+        rule = get_strong_context_rule(proof.context_kind)
+        if rule is not None and rule.y_bounds is not None:
+            lo, hi = rule.y_bounds
             if not (lo <= y <= hi):
-                return (None, f"点击落点 y={y:.1f} 超出海图图钉有效区 [{lo:.0f}, {hi:.0f}]")
+                return (
+                    None,
+                    f"点击落点 y={y:.1f} 超出 {proof.context_kind} 有效区 [{lo:.0f}, {hi:.0f}]",
+                )
         return (None, None)
 
     def _is_context_point_safe(
@@ -300,10 +305,8 @@ class HumanizedInputDriver:
 
     def sleep_interruptible(self, duration_s: float) -> float:
         """可切片中断等待（50~100ms 切片）。"""
-        if duration_s <= 0.0:
-            self._raise_if_interrupted()
-            return 0.0
-        return self.clock.sleep_interruptible(
+        return sleep_clock_interruptible(
+            self.clock,
             duration_s,
             interrupt_check=self._check_interrupt,
             slice_s=self.config.wait_slice_s,

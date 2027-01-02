@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 import re
 from typing import Any
 
@@ -28,6 +27,7 @@ from backend.engine.core.contracts import (
     FactScope,
     FinishScope,
     ModuleDescriptor,
+    REAL_STATUS_LABELS,
     TaskDescriptor,
     TaskEligibility,
     TaskEventContribution,
@@ -36,12 +36,11 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.core.fact_store import FACT_HUD_TOP_BAR
+from backend.engine.core.time_window import next_hosting_window_open_ms
+from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.navigation import dismiss_and_withdraw_to_clean_hud
 from backend.engine.shared.time_utils import (
-    SHANGHAI_TZ,
     format_shanghai_day,
-    parse_hhmm_to_minutes as _parse_hhmm_to_minutes,
-)
-from backend.engine.shared.time_utils import (
     format_shanghai_hhmmss,
     live_now_ms,
     parse_duration_seconds,
@@ -50,6 +49,7 @@ from backend.engine.shared.vision_io import (
     RED_BACK_PT,
     SAFE_MODAL_DISMISS_PT,
     capture_frame,
+    match_ui_anchor,
     ocr_roi,
     raise_if_interrupted,
     require_ports,
@@ -79,16 +79,6 @@ COMMAND_CENTER_ENTRY_PT: tuple[float, float] = (447.0, 560.0)
 COMMAND_CENTER_APPOINT_TAB_PT: tuple[float, float] = (320.0, 1480.0)
 COLLECTION_BOTTOM_TAB_PT: tuple[float, float] = (355.0, 1635.0)
 COLLECTION_INFO_BTN_PT: tuple[float, float] = (78.0, 255.0)
-
-REAL_STATUS_LABELS: dict[str, str] = {
-    "running": "巡检运行中",
-    "cooling": "轮间冷却中",
-    "yielding": "人工退让中",
-    "paused": "手动暂停中",
-    "resting": "托管休息中",
-    "error": "安全熔断停机",
-    "stopped": "已停止托管",
-}
 
 COOLDOWN_TIER_LABELS: dict[str, str] = {
     "quiescent": "队列静止休眠 (5~10分钟)",
@@ -128,45 +118,6 @@ def parse_reduction_bonus_lines(lines: list[OcrLine]) -> tuple[int, float]:
     return fixed_secs, round(speed_bonus_pct, 4)
 
 
-def next_hosting_window_open_ms(hosting_time: str, now_ms: int) -> int | None:
-    """按 Asia/Shanghai 计算 `basic.hostingTime` 下一次窗口开启时刻（毫秒时间戳）。"""
-    cleaned = (hosting_time or "").strip()
-    if not cleaned:
-        return None
-
-    valid_segments: list[tuple[int, int]] = []
-    for raw_seg in cleaned.split(","):
-        seg = raw_seg.strip()
-        if not seg or "-" not in seg:
-            continue
-        left, right = seg.split("-", 1)
-        start_min = _parse_hhmm_to_minutes(left, allow_24=False)
-        end_min = _parse_hhmm_to_minutes(right, allow_24=True)
-        if start_min is None or end_min is None:
-            continue
-        if start_min == end_min:
-            return None
-        valid_segments.append((start_min, end_min))
-
-    if not valid_segments:
-        return None
-
-    dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
-    day_start = dt.replace(hour=0, minute=0, second=0, microsecond=0)
-    candidates: list[int] = []
-    for day_offset in (0, 1):
-        base = day_start + timedelta(days=day_offset)
-        for start_min, _end_min in valid_segments:
-            cand_dt = base + timedelta(minutes=start_min)
-            cand_ms = int(cand_dt.timestamp() * 1000)
-            if cand_ms > now_ms:
-                candidates.append(cand_ms)
-
-    if not candidates:
-        return None
-    return min(candidates)
-
-
 def _status_chip_color(run_status: str) -> str:
     if run_status == "running":
         return "green"
@@ -204,30 +155,6 @@ def _has_reduction_panel_semantics(lines: list[OcrLine]) -> bool:
         if any(kw in txt for kw in _REDUCTION_SEMANTIC_KEYWORDS):
             return True
     return False
-
-
-def _click_with_tuning(
-    ctx: TaskExecutionContext | CycleContext,
-    x: float,
-    y: float,
-    *,
-    label: str,
-    safe_radius_px: float | None = None,
-    settle_s: float | None = None,
-) -> None:
-    resolved_settle = (
-        float(ctx.tuning.post_click_settle_s)
-        if settle_s is None
-        else float(settle_s)
-    )
-    safe_click(
-        ctx,  # type: ignore[arg-type]
-        x,
-        y,
-        label=label,
-        safe_radius_px=safe_radius_px,
-        settle_s=resolved_settle,
-    )
 
 
 def _resolve_top_bar_from_ctx(ctx: TaskExecutionContext | CycleContext) -> TopBarObservation:
@@ -280,12 +207,6 @@ def _sync_calibration_outputs(
     )
     ctx.set_output("island.basic", stage0_out)
     ctx.set_output("island.basic:calibration", calibration)
-
-    legacy = ctx.as_legacy_cycle_context()
-    if legacy is not None:
-        legacy.day_key = day_key
-        if daily_ledger is not None:
-            legacy.daily_ledger = dict(daily_ledger)
 
 
 class IslandBasicCalibrationTask(BaseAutonomousTask):
@@ -364,13 +285,13 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
             )
 
         ports = require_ports(ctx)
-        _click_with_tuning(
+        safe_click(
             ctx,
             COMMAND_CENTER_ENTRY_PT[0],
             COMMAND_CENTER_ENTRY_PT[1],
             label="stage0:open_command_center",
         )
-        _click_with_tuning(
+        safe_click(
             ctx,
             COMMAND_CENTER_APPOINT_TAB_PT[0],
             COMMAND_CENTER_APPOINT_TAB_PT[1],
@@ -485,7 +406,7 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
 
         # 1. 解析进场已验真的指挥中心委任 OCR 并关闭指挥中心
         cmd_secs, cmd_speed = parse_reduction_bonus_lines(self._pending_cmd_lines)
-        _click_with_tuning(
+        safe_click(
             ctx,
             RED_BACK_PT[0],
             RED_BACK_PT[1],
@@ -493,13 +414,13 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
         )
 
         # 2. 进入藏品 -> [i] 并执行正交界面验真与 OCR 采样
-        _click_with_tuning(
+        safe_click(
             ctx,
             COLLECTION_BOTTOM_TAB_PT[0],
             COLLECTION_BOTTOM_TAB_PT[1],
             label="stage0:open_collection_tab",
         )
-        _click_with_tuning(
+        safe_click(
             ctx,
             COLLECTION_INFO_BTN_PT[0],
             COLLECTION_INFO_BTN_PT[1],
@@ -550,13 +471,13 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
             )
 
         coll_secs, coll_speed = parse_reduction_bonus_lines(coll_lines)
-        _click_with_tuning(
+        safe_click(
             ctx,
             SAFE_MODAL_DISMISS_PT[0],
             SAFE_MODAL_DISMISS_PT[1],
             label="stage0:dismiss_collection_info",
         )
-        _click_with_tuning(
+        safe_click(
             ctx,
             RED_BACK_PT[0],
             RED_BACK_PT[1],
@@ -673,31 +594,19 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        ports = require_ports(ctx)
-        for step in range(3):
-            raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            if ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud:
-                return
-            try:
-                back_match = ports.vision.match_ui_anchor(frame.frame_bgr, "red_back_btn")
-                has_red_back = bool(back_match.matched)
-            except KeyError:
-                has_red_back = False
-            if has_red_back:
-                _click_with_tuning(
-                    ctx,
-                    RED_BACK_PT[0],
-                    RED_BACK_PT[1],
-                    label=f"stage0:withdraw_red_back_{step}",
-                )
-            else:
-                _click_with_tuning(
-                    ctx,
-                    SAFE_MODAL_DISMISS_PT[0],
-                    SAFE_MODAL_DISMISS_PT[1],
-                    label=f"stage0:withdraw_dismiss_modal_{step}",
-                )
+        require_ports(ctx)
+        dismiss_and_withdraw_to_clean_hud(
+            ctx,
+            label_prefix="stage0:withdraw",
+            dismiss_pt=SAFE_MODAL_DISMISS_PT,
+            back_pt=RED_BACK_PT,
+            max_steps=3,
+            safe_radius_px=None,
+            back_label_suffix="red_back",
+            dismiss_label_suffix="dismiss_modal",
+            has_red_back_fn=lambda f: match_ui_anchor(ctx, f, "red_back_btn"),
+            verify_final_frame=False,
+        )
 
 
 class IslandBasicModule(BaseGameplayModule):
@@ -728,6 +637,23 @@ class IslandBasicModule(BaseGameplayModule):
 
     def fact_providers(self) -> tuple[HudBaselineFactProvider, ...]:
         return (HudBaselineFactProvider(),)
+
+    def build_role_card_contribution(self, ctx: CycleContext) -> dict[str, Any]:
+        tb = None
+        if ctx.fact_store is not None and hasattr(ctx.fact_store, "get_value"):
+            tb = ctx.fact_store.get_value(FACT_HUD_TOP_BAR)
+        if tb is None:
+            basic_out = ctx.get_module_output("island.basic")
+            if basic_out is not None and hasattr(basic_out, "top_bar"):
+                tb = getattr(basic_out, "top_bar", None)
+        if tb is None:
+            tb = ctx.get_module_output(FACT_HUD_TOP_BAR)
+        return {
+            "level": int(tb.level) if (tb is not None and tb.level is not None) else 0,
+            "powerText": (tb.power_text if (tb and tb.power_text) else "--"),
+            "diamondText": (tb.diamond_text if (tb and tb.diamond_text) else "--"),
+            "goldText": (tb.gold_text if (tb and tb.gold_text) else "--"),
+        }
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()
@@ -877,22 +803,20 @@ class IslandBasicModule(BaseGameplayModule):
             if kickoff_resume_at_ms is not None
             else _SUBSTATE_TITLES.get(run_status, "真实视觉执行引擎已就绪")
         )
-        return CardContribution(
-            card_name="登录与连接",
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            timeline=True,
-            header_stats=header_stats,
-            kv_list=kv_list,
-            latest={
-                "ts": now_ms,
-                "status": latest_status,
-                "title": latest_title,
-                "desc": (
+        return (
+            CardBuilder("登录与连接", module_id=self.descriptor.module_id, updated_at=now_ms)
+            .with_timeline(True)
+            .set_header_stats(header_stats)
+            .set_kv_list(kv_list)
+            .latest(
+                latest_status,
+                latest_title,
+                (
                     f"绑定窗口：{ctx.window_title or '未指定窗口'} · "
                     f"配置修订 #v{ctx.config_revision} · {wake_desc}"
                 ),
-            },
+            )
+            .build()
         )
 
 

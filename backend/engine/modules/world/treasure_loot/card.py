@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
 from backend.engine.shared.card_builder import CardBuilder
+from backend.engine.shared.module_state import read_module_cooldown_ms
 from backend.engine.shared.time_utils import format_shanghai_hhmmss
 from backend.engine.modules.world.treasure_loot.vision import (
     LOOT_COOLDOWN_KEY,
@@ -29,17 +30,7 @@ def build_treasure_loot_card(
     raw_snap = ctx.runtime_state.get(LOOT_RUNTIME_SNAPSHOT_KEY)
     snap = dict(raw_snap) if isinstance(raw_snap, Mapping) else {}
 
-    cooldowns = ctx.runtime_state.get("cooldowns")
-    stored_due_raw = (
-        cooldowns.get(f"{module_id}:{LOOT_COOLDOWN_KEY}")
-        if isinstance(cooldowns, Mapping)
-        else None
-    )
-    stored_due_ms = (
-        int(stored_due_raw)
-        if isinstance(stored_due_raw, (int, float)) and not isinstance(stored_due_raw, bool)
-        else None
-    )
+    stored_due_ms = read_module_cooldown_ms(ctx.runtime_state, module_id, LOOT_COOLDOWN_KEY)
     next_due_ms = (
         result.next_due_at_ms
         if (result is not None and result.next_due_at_ms is not None)

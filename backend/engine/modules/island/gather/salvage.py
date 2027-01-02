@@ -165,7 +165,7 @@ class IslandSalvageModule(BaseActiveGatherModule):
             display_name="拾荒主动补采",
             role=TaskRole.GATHERER,
             default_tier=PriorityTier.P3,
-            default_order=100,
+            default_order=70,
             finish_scope=FinishScope.CYCLE,
             supplies_categories=("gatherable",),
             gather_method="拾荒",

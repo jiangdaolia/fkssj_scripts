@@ -19,7 +19,6 @@ from backend.engine.shared.modals import (
     CONGRATS_TITLE_ROI as TRADE_CONGRATS_TITLE_ROI,
     SHORTAGE_LIST_ROI as TRADE_SHORTAGE_LIST_ROI,
     SHORTAGE_TRAD_TO_SIMP,
-    close_shortage_modal_verified as _shared_close_shortage_modal_verified,
     dismiss_congrats_modal_if_present as _shared_dismiss_congrats_modal_if_present,
     is_congrats_modal as _shared_is_congrats_modal,
     is_shortage_modal_open as _is_shortage_modal_open,
@@ -27,7 +26,6 @@ from backend.engine.shared.modals import (
     save_unknown_item_crop_best_effort as _save_unknown_item_crop_best_effort,
 )
 from backend.engine.shared.time_utils import parse_duration_seconds
-from backend.engine.shared.modals import dismiss_shortage_modal_if_present
 from backend.engine.shared.vision_io import (
     ocr_roi,
     post_click_settle_s as _settle_s,
@@ -151,11 +149,22 @@ def has_trade_port_go_badge(hud_frame_bgr: np.ndarray) -> bool:
     return green_pixel_ratio(roi) >= TRADE_PORT_GO_BADGE_GREEN_THRESHOLD
 
 
+CARGO_SHIP_DEPART_SETTLE_S_PARAM: str = "island.cargo.ship_depart_settle_s"
+DEFAULT_SHIP_DEPART_SETTLE_S: float = 2.0
+
+
 def _ship_depart_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
+    getter = getattr(ctx, "get_module_param", None)
+    if callable(getter):
+        val = getter(CARGO_SHIP_DEPART_SETTLE_S_PARAM)
+        if val is not None:
+            return max(0.0, float(val))
     tuning = getattr(ctx, "tuning", None)
-    if tuning is not None:
-        return max(0.0, float(tuning.ship_depart_settle_s))
-    return max(0.0, float(getattr(ctx, "ship_depart_settle_s", 0.0)))
+    if tuning is not None and hasattr(tuning, "ship_depart_settle_s"):
+        return max(0.0, float(getattr(tuning, "ship_depart_settle_s")))
+    if hasattr(ctx, "ship_depart_settle_s"):
+        return max(0.0, float(getattr(ctx, "ship_depart_settle_s")))
+    return DEFAULT_SHIP_DEPART_SETTLE_S
 
 
 def _load_all_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
@@ -164,24 +173,6 @@ def _load_all_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
     if wait_s <= 0.0:
         return 0.0
     return max(wait_s, 1.2)
-
-
-def _close_shortage_modal_verified(
-    ctx: TaskExecutionContext | CycleContext,
-    frame: CapturedFrame,
-    *,
-    label: str = "task:trade:shortage_modal_close",
-) -> bool:
-    return _shared_close_shortage_modal_verified(ctx, frame, label=label)
-
-
-def _dismiss_shortage_modal(
-    ctx: TaskExecutionContext | CycleContext,
-    frame: CapturedFrame,
-    *,
-    label: str = "task:trade:shortage_modal_close",
-) -> bool:
-    return dismiss_shortage_modal_if_present(ctx, frame, label=label)
 
 
 def _is_congrats_modal(
@@ -324,9 +315,7 @@ __all__ = [
     "TRADE_PORT_TITLE_ROI",
     "TRADE_SHORTAGE_LIST_ROI",
     "_classify_berth_state",
-    "_close_shortage_modal_verified",
     "_dismiss_congrats_modal_if_present",
-    "_dismiss_shortage_modal",
     "_is_congrats_modal",
     "_is_shortage_modal_open",
     "_is_trade_enabled",
@@ -335,6 +324,8 @@ __all__ = [
     "_parse_trade_crate_card",
     "_resolve_daily_load_limit",
     "_save_unknown_item_crop_best_effort",
+    "CARGO_SHIP_DEPART_SETTLE_S_PARAM",
+    "DEFAULT_SHIP_DEPART_SETTLE_S",
     "_ship_depart_settle_s",
     "count_checked_crates",
     "has_trade_port_go_badge",

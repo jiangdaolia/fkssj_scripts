@@ -43,8 +43,8 @@ from backend.engine.modules.island.factory import (
     FACTORY_RECIPE_ROW_Y2S,
     FactoryProduceTask,
     IslandFactoryModule,
-    _observed_queue_occupied_fac,
-    _try_click_produce_once_fac,
+    observed_queue_occupied_fac,
+    try_click_produce_once_fac,
     extract_degreened_recipe_template,
     identify_queue_slots_self_referenced,
     ordered_recipes_for_building,
@@ -255,10 +255,10 @@ def test_observed_queue_occupied_and_repeat_long_queue_skip_redundant_ocr_on_liv
 
     harness.ctx.ports.vision.ocr_roi = _spy_ocr  # type: ignore[method-assign]
 
-    assert _observed_queue_occupied_fac(harness.ctx, frames_out[0]) == 1
+    assert observed_queue_occupied_fac(harness.ctx, frames_out[0]) == 1
     assert ocr_calls == []
 
-    outcome, obs_inst, ev = _try_click_produce_once_fac(
+    outcome, obs_inst, ev = try_click_produce_once_fac(
         harness.ctx,
         official_name="建材厂",
         node=DEFAULT_RECIPE_CATALOG["电线"],
@@ -342,12 +342,12 @@ def test_produce_warm_pass_through_skips_slot1_drain_and_uses_fine_tail_drain() 
         },
         last_full_calibration_ms=now_ms - 60_000,
     )
-    harness.ctx.factory_progress_state = AccountFactoryProgressState(
+    harness.ctx.set_module_service("island.factory.progress_state", AccountFactoryProgressState(
         account_id=harness.ctx.account_id,
         daily=daily,
         dynamic=dyn,
         permanent=FactoryPermanentCalibration(permanent_instant_items={"淡水", "木板"}),
-    )
+    ))
 
     clock = harness.bundle.clock
     equip_frame = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(72, 72, 72))
@@ -880,7 +880,7 @@ def test_seed_factory_direct_entry_miss_is_memoized_and_consecutive_same_seed_sk
     """验证：(1) 选种厂直达坐标失配一次后记忆跳过，二次进入直走起始厂；(2) 连排同种种子跳过重复 select_recipe，且空队优先秒产种子。"""
     from backend.engine.modules.island.factory import (
         FACTORY_TITLE_ROI,
-        _DIRECT_ENTRY_MISSED_KEYS,
+        DIRECT_ENTRY_MISSED_KEYS,
         enter_factory_ring_to_building,
         execute_seed_factory_three_tier_plan,
     )
@@ -888,7 +888,7 @@ def test_seed_factory_direct_entry_miss_is_memoized_and_consecutive_same_seed_sk
 
     SEED_FACTORY_DIRECT_PT = (620.0, 1080.0)
 
-    _DIRECT_ENTRY_MISSED_KEYS.clear()
+    DIRECT_ENTRY_MISSED_KEYS.clear()
     tpl_store = VisionTemplateStore()
     hud_img = synthesize_clean_hud_frame(tpl_store)
     fac_img = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(72, 72, 72))
@@ -951,13 +951,13 @@ def test_seed_factory_direct_entry_miss_is_memoized_and_consecutive_same_seed_sk
     t2_labels = [c.label for c in harness.bundle.raw_input.clicks[clicks_before_t2:]]
     assert "t2:open_direct_building" not in t2_labels
     assert "t2:open_start_factory" in t2_labels
-    _DIRECT_ENTRY_MISSED_KEYS.clear()
+    DIRECT_ENTRY_MISSED_KEYS.clear()
 
     # 测试 (2)：连续排产土豆种子×2 + 空队优先秒产小麦种子×2（already_selected 复用）
     from backend.engine.modules.island.factory import seed_factory as fac_seed_mod
 
     produce_trace: list[tuple[str, bool, bool]] = []
-    orig_try = fac_seed_mod._try_click_produce_once_fac
+    orig_try = fac_seed_mod.try_click_produce_once_fac
 
     def _fake_try(ctx: Any, *, official_name: str, node: Any, is_instant_mode: bool, already_selected: bool = False, **kw: Any):
         _ = (ctx, official_name, kw)
@@ -972,7 +972,7 @@ def test_seed_factory_direct_entry_miss_is_memoized_and_consecutive_same_seed_sk
         )
         return ("crafted_instant" if is_instant_mode else "queued_long"), is_instant_mode, ev
 
-    fac_seed_mod._try_click_produce_once_fac = _fake_try  # type: ignore[assignment]
+    fac_seed_mod.try_click_produce_once_fac = _fake_try  # type: ignore[assignment]
     try:
         plan = SeedFactoryPlan(
             entries=(
@@ -994,7 +994,7 @@ def test_seed_factory_direct_entry_miss_is_memoized_and_consecutive_same_seed_sk
             initial_selected_item="小麦种子",
         )
     finally:
-        fac_seed_mod._try_click_produce_once_fac = orig_try  # type: ignore[assignment]
+        fac_seed_mod.try_click_produce_once_fac = orig_try  # type: ignore[assignment]
 
     # 空队时先执行秒产小麦种子×2（不占 6 槽，且首下命中 initial_selected_item 复用选中），再执行土豆种子×2（第 2 下 already_selected=True）
     assert produce_trace == [

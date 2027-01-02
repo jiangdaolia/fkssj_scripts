@@ -241,7 +241,9 @@ def test_dispatch_sort_key_rewarded_ad_same_tier_rotation() -> None:
 
 
 def test_city_war_exclusive_window_suppresses_non_city_war_and_preempts_p0() -> None:
-    """城战独占窗（19:58–21:00）压制所有非 `cityWar.*` 候选任务，并强制让权正在运行的 P0 非城战任务。"""
+    """独占时间窗模块契约（以城战 19:58–21:00 为例）压制所有非归属候选任务，并强制让权正在运行的 P0 非归属任务。"""
+    from backend.engine.modules.city_war.task import CityWarModule
+
     t_p0_other = TaskDescriptor(
         task_id="world.other:loot",
         display_name="非城战P0",
@@ -250,14 +252,8 @@ def test_city_war_exclusive_window_suppresses_non_city_war_and_preempts_p0() -> 
         default_order=10,
         preemptible=True,
     )
-    t_city_war = TaskDescriptor(
-        task_id="cityWar.core:battle",
-        display_name="联盟城战",
-        role=TaskRole.STANDALONE,
-        default_tier=PriorityTier.P0,
-        default_order=20,
-    )
-    reg = _make_registry(t_p0_other, t_city_war)
+    reg = _make_registry(t_p0_other)
+    reg.register(CityWarModule())
     slots = _make_slots(reg)
     policy = PriorityPreemptionPolicy(registry=reg)
     policy.refresh_priorities({"world": {"cityWar": {"enabled": True, "online": True}}})
@@ -265,12 +261,13 @@ def test_city_war_exclusive_window_suppresses_non_city_war_and_preempts_p0() -> 
     in_window_ms = _shanghai_ms(2026, 6, 1, 20, 15)
     after_window_ms = _shanghai_ms(2026, 6, 1, 21, 0)
 
-    assert policy.is_suppressed_by_city_war("world.other:loot", in_window_ms) is True
-    assert policy.is_suppressed_by_city_war("cityWar.core:battle", in_window_ms) is False
-    assert policy.is_suppressed_by_city_war("world.other:loot", after_window_ms) is False
+    assert policy.is_suppressed_by_exclusive_window("world.other:loot", in_window_ms) is True
+    assert policy.is_suppressed_by_exclusive_window("cityWar.core:battle", in_window_ms) is False
+    assert policy.is_suppressed_by_exclusive_window("world.other:loot", after_window_ms) is False
 
     ready_in = policy.select_ready_schedulable_slots(slots, in_window_ms)
-    assert [s.descriptor.task_id for s in ready_in] == ["cityWar.core:battle"]
+    assert "world.other:loot" not in [s.descriptor.task_id for s in ready_in]
+    assert "cityWar.core:battle" in [s.descriptor.task_id for s in ready_in]
 
     running = slots["world.other:loot"]
     running.is_running = True

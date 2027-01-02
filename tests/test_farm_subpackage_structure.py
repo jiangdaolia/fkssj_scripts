@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import ast
-from pathlib import Path
 
 import pytest
 
@@ -19,8 +18,11 @@ from backend.engine.pipeline_types import FarmHarvestSnapshot, FarmPlantingRecor
 from backend.schema.assets import load_static_asset_bundle
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
-    find_graph_cycles,
+    analyze_subpackage_dag,
+    find_prefix_import_violations,
+    find_subpackage_private_import_violations,
     has_retired_python_source,
+    load_flat_subpackage_sources,
 )
 from tests.helpers.task_contract_matrix import build_contract_offline_context
 
@@ -35,6 +37,7 @@ EXPECTED_LAYER_RANKS: dict[str, int] = {
     "grid": 2,
     "wakeup": 3,
     "navigation": 4,
+    "harvest_entry": 5,
     "harvest_legacy": 5,
     "replant_plan": 5,
     "harvest": 6,
@@ -47,52 +50,6 @@ EXPECTED_LAYER_RANKS: dict[str, int] = {
 # 单文件与单函数行数护栏（原 farm.py 5,846 行、_execute_lattice_harvest 961 行、_execute_replant_phase 1,000 行）
 MAX_FARM_FILE_LINES = 1300
 MAX_FARM_FUNCTION_LINES = 260
-
-
-def _iter_farm_internal_imports(
-    py_path: Path,
-) -> list[tuple[int, str, str, bool]]:
-    """返回 `(lineno, target_submodule, imported_name, is_function_local)` 列表。"""
-    src = py_path.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=str(py_path))
-    results: list[tuple[int, str, str, bool]] = []
-
-    def _visit(node: ast.AST, *, in_func: bool) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for child in ast.iter_child_nodes(node):
-                _visit(child, in_func=True)
-            return
-        if isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if node.level == 1:
-                if mod:
-                    target = mod.split(".")[0]
-                    for alias in node.names:
-                        results.append((node.lineno, target, alias.name, in_func))
-                else:
-                    for alias in node.names:
-                        results.append((node.lineno, alias.name, "*", in_func))
-            elif mod == "backend.engine.modules.island.farm":
-                for alias in node.names:
-                    results.append((node.lineno, "__init__", alias.name, in_func))
-            elif mod.startswith("backend.engine.modules.island.farm."):
-                target = mod.removeprefix("backend.engine.modules.island.farm.").split(".")[0]
-                for alias in node.names:
-                    results.append((node.lineno, target, alias.name, in_func))
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "backend.engine.modules.island.farm":
-                    results.append((node.lineno, "__init__", "*", in_func))
-                elif alias.name.startswith("backend.engine.modules.island.farm."):
-                    target = alias.name.removeprefix(
-                        "backend.engine.modules.island.farm."
-                    ).split(".")[0]
-                    results.append((node.lineno, target, "*", in_func))
-        for child in ast.iter_child_nodes(node):
-            _visit(child, in_func=in_func)
-
-    _visit(tree, in_func=False)
-    return results
 
 
 # ---------------------------------------------------------------------------
@@ -115,41 +72,71 @@ def test_farm_legacy_monolith_and_flat_helpers_deleted() -> None:
 def test_farm_subpackage_strict_unidirectional_dag_and_zero_lazy_reverse_imports() -> None:
     """AST 守护：`island/farm/` 内部严格单向无环（低层不导入高层），且零函数内延迟反向导入。"""
     assert FARM_PKG_DIR.is_dir()
-    py_files = sorted(FARM_PKG_DIR.glob("*.py"))
-    assert len(py_files) >= len(EXPECTED_LAYER_RANKS)
+    sources = load_flat_subpackage_sources(FARM_PKG_DIR)
+    assert len(sources) >= len(EXPECTED_LAYER_RANKS)
+    unregistered = sorted(set(sources.keys()) - set(EXPECTED_LAYER_RANKS.keys()))
+    assert not unregistered, (
+        f"新增子包文件须显式登记分层拓扑序 EXPECTED_LAYER_RANKS: {unregistered}"
+    )
 
-    layer_violations: list[str] = []
-    lazy_violations: list[str] = []
-    graph: dict[str, set[str]] = {}
-
-    for py_path in py_files:
-        src_mod = py_path.stem
-        assert src_mod in EXPECTED_LAYER_RANKS, (
-            f"新增子包文件 {py_path.name} 须显式登记分层拓扑序 EXPECTED_LAYER_RANKS"
-        )
-        src_rank = EXPECTED_LAYER_RANKS[src_mod]
-        deps = graph.setdefault(src_mod, set())
-
-        for lineno, target_mod, sym, is_func_local in _iter_farm_internal_imports(py_path):
-            if is_func_local:
-                lazy_violations.append(
-                    f"{py_path.name}:{lineno}: 禁止函数内延迟导入子包模块 {target_mod}.{sym}"
-                )
-            if target_mod not in EXPECTED_LAYER_RANKS:
-                continue
-            deps.add(target_mod)
-            dst_rank = EXPECTED_LAYER_RANKS[target_mod]
-            if dst_rank >= src_rank:
-                layer_violations.append(
-                    f"{py_path.name}:{lineno} (rank {src_rank}) -> {target_mod}.{sym} (rank {dst_rank})"
-                )
-
+    cycles, layer_violations, lazy_violations = analyze_subpackage_dag(
+        "backend.engine.modules.island.farm",
+        sources,
+        EXPECTED_LAYER_RANKS,
+        short_names=True,
+        forbid_init_reverse_import=True,
+        allow_class_scope_imports=True,
+    )
     assert lazy_violations == [], "island/farm/ 存在函数内延迟子包导入：\n" + "\n".join(lazy_violations)
     assert layer_violations == [], "island/farm/ 违反单向分层拓扑序：\n" + "\n".join(layer_violations)
-
-    # 额外独立图环检测（DFS 三色法），确保无任何隐性环
-    cycles = find_graph_cycles(graph)
     assert cycles == [], f"island/farm/ 存在循环依赖: {cycles}"
+
+
+def test_farm_subpackage_zero_cross_file_private_imports() -> None:
+    """AST 守护：`island/farm/` 子包内部零跨文件私有符号/私有子模块导入。"""
+    assert FARM_PKG_DIR.is_dir()
+    sources = load_flat_subpackage_sources(FARM_PKG_DIR)
+    private_violations = find_subpackage_private_import_violations(
+        "backend.engine.modules.island.farm",
+        sources,
+        short_names=True,
+    )
+    assert private_violations == [], (
+        "island/farm/ 存在跨文件私有符号导入（包内协作契约应转为公开命名）：\n"
+        + "\n".join(private_violations)
+    )
+
+
+def test_farm_harvest_legacy_contains_only_fallback_logic() -> None:
+    """AST 守护：`farm/harvest_legacy.py` 仅保留旧面板回退逻辑，主线共享函数归属 `harvest_entry.py` 且 `harvest.py` 不依赖 `harvest_legacy`。"""
+    legacy_path = FARM_PKG_DIR / "harvest_legacy.py"
+    legacy_tree = ast.parse(legacy_path.read_text(encoding="utf-8"), filename=str(legacy_path))
+    defined_names = {
+        node.name
+        for node in legacy_tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    misplaced = sorted(
+        defined_names
+        & {
+            "collect_ledger_growing_yield",
+            "enter_farm_harvest",
+            "build_skip_gate_harvest_draft",
+        }
+    )
+    assert misplaced == [], f"farm/harvest_legacy.py 不得混放主线共享函数: {misplaced}"
+
+    harvest_path = FARM_PKG_DIR / "harvest.py"
+    harvest_legacy_hits = find_prefix_import_violations(
+        harvest_path.read_text(encoding="utf-8"),
+        module_name="backend.engine.modules.island.farm.harvest",
+        forbidden_prefixes=("backend.engine.modules.island.farm.harvest_legacy",),
+        is_package_init=False,
+        filename="harvest.py",
+    )
+    assert harvest_legacy_hits == [], (
+        f"主线 farm/harvest.py 不得反向导入 harvest_legacy.py: {harvest_legacy_hits}"
+    )
 
 
 def test_farm_subpackage_no_monolithic_functions() -> None:
@@ -193,7 +180,7 @@ def test_farm_public_package_facade_backwards_compatible() -> None:
     assert callable(card.build_farm_card)
     assert callable(demand.compute_farm_crop_demands_from_table)
     assert callable(grid.walk_lattice_empty_plots)
-    assert callable(navigation._enter_farm_panel_common)
+    assert callable(navigation.enter_farm_panel_common)
     assert callable(harvest.execute_lattice_harvest)
     assert callable(replant.execute_replant_phase)
 

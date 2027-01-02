@@ -14,11 +14,15 @@ from backend.engine.core.context import TaskExecutionContext
 from backend.engine.assembly import build_default_fact_store
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.modules.island._floater_patrol import (
-    _PatrolClickConfig,
-    _attempt_single_target_click,
-    _handle_non_hud_overlay_after_click,
-    _safe_retreat_to_clean_hud,
+from backend.engine.modules.island.floater.geometry import (
+    PatrolClickConfig as _PatrolClickConfig,
+)
+from backend.engine.modules.island.floater.overlay import (
+    handle_non_hud_overlay_after_click as _handle_non_hud_overlay_after_click,
+    safe_retreat_to_clean_hud as _safe_retreat_to_clean_hud,
+)
+from backend.engine.modules.island.floater.patrol import (
+    attempt_single_target_click as _attempt_single_target_click,
 )
 from backend.engine.modules.island.floater import IslandFloaterModule
 from backend.engine.protocol import EngineSink

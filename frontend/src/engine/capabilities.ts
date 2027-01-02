@@ -8,7 +8,16 @@ import type {
   TabCapabilityAggregateStatus,
   TabCapabilitySummary,
 } from '../types/desiredConfig'
+import type { WorldSectionDefinition } from '../types/logDrawer'
+import { readLocalStorageItem, writeLocalStorageItem } from '../utils/shared'
 import { SCHEMA_TABS } from './schemaEngine'
+
+interface ZeroDiamondRedlineSpec {
+  exactPaths: readonly string[]
+  suffixes: readonly string[]
+  substrings: readonly string[]
+  caseInsensitiveSubstrings: readonly string[]
+}
 
 interface CapabilitiesAssetSchema {
   schemaVersion: number
@@ -19,6 +28,15 @@ interface CapabilitiesAssetSchema {
   aliasToCanonical: Record<string, string>
   compositeSections: Record<string, readonly string[]>
   compositeLogCards: Record<string, readonly string[]>
+  defaultLogCardOrder: readonly string[]
+  cardShortLabels: Record<string, string>
+  logCardDisplayAliases: Record<string, string>
+  excludedLegacyCardNames: readonly string[]
+  worldSections: readonly WorldSectionDefinition[]
+  demandSourceLabels: Record<string, string>
+  taskToLogCard: Record<string, string>
+  taskPrefixToLogCard: Record<string, string>
+  zeroDiamondRedline: ZeroDiamondRedlineSpec
 }
 
 const CAPABILITIES_ASSET = rawCapabilities as CapabilitiesAssetSchema
@@ -31,6 +49,33 @@ const COMPOSITE_SECTION_MODULES: Record<string, readonly string[]> =
   CAPABILITIES_ASSET.compositeSections
 const COMPOSITE_LOG_CARD_MODULES: Record<string, readonly string[]> =
   CAPABILITIES_ASSET.compositeLogCards
+
+export const DEFAULT_LOG_CARD_MODULES: readonly string[] = CAPABILITIES_ASSET.defaultLogCardOrder
+export const CAPSULE_SHORT_LABELS: Readonly<Record<string, string>> =
+  CAPABILITIES_ASSET.cardShortLabels
+export const LOG_CARD_DISPLAY_ALIASES: Readonly<Record<string, string>> =
+  CAPABILITIES_ASSET.logCardDisplayAliases
+export const EXCLUDED_LEGACY_CARD_NAMES: ReadonlySet<string> = new Set(
+  CAPABILITIES_ASSET.excludedLegacyCardNames
+)
+export const WORLD_SECTION_DEFINITIONS: readonly WorldSectionDefinition[] =
+  CAPABILITIES_ASSET.worldSections
+export const DEMAND_SOURCE_LABELS: Readonly<Record<string, string>> =
+  CAPABILITIES_ASSET.demandSourceLabels
+export const TASK_TO_LOG_CARD: Readonly<Record<string, string>> = CAPABILITIES_ASSET.taskToLogCard
+export const TASK_PREFIX_TO_LOG_CARD: ReadonlyArray<readonly [string, string]> = Object.entries(
+  CAPABILITIES_ASSET.taskPrefixToLogCard
+).sort((a, b) => b[0].length - a[0].length || a[0].localeCompare(b[0]))
+
+const ZERO_DIAMOND_REDLINE_EXACT_PATHS = new Set<string>(
+  CAPABILITIES_ASSET.zeroDiamondRedline.exactPaths
+)
+const ZERO_DIAMOND_REDLINE_SUFFIXES: readonly string[] =
+  CAPABILITIES_ASSET.zeroDiamondRedline.suffixes
+const ZERO_DIAMOND_REDLINE_SUBSTRINGS: readonly string[] =
+  CAPABILITIES_ASSET.zeroDiamondRedline.substrings
+const ZERO_DIAMOND_REDLINE_CI_SUBSTRINGS: readonly string[] =
+  CAPABILITIES_ASSET.zeroDiamondRedline.caseInsensitiveSubstrings.map((s) => s.toLowerCase())
 
 const ALL_MODULE_IDS: readonly string[] = Array.from(
   new Set<string>([
@@ -65,25 +110,16 @@ for (const [secKey, mods] of Object.entries(COMPOSITE_SECTION_MODULES)) {
 
 export const ONLY_IMPLEMENTED_STORAGE_KEY = 'fkssj.config.onlyImplemented'
 
-// 零钻石/零付费红线精确路径：仅保留无法由下方简洁模式规则（.rubySweep / .buyTickets / diamond）覆盖的必要项
-const ZERO_DIAMOND_REDLINE_EXACT_PATHS = new Set<string>([
-  // 基地：每日买金、折扣商店
-  'island.dailyGold.enabled',
-  'island.dailyGold.times',
-  'island.discountShop.enabled',
-  'island.discountShop.discounts',
-  'island.discountShop.products',
-  'island.discountShop.dailyTaskOnly',
-  // 世界：周订单补买、贸易加速道具购买
-  'world.weekOrder.buyMissing',
-  'world.trade.buySpeedItem',
-  // 活动：走江踏浪购买能量饮料及上限
-  'activity.riverWaves.buyEnergyDrinks',
-  'activity.riverWaves.buyDailyLimit',
-  // 福利：周转盘与专属转盘付费抽奖
-  'welfare.weekLottery.prize',
-  'welfare.uniqueLottery.prize',
-])
+export function resolveTaskLogCard(taskId: string): string | null {
+  const cleanId = String(taskId || '').trim()
+  if (!cleanId) return null
+  const exact = TASK_TO_LOG_CARD[cleanId]
+  if (exact) return exact
+  for (const [prefix, cardName] of TASK_PREFIX_TO_LOG_CARD) {
+    if (cleanId.startsWith(prefix)) return cardName
+  }
+  return null
+}
 
 function normalizeRealDeclaredStatus(rawVal: string | undefined): CapabilityStatus {
   if (rawVal === 'connected') return 'connected'
@@ -120,12 +156,13 @@ export function isFieldImplementedOrPartial(
 }
 
 export function isZeroDiamondRedlineField(fieldPath: string): boolean {
-  if (ZERO_DIAMOND_REDLINE_EXACT_PATHS.has(fieldPath)) return true
-  return (
-    fieldPath.endsWith('.rubySweep') ||
-    fieldPath.includes('.buyTickets') ||
-    /diamond/i.test(fieldPath)
-  )
+  const cleanPath = String(fieldPath || '').trim()
+  if (!cleanPath) return false
+  if (ZERO_DIAMOND_REDLINE_EXACT_PATHS.has(cleanPath)) return true
+  if (ZERO_DIAMOND_REDLINE_SUFFIXES.some((suffix) => cleanPath.endsWith(suffix))) return true
+  if (ZERO_DIAMOND_REDLINE_SUBSTRINGS.some((sub) => cleanPath.includes(sub))) return true
+  const lowered = cleanPath.toLowerCase()
+  return ZERO_DIAMOND_REDLINE_CI_SUBSTRINGS.some((sub) => lowered.includes(sub))
 }
 
 export function getFieldCapabilityTooltip(fieldPath: string, status: CapabilityStatus): string {
@@ -145,36 +182,14 @@ export function getFieldCapabilityTooltip(fieldPath: string, status: CapabilityS
 export function loadOnlyImplementedFilter(
   storage?: Pick<Storage, 'getItem'> | null
 ): boolean {
-  const store =
-    storage !== undefined
-      ? storage
-      : typeof globalThis.localStorage !== 'undefined'
-        ? globalThis.localStorage
-        : null
-  if (!store) return false
-  try {
-    return store.getItem(ONLY_IMPLEMENTED_STORAGE_KEY) === '1'
-  } catch {
-    return false
-  }
+  return readLocalStorageItem(ONLY_IMPLEMENTED_STORAGE_KEY, storage) === '1'
 }
 
 export function saveOnlyImplementedFilter(
   enabled: boolean,
   storage?: Pick<Storage, 'setItem'> | null
 ): void {
-  const store =
-    storage !== undefined
-      ? storage
-      : typeof globalThis.localStorage !== 'undefined'
-        ? globalThis.localStorage
-        : null
-  if (!store) return
-  try {
-    store.setItem(ONLY_IMPLEMENTED_STORAGE_KEY, enabled ? '1' : '0')
-  } catch {
-    // 忽略测试环境或隐私模式存储限制
-  }
+  writeLocalStorageItem(ONLY_IMPLEMENTED_STORAGE_KEY, enabled ? '1' : '0', storage)
 }
 
 export function deriveAccountCapabilitiesFromModules(
@@ -203,6 +218,14 @@ export function deriveAccountCapabilitiesFromModules(
   for (const modId of ALL_MODULE_IDS) {
     realModules[modId] = normalizedDeclared[modId] ?? defaultRealStatus
     modules[modId] = engineType === 'mock' ? 'mock' : realModules[modId]
+  }
+  if (engineType !== 'mock') {
+    for (const [key, st] of Object.entries(normalizedDeclared)) {
+      if (!(key in modules)) {
+        realModules[key] = st
+        modules[key] = st
+      }
+    }
   }
 
   const explicitPathSet =

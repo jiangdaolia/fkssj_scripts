@@ -20,7 +20,8 @@ from backend.engine.core.contracts import (
     TaskOutcomeStatus,
 )
 from backend.engine.core.fact_store import FactStore
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.scheduler import TaskScheduler
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.battle._league_common import (
@@ -957,11 +958,13 @@ def test_real_engine_league_challenge_wakeup_respects_policy_pause_and_degraded(
     sink = EngineSink(store_db)
     eng_allowed = RealExecutionEngine(
         sink=sink,
-        scheduler_config=RealSchedulerConfig.for_single_module_loop(include_league=True),
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(),
     )
     eng_pure = RealExecutionEngine(
         sink=sink,
-        scheduler_config=RealSchedulerConfig.for_single_module_loop(include_league=False),
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(
+            excluded_module_ids=(LEAGUE_MODULE_ID,)
+        ),
     )
     rt_on = {"cooldowns": {f"{LEAGUE_MODULE_ID}:{LEAGUE_CHALLENGE_COOLDOWN_KEY}": next_morning}}
     ctx_on = CycleContext(

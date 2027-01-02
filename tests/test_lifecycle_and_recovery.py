@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from backend.app import create_app
-from backend.engine.lifecycle import LocalMockEngine
+from backend.engine.mock_engine import MockEngine as LocalMockEngine
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 

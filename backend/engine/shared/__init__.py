@@ -13,7 +13,9 @@ from __future__ import annotations
 from backend.engine.shared import (
     card_builder,
     fulfillment,
+    matrix_panel,
     modals,
+    module_state,
     navigation,
     recruit,
     rewarded_ad,
@@ -21,7 +23,9 @@ from backend.engine.shared import (
     star_up_vision,
     time_utils,
     vision_io,
+    weekly_cultivation,
     weekly_policy,
+    world_fleet,
 )
 from backend.engine.shared.card_builder import CardBuilder
 
@@ -29,7 +33,9 @@ __all__ = [
     "CardBuilder",
     "card_builder",
     "fulfillment",
+    "matrix_panel",
     "modals",
+    "module_state",
     "navigation",
     "recruit",
     "rewarded_ad",
@@ -37,5 +43,7 @@ __all__ = [
     "star_up_vision",
     "time_utils",
     "vision_io",
+    "weekly_cultivation",
     "weekly_policy",
+    "world_fleet",
 ]

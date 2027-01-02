@@ -15,14 +15,14 @@ from backend.engine.modules.island.factory.layout import (
 )
 from backend.engine.modules.island.factory.vision import parse_factory_title
 from backend.engine.modules.island.factory.ledger_sync import (
-    _is_live_rhythm_fac,
-    _post_click_settle_s_fac,
+    is_live_rhythm_fac,
+    post_click_settle_s_fac,
 )
 from backend.engine.modules.island.factory.navigation import (
-    _click_verified_fac,
-    _dismiss_shortage_modal_fac,
-    _recapture_factory_title_once_if_needed_fac,
-    _step_factory_ring_common,
+    click_verified_fac,
+    dismiss_shortage_modal_fac,
+    recapture_factory_title_once_if_needed_fac,
+    step_factory_ring_common,
     choose_shortest_ring_direction,
 )
 from backend.engine.modules.island.factory.stock_scan import (
@@ -56,7 +56,7 @@ def claim_visible_bubble_once(
     )
     if ("可领取" not in claim_text) and ("领取" not in claim_text):
         return frame, False
-    clicked = _click_verified_fac(
+    clicked = click_verified_fac(
         ctx,
         frame,
         anchor_name="factory_claimable",
@@ -71,7 +71,7 @@ def claim_visible_bubble_once(
     return capture_frame(ctx), True  # type: ignore[arg-type]
 
 
-def _claim_visible_bubble_before_leave_fac(
+def claim_visible_bubble_before_leave_fac(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame | None,
     *,
@@ -86,10 +86,10 @@ def _claim_visible_bubble_before_leave_fac(
     if not collect_allowed or frame is None:
         return frame
 
-    base_settle = _post_click_settle_s_fac(ctx)
+    base_settle = post_click_settle_s_fac(ctx)
     settle_s = (
         max(DEFAULT_FACTORY_CLAIM_BUBBLE_SETTLE_S, base_settle)
-        if _is_live_rhythm_fac(ctx)
+        if is_live_rhythm_fac(ctx)
         else base_settle
     )
     updated_frame, _clicked = claim_visible_bubble_once(
@@ -101,7 +101,7 @@ def _claim_visible_bubble_before_leave_fac(
     return updated_frame
 
 
-class _FactoryRingNavigator:
+class FactoryRingNavigator:
     """工厂双向 `< / >` 最短路径环状导航共享封装（去重切厂、收气泡与标题解析）。"""
 
     def __init__(
@@ -115,8 +115,8 @@ class _FactoryRingNavigator:
         loop_direction: str,
         proj: SchedulingProjection,
         ring_order: Sequence[str] = (),
-        on_after_claim: Callable[["_FactoryRingNavigator"], None] | None = None,
-        on_pass_building: Callable[["_FactoryRingNavigator"], None] | None = None,
+        on_after_claim: Callable[["FactoryRingNavigator"], None] | None = None,
+        on_pass_building: Callable[["FactoryRingNavigator"], None] | None = None,
     ) -> None:
         self.ctx = ctx
         self.frame: CapturedFrame = initial_frame
@@ -149,7 +149,7 @@ class _FactoryRingNavigator:
         if self.building is None:
             return False
         prev_frame = self.frame
-        updated = _claim_visible_bubble_before_leave_fac(
+        updated = claim_visible_bubble_before_leave_fac(
             self.ctx,
             prev_frame,
             official_name=self.building,
@@ -192,7 +192,7 @@ class _FactoryRingNavigator:
         if claim_before_leave:
             self.claim_visible_bubble()
         eff_direction = direction or self.loop_direction
-        if not _step_factory_ring_common(
+        if not step_factory_ring_common(
             self.ctx,
             eff_direction,
             frame=self.frame,
@@ -201,7 +201,7 @@ class _FactoryRingNavigator:
         ):
             return False
         nxt_frame = capture_frame(self.ctx)  # type: ignore[arg-type]
-        _dismiss_shortage_modal_fac(
+        dismiss_shortage_modal_fac(
             self.ctx, nxt_frame, label="stage3_6_shortage_modal_close"
         )
         title_lines = ocr_roi(
@@ -213,7 +213,7 @@ class _FactoryRingNavigator:
         official_name, level, raw_title = parse_factory_title(title_lines)
         if official_name is None:
             nxt_frame, official_name, level, raw_title = (
-                _recapture_factory_title_once_if_needed_fac(
+                recapture_factory_title_once_if_needed_fac(
                     self.ctx,
                     nxt_frame,
                     official_name,
@@ -293,8 +293,8 @@ class _FactoryRingNavigator:
 
 
 __all__ = [
-    "_FactoryRingNavigator",
-    "_claim_visible_bubble_before_leave_fac",
+    "FactoryRingNavigator",
+    "claim_visible_bubble_before_leave_fac",
     "claim_visible_bubble_once",
     "read_detail_card_snapshot",
     "sync_detail_card_truth",

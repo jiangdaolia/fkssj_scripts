@@ -19,11 +19,11 @@ from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.scheduler import TaskScheduler, detect_changed_task_targets
 from backend.engine.mock_engine import SHANGHAI_TZ, format_shanghai_day
 from backend.engine.shared.weekly_policy import WEEKLY_LEDGER_MODULE_ID
-from backend.engine.modules.island._equip_card import (
+from backend.engine.modules.island.equip.card import (
     EQUIP_RUNTIME_SNAPSHOT_KEY,
     build_equip_card,
 )
-from backend.engine.modules.island._equip_vision import (
+from backend.engine.modules.island.equip.vision import (
     EQUIP_COOLDOWN_KEY,
     EQUIP_SHORTCUT_BADGE_ROI,
     EquipMaterialSlot,
@@ -529,7 +529,7 @@ def test_friday_window_desc_forging_score_ledger_cutoff_restart_and_card_project
 
     # 卡片投影明确展示周活动门控态与「估算积分」
     card = build_equip_card(
-        ctx2.as_legacy_cycle_context() or ctx2,
+        ctx2,
         module_id=EQUIP_MODULE_ID,
         result=None,
         enabled=True,

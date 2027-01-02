@@ -274,7 +274,7 @@ class IslandDivingModule(BaseActiveGatherModule):
             display_name="潜水主动补采",
             role=TaskRole.GATHERER,
             default_tier=PriorityTier.P3,
-            default_order=120,
+            default_order=90,
             finish_scope=FinishScope.CYCLE,
             supplies_categories=("gatherable",),
             gather_method="潜水",

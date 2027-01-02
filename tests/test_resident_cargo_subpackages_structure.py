@@ -14,16 +14,16 @@ from pathlib import Path
 
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
-    find_graph_cycles,
+    analyze_subpackage_dag as _shared_analyze_subpackage_dag,
+    find_retired_module_import_violations,
     has_retired_python_source,
     iter_import_records as _iter_import_records,
-    module_name_for_path as _module_name_for_path,
 )
 
 ISLAND_ROOT = REPO_ROOT / "backend" / "engine" / "modules" / "island"
 RESIDENT_PKG_ROOT = ISLAND_ROOT / "resident"
 CARGO_PKG_ROOT = ISLAND_ROOT / "cargo"
-MUSEUM_VISION_PATH = ISLAND_ROOT / "_museum_vision.py"
+MUSEUM_NAV_PATH = ISLAND_ROOT / "museum" / "nav.py"
 
 RETIRED_FLAT_FILES: tuple[str, ...] = (
     "backend/engine/modules/island/resident.py",
@@ -72,60 +72,15 @@ def analyze_subpackage_dag(
     module_sources: dict[str, str],
     layer_ranks: dict[str, int],
 ) -> tuple[list[list[str]], list[str], list[str]]:
-    """分析子包内部依赖，返回 `(cycles, layer_violations, lazy_internal_violations)`。
-
-    - `module_sources` 的键为子模块短名（如 `"vision"`、`"task"`、`"__init__"`）。
-    - 严禁环、严禁低层导入同层或高层（含反向导入包入口 `__init__`）、严禁函数内延迟导入子包内部模块。
-    """
-    graph: dict[str, set[str]] = {short: set() for short in module_sources}
-    layer_violations: list[str] = []
-    lazy_violations: list[str] = []
-
-    for short, src in module_sources.items():
-        is_init = short == "__init__"
-        full_mod = pkg_prefix if is_init else f"{pkg_prefix}.{short}"
-        src_rank = layer_ranks.get(short)
-
-        for lineno, scope_stack, target, sym in _iter_import_records(
-            src,
-            module_name=full_mod,
-            is_package_init=is_init,
-            filename=f"{full_mod}.py",
-        ):
-            dep_short: str | None = None
-            if target == pkg_prefix:
-                if sym and sym != "*" and sym in module_sources and sym != "__init__":
-                    dep_short = sym
-                else:
-                    dep_short = "__init__"
-            elif target.startswith(f"{pkg_prefix}."):
-                rel_seg = target[len(pkg_prefix) + 1 :].split(".", 1)[0]
-                if rel_seg in module_sources:
-                    dep_short = rel_seg
-                else:
-                    dep_short = "__init__"
-
-            if dep_short is None:
-                continue
-
-            graph[short].add(dep_short)
-            detail = f"from {target} import {sym}" if sym else f"import {target}"
-
-            if scope_stack:
-                lazy_violations.append(
-                    f"{short}:{lineno} ({'.'.join(scope_stack)}): 禁止子包内函数级延迟导入 -> {detail}"
-                )
-
-            dep_rank = layer_ranks.get(dep_short)
-            if src_rank is not None and dep_rank is not None and dep_rank >= src_rank:
-                layer_violations.append(
-                    f"{short}(L{src_rank}):{lineno} -> {dep_short}(L{dep_rank}): 违反严格单向分层 ({detail})"
-                )
-
-    # 三色 DFS 环检测
-    cycles = find_graph_cycles(graph)
-
-    return cycles, layer_violations, lazy_violations
+    """分析子包内部依赖，返回 `(cycles, layer_violations, lazy_internal_violations)`（复用统一 AST 守护辅助模块）。"""
+    return _shared_analyze_subpackage_dag(
+        pkg_prefix,
+        module_sources,
+        layer_ranks,
+        short_names=True,
+        forbid_init_reverse_import=True,
+        allow_class_scope_imports=False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -168,22 +123,10 @@ def test_flat_resident_and_cargo_files_removed_and_zero_private_imports_remain()
         + "\n".join(still_present)
     )
 
-    residual: list[str] = []
-    for scan_root in (REPO_ROOT / "backend", REPO_ROOT / "tests"):
-        for py_path in sorted(scan_root.rglob("*.py")):
-            rel = py_path.relative_to(REPO_ROOT).as_posix()
-            mod_name = _module_name_for_path(py_path)
-            is_init = py_path.name == "__init__.py"
-            for lineno, _scope, target, sym in _iter_import_records(
-                py_path.read_text(encoding="utf-8"),
-                module_name=mod_name,
-                is_package_init=is_init,
-                filename=rel,
-            ):
-                candidate = f"{target}.{sym}" if (sym and sym != "*") else target
-                if target in RETIRED_PRIVATE_MODULE_NAMES or candidate in RETIRED_PRIVATE_MODULE_NAMES:
-                    detail = f"from {target} import {sym}" if sym else f"import {target}"
-                    residual.append(f"{rel}:{lineno}: {detail}")
+    residual = find_retired_module_import_violations(
+        (REPO_ROOT / "backend", REPO_ROOT / "tests"),
+        retired_module_names=RETIRED_PRIVATE_MODULE_NAMES,
+    )
 
     assert residual == [], "全仓仍残留旧 `_resident_*` / `_cargo_*` 私有路径导入：\n" + "\n".join(
         residual
@@ -252,13 +195,13 @@ def test_cargo_subpackage_strict_unidirectional_dag_and_zero_lazy_imports() -> N
 
 
 def test_museum_vision_decoupled_from_private_cargo_module() -> None:
-    """`island/_museum_vision.py` 仅从 `island.cargo` 公开视觉模块引用坐标，严禁依赖 `_cargo_*` 私有模块。"""
-    assert MUSEUM_VISION_PATH.is_file()
+    """`island/museum/nav.py` 仅从 `island.cargo` 公开视觉模块引用坐标，严禁依赖 `_cargo_*` 私有模块。"""
+    assert MUSEUM_NAV_PATH.is_file()
     records = _iter_import_records(
-        MUSEUM_VISION_PATH.read_text(encoding="utf-8"),
-        module_name="backend.engine.modules.island._museum_vision",
+        MUSEUM_NAV_PATH.read_text(encoding="utf-8"),
+        module_name="backend.engine.modules.island.museum.nav",
         is_package_init=False,
-        filename=MUSEUM_VISION_PATH.relative_to(REPO_ROOT).as_posix(),
+        filename=MUSEUM_NAV_PATH.relative_to(REPO_ROOT).as_posix(),
     )
     private_cargo_hits = [
         f"L{lineno}: {target}.{sym}"
@@ -266,7 +209,7 @@ def test_museum_vision_decoupled_from_private_cargo_module() -> None:
         if "_cargo_" in target or (sym and "_cargo_" in sym)
     ]
     assert private_cargo_hits == [], (
-        "_museum_vision.py 不得继续依赖私有 _cargo_* 模块：\n" + "\n".join(private_cargo_hits)
+        "museum/nav.py 不得继续依赖私有 _cargo_* 模块：\n" + "\n".join(private_cargo_hits)
     )
 
     public_cargo_imports = [
@@ -276,13 +219,13 @@ def test_museum_vision_decoupled_from_private_cargo_module() -> None:
     ]
     imported_syms = {sym for _t, sym in public_cargo_imports}
     assert {"TRADE_PORT_SHORTCUT_PT", "TRADE_CLOSE_X_PT"}.issubset(imported_syms), (
-        f"_museum_vision.py 应从公开模块 island.cargo.vision 导入港口快捷坐标，实际：{public_cargo_imports}"
+        f"museum/nav.py 应从公开模块 island.cargo.vision 导入港口快捷坐标，实际：{public_cargo_imports}"
     )
 
 
 def test_resident_and_cargo_public_facades_and_template_asset_resolution() -> None:
     """`island.resident` 与 `island.cargo` 门面导出完整兼容默认注册表，且大绿勾模板路径定位正确。"""
-    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
     from backend.engine.modules.island import cargo as cargo_pkg
     from backend.engine.modules.island import resident as resident_pkg
     from backend.engine.modules.island.cargo.vision import _load_crate_checked_template

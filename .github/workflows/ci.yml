@@ -31,12 +31,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.12"
+
+      - name: Sync backend dependencies
+        run: uv sync --frozen
+
       - name: Restore verified frontend build cache
         id: frontend-dist-cache
         uses: actions/cache@v4
         with:
           path: frontend/dist
-          key: frontend-dist-v1-${{ runner.os }}-${{ hashFiles('frontend/**', 'backend/assets/*.json') }}
+          key: frontend-dist-v2-${{ runner.os }}-${{ hashFiles('frontend/**', 'backend/assets/*.json', 'backend/schema/**', 'backend/engine/capabilities.py', 'backend/engine/assembly.py') }}
 
       - name: Setup Node.js 22
         if: steps.frontend-dist-cache.outputs.cache-hit != 'true'
@@ -62,16 +72,6 @@ jobs:
         if: steps.frontend-dist-cache.outputs.cache-hit != 'true'
         working-directory: frontend
         run: ./node_modules/.bin/vite build
-
-      - name: Setup uv and Python 3.12
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-          cache-dependency-glob: "uv.lock"
-          python-version: "3.12"
-
-      - name: Sync backend dependencies
-        run: uv sync --frozen
 
       - name: Backend static lint check (ruff)
         run: uv run ruff check backend tests

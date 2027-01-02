@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from backend.engine.modules.island.factory.ledger_sync import (
-    _enrich_instant_items_from_daily_fac,
-    _get_fresh_factory_snapshot_fac,
-    _merge_hud_basic_materials_into_inventory_fac,
-    _resolve_effective_instant_items,
-    _resolve_factory_snapshots_fac,
-    _resolve_unlocked_items_by_building_fac,
+    enrich_instant_items_from_daily_fac,
+    get_fresh_factory_snapshot_fac,
+    merge_hud_basic_materials_into_inventory_fac,
+    resolve_effective_instant_items,
+    resolve_factory_snapshots_fac,
+    resolve_unlocked_items_by_building_fac,
 )
 
 from collections.abc import Mapping
@@ -17,10 +17,8 @@ from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
-from backend.engine.core.demand_table import (
-    OrderedDemandRow,
-    PriorityDeductedDemandPlan,
-)
+from backend.engine.core.demand_table import OrderedDemandRow
+from backend.engine.demand_deduction_planner import PriorityDeductedDemandPlan
 from backend.engine.core.executor import DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
 from backend.engine.factory_production_planner import (
     DEFAULT_QUEUE_CAPACITY,
@@ -64,11 +62,11 @@ class UnifiedProduceRuntime:
         self.state = state
         self.task_id = task_id
 
-        self.stage1_factories = _resolve_factory_snapshots_fac(ctx)
+        self.stage1_factories = resolve_factory_snapshots_fac(ctx)
         _, self.prior_observed, self.effective_instant_items = (
-            _resolve_effective_instant_items(ctx)
+            resolve_effective_instant_items(ctx)
         )
-        _enrich_instant_items_from_daily_fac(ctx, state, self.effective_instant_items)
+        enrich_instant_items_from_daily_fac(ctx, state, self.effective_instant_items)
         self.newly_observed_instant: set[str] = set()
 
         self.raw_inventory: dict[str, int] = dict(state.dynamic.stock)
@@ -78,7 +76,7 @@ class UnifiedProduceRuntime:
         if ctx.ledger is not None:
             for it, qty in ctx.ledger.stock.items():
                 self.raw_inventory[it] = max(0, int(qty))
-        _merge_hud_basic_materials_into_inventory_fac(ctx, self.raw_inventory)
+        merge_hud_basic_materials_into_inventory_fac(ctx, self.raw_inventory)
 
         self.in_progress_by_item: dict[str, int] = (
             dict(ctx.ledger.in_progress) if ctx.ledger is not None else {}
@@ -145,7 +143,7 @@ class UnifiedProduceRuntime:
         }
         self.unlocked_by_building: dict[str, set[str]] = {
             b: set(items)
-            for b, items in _resolve_unlocked_items_by_building_fac(ctx).items()
+            for b, items in resolve_unlocked_items_by_building_fac(ctx).items()
         }
         for b, items in state.daily.unlocked_items_by_building.items():
             if b not in self.unlocked_by_building and items:
@@ -159,7 +157,7 @@ class UnifiedProduceRuntime:
         self.first_pass_uncalibrated = (not state.dynamic.calibrated) or (
             state.dynamic.dirty_reason is not None
         )
-        self.has_fresh_snapshot = _get_fresh_factory_snapshot_fac(ctx) is not None
+        self.has_fresh_snapshot = get_fresh_factory_snapshot_fac(ctx) is not None
 
     def record_no_change(self) -> bool:
         self.consecutive_no_change += 1

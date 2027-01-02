@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
-from backend.engine.card_prefs import (
+from backend.schema.card_prefs import (
     DEFAULT_25_CARD_MODULES,
     EXCLUDED_LEGACY_CARD_NAMES,
     WORLD_9_SECTION_KEYS,
+    CapabilityStatus,
     sanitize_card_preferences,
 )
 from backend.schema.assets import (
@@ -26,8 +27,6 @@ from backend.schema.assets import (
 if TYPE_CHECKING:
     from backend.engine.protocol import ExecutionEngine
 
-CapabilityStatus = Literal["mock", "connected", "partial", "unimplemented"]
-
 
 @dataclass(frozen=True)
 class _CapabilityMappings:
@@ -39,6 +38,15 @@ class _CapabilityMappings:
     composite_sections: dict[str, tuple[str, ...]]
     composite_log_cards: dict[str, tuple[str, ...]]
     all_module_ids: tuple[str, ...]
+    demand_source_labels: dict[str, str]
+    task_to_log_card: dict[str, str]
+    task_prefix_to_log_card: tuple[tuple[str, str], ...]
+    card_short_labels: dict[str, str]
+    log_card_display_aliases: dict[str, str]
+    zero_diamond_exact_paths: frozenset[str]
+    zero_diamond_suffixes: tuple[str, ...]
+    zero_diamond_substrings: tuple[str, ...]
+    zero_diamond_ci_substrings: tuple[str, ...]
 
 
 def _build_capability_mappings(raw_asset: Mapping[str, Any]) -> _CapabilityMappings:
@@ -50,6 +58,18 @@ def _build_capability_mappings(raw_asset: Mapping[str, Any]) -> _CapabilityMappi
     alias_to_canonical = dict(validated["aliasToCanonical"])
     composite_sections = {k: tuple(v) for k, v in validated["compositeSections"].items()}
     composite_log_cards = {k: tuple(v) for k, v in validated["compositeLogCards"].items()}
+    demand_source_labels = dict(validated["demandSourceLabels"])
+    task_to_log_card = dict(validated["taskToLogCard"])
+    # 按前缀长度降序排列，确保特化前缀（如 battle.trial.adSweep:）优先于泛化前缀匹配
+    task_prefix_to_log_card = tuple(
+        sorted(
+            validated["taskPrefixToLogCard"].items(),
+            key=lambda kv: (-len(kv[0]), kv[0]),
+        )
+    )
+    card_short_labels = dict(validated["cardShortLabels"])
+    log_card_display_aliases = dict(validated["logCardDisplayAliases"])
+    redline = validated["zeroDiamondRedline"]
 
     all_ids: set[str] = (
         set(sections.values())
@@ -70,6 +90,15 @@ def _build_capability_mappings(raw_asset: Mapping[str, Any]) -> _CapabilityMappi
         composite_sections=composite_sections,
         composite_log_cards=composite_log_cards,
         all_module_ids=tuple(sorted(all_ids)),
+        demand_source_labels=demand_source_labels,
+        task_to_log_card=task_to_log_card,
+        task_prefix_to_log_card=task_prefix_to_log_card,
+        card_short_labels=card_short_labels,
+        log_card_display_aliases=log_card_display_aliases,
+        zero_diamond_exact_paths=frozenset(redline["exactPaths"]),
+        zero_diamond_suffixes=tuple(redline["suffixes"]),
+        zero_diamond_substrings=tuple(redline["substrings"]),
+        zero_diamond_ci_substrings=tuple(s.lower() for s in redline["caseInsensitiveSubstrings"]),
     )
 
 
@@ -97,6 +126,51 @@ COMPOSITE_SECTION_CAPABILITY_MODULES: dict[str, tuple[str, ...]] = dict(
 COMPOSITE_LOG_CARD_CAPABILITY_MODULES: dict[str, tuple[str, ...]] = dict(
     _DEFAULT_MAPPINGS.composite_log_cards
 )
+DEMAND_SOURCE_LABELS: dict[str, str] = dict(_DEFAULT_MAPPINGS.demand_source_labels)
+TASK_TO_LOG_CARD: dict[str, str] = dict(_DEFAULT_MAPPINGS.task_to_log_card)
+TASK_PREFIX_TO_LOG_CARD: tuple[tuple[str, str], ...] = _DEFAULT_MAPPINGS.task_prefix_to_log_card
+LOG_CARD_SHORT_LABELS: dict[str, str] = dict(_DEFAULT_MAPPINGS.card_short_labels)
+LOG_CARD_DISPLAY_ALIASES: dict[str, str] = dict(_DEFAULT_MAPPINGS.log_card_display_aliases)
+ZERO_DIAMOND_REDLINE_EXACT_PATHS: frozenset[str] = _DEFAULT_MAPPINGS.zero_diamond_exact_paths
+
+
+def resolve_task_log_card(
+    task_id: str,
+    *,
+    capabilities_asset: Mapping[str, Any] | None = None,
+) -> str | None:
+    """按单一静态能力资产将调度任务 ID 映射至所属日志抽屉卡片（精确命中优先，再按最长前缀兜底）。"""
+    clean_id = str(task_id or "").strip()
+    if not clean_id:
+        return None
+    mappings = _resolve_mappings(capabilities_asset)
+    exact = mappings.task_to_log_card.get(clean_id)
+    if exact is not None:
+        return exact
+    for prefix, card_name in mappings.task_prefix_to_log_card:
+        if clean_id.startswith(prefix):
+            return card_name
+    return None
+
+
+def is_zero_diamond_redline_field(
+    field_path: str,
+    *,
+    capabilities_asset: Mapping[str, Any] | None = None,
+) -> bool:
+    """判定配置字段路径是否属于项目零钻石/零付费红线清单。"""
+    clean_path = str(field_path or "").strip()
+    if not clean_path:
+        return False
+    mappings = _resolve_mappings(capabilities_asset)
+    if clean_path in mappings.zero_diamond_exact_paths:
+        return True
+    if any(clean_path.endswith(suffix) for suffix in mappings.zero_diamond_suffixes):
+        return True
+    if any(sub in clean_path for sub in mappings.zero_diamond_substrings):
+        return True
+    lowered = clean_path.lower()
+    return any(sub in lowered for sub in mappings.zero_diamond_ci_substrings)
 
 
 def _resolve_mappings(capabilities_asset: Mapping[str, Any] | None) -> _CapabilityMappings:
@@ -122,7 +196,7 @@ def _aggregate_composite_status(statuses: tuple[CapabilityStatus, ...]) -> Capab
 def build_default_capabilities(engine_type: str) -> dict[str, CapabilityStatus]:
     if engine_type == "mock":
         return {mod: "mock" for mod in ALL_CAPABILITY_MODULE_IDS}
-    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
 
     return build_default_module_registry().derive_capabilities()
 
@@ -205,7 +279,7 @@ def _resolve_effective_implemented_paths(
     implemented_config_paths: Iterable[str] | None = None,
 ) -> tuple[frozenset[str], frozenset[str], dict[str, CapabilityStatus]]:
     """解析生效的精确字段清单、默认注册表已注册模块集，以及默认真实模块能力映射。"""
-    from backend.engine.core.registry import (
+    from backend.engine.assembly import (
         get_default_implemented_config_paths,
         get_default_implemented_config_paths_by_capability,
         get_default_real_capabilities,
@@ -460,7 +534,7 @@ def resolve_account_card_capabilities(
             default_real_caps,
         )
     else:
-        from backend.engine.core.registry import get_default_registered_capability_ids
+        from backend.engine.assembly import get_default_registered_capability_ids
 
         default_registered_ids = get_default_registered_capability_ids()
         section_map = dict(resolved_sections)
@@ -651,15 +725,23 @@ __all__ = [
     "COMPOSITE_SECTION_CAPABILITY_MODULES",
     "CapabilityStatus",
     "DEFAULT_25_CARD_MODULES",
+    "DEMAND_SOURCE_LABELS",
     "DEMAND_SOURCE_TO_CAPABILITY_MODULE",
     "EXCLUDED_LEGACY_CARD_NAMES",
+    "LOG_CARD_DISPLAY_ALIASES",
+    "LOG_CARD_SHORT_LABELS",
     "LOG_CARD_TO_CAPABILITY_MODULE",
     "SECTION_TO_CAPABILITY_MODULE",
+    "TASK_PREFIX_TO_LOG_CARD",
+    "TASK_TO_LOG_CARD",
     "WORLD_9_SECTION_KEYS",
+    "ZERO_DIAMOND_REDLINE_EXACT_PATHS",
     "build_default_capabilities",
     "extract_engine_implemented_config_paths",
     "format_capability_badge_label",
+    "is_zero_diamond_redline_field",
     "resolve_account_capabilities",
     "resolve_account_card_capabilities",
+    "resolve_task_log_card",
     "sanitize_card_preferences",
 ]

@@ -19,6 +19,7 @@ import {
   cloneDefaultDesiredConfig,
 } from '../engine/schemaEngine'
 import { applySharePreviewToDraft, type SharePreviewResponse } from '../engine/shareDomain'
+import { deepClone } from '../utils/shared'
 import type { RoleProfile } from '../types/console'
 import type {
   AccountCapabilitiesPayload,
@@ -141,7 +142,7 @@ export async function openConfigCenterForAccount(accountId: number): Promise<voi
     ])
 
     desiredConfigStore.configRevision = cfgResp.configRevision
-    desiredConfigStore.configDraft = JSON.parse(JSON.stringify(cfgResp.desiredConfig))
+    desiredConfigStore.configDraft = deepClone(cfgResp.desiredConfig)
     desiredConfigStore.savedSnapshotJson = JSON.stringify(desiredConfigStore.configDraft)
     desiredConfigStore.capabilities = capResp
     desiredConfigStore.catalog = optResp
@@ -177,7 +178,7 @@ export async function saveCurrentDesiredConfig(
       { source, note }
     )
     desiredConfigStore.configRevision = saved.configRevision
-    desiredConfigStore.configDraft = JSON.parse(JSON.stringify(saved.desiredConfig))
+    desiredConfigStore.configDraft = deepClone(saved.desiredConfig)
     desiredConfigStore.savedSnapshotJson = JSON.stringify(desiredConfigStore.configDraft)
     desiredConfigStore.unknownCatalogRefs = saved.unknownCatalogRefs || []
     desiredConfigStore.dirtyTick = 0
@@ -219,7 +220,7 @@ export async function rollbackAccountToRevision(targetRevision: number): Promise
   try {
     const resp = await desiredConfigApi.rollbackAccountConfig(accountId, targetRevision)
     desiredConfigStore.configRevision = resp.configRevision
-    desiredConfigStore.configDraft = JSON.parse(JSON.stringify(resp.desiredConfig))
+    desiredConfigStore.configDraft = deepClone(resp.desiredConfig)
     desiredConfigStore.savedSnapshotJson = JSON.stringify(desiredConfigStore.configDraft)
     desiredConfigStore.unknownCatalogRefs = resp.unknownCatalogRefs || []
     desiredConfigStore.dirtyTick = 0

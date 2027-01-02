@@ -23,9 +23,10 @@ from backend.engine.core.context import TaskExecutionContext
 from backend.engine.shared.time_utils import (
     SHANGHAI_TZ,
     next_shanghai_midnight_ms as _shared_next_shanghai_midnight_ms,
+    parse_duration_seconds_detail,
 )
 from backend.engine.shared.vision_io import ocr_roi
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.layout import (
     FLEET_MAX_DURABILITY_MAX as FLEET_MAX_DURABILITY_MAX,
     FLEET_MAX_DURABILITY_MIN as FLEET_MAX_DURABILITY_MIN,
 )
@@ -261,11 +262,6 @@ _REMAIN_NUM_RE = re.compile(r"剩余\s*[:：]?\s*(\d+)")
 _DAILY_REWARD_RE = re.compile(r"领奖次数\s*[:：]?\s*(\d+)")
 _OCCUPY_FLEET_RE = re.compile(r"占领舰队\s*[:：]?\s*(\d+)")
 _PERCENT_RE = re.compile(r"(\d{1,3})\s*%")
-_CN_HOURS_RE = re.compile(r"(\d+)\s*(?:小时|时)")
-_CN_MINS_RE = re.compile(r"(\d+)\s*分")
-_CN_SECS_RE = re.compile(r"(\d+)\s*秒")
-_HMS_RE = re.compile(r"(\d{1,2})\s*[:：]\s*(\d{2})\s*[:：]\s*(\d{2})")
-_MS_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)")
 
 
 def parse_loot_refresh_countdown_detail(text: str | None) -> tuple[int | None, bool]:
@@ -274,27 +270,7 @@ def parse_loot_refresh_countdown_detail(text: str | None) -> tuple[int | None, b
     游戏内超过 1 小时的倒计时（如 `9小时15分`）会截断 `0..59` 秒，返回 `has_seconds=False`
     以供排程计算补足截断上界，防止提前约 1 分钟唤醒。
     """
-    clean = str(text or "").strip()
-    if not clean:
-        return None, True
-    m_hms = _HMS_RE.search(clean)
-    if m_hms is not None:
-        return (
-            int(m_hms.group(1)) * 3600 + int(m_hms.group(2)) * 60 + int(m_hms.group(3)),
-            True,
-        )
-    m_h = _CN_HOURS_RE.search(clean)
-    m_m = _CN_MINS_RE.search(clean)
-    m_s = _CN_SECS_RE.search(clean)
-    if m_h is not None or m_m is not None or m_s is not None:
-        h = int(m_h.group(1)) if m_h is not None else 0
-        mi = int(m_m.group(1)) if m_m is not None else 0
-        s = int(m_s.group(1)) if m_s is not None else 0
-        return h * 3600 + mi * 60 + s, (m_s is not None)
-    m_ms = _MS_RE.search(clean)
-    if m_ms is not None:
-        return int(m_ms.group(1)) * 60 + int(m_ms.group(2)), True
-    return None, True
+    return parse_duration_seconds_detail(text, allow_en_units=False)
 
 
 def parse_loot_refresh_countdown_s(text: str | None) -> int | None:

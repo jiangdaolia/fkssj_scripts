@@ -10,6 +10,7 @@ import {
   CATALOG_KEY_LABELS,
   formatHumanCatalogKeyLabel,
 } from './configDisplayDomain'
+import { deepClone } from '../utils/shared'
 import { ALL_SCHEMA_FIELDS, SCHEMA_DEFAULTS, getByPath } from './schemaEngine'
 
 export { CATALOG_KEY_LABELS }
@@ -58,10 +59,6 @@ const SUB_CATALOG_PRIMARY_KEYS = [
   'value',
 ] as const
 
-function cloneJson<T>(val: T): T {
-  return JSON.parse(JSON.stringify(val)) as T
-}
-
 function detectPrimaryKey(items: any[]): string | null {
   for (const item of items) {
     if (!item || typeof item !== 'object') continue
@@ -86,10 +83,10 @@ function deepMergeSubCatalogNode(targetNode: any, overrideNode: any): any {
     !Array.isArray(targetNode) &&
     !Array.isArray(overrideNode)
   ) {
-    const out = cloneJson(targetNode)
+    const out = deepClone(targetNode)
     for (const [k, ov] of Object.entries(overrideNode)) {
       if (k === 'disabled') continue
-      out[k] = k in out ? deepMergeSubCatalogNode(out[k], ov) : cloneJson(ov)
+      out[k] = k in out ? deepMergeSubCatalogNode(out[k], ov) : deepClone(ov)
     }
     return out
   }
@@ -97,7 +94,7 @@ function deepMergeSubCatalogNode(targetNode: any, overrideNode: any): any {
   if (Array.isArray(targetNode) && Array.isArray(overrideNode)) {
     const pk = detectPrimaryKey(overrideNode) || detectPrimaryKey(targetNode)
     if (pk) {
-      const list: any[] = cloneJson(targetNode)
+      const list: any[] = deepClone(targetNode)
       const byPk = new Map<string, number>()
       list.forEach((el, idx) => {
         if (el && typeof el === 'object' && pk in el) {
@@ -112,7 +109,7 @@ function deepMergeSubCatalogNode(targetNode: any, overrideNode: any): any {
           if (hit !== undefined) list[hit] = null
           continue
         }
-        const clean = { ...cloneJson(ovItem) }
+        const clean = { ...deepClone(ovItem) }
         delete clean.disabled
         const hit = byPk.get(keyStr)
         if (hit !== undefined && list[hit] !== null) {
@@ -124,17 +121,17 @@ function deepMergeSubCatalogNode(targetNode: any, overrideNode: any): any {
       }
       return list.filter((x) => x !== null)
     }
-    return cloneJson(overrideNode)
+    return deepClone(overrideNode)
   }
 
-  return cloneJson(overrideNode)
+  return deepClone(overrideNode)
 }
 
 export function applyLocalOverridesToCatalog(
   baseCatalog: CatalogPayload,
   overrides: Partial<CatalogOverridesDocument>
 ): CatalogPayload {
-  const merged = cloneJson(baseCatalog)
+  const merged = deepClone(baseCatalog)
 
   if (overrides.options && typeof overrides.options === 'object') {
     for (const [groupKey, entries] of Object.entries(overrides.options)) {
@@ -154,7 +151,7 @@ export function applyLocalOverridesToCatalog(
           if (hit !== undefined) existing[hit] = null
           continue
         }
-        const clean: Record<string, any> = { ...cloneJson(entry) }
+        const clean: Record<string, any> = { ...deepClone(entry) }
         delete clean.disabled
         if (!clean.label || !String(clean.label).trim()) {
           clean.label = String(clean.value)
@@ -177,7 +174,7 @@ export function applyLocalOverridesToCatalog(
       merged.dynamicSubCatalogs[subKey] =
         subKey in merged.dynamicSubCatalogs
           ? deepMergeSubCatalogNode(merged.dynamicSubCatalogs[subKey], subPatch)
-          : cloneJson(subPatch)
+          : deepClone(subPatch)
     }
   }
 

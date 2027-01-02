@@ -32,6 +32,7 @@ from backend.engine.core.contracts import (
     CardContribution,
     EligibilityView,
     EntryVerificationResult,
+    ExclusiveWindowSpec,
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
@@ -42,6 +43,7 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.modules.city_war.layout import (
     CITY_POPUP_ACTION_RING_ROI,
     CITY_POPUP_TITLE_ROI,
@@ -63,6 +65,8 @@ from backend.engine.modules.city_war.loop_logic import (
     build_garrison_suppression,
     compute_fleet_wait_s,
     compute_next_step_wait_s,
+    current_city_war_window_end_ms,
+    is_city_war_exclusive_active,
     is_city_war_pre_open_grace,
     is_within_city_war_window,
     next_city_war_window_start_ms,
@@ -91,15 +95,15 @@ from backend.engine.shared.vision_io import (
     safe_click_pt,
     sleep_interruptible,
 )
-from backend.engine.modules.world.fleet_service import WorldFleetService
-from backend.engine.modules.world.fleet_state import CheckboxState
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.fleet_state import CheckboxState
+from backend.engine.shared.world_fleet.layout import (
     FLEET_SELECT_SAFE_CLOSE_PT,
     WORLD_FLEET_BAR_ROI,
     fleet_select_checkbox_pt,
 )
-from backend.engine.modules.world.navigator import WorldNavigator
-from backend.engine.modules.world.radar.vision import is_reward_overlay
+from backend.engine.shared.world_fleet.navigator import WorldNavigator
+from backend.engine.shared.world_fleet.overlays import is_reward_overlay
 from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
 from backend.vision.ports import CapturedFrame
 from backend.vision.world_safety import WORLD_POPUP_SCAN_ROI
@@ -427,7 +431,8 @@ class CityWarTask(BaseAutonomousTask):
     ) -> bool:
         """通过视觉管线签发单帧单次 `world_fleet_free_repair` 强上下文证明点击免费 `维修` 按钮。"""
         ports = require_ports(ctx)
-        issuer = getattr(ports.vision, "issue_fleet_free_repair_proof", None)
+        world_safety = getattr(ports.vision, "world_safety", None)
+        issuer = getattr(world_safety, "issue_fleet_free_repair_proof", None)
         clicker = getattr(ports.input_driver, "click_with_context_proof", None)
         if not callable(issuer) or not callable(clicker):
             return False
@@ -444,7 +449,8 @@ class CityWarTask(BaseAutonomousTask):
     def _republish_layer_a_hazards(
         self, ctx: TaskExecutionContext, frame: CapturedFrame
     ) -> None:
-        detector = getattr(require_ports(ctx).vision, "detect_layer_a_hazards", None)
+        world_safety = getattr(require_ports(ctx).vision, "world_safety", None)
+        detector = getattr(world_safety, "detect_layer_a_hazards", None)
         if callable(detector):
             try:
                 detector(frame.frame_bgr, frame_id=frame.frame_id)
@@ -1000,6 +1006,21 @@ class CityWarModule(BaseGameplayModule):
             CityWarPrewarRepairTask(navigator=self._nav),
         )
 
+    def resolve_exclusive_window(
+        self,
+        desired_config: Mapping[str, Any] | None,
+        now_ms: int,
+    ) -> ExclusiveWindowSpec | None:
+        """在联盟城战活跃窗口（19:58–21:00）且已开启城战时声明独占执行权。"""
+        if not is_city_war_exclusive_active(desired_config, now_ms):
+            return None
+        return ExclusiveWindowSpec(
+            owner_module_id=CITY_WAR_MODULE_ID,
+            window_end_ms=current_city_war_window_end_ms(now_ms),
+            block_periodic_reload=True,
+            reason="联盟城战独占时间窗（19:58–21:00）",
+        )
+
     def build_card(self, ctx: CycleContext) -> CardContribution | None:
         stats = ctx.get_module_output(CITY_WAR_MODULE_ID)
         if not isinstance(stats, CityWarRunStats):
@@ -1009,46 +1030,48 @@ class CityWarModule(BaseGameplayModule):
         has_action = bool(
             stats.dispatched_count or stats.repaired_count or stats.chests_claimed
         )
-        return CardContribution(
-            card_name=CITY_WAR_TARGET_CARD,
-            module_id=CITY_WAR_MODULE_ID,
-            updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": "success" if has_action else "info",
-                "title": summary,
-                "desc": (
+        return (
+            CardBuilder(
+                CITY_WAR_TARGET_CARD,
+                module_id=CITY_WAR_MODULE_ID,
+                updated_at=now_ms,
+            )
+            .latest(
+                "success" if has_action else "info",
+                summary,
+                (
                     f"交战中 · 出征 {stats.dispatched_count} / 免费维修 {stats.repaired_count} / 宝箱 {stats.chests_claimed}"
                     if stats.war_active
                     else summary
                 ),
-            },
-            header_stats=[
+            )
+            .add_header_stat(
+                "城战状态",
+                "交战进行中" if stats.war_active else "筹备待命",
+                color="green" if stats.war_active else "slate",
+            )
+            .set_raw_layout(
                 {
-                    "label": "城战状态",
-                    "value": "交战进行中" if stats.war_active else "筹备待命",
-                    "color": "green" if stats.war_active else "slate",
-                },
-            ],
-            raw_layout={
-                "schemaVersion": 2,
-                "projection": {
-                    "world": {
-                        "cityWar": {
-                            "known": True,
-                            "data": {
-                                "phase": "active" if stats.war_active else "standby",
-                                "nextOpenAt": stats.next_wake_at_ms,
-                                "dispatchedCount": stats.dispatched_count,
-                                "repairedCount": stats.repaired_count,
-                                "chestsClaimed": stats.chests_claimed,
-                                "observedAtMs": stats.observed_at_ms,
-                                "fleets": [],
-                            },
+                    "schemaVersion": 2,
+                    "projection": {
+                        "world": {
+                            "cityWar": {
+                                "known": True,
+                                "data": {
+                                    "phase": "active" if stats.war_active else "standby",
+                                    "nextOpenAt": stats.next_wake_at_ms,
+                                    "dispatchedCount": stats.dispatched_count,
+                                    "repairedCount": stats.repaired_count,
+                                    "chestsClaimed": stats.chests_claimed,
+                                    "observedAtMs": stats.observed_at_ms,
+                                    "fleets": [],
+                                },
+                            }
                         }
-                    }
-                },
-            },
+                    },
+                }
+            )
+            .build()
         )
 
 

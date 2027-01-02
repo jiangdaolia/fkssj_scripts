@@ -9,11 +9,11 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping
 
 from backend.engine.core import (
-    DEFAULT_GATHER_POLL_INTERVAL_S,
     CycleContext,
     CycleLoopPolicy,
     FactStore,
@@ -22,27 +22,9 @@ from backend.engine.core import (
     TaskScheduler,
 )
 from backend.engine.core.loop_policy import (
-    ANTIQUE_CORE_ALLOWED_MODULE_IDS,
-    ARENA_ALLOWED_MODULE_IDS,
-    BUILDING_BUBBLES_ALLOWED_TASK_IDS,
-    CITY_WAR_ALLOWED_MODULE_IDS,
-    DAILY_TASKS_ALLOWED_TASK_IDS,
+    DEFAULT_EXCLUDED_TASK_IDS,
     DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
     DEFAULT_LOOP_FALLBACK_COOLDOWN_S,
-    EQUIP_ALLOWED_MODULE_IDS,
-    FLOATER_ALLOWED_MODULE_IDS,
-    FREE_RECRUIT_ALLOWED_MODULE_IDS,
-    HERO_GROWTH_ALLOWED_MODULE_IDS,
-    HOMELAND_ALLOWED_MODULE_IDS,
-    LEAGUE_ALLOWED_MODULE_IDS,
-    MUSEUM_ALLOWED_MODULE_IDS,
-    ORDER_MODULES_ALLOWED_MODULE_IDS,
-    PET_BREED_ALLOWED_MODULE_IDS,
-    RADAR_ALLOWED_MODULE_IDS,
-    REWARDED_AD_ALLOWED_MODULE_IDS,
-    STAGE_AFK_ALLOWED_TASK_IDS,
-    TREASURE_LOOT_ALLOWED_MODULE_IDS,
-    TRIAL_ALLOWED_MODULE_IDS,
     build_single_module_loop_policy,
 )
 from backend.engine.factory_progress_ledger import FactoryProgressStore
@@ -98,12 +80,8 @@ class RealSchedulerConfig:
     startup_delay_s: float | None = None
     resume_delay_s: float | None = None
     manual_trigger_delay_s: float | None = None
-    ship_depart_settle_s: float = 2.0
-    floater_scan_frames: int = 12
     post_click_settle_s: float = 0.20
-    verify_hud_on_gather_return: bool = True
-    gather_poll_interval_s: float = DEFAULT_GATHER_POLL_INTERVAL_S
-    gather_max_dwell_s: float = 300.0
+    module_params: Mapping[str, Any] = field(default_factory=dict)
     max_restarts_per_cycle: int = 8
     safety_config: SafetyRuntimeConfig | None = None
     hud_gate_config: HudGateConfig | None = None
@@ -116,79 +94,29 @@ class RealSchedulerConfig:
         *,
         fallback_cooldown_s: float = DEFAULT_LOOP_FALLBACK_COOLDOWN_S,
         prevent_display_sleep: bool = True,
-        include_rewarded_ad: bool = False,
-        include_museum: bool = False,
-        include_equip: bool = False,
-        include_pet_breed: bool = False,
-        include_treasure_loot: bool = False,
-        include_free_recruit: bool = False,
-        include_antique_core: bool = False,
-        include_hero_growth: bool = False,
-        include_stage_afk: bool = False,
-        include_league: bool = False,
-        include_arena: bool = False,
-        include_homeland: bool = False,
-        include_radar: bool = False,
-        include_floater: bool = False,
-        include_city_war: bool = False,
-        include_trial: bool = False,
-        include_order_modules: bool = False,
-        include_building: bool = False,
-        include_daily_tasks: bool = False,
+        allowed_module_ids: Sequence[str] | None = None,
+        allowed_task_ids: Sequence[str] = (),
+        excluded_module_ids: Sequence[str] = (),
+        excluded_task_ids: Sequence[str] = DEFAULT_EXCLUDED_TASK_IDS,
+        module_params: Mapping[str, Any] | None = None,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
     ) -> "RealSchedulerConfig":
-        """构造单模块独立循环配置（农场独立循环 + 工厂独立循环 + 工厂后置 `< 80%` 低水位补采，ADR-0024 / ADR-0025）。"""
-        extra_allowed: list[str] = []
-        if include_rewarded_ad:
-            extra_allowed.extend(REWARDED_AD_ALLOWED_MODULE_IDS)
-        if include_museum:
-            extra_allowed.extend(MUSEUM_ALLOWED_MODULE_IDS)
-        if include_equip:
-            extra_allowed.extend(EQUIP_ALLOWED_MODULE_IDS)
-        if include_pet_breed:
-            extra_allowed.extend(PET_BREED_ALLOWED_MODULE_IDS)
-        if include_treasure_loot:
-            extra_allowed.extend(TREASURE_LOOT_ALLOWED_MODULE_IDS)
-        if include_free_recruit:
-            extra_allowed.extend(FREE_RECRUIT_ALLOWED_MODULE_IDS)
-        if include_antique_core:
-            extra_allowed.extend(ANTIQUE_CORE_ALLOWED_MODULE_IDS)
-        if include_hero_growth:
-            extra_allowed.extend(HERO_GROWTH_ALLOWED_MODULE_IDS)
-        if include_league:
-            extra_allowed.extend(LEAGUE_ALLOWED_MODULE_IDS)
-        if include_arena:
-            extra_allowed.extend(ARENA_ALLOWED_MODULE_IDS)
-        if include_homeland:
-            extra_allowed.extend(HOMELAND_ALLOWED_MODULE_IDS)
-        if include_radar:
-            extra_allowed.extend(RADAR_ALLOWED_MODULE_IDS)
-        if include_floater:
-            extra_allowed.extend(FLOATER_ALLOWED_MODULE_IDS)
-        if include_city_war:
-            extra_allowed.extend(CITY_WAR_ALLOWED_MODULE_IDS)
-        if include_trial:
-            extra_allowed.extend(TRIAL_ALLOWED_MODULE_IDS)
-        if include_order_modules:
-            extra_allowed.extend(ORDER_MODULES_ALLOWED_MODULE_IDS)
-        extra_tasks: list[str] = []
-        if include_stage_afk:
-            extra_tasks.extend(STAGE_AFK_ALLOWED_TASK_IDS)
-        if include_daily_tasks:
-            extra_tasks.extend(DAILY_TASKS_ALLOWED_TASK_IDS)
-        if include_building:
-            extra_tasks.extend(BUILDING_BUBBLES_ALLOWED_TASK_IDS)
+        """构造基于显式 `ModuleRegistry` 的声明式单模块独立循环配置（全量/排除集或显式子集，ADR-0040）。"""
         return cls(
             cycle_loop_policy=build_single_module_loop_policy(
                 fallback_cooldown_s=fallback_cooldown_s,
-                extra_allowed_module_ids=tuple(extra_allowed),
-                extra_allowed_task_ids=tuple(extra_tasks),
+                allowed_module_ids=allowed_module_ids,
+                allowed_task_ids=allowed_task_ids,
+                excluded_module_ids=excluded_module_ids,
+                excluded_task_ids=excluded_task_ids,
+                module_params=module_params,
                 gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
                 independent_module_loops=independent_module_loops,
             ),
             prevent_display_sleep=prevent_display_sleep,
+            module_params=dict(module_params or {}),
             **kwargs,
         )
 
@@ -240,7 +168,7 @@ class RealAccountSession:
     factory_progress_store: FactoryProgressStore | None = None
     factory_progress_restart_invalidated: bool = False
     anchor_stage_completed_at_ms: int | None = None
-    farm_stage_completed_at_ms: int | None = None
+    task_completed_at_ms: dict[str, int] = field(default_factory=dict)
     last_overlay_signature: tuple[Any, ...] | None = None
     manual_single_bypass_hosting_window: bool = False
     pending_manual_single_wave: bool = False

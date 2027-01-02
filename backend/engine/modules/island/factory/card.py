@@ -7,14 +7,15 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.modules.island.factory.layout import (
     FACT_BASIC_FIXED_REDUCTION,
     FACT_FACTORY_SNAPSHOT,
 )
 from backend.engine.modules.island.factory.ledger_sync import (
-    _extract_gap_maps_fac,
-    _resolve_effective_instant_items,
-    _resolve_factory_snapshots_fac,
+    extract_gap_maps_fac,
+    resolve_effective_instant_items,
+    resolve_factory_snapshots_fac,
 )
 
 
@@ -28,7 +29,7 @@ def build_factory_card(ctx: CycleContext) -> CardContribution:
     ) or ctx.get_module_output("island.basic:calibration")
     daily_ledger = ctx.daily_ledger
 
-    factories_map = _resolve_factory_snapshots_fac(ctx)
+    factories_map = resolve_factory_snapshots_fac(ctx)
     produce_out = ctx.get_module_output("island.factory:produce")
     if not isinstance(produce_out, Mapping):
         produce_out = {}
@@ -79,7 +80,7 @@ def build_factory_card(ctx: CycleContext) -> CardContribution:
     visited_count = len(factories_map)
 
     predicted_instant_set, observed_instant_set, effective_instant_set = (
-        _resolve_effective_instant_items(ctx)
+        resolve_effective_instant_items(ctx)
     )
     effective_instant_count = len(effective_instant_set)
 
@@ -203,7 +204,7 @@ def build_factory_card(ctx: CycleContext) -> CardContribution:
     )
 
     # 原生表 1：模块需求表
-    inst_by_bldg, long_by_bldg, _, _ = _extract_gap_maps_fac(ctx)
+    inst_by_bldg, long_by_bldg, _, _ = extract_gap_maps_fac(ctx)
     instant_craft_gaps: dict[str, int] = {}
     for bldg_map in inst_by_bldg.values():
         for item_name, qty in bldg_map.items():
@@ -417,20 +418,13 @@ def build_factory_card(ctx: CycleContext) -> CardContribution:
     proj_summary = (
         getattr(ctx, "projection_summary", None) or projection.to_summary_dict()
     )
-    return CardContribution(
-        card_name="工厂",
-        module_id="island.factory",
-        updated_at=now_ms,
-        header_stats=header_stats,
-        overview=overview,
-        overview_kind="factory",
-        kv_list=kv_list,
-        tables=factory_tables,
-        meta={"schedulingProjection": proj_summary["factory"]},
-        latest={
-            "ts": now_ms,
-            "status": latest_status,
-            "title": latest_title,
-            "desc": latest_desc,
-        },
+    return (
+        CardBuilder("工厂", module_id="island.factory", updated_at=now_ms)
+        .set_header_stats(header_stats)
+        .set_overview(overview, kind="factory")
+        .set_kv_list(kv_list)
+        .set_tables(factory_tables)
+        .set_meta("schedulingProjection", proj_summary["factory"])
+        .latest(latest_status, latest_title, latest_desc)
+        .build()
     )

@@ -16,7 +16,7 @@ from backend.engine.factory_progress_ledger import (
     compute_effective_item_duration_s,
     needs_daily_slot1_duration_refresh,
 )
-from backend.engine.modules.island.factory.click_ops import _click_and_probe_slot1_unknown
+from backend.engine.modules.island.factory.click_ops import click_and_probe_slot1_unknown
 from backend.engine.modules.island.factory.layout import (
     DEFAULT_FACTORY_QUEUE_CAPACITY,
     DEFAULT_INSTANT_VERIFY_MAX_ROUNDS,
@@ -24,19 +24,19 @@ from backend.engine.modules.island.factory.layout import (
     FACT_FACTORY_SNAPSHOT,
 )
 from backend.engine.modules.island.factory.ledger_sync import (
-    _compute_max_affordable_fac,
-    _deduct_ingredients_fac,
-    _enrich_instant_items_from_daily_fac,
-    _has_ingredients_fac,
-    _resolve_effective_instant_items,
-    _resolve_projection_fac,
+    compute_max_affordable_fac,
+    deduct_ingredients_fac,
+    enrich_instant_items_from_daily_fac,
+    has_ingredients_fac,
+    resolve_effective_instant_items,
+    resolve_projection_fac,
     extract_order_demands_and_priorities,
     sync_free_stock_delta_to_raw,
 )
-from backend.engine.modules.island.factory.navigation import _select_recipe_slot_fac
+from backend.engine.modules.island.factory.navigation import select_recipe_slot_fac
 from backend.engine.modules.island.factory.produce_ops import (
-    _batch_instant_craft_in_place_fac,
-    _try_click_produce_once_fac,
+    batch_instant_craft_in_place_fac,
+    try_click_produce_once_fac,
 )
 from backend.engine.modules.island.factory.stock_scan import read_detail_card_snapshot
 from backend.engine.modules.island.factory.vision import (
@@ -208,7 +208,7 @@ def build_seed_factory_three_tier_plan(
     自动同步实测动态 `seed_stock_cap`、优先从模块需求表提取种子优先级顺位，
     合并同波次农田红条满仓品种，并接入空队列秒产全补满与 ADR-0024 `<= 5 分钟` 封顶契约。
     """
-    proj = _resolve_projection_fac(ctx)
+    proj = resolve_projection_fac(ctx)
     live_seed_cap: int | None = (
         int(stock_cap) if (stock_cap is not None and int(stock_cap) > 0) else None
     )
@@ -289,8 +289,8 @@ def build_seed_factory_three_tier_plan(
 
     prog_state = resolve_factory_progress_state(ctx)
     if instant_seeds is None:
-        _, _, eff_inst_set = _resolve_effective_instant_items(ctx)
-        _enrich_instant_items_from_daily_fac(ctx, prog_state, eff_inst_set)
+        _, _, eff_inst_set = resolve_effective_instant_items(ctx)
+        enrich_instant_items_from_daily_fac(ctx, prog_state, eff_inst_set)
         eff_inst_coll: Collection[str] = eff_inst_set
     else:
         eff_inst_coll = instant_seeds
@@ -419,12 +419,12 @@ def execute_seed_factory_three_tier_plan(
     eff_batch_cap_s = (
         max(1.0, float(max_batch_seconds))
         if max_batch_seconds is not None
-        else float(_resolve_projection_fac(ctx).factory.cycle_seconds)
+        else float(resolve_projection_fac(ctx).factory.cycle_seconds)
     )
     eff_instant = (
         effective_instant_items
         if effective_instant_items is not None
-        else _resolve_effective_instant_items(ctx)[2]
+        else resolve_effective_instant_items(ctx)[2]
     )
     prior_obs_set = set(prior_observed_instant)
     bldg_ordered = (
@@ -521,8 +521,8 @@ def execute_seed_factory_three_tier_plan(
     promoted_slot1_instant = False
     can_try_batch_instant = (
         getattr(ctx, "ports", None) is not None
-        and getattr(_try_click_produce_once_fac, "__qualname__", "")
-        == "_try_click_produce_once_fac"
+        and getattr(try_click_produce_once_fac, "__qualname__", "")
+        == "try_click_produce_once_fac"
     )
 
     for entry in ordered_entries:
@@ -547,7 +547,7 @@ def execute_seed_factory_three_tier_plan(
         )
 
         # 绿洲原种等原料不足（含预留刚性长耗时原种预算后不足）：跳过当前高耗品种，继续尝试后续低耗品种
-        if _compute_max_affordable_fac(node, batch_inv, batch_locked_map) < 1:
+        if compute_max_affordable_fac(node, batch_inv, batch_locked_map) < 1:
             continue
 
         # 空队列已知秒产：优先复用常规厂统一的定拍稳点 + 有界 OCR 复核闭环（0 途中气泡点击）
@@ -560,7 +560,7 @@ def execute_seed_factory_three_tier_plan(
             slot_idx = resolve_recipe_slot_index(
                 node, ordered_recipes=bldg_ordered, fallback_idx=0
             )
-            _select_recipe_slot_fac(
+            select_recipe_slot_fac(
                 ctx,
                 official_name="选种厂",
                 node=node,
@@ -621,7 +621,7 @@ def execute_seed_factory_three_tier_plan(
                 newly_obs_set: set[str] = set()
                 local_inst_out: dict[str, int] = {}
                 b_delta, b_outcome, b_frame, b_preempt = (
-                    _batch_instant_craft_in_place_fac(
+                    batch_instant_craft_in_place_fac(
                         ctx,  # type: ignore[arg-type]
                         state_for_batch,
                         official_name="选种厂",
@@ -736,7 +736,7 @@ def execute_seed_factory_three_tier_plan(
                 < oasis_reserve_for_entry
             ):
                 break
-            if not _has_ingredients_fac(node, working_stock):
+            if not has_ingredients_fac(node, working_stock):
                 break
 
             use_slot1_probe = (
@@ -752,7 +752,7 @@ def execute_seed_factory_three_tier_plan(
                     node, ordered_recipes=bldg_ordered, fallback_idx=0
                 )
                 probe_outcome, probe_unit_dur_s, probe_rem_s, ev, probe_frame = (
-                    _click_and_probe_slot1_unknown(
+                    click_and_probe_slot1_unknown(
                         ctx,  # type: ignore[arg-type]
                         state_for_probe,
                         official_name="选种厂",
@@ -788,7 +788,7 @@ def execute_seed_factory_three_tier_plan(
                 before_click_cal = (
                     set(local_cal_set) if raw_inventory is not None else None
                 )
-                outcome, obs_flag, ev = _try_click_produce_once_fac(
+                outcome, obs_flag, ev = try_click_produce_once_fac(
                     ctx,
                     official_name="选种厂",
                     node=node,
@@ -843,9 +843,9 @@ def execute_seed_factory_three_tier_plan(
             completed_for_entry += 1
             if ev is not None:
                 action_evidences.append(ev)
-            _deduct_ingredients_fac(node, working_stock)
+            deduct_ingredients_fac(node, working_stock)
             if raw_inventory is not None:
-                _deduct_ingredients_fac(node, raw_inventory)
+                deduct_ingredients_fac(node, raw_inventory)
             produced = max(1, node.yield_per_batch)
             _deduct_remaining_gaps(entry.seed, produced)
 

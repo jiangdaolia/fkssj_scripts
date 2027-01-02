@@ -44,11 +44,11 @@ from backend.vision.ports import (
     InterruptCheck,
     NotificationPayload,
     OcrLine,
-    OperationInterruptedError,
     OverlayState,
     PlatformPorts,
     WindowGeometry,
 )
+from backend.vision.primitives import sleep_interruptible_loop
 from backend.vision.templates import VisionTemplateStore
 
 
@@ -96,30 +96,19 @@ class VirtualClock:
         interrupt_check: InterruptCheck | None = None,
         slice_s: float = 0.05,
     ) -> float:
-        remaining = max(0.0, float(duration_s))
-        step = max(0.005, float(slice_s))
-        slept = 0.0
-
-        if interrupt_check is not None:
-            reason = interrupt_check()
-            if reason is not None:
-                raise OperationInterruptedError(reason, signal_kind=reason)
-
-        while remaining > 1e-9:
-            dt = min(step, remaining)
+        def _step(dt: float) -> None:
             self.advance(dt)
-            slept += dt
             self.total_slept_s += dt
             self.slice_count += 1
-            remaining -= dt
             if self._slice_hook is not None:
                 self._slice_hook(self)
-            if interrupt_check is not None:
-                reason = interrupt_check()
-                if reason is not None:
-                    raise OperationInterruptedError(reason, signal_kind=reason)
 
-        return slept
+        return sleep_interruptible_loop(
+            duration_s=duration_s,
+            sleep_step_fn=_step,
+            interrupt_check=interrupt_check,
+            slice_s=slice_s,
+        )
 
 
 # ---------------------------------------------------------------------------

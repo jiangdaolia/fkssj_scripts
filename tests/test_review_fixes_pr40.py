@@ -1392,7 +1392,7 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
         registered_module_ids=registry.module_ids,
     )
     ctx.ledger = ledger
-    ctx.verify_hud_on_gather_return = True
+    ctx.set_module_param("island.gather.verify_hud_on_return", True)
 
     async def _run_breaker_body(_attempt: int) -> CycleContext:
         await scheduler.hydrate(ctx)

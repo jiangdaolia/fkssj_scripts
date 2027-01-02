@@ -21,7 +21,8 @@ from backend.engine.core.contracts import (
     TaskOutcomeStatus,
 )
 from backend.schema.assets import load_static_asset_bundle
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.modules.antique.free_recruit import (
     ANTIQUE_FREE_RECRUIT_MODULE_ID,
     ANTIQUE_FREE_RECRUIT_TASK_ID,
@@ -749,8 +750,8 @@ def test_registry_capabilities_and_scheduler_wakeup_integration() -> None:
     assert "antique" in parsed_caps["cardAliases"]["藏品"]
     assert "antique.recruit" in parsed_caps["cardAliases"]["藏品"]
 
-    # 默认单模块循环配置放行开关
-    sched_cfg = RealSchedulerConfig.for_single_module_loop(include_free_recruit=True)
+    # 默认单模块循环配置声明式放行
+    sched_cfg = RealSchedulerConfig.for_single_module_loop()
     assert sched_cfg.cycle_loop_policy is not None
     for mid in FREE_RECRUIT_ALLOWED_MODULE_IDS:
         assert sched_cfg.cycle_loop_policy.is_module_allowed(mid)

@@ -1,4 +1,11 @@
-"""SQLite WAL 状态仓薄门面：统一装配五大领域子仓储并对外保持 100% 兼容契约。"""
+"""SQLite WAL 状态仓薄门面：统一装配领域子仓储并按 ADR-0040 冻结顶层兼容契约。
+
+ADR-0040 门面冻结约定：
+- 保留既有顶层兼容方法确保历史后端调用与测试 100% 向后兼容；
+- 不再向 `StateStore` 追加新的透传方法；新增仓储能力一律直接调用显式子仓储
+  （如 `store.accounts` / `store.configs` / `store.runtime_events` / `store.wave_logs` /
+  `store.redeem_codes` / `store.real_engine` 及其表域子仓储）。
+"""
 
 from __future__ import annotations
 

@@ -258,7 +258,7 @@ async def test_trade_port_claim_congrats_in_place_new_ship_and_two_phase_load_al
         demand_table=harness.ctx.demand_table,
     )
     cycle_ctx.post_click_settle_s = 0.0
-    cycle_ctx.ship_depart_settle_s = 0.0
+    cycle_ctx.set_module_param("island.cargo.ship_depart_settle_s", 0.0)
     scheduler = TaskScheduler(
         registry=reg,
         ledger=harness.ledger,

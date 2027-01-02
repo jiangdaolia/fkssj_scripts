@@ -20,7 +20,8 @@ from backend.engine.core.contracts import (
     TaskOutcomeStatus,
 )
 from backend.engine.core.fact_store import FactStore
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.scheduler import TaskScheduler
 from backend.engine.modules.battle._trial_layout import (
     CHALLENGE_BOTTOM_TAB_PT,
@@ -59,26 +60,7 @@ from backend.engine.core.contracts import (
     select_earliest_wakeup,
 )
 from backend.engine.core.loop_policy import (
-    ANTIQUE_CORE_ALLOWED_MODULE_IDS,
     ARENA_ALLOWED_MODULE_IDS,
-    BUILDING_BUBBLES_ALLOWED_TASK_IDS,
-    CITY_WAR_ALLOWED_MODULE_IDS,
-    CORE_ECONOMY_ALLOWED_MODULE_IDS,
-    DAILY_TASKS_ALLOWED_TASK_IDS,
-    EQUIP_ALLOWED_MODULE_IDS,
-    FLOATER_ALLOWED_MODULE_IDS,
-    FREE_RECRUIT_ALLOWED_MODULE_IDS,
-    HERO_GROWTH_ALLOWED_MODULE_IDS,
-    HOMELAND_ALLOWED_MODULE_IDS,
-    LEAGUE_ALLOWED_MODULE_IDS,
-    MUSEUM_ALLOWED_MODULE_IDS,
-    ORDER_MODULES_ALLOWED_MODULE_IDS,
-    PET_BREED_ALLOWED_MODULE_IDS,
-    RADAR_ALLOWED_MODULE_IDS,
-    REWARDED_AD_ALLOWED_MODULE_IDS,
-    STAGE_AFK_ALLOWED_TASK_IDS,
-    TREASURE_LOOT_ALLOWED_MODULE_IDS,
-    TRIAL_ALLOWED_MODULE_IDS,
     build_single_module_loop_policy,
 )
 from backend.store.database import StateStore
@@ -777,31 +759,10 @@ def test_app_default_single_module_policy_includes_arena_and_capability_partial(
     real_eng = app.state.engines["wechat_vision"]
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
-    assert policy.allowed_module_ids == (
-        *CORE_ECONOMY_ALLOWED_MODULE_IDS,
-        *REWARDED_AD_ALLOWED_MODULE_IDS,
-        *MUSEUM_ALLOWED_MODULE_IDS,
-        *EQUIP_ALLOWED_MODULE_IDS,
-        *PET_BREED_ALLOWED_MODULE_IDS,
-        *TREASURE_LOOT_ALLOWED_MODULE_IDS,
-        *FREE_RECRUIT_ALLOWED_MODULE_IDS,
-        *ANTIQUE_CORE_ALLOWED_MODULE_IDS,
-        *HERO_GROWTH_ALLOWED_MODULE_IDS,
-        *LEAGUE_ALLOWED_MODULE_IDS,
-        *ARENA_ALLOWED_MODULE_IDS,
-        *HOMELAND_ALLOWED_MODULE_IDS,
-        *RADAR_ALLOWED_MODULE_IDS,
-        *FLOATER_ALLOWED_MODULE_IDS,
-        *CITY_WAR_ALLOWED_MODULE_IDS,
-        *TRIAL_ALLOWED_MODULE_IDS,
-        *ORDER_MODULES_ALLOWED_MODULE_IDS,
-    )
-    assert policy.allowed_task_ids == (
-        *STAGE_AFK_ALLOWED_TASK_IDS,
-        *DAILY_TASKS_ALLOWED_TASK_IDS,
-        *BUILDING_BUBBLES_ALLOWED_TASK_IDS,
-    )
+    assert policy.allowed_module_ids == ()
+    assert policy.allowed_task_ids == ()
     assert policy.is_task_allowed(ARENA_MODULE_ID, ARENA_SWEEP_TASK_ID) is True
+    assert policy.is_task_allowed("island.building", "island.building:collector") is False
 
     caps = build_default_module_registry().derive_capabilities()
     assert caps[ARENA_MODULE_ID] == "partial"
@@ -866,7 +827,7 @@ def test_real_engine_arena_wakeup_respects_policy_paused_and_degraded(tmp_path: 
     sink = EngineSink(store_db)
     eng_allowed = RealExecutionEngine(
         sink=sink,
-        scheduler_config=RealSchedulerConfig.for_single_module_loop(include_arena=True),
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(),
     )
     ctx_on = CycleContext(
         account_id=account_id,
@@ -929,7 +890,9 @@ def test_real_engine_arena_wakeup_respects_policy_paused_and_degraded(tmp_path: 
 
     eng_excluded = RealExecutionEngine(
         sink=EngineSink(store_db),
-        scheduler_config=RealSchedulerConfig.for_single_module_loop(include_arena=False),
+        scheduler_config=RealSchedulerConfig.for_single_module_loop(
+            excluded_module_ids=(ARENA_MODULE_ID,)
+        ),
     )
     assert _collect_arena_wake(eng_excluded, _FakeSession(ctx_on)) is None
 

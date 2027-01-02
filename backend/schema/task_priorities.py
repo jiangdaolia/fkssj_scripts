@@ -4,234 +4,14 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Mapping, Sequence
+
+from backend.schema.assets import load_editors_asset
+from backend.schema.path_utils import get_path, has_path
 
 TASK_PRIORITY_TIERS: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 _TIER_RANK: dict[str, int] = {tier: idx for idx, tier in enumerate(TASK_PRIORITY_TIERS)}
-
-_FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "cityWar.core:battle",
-        "label": "城战自动出征与宝箱",
-        "defaultTier": "P0",
-        "defaultOrder": 1,
-    },
-    {
-        "id": "island.cargo",
-        "label": "贸易订单",
-        "defaultTier": "P1",
-        "defaultOrder": 10,
-        "demandSource": "trade",
-    },
-    {
-        "id": "guild.order:recruit",
-        "label": "联盟募兵",
-        "defaultTier": "P1",
-        "defaultOrder": 20,
-        "demandSource": "guild",
-    },
-    {
-        "id": "island.resident:deliver",
-        "label": "居民订单",
-        "defaultTier": "P1",
-        "defaultOrder": 30,
-        "demandSource": "resident",
-    },
-    {
-        "id": "activity.weekOrder:deliver",
-        "label": "不差钱商人",
-        "defaultTier": "P1",
-        "defaultOrder": 40,
-        "demandSource": "weekOrder",
-    },
-    {
-        "id": "world.treasureLoot:loot",
-        "label": "搁浅的货轮抢船",
-        "defaultTier": "P0",
-        "defaultOrder": 10,
-    },
-    {
-        "id": "island.farm:replant",
-        "label": "农田收割与补种",
-        "defaultTier": "P3",
-        "defaultOrder": 100,
-    },
-    {
-        "id": "island.factory:produce",
-        "label": "生产建筑排产",
-        "defaultTier": "P2",
-        "defaultOrder": 20,
-    },
-    {
-        "id": "world.radar",
-        "label": "联盟情报",
-        "defaultTier": "P2",
-        "defaultOrder": 30,
-    },
-    {
-        "id": "battle.trial:sweep",
-        "label": "试炼副本扫荡",
-        "defaultTier": "P3",
-        "defaultOrder": 10,
-    },
-    {
-        "id": "welfare.daily:evening_tasks",
-        "label": "晚间任务领奖",
-        "defaultTier": "P3",
-        "defaultOrder": 20,
-    },
-    {
-        "id": "welfare.daily:idle_chest",
-        "label": "挂机宝箱领取",
-        "defaultTier": "P3",
-        "defaultOrder": 30,
-    },
-    {
-        "id": "battle.league:hangup_reward",
-        "label": "积分赛挂机奖励",
-        "defaultTier": "P3",
-        "defaultOrder": 35,
-    },
-    {
-        "id": "battle.arena:sweep",
-        "label": "竞技场定时扫荡",
-        "defaultTier": "P3",
-        "defaultOrder": 36,
-    },
-    {
-        "id": "battle.league:challenge",
-        "label": "积分赛自动挑战",
-        "defaultTier": "P3",
-        "defaultOrder": 36,
-    },
-    {
-        "id": "island.building:facility_bubbles",
-        "label": "设施经验气泡",
-        "defaultTier": "P3",
-        "defaultOrder": 40,
-    },
-    {
-        "id": "welfare.daily:redeem_codes",
-        "label": "兑换码自动领取",
-        "defaultTier": "P3",
-        "defaultOrder": 50,
-    },
-    {
-        "id": "island.museum:explore",
-        "label": "博物馆探宝派遣",
-        "defaultTier": "P3",
-        "defaultOrder": 55,
-    },
-    {
-        "id": "hero.growth:star_up",
-        "label": "英雄自动升星",
-        "defaultTier": "P3",
-        "defaultOrder": 55,
-    },
-    {
-        "id": "hero.recruit:free",
-        "label": "英雄免费招募",
-        "defaultTier": "P3",
-        "defaultOrder": 56,
-    },
-    {
-        "id": "antique.recruit:free",
-        "label": "藏品免费搜集",
-        "defaultTier": "P3",
-        "defaultOrder": 57,
-    },
-    {
-        "id": "antique.core:cultivate",
-        "label": "藏品升星与培养",
-        "defaultTier": "P3",
-        "defaultOrder": 57,
-    },
-    {
-        "id": "island.homeland:workshop",
-        "label": "家园工坊合成",
-        "defaultTier": "P3",
-        "defaultOrder": 58,
-    },
-    {
-        "id": "island.equip:forge",
-        "label": "装备厂自动锻造",
-        "defaultTier": "P3",
-        "defaultOrder": 59,
-    },
-    {
-        "id": "island.pet.breed:breed",
-        "label": "海兽培育室自动培育",
-        "defaultTier": "P3",
-        "defaultOrder": 60,
-    },
-    {
-        "id": "island.floater:scan",
-        "label": "漂浮物打捞",
-        "defaultTier": "P3",
-        "defaultOrder": 60,
-    },
-    {
-        "id": "island.gather.salvage:collect",
-        "label": "拾荒主动补采",
-        "defaultTier": "P3",
-        "defaultOrder": 70,
-    },
-    {
-        "id": "island.gather.fishing:collect",
-        "label": "钓鱼主动补采",
-        "defaultTier": "P3",
-        "defaultOrder": 80,
-    },
-    {
-        "id": "island.gather.diving:collect",
-        "label": "潜水主动补采",
-        "defaultTier": "P3",
-        "defaultOrder": 90,
-    },
-    {
-        "id": "welfare.adShop:claim",
-        "label": "广告商店激励广告",
-        "defaultTier": "P3",
-        "defaultOrder": 110,
-    },
-    {
-        "id": "hero.adRecruit:claim",
-        "label": "英雄视频招募",
-        "defaultTier": "P3",
-        "defaultOrder": 120,
-    },
-    {
-        "id": "antique.adRecruit:claim",
-        "label": "藏品视频搜集",
-        "defaultTier": "P3",
-        "defaultOrder": 130,
-    },
-    {
-        "id": "battle.trial.adSweep:claim",
-        "label": "试炼广告扫荡",
-        "defaultTier": "P3",
-        "defaultOrder": 140,
-    },
-    {
-        "id": "battle.stage.adAfk:claim",
-        "label": "闯关挂机 2 小时收益",
-        "defaultTier": "P3",
-        "defaultOrder": 150,
-    },
-)
-
-_FALLBACK_BOOTSTRAP_IDS: frozenset[str] = frozenset(
-    {
-        "island.basic:calibration",
-        "island.building:collector",
-    }
-)
-
-_FALLBACK_COLLAPSED_ALIASES: dict[str, str] = {
-    "island.cargo:berth_1": "island.cargo",
-    "island.cargo:berth_2": "island.cargo",
-    "island.cargo:berth_3": "island.cargo",
-}
 
 
 @dataclass(frozen=True)
@@ -259,20 +39,28 @@ class TaskPrioritiesSpec:
     meta_by_group: Mapping[str, TaskPriorityGroupMeta]
 
 
+@lru_cache(maxsize=1)
+def _load_default_editors_asset() -> dict[str, Any]:
+    return load_editors_asset()
+
+
 def load_task_priorities_spec(editors_asset: Mapping[str, Any] | None = None) -> TaskPrioritiesSpec:
-    """从 `editors.json`（缺失时使用内置规范回退）加载 `basic.taskPriorities` 元数据契约。"""
+    """从静态资产 `editors.json` 加载 `basic.taskPriorities` 单一真值元数据契约（零硬编码回退表）。"""
+    resolved_asset = editors_asset if editors_asset is not None else _load_default_editors_asset()
     entry: Mapping[str, Any] | None = None
-    if isinstance(editors_asset, Mapping):
-        for item in editors_asset.get("editors", []):
+    if isinstance(resolved_asset, Mapping):
+        for item in resolved_asset.get("editors", []):
             if isinstance(item, Mapping) and item.get("path") == "basic.taskPriorities":
                 entry = item
                 break
 
-    raw_groups = (
-        entry.get("defaultGroups")
-        if entry is not None and isinstance(entry.get("defaultGroups"), list)
-        else list(_FALLBACK_DEFAULT_GROUPS)
-    )
+    if entry is None:
+        raise RuntimeError("editors.json 缺少 path='basic.taskPriorities' 的调度优先级契约定义")
+
+    raw_groups = entry.get("defaultGroups")
+    if not isinstance(raw_groups, list) or len(raw_groups) == 0:
+        raise RuntimeError("editors.json 的 basic.taskPriorities 缺少有效的 defaultGroups 列表")
+
     groups: list[TaskPriorityGroupMeta] = []
     for raw in raw_groups:
         if not isinstance(raw, Mapping):
@@ -292,20 +80,18 @@ def load_task_priorities_spec(editors_asset: Mapping[str, Any] | None = None) ->
                 demand_source=ds,
             )
         )
+    if not groups:
+        raise RuntimeError("editors.json 的 basic.taskPriorities.defaultGroups 未解析出有效任务组")
     groups.sort(key=lambda g: (_TIER_RANK[g.default_tier], g.default_order, g.group_id))
 
-    raw_boot = (
-        entry.get("bootstrapTaskIds")
-        if entry is not None and isinstance(entry.get("bootstrapTaskIds"), list)
-        else list(_FALLBACK_BOOTSTRAP_IDS)
-    )
+    raw_boot = entry.get("bootstrapTaskIds")
+    if not isinstance(raw_boot, list):
+        raise RuntimeError("editors.json 的 basic.taskPriorities 缺少 bootstrapTaskIds 列表")
     bootstrap_ids = frozenset(str(x).strip() for x in raw_boot if str(x).strip())
 
-    raw_aliases = (
-        entry.get("collapsedTaskAliases")
-        if entry is not None and isinstance(entry.get("collapsedTaskAliases"), Mapping)
-        else _FALLBACK_COLLAPSED_ALIASES
-    )
+    raw_aliases = entry.get("collapsedTaskAliases")
+    if not isinstance(raw_aliases, Mapping):
+        raise RuntimeError("editors.json 的 basic.taskPriorities 缺少 collapsedTaskAliases 映射")
     aliases = {
         str(k).strip(): str(v).strip()
         for k, v in raw_aliases.items()
@@ -560,26 +346,6 @@ def sync_task_priorities_from_demand_priority(
     return canonicalize_task_priorities(working, spec)
 
 
-def _has_exact_path(root: Any, parts: Sequence[str]) -> bool:
-    cur = root
-    for p in parts:
-        if isinstance(cur, Mapping) and p in cur:
-            cur = cur[p]
-        else:
-            return False
-    return True
-
-
-def _get_exact_path(root: Any, parts: Sequence[str]) -> Any:
-    cur = root
-    for p in parts:
-        if isinstance(cur, Mapping) and p in cur:
-            cur = cur[p]
-        else:
-            return None
-    return cur
-
-
 def reconcile_task_priorities_and_demand_priority(
     merged: dict[str, Any],
     raw_source: Mapping[str, Any],
@@ -597,9 +363,9 @@ def reconcile_task_priorities_and_demand_priority(
     """
     spec = load_task_priorities_spec(editors_asset)
     basic = merged.setdefault("basic", {})
-    raw_tp_present = _has_exact_path(raw_source, ("basic", "taskPriorities"))
+    raw_tp_present = has_path(raw_source, ("basic", "taskPriorities"))
     raw_tp_val = (
-        _get_exact_path(raw_source, ("basic", "taskPriorities"))
+        get_path(raw_source, ("basic", "taskPriorities"))
         if raw_tp_present
         else basic.get("taskPriorities", {})
     )
@@ -616,13 +382,13 @@ def reconcile_task_priorities_and_demand_priority(
     cur_dp = [str(s) for s in merged["island"]["factory"].get("demandPriority", [])]
 
     if previous_config is not None:
-        prev_tp_raw = _get_exact_path(previous_config, ("basic", "taskPriorities"))
+        prev_tp_raw = get_path(previous_config, ("basic", "taskPriorities"))
         prev_tp = (
             canonicalize_task_priorities(prev_tp_raw, spec)
             if is_valid_raw_task_priorities_shape(prev_tp_raw)
             else {}
         )
-        prev_dp_raw = _get_exact_path(previous_config, ("island", "factory", "demandPriority"))
+        prev_dp_raw = get_path(previous_config, ("island", "factory", "demandPriority"))
         prev_dp = [str(s) for s in prev_dp_raw] if isinstance(prev_dp_raw, list) else []
 
         tp_changed = cur_tp != prev_tp
@@ -664,8 +430,8 @@ def reconcile_task_priorities_and_demand_priority(
     # 无 previous_config（外部 JSON / 配置分享码 / 回滚导入）：
     # 1) 若上层 basic.taskPriorities 非空：以上层为准静默对齐 demandPriority（解决所有双边冲突，绝不 422）
     # 2) 若上层缺省或为 {}：保持 {}，但若导入明确携带了与默认不同顺位/缺省共有源的 demandPriority，则同步 taskPriorities
-    has_dp_in_raw = _has_exact_path(raw_source, ("island", "factory", "demandPriority")) or (
-        _has_exact_path(raw_source, ("island", "farm", "demandPriority"))
+    has_dp_in_raw = has_path(raw_source, ("island", "factory", "demandPriority")) or (
+        has_path(raw_source, ("island", "farm", "demandPriority"))
     )
     if cur_tp:
         aligned_dp = sync_demand_priority_from_task_priorities(cur_dp, cur_tp, spec)

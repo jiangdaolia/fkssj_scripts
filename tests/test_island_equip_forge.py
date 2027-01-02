@@ -17,13 +17,14 @@ from backend.engine.core.contracts import (
     TaskOutcomeStatus,
     WithdrawReason,
 )
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
-from backend.engine.modules.island._equip_card import (
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
+from backend.engine.modules.island.equip.card import (
     EQUIP_CARD_NAME,
     EQUIP_RUNTIME_SNAPSHOT_KEY,
     build_equip_card,
 )
-from backend.engine.modules.island._equip_vision import (
+from backend.engine.modules.island.equip.vision import (
     EQUIP_COOLDOWN_KEY,
     EQUIP_FORGE_FINISH_BUFFER_MS,
     EQUIP_SHORTCUT_BADGE_ROI,
@@ -629,7 +630,7 @@ def test_equip_registry_single_module_loop_and_wake_resolver() -> None:
     assert reg.get(EQUIP_MODULE_ID) is not None
     assert reg.get_task(EQUIP_FORGE_TASK_ID) is not None
 
-    cfg = RealSchedulerConfig.for_single_module_loop(include_equip=True)
+    cfg = RealSchedulerConfig.for_single_module_loop()
     assert cfg.cycle_loop_policy is not None
     assert cfg.cycle_loop_policy.is_module_allowed(EQUIP_MODULE_ID)
 
@@ -912,7 +913,7 @@ def test_parse_equip_material_label_tolerates_blade_ocr_confusion_and_tab_bright
     None
 ):
     """实机回归：Apple Vision OCR 将「兵刃」误读为「兵刀」时仍可解析为兵刃，且页签亮度可正交兜底。"""
-    from backend.engine.modules.island._equip_vision import (
+    from backend.engine.modules.island.equip.vision import (
         detect_active_equip_tab_by_brightness,
         parse_equip_material_label,
     )
@@ -938,7 +939,7 @@ def test_observe_equip_panel_card_centers_apply_roi_origin_and_dedicated_roi_rea
     import platform
     from types import SimpleNamespace
 
-    from backend.engine.modules.island._equip_vision import (
+    from backend.engine.modules.island.equip.vision import (
         EQUIP_CARD_ROW_ROI,
         observe_equip_panel,
         resolve_card_center,
@@ -1038,7 +1039,7 @@ def test_equip_forging_zero_timer_uses_short_retry_and_persists_rotation_and_eve
     2. 跨波次从 daily_state 回读 lastForgedType，正确轮换枪械 -> 防具 -> 兵刃；
     3. 开造成功产出 TaskEventContribution 写入事件流与波次摘要。
     """
-    from backend.engine.modules.island._equip_vision import (
+    from backend.engine.modules.island.equip.vision import (
         EQUIP_FORGING_UNKNOWN_TIMER_COOLDOWN_S,
     )
     from backend.engine.protocol import EngineSink

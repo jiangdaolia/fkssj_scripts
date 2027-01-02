@@ -21,20 +21,20 @@ from backend.engine.capabilities import (
 )
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
+    REAL_STATUS_LABELS,
     CardContribution,
     GameplayModule,
 )
-from backend.engine.core.fact_store import FACT_HUD_TOP_BAR
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.mock_engine import format_shanghai_datetime
+from backend.engine.core.time_window import format_shanghai_datetime
 from backend.engine.safety_runtime import (
     CircuitBreakerTrippedError,
     EpochDegradationRegistry,
 )
-from backend.vision.macos.runtime import MacOSPlatformError
 from backend.vision.ports import (
     ForbiddenClickError,
     OperationInterruptedError,
+    PlatformError,
     WindowGeometryInvalidError,
 )
 
@@ -43,16 +43,6 @@ logger = logging.getLogger(__name__)
 _COMPOSITE_DEFAULT_OVERVIEW_KINDS: dict[str, str] = {
     "联盟": "guild",
     "海兽": "pet",
-}
-
-_REAL_STATUS_LABELS: dict[str, str] = {
-    "running": "巡检运行中",
-    "cooling": "轮间冷却中",
-    "yielding": "人工退让中",
-    "paused": "手动暂停中",
-    "resting": "托管休息中",
-    "error": "安全熔断停机",
-    "stopped": "已停止托管",
 }
 
 _LATEST_STATUS_RANK: dict[str, int] = {
@@ -69,7 +59,7 @@ FATAL_PASSTHROUGH_EXCEPTIONS = (
     CircuitBreakerTrippedError,
     ForbiddenClickError,
     WindowGeometryInvalidError,
-    MacOSPlatformError,
+    PlatformError,
 )
 
 
@@ -554,80 +544,52 @@ class CardAssembler:
         *,
         account_row: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """构建实机可观测 role_card；未实现域严格固定为 '--' / 0 / '仅同步已实现模块'。"""
+        """构建实机可观测 role_card：所有业务域摘要经由已注册模块 `build_role_card_contribution` 标准钩子聚合。"""
         now_ms = ctx.now_ms()
         server_name = str((account_row or {}).get("serverName", "") or "") or "S1"
-        status_label = _REAL_STATUS_LABELS.get(ctx.run_status, ctx.run_status)
-        tb = None
-        if ctx.fact_store is not None and hasattr(ctx.fact_store, "get_value"):
-            tb = ctx.fact_store.get_value(FACT_HUD_TOP_BAR)
-        if tb is None:
-            basic_out = ctx.get_module_output("island.basic")
-            if basic_out is not None and hasattr(basic_out, "top_bar"):
-                tb = getattr(basic_out, "top_bar", None)
-        if tb is None:
-            tb = ctx.get_module_output(FACT_HUD_TOP_BAR)
-
-        guild_orders_today = int(ctx.daily_ledger.get("guildOrdersCompleted", 0))
-        guild_out = ctx.get_module_output("guild.order")
-        if guild_out is not None and hasattr(guild_out, "orders_completed_today"):
-            guild_orders_today = max(
-                guild_orders_today, int(getattr(guild_out, "orders_completed_today") or 0)
-            )
-
-        cargo_loads_today = int(ctx.daily_ledger.get("cargoLoadsCompleted", 0))
-        if cargo_loads_today > 0 or ctx.projection.trade.enabled:
-            limit = ctx.projection.trade.daily_load_limit
-            cargo_text = (
-                f"今日装货 {cargo_loads_today}/{limit}"
-                if limit > 0
-                else f"今日装货 {cargo_loads_today} 次"
-            )
-        else:
-            cargo_text = "--"
-
-        arena_out = ctx.get_module_output("battle.arena")
-        arena_rank_raw = (
-            str(getattr(arena_out, "rank_text", "") or "").strip()
-            if arena_out is not None
-            else ""
-        )
-        arena_rank: int | str = int(arena_rank_raw) if arena_rank_raw.isdigit() else "--"
-
-        league_challenge_out = ctx.get_module_output("battle.league:challenge")
-        league_out = ctx.get_module_output("battle.league")
-
-        def _pick_league_field(attr: str) -> str:
-            for obj in (league_challenge_out, league_out):
-                val = str(getattr(obj, attr, "") or "").strip() if obj is not None else ""
-                if val:
-                    return val
-            return "--"
-
-        league_rank_text = _pick_league_field("rank_text")
-        league_score_text = _pick_league_field("score_text")
-        league_dan_text = _pick_league_field("dan_text")
-
-        return {
-            "level": int(tb.level) if (tb is not None and tb.level is not None) else 0,
-            "powerText": (tb.power_text if (tb and tb.power_text) else "--"),
-            "diamondText": (tb.diamond_text if (tb and tb.diamond_text) else "--"),
-            "goldText": (tb.gold_text if (tb and tb.gold_text) else "--"),
+        status_label = REAL_STATUS_LABELS.get(ctx.run_status, ctx.run_status)
+        role_card: dict[str, Any] = {
+            "level": 0,
+            "powerText": "--",
+            "diamondText": "--",
+            "goldText": "--",
             "guildName": "--",
-            "arenaRank": arena_rank,
-            "leagueRankText": league_rank_text,
-            "leagueScoreText": league_score_text,
-            "leagueDanText": league_dan_text,
-            "cargoRemainingText": cargo_text,
+            "arenaRank": "--",
+            "leagueRankText": "--",
+            "leagueScoreText": "--",
+            "leagueDanText": "--",
+            "cargoRemainingText": "--",
             "worldBossText": "--",
             "guildAidTimes": 0,
-            "guildOrderTimes": guild_orders_today,
+            "guildOrderTimes": 0,
             "season": server_name,
             "seasonRemainingText": "仅同步已实现模块",
             "chipMineText": f"{ctx.window_title or '本机真实视觉引擎'} · {status_label}",
             "updatedAtText": format_shanghai_datetime(now_ms),
             "configRevision": int(ctx.config_revision),
         }
+        for mod in self._registry.modules:
+            hook = getattr(mod, "build_role_card_contribution", None)
+            if not callable(hook):
+                continue
+            try:
+                patch = hook(ctx)
+            except FATAL_PASSTHROUGH_EXCEPTIONS:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Module role card contribution failed (module_id=%s account_id=%s): %s",
+                    mod.descriptor.module_id,
+                    ctx.account_id,
+                    exc,
+                    exc_info=True,
+                )
+                continue
+            if isinstance(patch, Mapping):
+                for key, val in patch.items():
+                    if key:
+                        role_card[str(key)] = val
+        return role_card
 
 
 __all__ = [

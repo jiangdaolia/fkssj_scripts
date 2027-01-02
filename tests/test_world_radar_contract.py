@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 
 from backend.engine.capabilities import resolve_account_card_capabilities
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     AutonomousTaskUnit,
     CycleContext,
@@ -33,14 +34,12 @@ from backend.engine.core import (
     TaskEligibilityStatus,
     TaskOutcomeStatus,
     TaskRole,
-    build_default_module_registry,
     build_static_scheduler_snapshot,
 )
 from backend.engine.core.card_assembler import CardAssembler
-from backend.engine.core.window_mutex import FakeWindowLockProbe
-from backend.engine.modules.world.layout import (
+from backend.engine.runtime.window_mutex import FakeWindowLockProbe
+from backend.engine.shared.world_fleet.layout import (
     RADAR_RED_BACK_PT,
-    RADAR_REWARD_DISMISS_PT,
     RADAR_SHORTCUT_PT,
 )
 from backend.engine.modules.world.radar import (
@@ -52,6 +51,7 @@ from backend.engine.modules.world.radar import (
 )
 from backend.engine.modules.world.radar.vision import (
     ICON_BITMAPS,
+    RADAR_REWARD_DISMISS_PT,
     LevelProgress,
     RadarPinState,
     RadarQuality,

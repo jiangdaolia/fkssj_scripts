@@ -15,6 +15,12 @@ from datetime import datetime, timedelta
 import re
 from typing import Any, Literal, Protocol
 
+from backend.engine.shared.module_state import (
+    persist_module_cooldowns,
+    persist_module_daily_state,
+    read_module_cooldown_ms,
+    read_module_daily_state,
+)
 from backend.engine.shared.time_utils import SHANGHAI_TZ, format_shanghai_day
 
 WEEKLY_LEDGER_MODULE_ID = "activity.weekly"
@@ -354,64 +360,14 @@ def _extract_weekly_ledger_state(
 ) -> Mapping[str, Any]:
     if isinstance(daily_state, Mapping):
         return daily_state
-
-    if isinstance(daily_ledger, Mapping):
-        ledger_day = str(daily_ledger.get("dayKey") or "").strip()
-        if not ledger_day or ledger_day == day_key:
-            mod_states = daily_ledger.get("moduleStates")
-            if isinstance(mod_states, Mapping):
-                raw = mod_states.get(WEEKLY_LEDGER_MODULE_ID)
-                if isinstance(raw, Mapping):
-                    return raw
-
-    if view is not None:
-        view_day = str(getattr(view, "day_key", "") or "").strip()
-        if not view_day or view_day == day_key:
-            getter = getattr(view, "get_module_daily_state", None)
-            if callable(getter):
-                raw = getter(WEEKLY_LEDGER_MODULE_ID)
-                if isinstance(raw, Mapping) and raw:
-                    return raw
-        v_ledger = getattr(view, "daily_ledger", None)
-        if isinstance(v_ledger, Mapping):
-            ledger_day = str(v_ledger.get("dayKey") or "").strip()
-            if not ledger_day or ledger_day == day_key:
-                mod_states = v_ledger.get("moduleStates")
-                if isinstance(mod_states, Mapping):
-                    raw = mod_states.get(WEEKLY_LEDGER_MODULE_ID)
-                    if isinstance(raw, Mapping):
-                        return raw
-
-    if ctx is not None:
-        c_ledger = getattr(ctx, "daily_ledger", None)
-        if isinstance(c_ledger, Mapping):
-            ledger_day = str(c_ledger.get("dayKey") or "").strip()
-            if ledger_day == day_key:
-                mod_states = c_ledger.get("moduleStates")
-                if isinstance(mod_states, Mapping):
-                    raw = mod_states.get(WEEKLY_LEDGER_MODULE_ID)
-                    if isinstance(raw, Mapping):
-                        return raw
-        sink = getattr(ctx, "sink", None)
-        store = getattr(sink, "store", None) if sink is not None else None
-        if store is not None and hasattr(store, "get_module_daily_state"):
-            try:
-                raw = store.get_module_daily_state(
-                    int(getattr(ctx, "account_id", 0)),
-                    WEEKLY_LEDGER_MODULE_ID,
-                    day_key=day_key,
-                )
-                if isinstance(raw, Mapping):
-                    return raw
-            except Exception:
-                pass
-        if isinstance(c_ledger, Mapping) and not str(c_ledger.get("dayKey") or "").strip():
-            mod_states = c_ledger.get("moduleStates")
-            if isinstance(mod_states, Mapping):
-                raw = mod_states.get(WEEKLY_LEDGER_MODULE_ID)
-                if isinstance(raw, Mapping):
-                    return raw
-    return {}
+    return read_module_daily_state(
+        WEEKLY_LEDGER_MODULE_ID,
+        day_key=day_key,
+        daily_ledger=daily_ledger,
+        view=view,
+        ctx=ctx,
+        allow_store_fallback=True,
+    )
 
 
 def read_weekly_score_record(
@@ -719,108 +675,6 @@ def evaluate_weekly_gating(
     )
 
 
-async def persist_module_daily_state(
-    ctx: Any,
-    module_id: str,
-    patch: Mapping[str, Any],
-    *,
-    day_key: str,
-    now_ms: int,
-) -> None:
-    """将模块当日状态补丁持久化写入 SQLite 日台账，并同步刷新 `ctx.daily_ledger` 与 legacy 上下文。"""
-    clean_patch = dict(patch)
-    sink = getattr(ctx, "sink", None)
-    if sink is not None and hasattr(sink, "update_module_daily_state"):
-        await sink.update_module_daily_state(
-            int(getattr(ctx, "account_id", 0)),
-            module_id,
-            clean_patch,
-            day_key=day_key,
-            now_ms=int(now_ms),
-        )
-        if hasattr(sink, "get_daily_ledger"):
-            refreshed = await sink.get_daily_ledger(
-                int(getattr(ctx, "account_id", 0)),
-                day_key=day_key,
-                now_ms=int(now_ms),
-            )
-            ctx.day_key = day_key
-            ctx.daily_ledger = refreshed
-            legacy = (
-                ctx.as_legacy_cycle_context()
-                if hasattr(ctx, "as_legacy_cycle_context")
-                else None
-            )
-            if legacy is not None:
-                legacy.day_key = day_key
-                legacy.daily_ledger = dict(refreshed)
-            return
-
-    if hasattr(ctx, "update_module_daily_state"):
-        await ctx.update_module_daily_state(module_id, clean_patch)
-        if isinstance(getattr(ctx, "daily_ledger", None), dict):
-            ctx.daily_ledger.setdefault("dayKey", day_key)
-        return
-
-    ledger = dict(getattr(ctx, "daily_ledger", None) or {})
-    if str(ledger.get("dayKey") or "").strip() not in ("", day_key):
-        ledger["moduleStates"] = {}
-    ledger["dayKey"] = day_key
-    mod_states = dict(ledger.get("moduleStates") or {})
-    cur = dict(mod_states.get(module_id) or {})
-    cur.update(clean_patch)
-    mod_states[module_id] = cur
-    ledger["moduleStates"] = mod_states
-    ctx.daily_ledger = ledger
-
-
-def read_module_daily_state(
-    module_id: str,
-    *,
-    day_key: str,
-    daily_ledger: Mapping[str, Any] | None = None,
-    view: Any = None,
-    ctx: Any = None,
-) -> Mapping[str, Any]:
-    """按 `daily_ledger` → `view` → `ctx` 顺序读取指定模块在 `day_key` 当日的持久化状态。"""
-    if isinstance(daily_ledger, Mapping):
-        ledger_day = str(daily_ledger.get("dayKey") or "").strip()
-        if not ledger_day or ledger_day == day_key:
-            ms = daily_ledger.get("moduleStates")
-            if isinstance(ms, Mapping):
-                raw = ms.get(module_id)
-                if isinstance(raw, Mapping):
-                    return raw
-    if view is not None:
-        v_day = str(getattr(view, "day_key", "") or "").strip()
-        if not v_day or v_day == day_key:
-            getter = getattr(view, "get_module_daily_state", None)
-            if callable(getter):
-                raw = getter(module_id)
-                if isinstance(raw, Mapping) and raw:
-                    return raw
-        v_ledger = getattr(view, "daily_ledger", None)
-        if isinstance(v_ledger, Mapping):
-            ledger_day = str(v_ledger.get("dayKey") or "").strip()
-            if not ledger_day or ledger_day == day_key:
-                ms = v_ledger.get("moduleStates")
-                if isinstance(ms, Mapping):
-                    raw = ms.get(module_id)
-                    if isinstance(raw, Mapping):
-                        return raw
-    if ctx is not None:
-        c_ledger = getattr(ctx, "daily_ledger", None)
-        if isinstance(c_ledger, Mapping):
-            ledger_day = str(c_ledger.get("dayKey") or "").strip()
-            if not ledger_day or ledger_day == day_key:
-                ms = c_ledger.get("moduleStates")
-                if isinstance(ms, Mapping):
-                    raw = ms.get(module_id)
-                    if isinstance(raw, Mapping):
-                        return raw
-    return {}
-
-
 async def _persist_weekly_sub_entry(
     ctx: Any,
     *,
@@ -942,39 +796,6 @@ def format_weekly_score_display(decision: WeeklyGatingDecision) -> str:
         suffix = "（已达标）" if decision.score_reached else ""
         return f"{decision.effective_score}/{decision.target_score}（{tag}{suffix}）"
     return f"{decision.effective_score}（{tag}）"
-
-
-def read_module_cooldown_ms(
-    runtime_state: Mapping[str, Any] | None,
-    module_id: str,
-    cooldown_key: str,
-) -> int | None:
-    """兼容扁平 `cooldowns` 与嵌套 `moduleCooldowns` 读取模块持久化冷却时间戳。"""
-    if not isinstance(runtime_state, Mapping):
-        return None
-    cooldowns = runtime_state.get("cooldowns")
-    if isinstance(cooldowns, Mapping):
-        raw = cooldowns.get(f"{module_id}:{cooldown_key}")
-        if not isinstance(raw, bool) and raw is not None:
-            try:
-                val = int(raw)
-                if val > 0:
-                    return val
-            except (TypeError, ValueError):
-                pass
-    mod_cds = runtime_state.get("moduleCooldowns")
-    if isinstance(mod_cds, Mapping):
-        m_cd = mod_cds.get(module_id)
-        if isinstance(m_cd, Mapping):
-            raw = m_cd.get(cooldown_key)
-            if not isinstance(raw, bool) and raw is not None:
-                try:
-                    val = int(raw)
-                    if val > 0:
-                        return val
-                except (TypeError, ValueError):
-                    pass
-    return None
 
 
 WEEKLY_DEFAULT_TIER_LADDER: tuple[int, ...] = (24_000, 20_000, 16_000)
@@ -1113,53 +934,6 @@ def plan_weekly_tiered_target(
         stop_loss_triggered=False,
         reason="downgraded" if downgraded else "target_feasible",
     )
-
-
-async def persist_module_cooldowns(
-    ctx: Any,
-    module_id: str,
-    updates: Mapping[str, int | None],
-) -> None:
-    """将模块冷却补丁同步写入 `ctx.runtime_state`（扁平 + 嵌套）、legacy 上下文及持久化 sink。"""
-    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
-    for key, val in updates.items():
-        ns_key = f"{module_id}:{key}"
-        if val is None:
-            cooldowns.pop(ns_key, None)
-        else:
-            cooldowns[ns_key] = int(val)
-
-    updated_rt = dict(ctx.runtime_state)
-    updated_rt["cooldowns"] = cooldowns
-
-    mod_cds_raw = updated_rt.get("moduleCooldowns")
-    mod_cds = dict(mod_cds_raw) if isinstance(mod_cds_raw, Mapping) else {}
-    cur_mod_cd = (
-        dict(mod_cds.get(module_id) or {})
-        if isinstance(mod_cds.get(module_id), Mapping)
-        else {}
-    )
-    for key, val in updates.items():
-        if val is None:
-            cur_mod_cd.pop(key, None)
-        else:
-            cur_mod_cd[key] = int(val)
-    mod_cds[module_id] = cur_mod_cd
-    updated_rt["moduleCooldowns"] = mod_cds
-    ctx.runtime_state = updated_rt
-
-    legacy = (
-        ctx.as_legacy_cycle_context()
-        if hasattr(ctx, "as_legacy_cycle_context")
-        else None
-    )
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
-
-    if hasattr(ctx, "update_module_cooldowns"):
-        sink = getattr(ctx, "sink", None)
-        if sink is None or hasattr(sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(module_id, dict(updates))
 
 
 def align_due_with_weekly_window(

@@ -12,12 +12,13 @@ from backend.engine.recipe_dag import (
     DEFAULT_CROP_YIELD_PER_PLOT,
     DEFAULT_NATIVE_STOCK_CAP,
 )
+from backend.engine.shared.card_builder import CardBuilder
 from backend.engine.shared.time_utils import format_shanghai_datetime
 
 from .layout import (
     FACT_FARM_PLOTS,
-    _SEED_MODE_LABELS,
-    _STRATEGY_LABELS,
+    SEED_MODE_LABELS,
+    STRATEGY_LABELS,
 )
 from .vision import judge_crop_full
 
@@ -214,12 +215,12 @@ def build_farm_card(
     )
 
     seed_mode_key = s4_farm.seed_factory_mode if s4_farm is not None else ""
-    seed_mode_label = _SEED_MODE_LABELS.get(
+    seed_mode_label = SEED_MODE_LABELS.get(
         seed_mode_key,
         "开启" if projection.farm.use_seed_factory_on_shortage else "关闭",
     )
     strategy_label = (
-        _STRATEGY_LABELS.get(s4_farm.replant_strategy, s4_farm.replant_strategy)
+        STRATEGY_LABELS.get(s4_farm.replant_strategy, s4_farm.replant_strategy)
         if (s4_farm is not None and s4_farm.replant_strategy)
         else "待巡检"
     )
@@ -297,34 +298,33 @@ def build_farm_card(
         if (harvested > 0 or planted > 0)
         else ("running" if projection.farm.enabled else "waiting")
     )
-    return CardContribution(
-        card_name="农田",
-        module_id=module_id,
-        updated_at=now_ms,
-        header_stats=header_stats,
-        kv_list=kv_list,
-        grid={"columns": 3, "items": grid_items} if grid_items else None,
-        tables=farm_tables,
-        meta={
-            "schedulingProjection": ctx.projection_summary["farm"],
-            "cropFullFlags": crop_full_flags,
-            "fullCrops": sorted(full_crops_all),
-            "dynamicCropCap": eff_crop_cap,
-            "replantStrategy": s4_farm.replant_strategy if s4_farm is not None else "",
-            "seedFactoryMode": seed_mode_key,
-            "plantedByCrop": (
-                dict(s4_farm.planted_by_crop) if s4_farm is not None else {}
-            ),
-        },
-        latest={
-            "ts": now_ms,
-            "status": latest_status,
-            "title": (
+    return (
+        CardBuilder("农田", module_id=module_id, updated_at=now_ms)
+        .set_header_stats(header_stats)
+        .set_kv_list(kv_list)
+        .set_grid({"columns": 3, "items": grid_items} if grid_items else None)
+        .set_tables(farm_tables)
+        .update_meta(
+            {
+                "schedulingProjection": ctx.projection_summary["farm"],
+                "cropFullFlags": crop_full_flags,
+                "fullCrops": sorted(full_crops_all),
+                "dynamicCropCap": eff_crop_cap,
+                "replantStrategy": s4_farm.replant_strategy if s4_farm is not None else "",
+                "seedFactoryMode": seed_mode_key,
+                "plantedByCrop": (
+                    dict(s4_farm.planted_by_crop) if s4_farm is not None else {}
+                ),
+            }
+        )
+        .latest(
+            latest_status,
+            (
                 f"农田巡检完成（收割 {harvested} 块 · 补种 {planted} 块）"
                 if has_inspected
                 else f"农田种植模式：{projection.farm.plant_mode}"
             ),
-            "desc": (
+            (
                 f"{seed_mode_label} · {strategy_label}"
                 if has_inspected
                 else (
@@ -333,7 +333,8 @@ def build_farm_card(
                     else "不借用选种厂"
                 )
             ),
-        },
+        )
+        .build()
     )
 
 

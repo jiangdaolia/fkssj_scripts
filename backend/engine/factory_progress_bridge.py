@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.core.time_window import format_shanghai_day
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
     FactoryDailyCalibration,
@@ -23,11 +24,52 @@ from backend.engine.factory_progress_ledger import (
     invalidate_on_human_yield,
     rollover_if_new_day,
 )
-from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.recipe_dag import (
     DEFAULT_RECIPE_CATALOG,
     normalize_factory_to_official,
 )
+
+
+FACTORY_PROGRESS_STORE_SERVICE_KEY: str = "island.factory.progress_store"
+FACTORY_PROGRESS_STATE_SERVICE_KEY: str = "island.factory.progress_state"
+
+
+def get_factory_progress_store(ctx: Any) -> FactoryProgressStore | None:
+    """从核心上下文命名空间 `module_services` 读取工厂进度账本磁盘存储句柄。"""
+    getter = getattr(ctx, "get_module_service", None)
+    if callable(getter):
+        store = getter(FACTORY_PROGRESS_STORE_SERVICE_KEY)
+        if store is not None:
+            return store
+    return getattr(ctx, "factory_progress_store", None)
+
+
+def set_factory_progress_store(ctx: Any, store: FactoryProgressStore | None) -> None:
+    """将工厂进度账本磁盘存储句柄写入核心上下文命名空间 `module_services`。"""
+    setter = getattr(ctx, "set_module_service", None)
+    if callable(setter):
+        setter(FACTORY_PROGRESS_STORE_SERVICE_KEY, store)
+        return
+    setattr(ctx, "factory_progress_store", store)
+
+
+def get_factory_progress_state(ctx: Any) -> AccountFactoryProgressState | None:
+    """从核心上下文命名空间 `module_services` 读取当前角色工厂进度内存态。"""
+    getter = getattr(ctx, "get_module_service", None)
+    if callable(getter):
+        state = getter(FACTORY_PROGRESS_STATE_SERVICE_KEY)
+        if state is not None:
+            return state
+    return getattr(ctx, "factory_progress_state", None)
+
+
+def set_factory_progress_state(ctx: Any, state: AccountFactoryProgressState | None) -> None:
+    """将当前角色工厂进度内存态写入核心上下文命名空间 `module_services`。"""
+    setter = getattr(ctx, "set_module_service", None)
+    if callable(setter):
+        setter(FACTORY_PROGRESS_STATE_SERVICE_KEY, state)
+        return
+    setattr(ctx, "factory_progress_state", state)
 
 
 def _current_day_key(ctx: TaskExecutionContext | CycleContext) -> str:
@@ -48,14 +90,14 @@ def resolve_factory_progress_state(
     绝不自行写盘：仅 `persist_factory_progress_state` 与扣减/清零路径触发落盘，
     且仅在上下文显式配置 `FactoryProgressStore` 时落盘。
     """
-    state = getattr(ctx, "factory_progress_state", None)
+    state = get_factory_progress_state(ctx)
     if state is not None:
         rollover_if_new_day(state, _current_day_key(ctx))
         return state
 
     account_id = int(getattr(ctx, "account_id", 1))
     day_key = _current_day_key(ctx)
-    store = getattr(ctx, "factory_progress_store", None)
+    store = get_factory_progress_store(ctx)
     if isinstance(store, FactoryProgressStore):
         state = store.load(account_id, current_day_key=day_key)
     else:
@@ -64,13 +106,7 @@ def resolve_factory_progress_state(
             FactoryDailyCalibration(day_key),
             FactoryDynamicProgress(),
         )
-    ctx.factory_progress_state = state  # type: ignore[attr-defined]
-    parent_cycle = getattr(ctx, "_cycle_ctx", None)
-    if (
-        parent_cycle is not None
-        and getattr(parent_cycle, "factory_progress_state", None) is None
-    ):
-        parent_cycle.factory_progress_state = state
+    set_factory_progress_state(ctx, state)
     return state
 
 
@@ -79,10 +115,10 @@ def persist_factory_progress_state(
     state: AccountFactoryProgressState | None = None,
 ) -> None:
     """将角色工厂进度状态原子落盘（仅在显式配置 `FactoryProgressStore` 时生效）。"""
-    target = state if state is not None else getattr(ctx, "factory_progress_state", None)
+    target = state if state is not None else get_factory_progress_state(ctx)
     if target is None:
         return
-    store = getattr(ctx, "factory_progress_store", None)
+    store = get_factory_progress_store(ctx)
     if isinstance(store, FactoryProgressStore):
         store.save(target)
 
@@ -94,7 +130,7 @@ def apply_factory_progress_external_consumption(
     """同引擎消费模块扣减库存后同步扣减动态进度账本库存（零污染磁盘/工作区）。"""
     if not consumed_items:
         return
-    state = getattr(ctx, "factory_progress_state", None)
+    state = get_factory_progress_state(ctx)
     if state is None:
         return
     cleaned = {
@@ -195,7 +231,7 @@ def resolve_earliest_factory_claim_ms(
 
     当上下文缺少工厂进度状态、动态层未校准（`calibrated is not True`）或存在 `dirty_reason` 时返回 `None`。
     """
-    state = getattr(ctx, "factory_progress_state", None)
+    state = get_factory_progress_state(ctx)
     dynamic = getattr(state, "dynamic", None) if state is not None else None
     if dynamic is None or dynamic.calibrated is not True or dynamic.dirty_reason:
         return None
@@ -274,17 +310,9 @@ def resolve_effective_crafted_instant_items(
             if clean:
                 candidates.add(clean)
 
-    parent_cycle = getattr(ctx, "_cycle_ctx", None)
-    state = getattr(ctx, "factory_progress_state", None)
-    if state is None and parent_cycle is not None:
-        state = getattr(parent_cycle, "factory_progress_state", None)
-    if state is None:
-        if isinstance(getattr(ctx, "factory_progress_store", None), FactoryProgressStore):
-            state = resolve_factory_progress_state(ctx)
-        elif parent_cycle is not None and isinstance(
-            getattr(parent_cycle, "factory_progress_store", None), FactoryProgressStore
-        ):
-            state = resolve_factory_progress_state(parent_cycle)
+    state = get_factory_progress_state(ctx)
+    if state is None and isinstance(get_factory_progress_store(ctx), FactoryProgressStore):
+        state = resolve_factory_progress_state(ctx)
 
     permanent = getattr(state, "permanent", None) if state is not None else None
     raw_perm = (
@@ -307,8 +335,12 @@ def resolve_effective_crafted_instant_items(
 
 
 __all__ = [
+    "FACTORY_PROGRESS_STATE_SERVICE_KEY",
+    "FACTORY_PROGRESS_STORE_SERVICE_KEY",
     "apply_factory_progress_external_consumption",
     "build_factory_progress_consumer",
+    "get_factory_progress_state",
+    "get_factory_progress_store",
     "init_factory_progress_store",
     "invalidate_factory_non_instant_calibration",
     "invalidate_factory_progress_on_human_yield",
@@ -317,4 +349,6 @@ __all__ = [
     "resolve_earliest_factory_claim_ms",
     "resolve_effective_crafted_instant_items",
     "resolve_factory_progress_state",
+    "set_factory_progress_state",
+    "set_factory_progress_store",
 ]

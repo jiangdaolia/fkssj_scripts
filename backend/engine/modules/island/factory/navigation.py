@@ -22,13 +22,13 @@ from backend.engine.modules.island.factory.layout import (
     FACTORY_TITLE_ROI,
     FALLBACK_START_FACTORY_PT,
     START_FACTORY_PT,
-    _DIRECT_ENTRY_MISSED_KEYS,
-    _STAGE1_CAMERA_RESET_KEY,
+    DIRECT_ENTRY_MISSED_KEYS,
+    STAGE1_CAMERA_RESET_KEY,
 )
 from backend.engine.modules.island.factory.ledger_sync import (
-    _factory_loop_direction,
-    _is_live_rhythm_fac,
-    _post_click_settle_s_fac,
+    factory_loop_direction,
+    is_live_rhythm_fac,
+    post_click_settle_s_fac,
 )
 from backend.engine.modules.island.factory.vision import (
     ordered_recipes_for_building,
@@ -37,11 +37,10 @@ from backend.engine.modules.island.factory.vision import (
     resolve_recipe_slot_index,
 )
 from backend.engine.recipe_dag import RecipeNode
-from backend.engine.shared.modals import is_shortage_modal_open
+from backend.engine.shared.modals import dismiss_shortage_modal_if_present
 from backend.engine.shared.navigation import has_red_back_button
 from backend.engine.shared.vision_io import (
     RED_BACK_PT,
-    SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
     click_verified_modal_control,
     is_clean_hud_frame,
@@ -56,7 +55,7 @@ from backend.vision.pipeline import has_red_back_btn
 from backend.vision.ports import CapturedFrame
 
 
-def _safe_click_fac(
+def safe_click_fac(
     ctx: TaskExecutionContext | CycleContext,
     x: float,
     y: float,
@@ -66,7 +65,7 @@ def _safe_click_fac(
     settle_s: float | None = None,
 ) -> None:
     eff_settle = (
-        _post_click_settle_s_fac(ctx) if settle_s is None else max(0.0, float(settle_s))
+        post_click_settle_s_fac(ctx) if settle_s is None else max(0.0, float(settle_s))
     )
     safe_click(
         ctx,  # type: ignore[arg-type]
@@ -78,7 +77,7 @@ def _safe_click_fac(
     )
 
 
-def _safe_drag_fac(
+def safe_drag_fac(
     ctx: TaskExecutionContext | CycleContext,
     x1: float,
     y1: float,
@@ -89,7 +88,7 @@ def _safe_drag_fac(
     settle_s: float | None = None,
 ) -> None:
     eff_settle = (
-        _post_click_settle_s_fac(ctx) if settle_s is None else max(0.0, float(settle_s))
+        post_click_settle_s_fac(ctx) if settle_s is None else max(0.0, float(settle_s))
     )
     safe_drag(
         ctx,  # type: ignore[arg-type]
@@ -102,7 +101,7 @@ def _safe_drag_fac(
     )
 
 
-def _click_verified_fac(
+def click_verified_fac(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
     *,
@@ -114,7 +113,7 @@ def _click_verified_fac(
     settle_s: float | None = None,
 ) -> bool:
     eff_settle = (
-        _post_click_settle_s_fac(ctx) if settle_s is None else max(0.0, float(settle_s))
+        post_click_settle_s_fac(ctx) if settle_s is None else max(0.0, float(settle_s))
     )
     return click_verified_modal_control(
         ctx,  # type: ignore[arg-type]
@@ -128,22 +127,17 @@ def _click_verified_fac(
     )
 
 
-def _dismiss_shortage_modal_fac(
+def dismiss_shortage_modal_fac(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
     *,
     label: str = "stage_shortage_modal_close",
 ) -> bool:
-    if not is_shortage_modal_open(ctx, frame):
-        return False
-    return _click_verified_fac(
+    return dismiss_shortage_modal_if_present(
         ctx,
         frame,
-        anchor_name="shortage_modal_close_x",
-        expected_pt=SHORTAGE_MODAL_CLOSE_X_PT,
-        panel_verified=True,
         label=label,
-        safe_radius_px=4.0,
+        settle_s=post_click_settle_s_fac(ctx),
     )
 
 
@@ -157,13 +151,13 @@ def _frame_has_red_back_fac(
     return bool(has_red_back_btn(frame.frame_bgr))
 
 
-def _ensure_stage1_camera_reset_fac(ctx: TaskExecutionContext | CycleContext) -> None:
-    if ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY):
+def ensure_stage1_camera_reset_fac(ctx: TaskExecutionContext | CycleContext) -> None:
+    if ctx.get_module_output(STAGE1_CAMERA_RESET_KEY):
         return
     reset_stage1_equip_camera(
         ctx,
-        click_fn=_safe_click_fac,
-        base_settle=_post_click_settle_s_fac(ctx),
+        click_fn=safe_click_fac,
+        base_settle=post_click_settle_s_fac(ctx),
     )
 
 
@@ -173,7 +167,7 @@ def _is_frame_clean_hud_fac(
     return is_clean_hud_frame(ctx, frame)
 
 
-def _select_recipe_slot_fac(
+def select_recipe_slot_fac(
     ctx: TaskExecutionContext | CycleContext,
     *,
     official_name: str,
@@ -200,7 +194,7 @@ def _select_recipe_slot_fac(
     state_ref = scroll_state if scroll_state is not None else {"row3": False}
     if slot_idx >= 10:
         if not state_ref.get("row3", False):
-            _safe_drag_fac(
+            safe_drag_fac(
                 ctx,
                 FACTORY_RECIPE_SCROLL_FROM_PT[0],
                 FACTORY_RECIPE_SCROLL_FROM_PT[1],
@@ -213,7 +207,7 @@ def _select_recipe_slot_fac(
         slot_pt = (FACTORY_RECIPE_SLOT_XS[col], FACTORY_RECIPE_SLOT_YS[1])
     else:
         if state_ref.get("row3", False) and slot_idx < 5:
-            _safe_drag_fac(
+            safe_drag_fac(
                 ctx,
                 FACTORY_RECIPE_SCROLL_TO_PT[0],
                 FACTORY_RECIPE_SCROLL_TO_PT[1],
@@ -234,7 +228,7 @@ def _select_recipe_slot_fac(
             )
             slot_pt = (FACTORY_RECIPE_SLOT_XS[col], FACTORY_RECIPE_SLOT_YS[row])
 
-    _safe_click_fac(
+    safe_click_fac(
         ctx,
         slot_pt[0],
         slot_pt[1],
@@ -244,7 +238,7 @@ def _select_recipe_slot_fac(
     )
 
 
-def _withdraw_factory_panel_common(
+def withdraw_factory_panel_common(
     ctx: TaskExecutionContext,
     *,
     shortage_label: str,
@@ -257,17 +251,17 @@ def _withdraw_factory_panel_common(
     frame = capture_frame(ctx)  # type: ignore[arg-type]
     if _is_frame_clean_hud_fac(ctx, frame):
         return
-    if _dismiss_shortage_modal_fac(ctx, frame, label=shortage_label):
+    if dismiss_shortage_modal_fac(ctx, frame, label=shortage_label):
         after = capture_frame(ctx)  # type: ignore[arg-type]
         if _is_frame_clean_hud_fac(ctx, after):
             return
-    _safe_click_fac(
+    safe_click_fac(
         ctx,
         RED_BACK_PT[0],
         RED_BACK_PT[1],
         label=close_label,
     )
-    if _is_live_rhythm_fac(ctx):
+    if is_live_rhythm_fac(ctx):
         # 真机工厂面板关闭动画需 ~0.35~0.5s，确认退回干净 HUD 再交还内核 exit_gate，避免重复点击红返误触发降级
         for _wait_idx in range(5):
             post_close = capture_frame(ctx)  # type: ignore[arg-type]
@@ -277,11 +271,11 @@ def _withdraw_factory_panel_common(
         retry_frame = capture_frame(ctx)  # type: ignore[arg-type]
         if _is_frame_clean_hud_fac(ctx, retry_frame):
             return
-        if _dismiss_shortage_modal_fac(ctx, retry_frame, label=shortage_label):
+        if dismiss_shortage_modal_fac(ctx, retry_frame, label=shortage_label):
             after_retry = capture_frame(ctx)  # type: ignore[arg-type]
             if _is_frame_clean_hud_fac(ctx, after_retry):
                 return
-        _safe_click_fac(
+        safe_click_fac(
             ctx,
             RED_BACK_PT[0],
             RED_BACK_PT[1],
@@ -294,7 +288,7 @@ def _withdraw_factory_panel_common(
             sleep_interruptible(ctx, 0.15)  # type: ignore[arg-type]
 
 
-def _step_factory_ring_common(
+def step_factory_ring_common(
     ctx: TaskExecutionContext | CycleContext,
     direction: str = "prev",
     *,
@@ -303,7 +297,7 @@ def _step_factory_ring_common(
     stage_prefix: str = "stage1",
 ) -> bool:
     if direction != "next":
-        _safe_click_fac(
+        safe_click_fac(
             ctx,
             FACTORY_PREV_ARROW_PT[0],
             FACTORY_PREV_ARROW_PT[1],
@@ -311,9 +305,9 @@ def _step_factory_ring_common(
             safe_radius_px=6.0,
         )
         # 切厂已移动基地地图视口，退回主界面后不再处于装备厂基准镜头，必须失效复位缓存
-        ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
+        ctx.set_module_output(STAGE1_CAMERA_RESET_KEY, False)
         return True
-    stepped = _click_verified_fac(
+    stepped = click_verified_fac(
         ctx,
         frame,
         anchor_name="factory_next_arrow",
@@ -323,7 +317,7 @@ def _step_factory_ring_common(
         safe_radius_px=6.0,
     )
     if stepped:
-        ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
+        ctx.set_module_output(STAGE1_CAMERA_RESET_KEY, False)
     return stepped
 
 
@@ -339,7 +333,7 @@ def _is_live_title_recapture_allowed_fac(
     return not bool(getattr(ports.clock, "is_virtual", False))
 
 
-def _recapture_factory_title_once_if_needed_fac(
+def recapture_factory_title_once_if_needed_fac(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
     official_name: str | None,
@@ -367,7 +361,7 @@ def _recapture_factory_title_once_if_needed_fac(
     for attempt_idx in range(FACTORY_TITLE_RECAPTURE_MAX_ATTEMPTS):
         sleep_interruptible(ctx, FACTORY_TITLE_RECAPTURE_DELAY_S)  # type: ignore[arg-type]
         cur_frame = capture_frame(ctx)  # type: ignore[arg-type]
-        _dismiss_shortage_modal_fac(ctx, cur_frame, label=shortage_label)
+        dismiss_shortage_modal_fac(ctx, cur_frame, label=shortage_label)
         retry_lines = ocr_roi(
             ctx,
             cur_frame,
@@ -385,46 +379,46 @@ def _recapture_factory_title_once_if_needed_fac(
     return cur_frame, cur_official, cur_level, cur_raw
 
 
-def _open_start_factory_common(
+def open_start_factory_common(
     ctx: TaskExecutionContext | CycleContext,
     *,
     stage_prefix: str,
 ) -> tuple[CapturedFrame, str | None, int | None, str]:
     """点击起点金属厂入口进入面板：若首击命中待领成品气泡导致标题为空，自动补点第 2 下；仍未打开则尝试选种厂备选入口。"""
-    _safe_click_fac(
+    safe_click_fac(
         ctx,
         START_FACTORY_PT[0],
         START_FACTORY_PT[1],
         label=f"{stage_prefix}:open_start_factory",
     )
     frame = capture_frame(ctx)  # type: ignore[arg-type]
-    _dismiss_shortage_modal_fac(ctx, frame)
+    dismiss_shortage_modal_fac(ctx, frame)
     title_lines = ocr_roi(ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title")  # type: ignore[arg-type]
     official_name, level, raw_title = parse_factory_title(title_lines)
 
     if official_name is None and not raw_title:
-        _safe_click_fac(
+        safe_click_fac(
             ctx,
             START_FACTORY_PT[0],
             START_FACTORY_PT[1],
             label=f"{stage_prefix}:open_start_factory_retry",
         )
         frame = capture_frame(ctx)  # type: ignore[arg-type]
-        _dismiss_shortage_modal_fac(ctx, frame)
+        dismiss_shortage_modal_fac(ctx, frame)
         title_lines = ocr_roi(ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title")  # type: ignore[arg-type]
         official_name, level, raw_title = parse_factory_title(title_lines)
 
     if official_name is None and not raw_title:
         for attempt_idx in range(2):
             suffix = "_retry" if attempt_idx > 0 else ""
-            _safe_click_fac(
+            safe_click_fac(
                 ctx,
                 FALLBACK_START_FACTORY_PT[0],
                 FALLBACK_START_FACTORY_PT[1],
                 label=f"{stage_prefix}:open_fallback_factory{suffix}",
             )
             frame = capture_frame(ctx)  # type: ignore[arg-type]
-            _dismiss_shortage_modal_fac(ctx, frame)
+            dismiss_shortage_modal_fac(ctx, frame)
             title_lines = ocr_roi(
                 ctx,
                 frame,
@@ -437,7 +431,7 @@ def _open_start_factory_common(
 
     if official_name is None:
         frame, official_name, level, raw_title = (
-            _recapture_factory_title_once_if_needed_fac(
+            recapture_factory_title_once_if_needed_fac(
                 ctx, frame, official_name, level, raw_title
             )
         )
@@ -461,7 +455,7 @@ def enter_factory_ring_to_building(
     则先直达该建筑（0 次 `<` 箭头绕行全厂环）；若未命中目标建筑则记录本次账号直达失配
     避免同会话重复误点，并自动回退到 `_open_start_factory_common` + `_factory_loop_direction(ctx)`（默认左侧 `<` 箭头）兜底定位。
     """
-    _ensure_stage1_camera_reset_fac(ctx)
+    ensure_stage1_camera_reset_fac(ctx)
     ports = getattr(ctx, "ports", None)
     force_direct = bool(ctx.get_module_output("_factory_force_direct_entry"))
     is_live_window = ports is not None and not hasattr(ports.window, "_frames")
@@ -485,7 +479,7 @@ def enter_factory_ring_to_building(
         and not force_direct
         and (
             direct_miss_key in ctx_missed
-            or (is_live_window and direct_miss_key in _DIRECT_ENTRY_MISSED_KEYS)
+            or (is_live_window and direct_miss_key in DIRECT_ENTRY_MISSED_KEYS)
         )
     )
     use_direct = (
@@ -500,27 +494,27 @@ def enter_factory_ring_to_building(
 
     if use_direct and direct_entry_pt is not None:
         if direct_pivot_pt is not None:
-            _safe_click_fac(
+            safe_click_fac(
                 ctx,
                 direct_pivot_pt[0],
                 direct_pivot_pt[1],
                 label=f"{stage_prefix}:direct_pivot",
             )
-            _safe_click_fac(
+            safe_click_fac(
                 ctx,
                 447.0,
                 320.0,
                 label=f"{stage_prefix}:direct_pivot_dismiss",
             )
-            ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
-        _safe_click_fac(
+            ctx.set_module_output(STAGE1_CAMERA_RESET_KEY, False)
+        safe_click_fac(
             ctx,
             direct_entry_pt[0],
             direct_entry_pt[1],
             label=f"{stage_prefix}:open_direct_building",
         )
         frame = capture_frame(ctx)  # type: ignore[arg-type]
-        _dismiss_shortage_modal_fac(ctx, frame)
+        dismiss_shortage_modal_fac(ctx, frame)
         title_lines = ocr_roi(
             ctx,
             frame,
@@ -535,7 +529,7 @@ def enter_factory_ring_to_building(
             ctx_missed.add(direct_miss_key)
             ctx.set_module_output("_factory_direct_entry_missed_keys", ctx_missed)
             if is_live_window:
-                _DIRECT_ENTRY_MISSED_KEYS.add(direct_miss_key)
+                DIRECT_ENTRY_MISSED_KEYS.add(direct_miss_key)
         if official_name is None:
             # 未进入工厂面板（如误点到空地或农田）：若非干净主界面先安全收起，再复位回装备厂走标准起始厂兜底
             if not _is_frame_clean_hud_fac(ctx, frame):
@@ -546,26 +540,26 @@ def enter_factory_ring_to_building(
                     except RuntimeError:
                         hud_res = None
                 if hud_res is not None and hud_res.has_red_back_button:
-                    _safe_click_fac(
+                    safe_click_fac(
                         ctx,
                         RED_BACK_PT[0],
                         RED_BACK_PT[1],
                         label=f"{stage_prefix}:direct_miss_red_back",
                     )
                 else:
-                    _safe_click_fac(
+                    safe_click_fac(
                         ctx,
                         447.0,
                         320.0,
                         label=f"{stage_prefix}:direct_miss_dismiss",
                     )
             if direct_pivot_pt is not None:
-                _ensure_stage1_camera_reset_fac(ctx)
-            frame, official_name, level, raw_title = _open_start_factory_common(
+                ensure_stage1_camera_reset_fac(ctx)
+            frame, official_name, level, raw_title = open_start_factory_common(
                 ctx, stage_prefix=stage_prefix
             )
     else:
-        frame, official_name, level, raw_title = _open_start_factory_common(
+        frame, official_name, level, raw_title = open_start_factory_common(
             ctx, stage_prefix=stage_prefix
         )
 
@@ -578,9 +572,9 @@ def enter_factory_ring_to_building(
         )
     if official_name == target_official_name:
         return frame, level, raw_title, ""
-    loop_direction = _factory_loop_direction(ctx)
+    loop_direction = factory_loop_direction(ctx)
     for _ in range(max(0, int(max_ring_steps))):
-        if not _step_factory_ring_common(
+        if not step_factory_ring_common(
             ctx,
             loop_direction,
             frame=frame,
@@ -589,12 +583,12 @@ def enter_factory_ring_to_building(
         ):
             break
         frame = capture_frame(ctx)  # type: ignore[arg-type]
-        _dismiss_shortage_modal_fac(ctx, frame)
+        dismiss_shortage_modal_fac(ctx, frame)
         title_lines = ocr_roi(ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title")  # type: ignore[arg-type]
         official_name, level, raw_title = parse_factory_title(title_lines)
         if official_name is None:
             frame, official_name, level, raw_title = (
-                _recapture_factory_title_once_if_needed_fac(
+                recapture_factory_title_once_if_needed_fac(
                     ctx, frame, official_name, level, raw_title
                 )
             )
@@ -605,20 +599,6 @@ def enter_factory_ring_to_building(
     return frame, level, raw_title, f"未定位到{target_official_name}"
 
 
-def withdraw_factory_panel(
-    ctx: TaskExecutionContext | CycleContext,
-    *,
-    shortage_label: str,
-    close_label: str,
-) -> None:
-    """公共幂等规范撤退回干净主界面。"""
-    _withdraw_factory_panel_common(
-        ctx,
-        shortage_label=shortage_label,
-        close_label=close_label,
-    )
-
-
 def click_factory_recipe_slot(
     ctx: TaskExecutionContext | CycleContext,
     col: int,
@@ -627,7 +607,7 @@ def click_factory_recipe_slot(
     label: str,
 ) -> None:
     """安全点击工厂面板指定行列的配方槽位。"""
-    _safe_click_fac(
+    safe_click_fac(
         ctx,
         FACTORY_RECIPE_SLOT_XS[col],
         FACTORY_RECIPE_SLOT_YS[row],
@@ -654,7 +634,7 @@ def claim_factory_claimable_bubble(
         ocr_roi(ctx, frame, FACTORY_DETAIL_ROI, roi_name="factory_detail")  # type: ignore[arg-type]
     )
     pre_total = sum(pre_detail.values())
-    clicked = _click_verified_fac(
+    clicked = click_verified_fac(
         ctx,
         frame,
         anchor_name="factory_claimable",

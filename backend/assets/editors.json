@@ -618,6 +618,10 @@
           "label": "城战自动出征与宝箱",
           "defaultTier": "P0",
           "defaultOrder": 1,
+          "collapsedTaskIds": [
+            "cityWar.core:battle",
+            "cityWar.core:prewar_repair"
+          ],
           "description": "强时效城市争夺战自动出征、补队与宝箱领取（P0 最高档可抢占低档任务）"
         },
         {
@@ -662,6 +666,10 @@
           "label": "搁浅的货轮抢船",
           "defaultTier": "P0",
           "defaultOrder": 10,
+          "collapsedTaskIds": [
+            "world.treasureLoot:loot",
+            "world.treasureLoot:repair"
+          ],
           "description": "按整点刷新与三支舰队档位、进度上限及反复攻占配置自动抢占搁浅货轮"
         },
         {
@@ -760,6 +768,10 @@
           "label": "英雄免费招募",
           "defaultTier": "P3",
           "defaultOrder": 56,
+          "collapsedTaskIds": [
+            "hero.recruit:free",
+            "hero.recruit:paid"
+          ],
           "description": "按英雄招募界面实测免费倒计时自动唤醒领取纯免费招募（绝不耗券或触发激励广告）"
         },
         {
@@ -767,6 +779,10 @@
           "label": "藏品免费搜集",
           "defaultTier": "P3",
           "defaultOrder": 57,
+          "collapsedTaskIds": [
+            "antique.recruit:free",
+            "antique.recruit:paid"
+          ],
           "description": "按藏品搜集界面实测免费倒计时自动唤醒领取纯免费搜集（绝不耗券或触发激励广告）"
         },
         {
@@ -868,7 +884,11 @@
       "collapsedTaskAliases": {
         "island.cargo:berth_1": "island.cargo",
         "island.cargo:berth_2": "island.cargo",
-        "island.cargo:berth_3": "island.cargo"
+        "island.cargo:berth_3": "island.cargo",
+        "cityWar.core:prewar_repair": "cityWar.core:battle",
+        "world.treasureLoot:repair": "world.treasureLoot:loot",
+        "hero.recruit:paid": "hero.recruit:free",
+        "antique.recruit:paid": "antique.recruit:free"
       },
       "rules": [
         "默认值 {} 代表全量采用各模块声明的默认档位与顺位；点击「一键恢复默认」可清空回 {}。",

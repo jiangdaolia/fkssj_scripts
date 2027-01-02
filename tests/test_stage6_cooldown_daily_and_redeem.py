@@ -175,8 +175,8 @@ async def _run_modular_stage6(
         sink=sink,
         ports=bundle.ports,
         safety=safety,
-        floater_scan_frames=floater_scan_frames,
         registered_module_ids=frozenset(registry.module_ids),
+        module_params={"island.floater.scan_frames": floater_scan_frames},
     )
     ctx.ledger = ledger
     await ctx.hydrate_persisted_state()

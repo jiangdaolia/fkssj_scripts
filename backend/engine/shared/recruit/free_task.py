@@ -32,7 +32,11 @@ from backend.engine.shared.recruit.panel import (
     verify_recruit_panel_context,
     withdraw_recruit_panel,
 )
-from backend.engine.shared.time_utils import format_duration_hhmmss, format_shanghai_hhmmss
+from backend.engine.shared.time_utils import (
+    format_duration_hhmmss,
+    format_shanghai_hhmmss,
+    parse_duration_seconds_detail,
+)
 from backend.engine.shared.vision_io import (
     capture_frame,
     is_clean_hud_frame,
@@ -68,10 +72,6 @@ _PAID_OR_COUNTDOWN_BTN_KEYWORDS: tuple[str, ...] = (
     "ROTH",
     "后免费",
 )
-_HMS_COUNTDOWN_RE = re.compile(
-    r"(?<![0-9])([0-9Il|Oo]{1,3})(?:\s*[:：]\s*([0-9Il|Oo]{2})\s*[:：.\s]\s*|\s+([0-9Il|Oo]{2})\s*[:：]\s*)([0-9Il|Oo]{2})(?![0-9])"
-)
-_MS_COUNTDOWN_RE = re.compile(r"([0-9Il|Oo]{1,2})\s*[:：]\s*([0-9Il|Oo]{2})\s*(?:后\s*免费|免费)")
 _MAX_REASONABLE_COUNTDOWN_S: int = 168 * 3600
 
 FreeRecruitState = Literal["ready", "cooling", "unknown"]
@@ -102,45 +102,20 @@ class FreeRecruitOutcomeSnapshot:
     fallback_recheck: bool = False
 
 
-def _clean_ocr_digits(raw: str) -> int:
-    fixed = (
-        raw.replace("I", "1")
-        .replace("l", "1")
-        .replace("|", "1")
-        .replace("O", "0")
-        .replace("o", "0")
-    )
-    return int(fixed)
-
-
 def parse_free_recruit_countdown_s(ocr_text: str) -> int | None:
     """解析按钮上方 `HH:MM:SS后免费`（或 `MM:SS后免费`）倒计时秒数。"""
     text = str(ocr_text or "").strip()
     if not text:
         return None
-
-    m = _HMS_COUNTDOWN_RE.search(text)
-    if m is not None:
-        hours = _clean_ocr_digits(m.group(1))
-        raw_min = m.group(2) if m.group(2) is not None else m.group(3)
-        minutes = _clean_ocr_digits(raw_min)
-        seconds = _clean_ocr_digits(m.group(4))
-        if minutes >= 60 or seconds >= 60:
-            return None
-        total = hours * 3600 + minutes * 60 + seconds
-        if 0 < total <= _MAX_REASONABLE_COUNTDOWN_S:
-            return total
-        return None
-
-    m_ms = _MS_COUNTDOWN_RE.search(text)
-    if m_ms is not None:
-        minutes = _clean_ocr_digits(m_ms.group(1))
-        seconds = _clean_ocr_digits(m_ms.group(2))
-        if minutes >= 60 or seconds >= 60:
-            return None
-        total = minutes * 60 + seconds
-        if 0 < total <= _MAX_REASONABLE_COUNTDOWN_S:
-            return total
+    parsed, _ = parse_duration_seconds_detail(
+        text,
+        allow_mmss=("免费" in text),
+        allow_cn_units=False,
+        allow_en_units=False,
+        allow_ocr_letter_digits=True,
+    )
+    if parsed is not None and 0 < parsed <= _MAX_REASONABLE_COUNTDOWN_S:
+        return parsed
     return None
 
 
@@ -313,10 +288,6 @@ async def persist_free_recruit_cooldown(
     mod_cds[module_id] = cur_mod_cd
     updated_rt["moduleCooldowns"] = mod_cds
     ctx.runtime_state = updated_rt
-
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
 
     if hasattr(ctx, "update_module_cooldowns"):
         if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):

@@ -273,7 +273,7 @@ def test_resident_dual_switch_independence_instant_override_and_unidentified_gua
             account_id=1,
             desired_config=cfg,
             projection=proj,
-            factory_progress_store=store,
+            module_services={"island.factory.progress_store": store},
         )
 
     # 0. _resolve_resident_settings 两条路径（projection 与 raw slice）均准确透传 skip_seed_products
@@ -576,8 +576,8 @@ async def test_resident_slot_loop_free_refreshes_instant_seed_product_while_subm
         desired_config=cfg,
         projection=proj,
         ports=bundle.ports,
-        factory_progress_store=fp_store,
         daily_ledger={"residentOrdersCompleted": 10},
+        module_services={"island.factory.progress_store": fp_store},
     )
     init_frame = bundle.window.capture_frame()
     st = ResidentVisitSession(

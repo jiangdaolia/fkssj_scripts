@@ -1148,8 +1148,10 @@ def _build_gather_scenario(kind: str) -> TaskContractScenario:
         )
         harness.ctx.tuning = type(harness.ctx.tuning)(
             post_click_settle_s=0.0,
-            gather_poll_interval_s=0.1,
-            gather_max_dwell_s=5.0,
+            module_params={
+                "island.gather.poll_interval_s": 0.1,
+                "island.gather.max_dwell_s": 5.0,
+            },
         )
         _wire_dynamic_world(harness, target_mat=target_mat, before_qty=300, after_qty=500)
         return ContractCaseSetup(
@@ -1217,8 +1219,10 @@ def _build_gather_scenario(kind: str) -> TaskContractScenario:
         )
         harness.ctx.tuning = type(harness.ctx.tuning)(
             post_click_settle_s=0.0,
-            gather_poll_interval_s=0.1,
-            gather_max_dwell_s=5.0,
+            module_params={
+                "island.gather.poll_interval_s": 0.1,
+                "island.gather.max_dwell_s": 5.0,
+            },
         )
         _wire_dynamic_world(harness, target_mat=target_mat, before_qty=300, after_qty=500)
         # 不注入 FACT_HUD_BASIC_MATERIALS：--no-deps 精准拒跑；默认自动补跑 builtin.hud_baseline 零点击补齐
@@ -1243,8 +1247,10 @@ def _build_gather_scenario(kind: str) -> TaskContractScenario:
         )
         harness.ctx.tuning = type(harness.ctx.tuning)(
             post_click_settle_s=0.0,
-            gather_poll_interval_s=0.1,
-            gather_max_dwell_s=5.0,
+            module_params={
+                "island.gather.poll_interval_s": 0.1,
+                "island.gather.max_dwell_s": 5.0,
+            },
         )
         _wire_dynamic_world(
             harness,
@@ -1277,8 +1283,10 @@ def _build_gather_scenario(kind: str) -> TaskContractScenario:
         )
         harness.ctx.tuning = type(harness.ctx.tuning)(
             post_click_settle_s=0.0,
-            gather_poll_interval_s=0.1,
-            gather_max_dwell_s=5.0,
+            module_params={
+                "island.gather.poll_interval_s": 0.1,
+                "island.gather.max_dwell_s": 5.0,
+            },
         )
         _wire_dynamic_world(
             harness,
@@ -1304,8 +1312,10 @@ def _build_gather_scenario(kind: str) -> TaskContractScenario:
         )
         harness.ctx.tuning = type(harness.ctx.tuning)(
             post_click_settle_s=0.0,
-            gather_poll_interval_s=0.1,
-            gather_max_dwell_s=5.0,
+            module_params={
+                "island.gather.poll_interval_s": 0.1,
+                "island.gather.max_dwell_s": 5.0,
+            },
         )
         _wire_dynamic_world(
             harness,

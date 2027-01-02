@@ -7,7 +7,7 @@ from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import EntryVerificationResult
-from backend.engine.modules.world.layout import WORLD_RETURN_TO_BASE_PT
+from backend.engine.shared.world_fleet.layout import WORLD_RETURN_TO_BASE_PT
 from backend.engine.modules.world.treasure_loot.state import (
     ENTRY_OUTSIDE_HOURS_KEY,
     ENTRY_OVERVIEW_KEY,
@@ -99,8 +99,9 @@ async def enter_treasure_loot_overview(
     prev_frame_bgr: Any = None
     initial_at_top = False
     step_diags: list[dict[str, Any]] = []
+    right_col = getattr(ports.vision, "right_col", None)
     diag_getter = getattr(
-        ports.vision, "get_last_treasure_loot_entry_diagnostics", None
+        right_col, "get_last_treasure_loot_diagnostics", None
     )
 
     for scroll_step in range(MAX_RIGHT_COL_SCROLLS + 1):
@@ -118,7 +119,7 @@ async def enter_treasure_loot_overview(
             return EntryVerificationResult.ok()
 
         entry_verifier = getattr(
-            ports.vision, "verify_world_treasure_loot_entry", None
+            right_col, "verify_treasure_loot_entry", None
         )
         entry_proof = (
             entry_verifier(
@@ -194,7 +195,7 @@ async def enter_treasure_loot_overview(
             scroll_start_y, scroll_end_y, drag_duration_s = 560.0, 960.0, 0.45
 
         scroll_verifier = getattr(
-            ports.vision, "verify_world_right_col_scroll", None
+            right_col, "verify_scroll", None
         )
         scroll_proof = (
             scroll_verifier(
@@ -331,9 +332,14 @@ async def withdraw_treasure_loot(ctx: TaskExecutionContext) -> None:
             return
         if observe_treasure_loot_list(ctx, frame).is_list_panel:
             ports = getattr(ctx, "ports", None)
-            close_verifier = (
-                getattr(ports.vision, "verify_world_treasure_loot_list_close", None)
+            right_col = (
+                getattr(ports.vision, "right_col", None)
                 if ports is not None
+                else None
+            )
+            close_verifier = (
+                getattr(right_col, "verify_treasure_loot_list_close", None)
+                if right_col is not None
                 else None
             )
             clicker = (

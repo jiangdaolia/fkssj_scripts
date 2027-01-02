@@ -280,8 +280,7 @@ async def test_live_clock_entry_stabilize_waits_0_4s_and_recaptures_before_mad()
         ports=live_ports,
         tuning=ExecutionTuningConfig(
             post_click_settle_s=0.0,
-            gather_poll_interval_s=0.0,
-            gather_max_dwell_s=60.0,
+            module_params={"island.gather.poll_interval_s": 0.0, "island.gather.max_dwell_s": 60.0},
         ),
     )
 
@@ -585,8 +584,8 @@ async def test_verified_auto_persists_on_success_and_recovers_via_reclick(
         ports=b1.ports,
         safety=s1,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=10.0,
         registered_module_ids=frozenset({"island.gather.salvage"}),
+        module_params={"island.gather.poll_interval_s": 10.0},
     )
     await ctx1.hydrate_persisted_state()
     await _run_single_salvage_cycle(ctx=ctx1, module=mod, safety=s1)
@@ -628,8 +627,8 @@ async def test_verified_auto_persists_on_success_and_recovers_via_reclick(
         ports=b2.ports,
         safety=s2,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=10.0,
         registered_module_ids=frozenset({"island.gather.salvage"}),
+        module_params={"island.gather.poll_interval_s": 10.0},
     )
     await ctx2.hydrate_persisted_state()
     await _run_single_salvage_cycle(ctx=ctx2, module=mod, safety=s2)
@@ -678,8 +677,8 @@ async def test_verified_auto_persists_on_success_and_recovers_via_reclick(
         ports=b3.ports,
         safety=s3,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=10.0,
         registered_module_ids=frozenset({"island.gather.salvage"}),
+        module_params={"island.gather.poll_interval_s": 10.0},
     )
     await ctx3.hydrate_persisted_state()
     await _run_single_salvage_cycle(ctx=ctx3, module=mod, safety=s3)
@@ -779,8 +778,8 @@ async def test_verified_auto_transient_retry_reset_on_success_and_degrade_on_thi
         ports=b_init.ports,
         safety=safety,
         post_click_settle_s=0.0,
-        gather_poll_interval_s=10.0,
         registered_module_ids=frozenset({"island.gather.salvage"}),
+        module_params={"island.gather.poll_interval_s": 10.0},
     )
     await ctx.hydrate_persisted_state()
 
@@ -962,7 +961,7 @@ async def test_real_engine_persists_verified_auto_across_restart_and_clears_fail
             startup_delay_s=0.0,
             resume_delay_s=0.0,
             post_click_settle_s=0.0,
-            gather_poll_interval_s=10.0,
+            module_params={"island.gather.poll_interval_s": 10.0},
         ),
     )
     await eng1.start(account_id, desired_config=cfg, config_revision=1)
@@ -1008,7 +1007,7 @@ async def test_real_engine_persists_verified_auto_across_restart_and_clears_fail
             startup_delay_s=0.0,
             resume_delay_s=0.0,
             post_click_settle_s=0.0,
-            gather_poll_interval_s=10.0,
+            module_params={"island.gather.poll_interval_s": 10.0},
         ),
     )
     await eng2.start(account_id, desired_config=cfg, config_revision=1)

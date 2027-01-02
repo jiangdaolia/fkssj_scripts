@@ -42,11 +42,11 @@ import numpy as np
 import pytest
 
 from backend.app import create_app
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     ModuleRegistry,
     SharedResourceLedger,
     TaskOutcomeStatus,
-    build_default_module_registry,
 )
 from backend.engine.core.context import CycleContext
 from backend.engine.core.runner import StandaloneTaskRunner
@@ -1023,8 +1023,8 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
             quiescent_cooldown_min_s=300.0,
             quiescent_cooldown_max_s=600.0,
             startup_delay_s=0.0,
-            ship_depart_settle_s=0.0,
             post_click_settle_s=0.0,
+            module_params={"island.cargo.ship_depart_settle_s": 0.0},
         ),
     )
     app.state.engines["wechat_vision"] = real_engine
@@ -1756,7 +1756,7 @@ def test_e2e_integration_regression_guards() -> None:
         FACT_FACTORY_SNAPSHOT,
         parse_recipe_ingredient_stocks,
     )
-    from backend.engine.modules.island.farm import _resolve_fresh_factory_seed_fact
+    from backend.engine.modules.island.farm import resolve_fresh_factory_seed_fact
     from backend.engine.recipe_dag import CropNetGap
     from backend.engine.seed_factory_planner import plan_seed_factory_three_tier
 
@@ -1794,7 +1794,7 @@ def test_e2e_integration_regression_guards() -> None:
         now_ms=1_000_000,
     )
     ctx_snap.fact_store = fs
-    fresh_fact = _resolve_fresh_factory_seed_fact(ctx_snap)
+    fresh_fact = resolve_fresh_factory_seed_fact(ctx_snap)
     assert fresh_fact is not None
     assert fresh_fact["unlocked_seeds"] == ("小麦种子", "玉米种子", "土豆种子", "番茄种子")
     assert fresh_fact["stock_cap"] == 60

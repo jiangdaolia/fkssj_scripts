@@ -112,7 +112,7 @@ def _read_yaml_mapping(path: Path) -> dict[str, Any]:
     return raw
 
 
-def _read_bgr_image(path: Path) -> np.ndarray:
+def read_bgr_image(path: Path) -> np.ndarray:
     """跨平台兼容中文路径的 BGR 图像读取（按文件元信息缓存只读解码结果并返回独立拷贝）。"""
     st = path.stat()
     cache_key = (path.resolve(), st.st_ino, st.st_mtime_ns, st.st_size)
@@ -131,6 +131,9 @@ def _read_bgr_image(path: Path) -> np.ndarray:
         _BGR_IMAGE_CACHE.clear()
     _BGR_IMAGE_CACHE[cache_key] = img
     return img.copy()
+
+
+_read_bgr_image = read_bgr_image
 
 
 def _extract_tight_foreground(
@@ -191,7 +194,7 @@ def _parse_rect(raw: Any, *, field_name: str) -> Rect:
     return Rect(int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3]))
 
 
-def _resolve_safe_child(base_dir: Path, filename: str) -> Path:
+def resolve_safe_child(base_dir: Path, filename: str) -> Path:
     """将模板相对路径安全解析到指定根目录内，严防 ../ 或绝对路径穿越。"""
     base_resolved = base_dir.resolve()
     raw_path = Path(filename)
@@ -201,6 +204,9 @@ def _resolve_safe_child(base_dir: Path, filename: str) -> Path:
     if not candidate.is_relative_to(base_resolved):
         raise ValueError(f"Template filename {filename!r} escapes root {base_resolved}")
     return candidate
+
+
+_resolve_safe_child = resolve_safe_child
 
 
 def _resolve_dual_file(

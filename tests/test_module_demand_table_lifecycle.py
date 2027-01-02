@@ -20,9 +20,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from backend.engine.assembly import build_default_module_registry
 from backend.engine.core import (
     ModuleDemandTable,
-    build_default_module_registry,
 )
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig

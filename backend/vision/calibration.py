@@ -1,26 +1,58 @@
-"""基准画布常量、10 类高危付费硬黑名单（Layer A/B/C 三层分级）、强上下文证明、外海安全多边形掩码与画布归一化工具。
+"""基准画布几何标定、10 类高危付费硬黑名单坐标、外海安全多边形掩码与画布归一化工具（ADR-0001 / ADR-0018 / #363）。
 
 所有像素坐标均基于《疯狂水世界》macOS WeChat.app 收起左侧福利边栏的标准 2.0x Retina 整窗基准：
 - 基准整窗：894 × 1674 px（顶部白色标题栏 88 px；严格 9:16 游戏画布 894 × 1586 px）
 - 展开左侧福利边栏态：左侧边栏宽 828 px，总宽 1722 × 1674 px，取右侧 894 × 1586 px 为游戏画布
 - 跨面板物品中心核缩放索引：factory=1.00, resident=0.85, cargo=0.80, guild=0.85
 
-防误充三层分级（ADR-0013 局部演进 ADR-0001）：普通点击/拖拽对 10 类禁区 100% 零豁免；Layer A 任何证明永不豁免；
-仅 OpenCVVisionPipeline 签发的单帧单次 `StrongContextProof` 可放行 Layer B/C 内单点。
+进程内强上下文证明签发核销机构已独立至 `context_proofs.py`，
+实时 Layer A 风险公告板已独立至 `hazard_board.py`；本模块聚焦几何标定并向后兼容透出相关符号。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-import itertools
-import math
-import secrets
-import threading
-from types import MappingProxyType
+from dataclasses import dataclass
 from typing import Literal, Mapping, Sequence
 
 import cv2
 import numpy as np
+
+from backend.vision.context_proofs import (
+    CONTEXT_EXEMPTABLE_ZONES,
+    CONTEXT_PROOF_MAX_OFFSET_PX,
+    DIRECT_PAID_FORBIDDEN_ZONES,
+    LAYER_A_GLOBAL_ZONES,
+    LAYER_B_SHADOWABLE_ZONES,
+    LAYER_C_LOCAL_PAID_ZONES,
+    MODAL_RIGHT_COL_ANCHOR_NAMES,
+    REQUIRED_FORBIDDEN_ZONE_NAMES,
+    SHADOWABLE_BACKGROUND_ZONE,
+    STRONG_CONTEXT_KINDS,
+    STRONG_CONTEXT_RULES,
+    ContextKind,
+    ContextProofRejectedError,
+    ForbiddenZoneLayer,
+    StrongContextProof,
+    StrongContextRule,
+    VerifiedAnchorProof,
+    _CONTEXT_PROOF_AUTHORITY,
+    _StrongContextProofAuthority,
+    _issue_strong_context_proof,
+    _issue_verified_anchor_proof,
+    forbidden_zone_layer,
+    get_strong_context_rule,
+    is_authentic_strong_context_proof,
+    is_strong_context_kind,
+    is_valid_verified_anchor_proof,
+    redeem_strong_context_proof,
+    register_strong_context_rule,
+    unregister_strong_context_rule,
+)
+from backend.vision.hazard_board import (
+    LAYER_A_SCENE_HAZARD_KINDS,
+    LayerAHazardBoard,
+    LiveLayerAHazard,
+)
 
 REF_WIN_W = 894
 REF_WIN_H = 1674
@@ -34,19 +66,6 @@ MIN_CANVAS_W_PX = 388
 MIN_CANVAS_H_PX = 690
 MIN_CANVAS_ASPECT = 0.53
 MAX_CANVAS_ASPECT = 0.60
-
-REQUIRED_FORBIDDEN_ZONE_NAMES: tuple[str, ...] = (
-    "top_diamond_bar",
-    "right_shop_and_packs_col",
-    "shortage_modal_buy_diamond",
-    "factory_slot1_speedup",
-    "factory_auto_produce_vip",
-    "farm_auto_plant_vip",
-    "resident_active_refresh",
-    "trial_sweep_diamond_btn",
-    "material_selectable_pack_use",
-    "resource_storage_fill_all",
-)
 
 REQUIRED_PANEL_SCALE_NAMES: tuple[str, ...] = (
     "factory",
@@ -165,470 +184,6 @@ DEFAULT_PANEL_ITEM_SCALES: dict[str, float] = {
     "guild": 0.85,
 }
 
-# 8 类直接付费 / 钻石 / VIP / 加速 / 主动刷新 / 扫荡高危入口永远 100% 绝对零豁免；
-# 仅背景右侧商城列 `right_shop_and_packs_col` 允许在非 clean_hud 的已验证模态/子面板上下文中，
-# 由 OpenCVVisionPipeline / HudGate 基于当前实时帧正向识别签发不可伪造的 VerifiedAnchorProof 覆盖点击。
-SHADOWABLE_BACKGROUND_ZONE: str = "right_shop_and_packs_col"
-DIRECT_PAID_FORBIDDEN_ZONES: frozenset[str] = frozenset(
-    name for name in REQUIRED_FORBIDDEN_ZONE_NAMES if name != SHADOWABLE_BACKGROUND_ZONE
-)
-MODAL_RIGHT_COL_ANCHOR_NAMES: frozenset[str] = frozenset(
-    {
-        "shortage_modal_close_x",
-        "trade_close_x",
-        "hangup_close_x",
-        "resource_storage_close_x",
-        "modal_close_x",
-        "factory_claimable",
-        "factory_next_arrow",
-    }
-)
-
-_PROOF_ISSUER_TOKEN = object()
-
-
-@dataclass(frozen=True)
-class VerifiedAnchorProof:
-    """由 OpenCVVisionPipeline / HudGate 基于当前实时帧正向识别签发的不可伪造锚点证明。
-
-    安全红线：
-    1. 必须由内部签发器基于非 clean_hud 帧正向识别签发，禁止业务代码或调用方手工构造；
-    2. 仅允许在模态/子面板视觉覆盖背景 `right_shop_and_packs_col` 时放行该区域；
-    3. 其余 8 类直接付费/钻石/VIP/扫荡禁区永远 100% 绝对零豁免。
-    """
-
-    anchor_name: str
-    frame_id: str
-    x: float
-    y: float
-    evidence: Literal["template_match", "ocr_verified_panel"]
-    score: float = 1.0
-    max_offset_px: float = 16.0
-    shadowed_zone: Literal["right_shop_and_packs_col"] = "right_shop_and_packs_col"
-    _issuer_token: object = field(default=None, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        if self._issuer_token is not _PROOF_ISSUER_TOKEN:
-            raise PermissionError(
-                "VerifiedAnchorProof 必须由 OpenCVVisionPipeline / HudGate 基于当前实时帧正向识别签发，严禁手工伪造"
-            )
-        if self.anchor_name not in MODAL_RIGHT_COL_ANCHOR_NAMES:
-            raise ValueError(f"Unsupported modal control anchor for proof: {self.anchor_name!r}")
-        if not str(self.frame_id or "").strip():
-            raise ValueError("VerifiedAnchorProof.frame_id must be non-empty")
-        if self.shadowed_zone != SHADOWABLE_BACKGROUND_ZONE:
-            raise ValueError(f"Only {SHADOWABLE_BACKGROUND_ZONE!r} may be shadowed by a modal proof")
-        if self.max_offset_px < 0.0:
-            raise ValueError(f"max_offset_px must be >= 0, got {self.max_offset_px}")
-
-    def matches_point(self, x: float, y: float) -> bool:
-        return math.hypot(float(x) - float(self.x), float(y) - float(self.y)) <= float(
-            self.max_offset_px
-        )
-
-
-# ---------------------------------------------------------------------------
-# 10 类防误充禁区三层分级（ADR-0013 局部演进 ADR-0001）
-# ---------------------------------------------------------------------------
-
-ForbiddenZoneLayer = Literal["A", "B", "C"]
-
-# Layer A —— 全局永不豁免区：任何证明、任何场景永远 100% 绝对拦截
-LAYER_A_GLOBAL_ZONES: frozenset[str] = frozenset({"top_diamond_bar"})
-# Layer B —— 背景右侧可遮挡列：模态控件证明或强上下文证明可单帧单点放行
-LAYER_B_SHADOWABLE_ZONES: frozenset[str] = frozenset({SHADOWABLE_BACKGROUND_ZONE})
-# Layer C —— 他屏局部付费区：仅在工厂/农田/试炼/缺货/储量/居民特定面板生效，
-# 普通点击与单点模态证明继续 100% 拦截，仅强上下文证明可单帧单点放行
-LAYER_C_LOCAL_PAID_ZONES: frozenset[str] = frozenset(
-    name
-    for name in REQUIRED_FORBIDDEN_ZONE_NAMES
-    if name not in LAYER_A_GLOBAL_ZONES and name not in LAYER_B_SHADOWABLE_ZONES
-)
-CONTEXT_EXEMPTABLE_ZONES: frozenset[str] = LAYER_B_SHADOWABLE_ZONES | LAYER_C_LOCAL_PAID_ZONES
-
-
-def forbidden_zone_layer(name: str) -> ForbiddenZoneLayer:
-    """返回禁区所属层级；标定 YAML 中未登记的自定义禁区一律按 Layer A（永不豁免）处理。"""
-    if name in LAYER_B_SHADOWABLE_ZONES:
-        return "B"
-    if name in LAYER_C_LOCAL_PAID_ZONES:
-        return "C"
-    return "A"
-
-
-# ---------------------------------------------------------------------------
-# 强上下文证明（radar_fullscreen_map / world_target_cta）与单帧单次消费签发机构
-# ---------------------------------------------------------------------------
-
-ContextKind = Literal[
-    "radar_fullscreen_map",
-    "world_target_cta",
-    "homeland_workshop",
-    "world_fleet_free_repair",
-    "museum_form_team_duration",
-    "world_treasure_loot_entry",
-    "activity_week_order_entry",
-    "resident_free_refresh",
-]
-STRONG_CONTEXT_KINDS: frozenset[str] = frozenset(
-    {
-        "radar_fullscreen_map",
-        "world_target_cta",
-        "homeland_workshop",
-        "world_fleet_free_repair",
-        "museum_form_team_duration",
-        "world_treasure_loot_entry",
-        "activity_week_order_entry",
-        "resident_free_refresh",
-    }
-)
-CONTEXT_PROOF_MAX_OFFSET_PX: float = 16.0
-# 全屏海图有效图钉区（含右侧禁区图钉如 (792, 520) 与他屏局部禁区重叠位如 (668, 955)）
-RADAR_PIN_ZONE_Y_RANGE: tuple[float, float] = (300.0, 1320.0)
-# 世界大地图目标弹窗动态动作按钮白名单动作词
-WORLD_CTA_ACTION_WORDS: tuple[str, ...] = ("打捞", "占领", "征收", "攻击", "探查", "解救", "救助")
-
-
-class ContextProofRejectedError(PermissionError):
-    """强上下文证明被拒（伪造 / 重放 / 跨帧 / 超容差 / 缺失轨迹审计）时抛出，绝不下发任何点击。"""
-
-    def __init__(self, reason: str, *, context_kind: str = "", frame_id: str = "") -> None:
-        self.reason = reason
-        self.context_kind = context_kind
-        self.frame_id = frame_id
-        super().__init__(
-            f"Strong context proof rejected ({context_kind or 'unknown'} @ {frame_id or '?'}): {reason}"
-        )
-
-
-_CONTEXT_PROOF_ISSUER_TOKEN = object()
-
-
-@dataclass(frozen=True, eq=False)
-class StrongContextProof:
-    """仅由 OpenCVVisionPipeline 基于当前实时帧多锚点正向验真后签发的强上下文证明（ADR-0013）。
-
-    安全红线：
-    1. 业务代码禁止手工构造；未经签发机构登记的副本（含 `dataclasses.replace` / `copy`）一律拒绝；
-    2. 绑定 `frame_id` 单帧单次消费：任一证明被消费或新帧签发后，该帧全部剩余证明立即作废；
-    3. 点击坐标容差 `<= 16px`；仅可豁免 Layer B/C 禁区，Layer A 任何场景永远绝对拦截。
-    """
-
-    context_kind: ContextKind
-    frame_id: str
-    x: float
-    y: float
-    anchor_scores: Mapping[str, float]
-    exempted_zones: frozenset[str]
-    nonce: str
-    action_word: str = ""
-    max_offset_px: float = CONTEXT_PROOF_MAX_OFFSET_PX
-    end_x: float | None = None
-    end_y: float | None = None
-    _issuer_token: object = field(default=None, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        if self._issuer_token is not _CONTEXT_PROOF_ISSUER_TOKEN:
-            raise PermissionError(
-                "StrongContextProof 仅允许 OpenCVVisionPipeline 基于当前实时帧多锚点正向验真后签发，严禁手工构造"
-            )
-        if self.context_kind not in STRONG_CONTEXT_KINDS:
-            raise ValueError(f"Unsupported strong context kind: {self.context_kind!r}")
-        if not str(self.frame_id or "").strip():
-            raise ValueError("StrongContextProof.frame_id must be non-empty")
-        if not (0.0 <= float(self.max_offset_px) <= CONTEXT_PROOF_MAX_OFFSET_PX):
-            raise ValueError(
-                f"max_offset_px must be within [0, {CONTEXT_PROOF_MAX_OFFSET_PX}], got {self.max_offset_px}"
-            )
-        zones = frozenset(self.exempted_zones)
-        layer_a = sorted(name for name in zones if forbidden_zone_layer(name) == "A")
-        if layer_a:
-            raise PermissionError(f"Layer A 禁区永不豁免，拒绝签发：{layer_a}")
-        if self.context_kind == "radar_fullscreen_map":
-            lo, hi = RADAR_PIN_ZONE_Y_RANGE
-            if not (lo <= float(self.y) <= hi):
-                raise ValueError(f"radar_fullscreen_map 目标点 y={self.y} 超出图钉有效区 [{lo}, {hi}]")
-        object.__setattr__(self, "exempted_zones", zones)
-        object.__setattr__(
-            self,
-            "anchor_scores",
-            MappingProxyType({str(k): float(v) for k, v in dict(self.anchor_scores).items()}),
-        )
-
-    def matches_point(self, x: float, y: float) -> bool:
-        return math.hypot(float(x) - float(self.x), float(y) - float(self.y)) <= float(self.max_offset_px)
-
-    def matches_drag(
-        self, start_x: float, start_y: float, end_x: float, end_y: float
-    ) -> bool:
-        if self.end_x is None or self.end_y is None:
-            return False
-        return (
-            math.hypot(float(start_x) - float(self.x), float(start_y) - float(self.y))
-            <= float(self.max_offset_px)
-            and math.hypot(float(end_x) - float(self.end_x), float(end_y) - float(self.end_y))
-            <= float(self.max_offset_px)
-        )
-
-
-def _proof_payload(proof: StrongContextProof) -> tuple:
-    return (
-        proof.context_kind,
-        proof.frame_id,
-        float(proof.x),
-        float(proof.y),
-        None if proof.end_x is None else float(proof.end_x),
-        None if proof.end_y is None else float(proof.end_y),
-        tuple(sorted(proof.exempted_zones)),
-        tuple(sorted(proof.anchor_scores.items())),
-        proof.action_word,
-        float(proof.max_offset_px),
-    )
-
-
-class _StrongContextProofAuthority:
-    """进程内唯一的强上下文证明签发/核销机构（仅供视觉管线签发、输入驱动核销）。"""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._salt = secrets.token_hex(8)
-        self._counter = itertools.count(1)
-        self._current_frame_id: str | None = None
-        self._outstanding: dict[str, tuple[StrongContextProof, tuple]] = {}
-
-    def issue(
-        self,
-        *,
-        context_kind: ContextKind,
-        frame_id: str,
-        x: float,
-        y: float,
-        anchor_scores: Mapping[str, float],
-        exempted_zones: frozenset[str],
-        action_word: str = "",
-        end_x: float | None = None,
-        end_y: float | None = None,
-    ) -> StrongContextProof:
-        with self._lock:
-            if frame_id != self._current_frame_id:
-                # 新帧签发即作废所有旧帧未消费证明（单帧绑定）
-                self._outstanding.clear()
-                self._current_frame_id = frame_id
-            nonce = f"{self._salt}-{next(self._counter)}-{secrets.token_hex(6)}"
-            proof = StrongContextProof(
-                context_kind=context_kind,
-                frame_id=frame_id,
-                x=float(x),
-                y=float(y),
-                anchor_scores=anchor_scores,
-                exempted_zones=frozenset(exempted_zones),
-                nonce=nonce,
-                action_word=action_word,
-                max_offset_px=CONTEXT_PROOF_MAX_OFFSET_PX,
-                end_x=None if end_x is None else float(end_x),
-                end_y=None if end_y is None else float(end_y),
-                _issuer_token=_CONTEXT_PROOF_ISSUER_TOKEN,
-            )
-            self._outstanding[nonce] = (proof, _proof_payload(proof))
-            return proof
-
-    def is_authentic(self, proof: object) -> bool:
-        return (
-            isinstance(proof, StrongContextProof)
-            and proof._issuer_token is _CONTEXT_PROOF_ISSUER_TOKEN
-            and str(proof.nonce).startswith(f"{self._salt}-")
-        )
-
-    def redeem(self, proof: object) -> StrongContextProof:
-        if not self.is_authentic(proof):
-            raise ContextProofRejectedError("非视觉管线签发的伪造证明")
-        assert isinstance(proof, StrongContextProof)
-        with self._lock:
-            entry = self._outstanding.get(proof.nonce)
-            if entry is None:
-                raise ContextProofRejectedError(
-                    "证明已被消费、已被新帧作废或从未登记（重放拦截）",
-                    context_kind=proof.context_kind,
-                    frame_id=proof.frame_id,
-                )
-            issued, payload = entry
-            if issued is not proof or payload != _proof_payload(proof):
-                raise ContextProofRejectedError(
-                    "证明副本或字段被篡改（仅接受签发机构登记的原始对象）",
-                    context_kind=proof.context_kind,
-                    frame_id=proof.frame_id,
-                )
-            if proof.frame_id != self._current_frame_id:
-                raise ContextProofRejectedError(
-                    "证明所属帧已非当前帧",
-                    context_kind=proof.context_kind,
-                    frame_id=proof.frame_id,
-                )
-            # 单帧单次消费：一次点击后画面即将变化，该帧全部剩余证明一并作废
-            self._outstanding.clear()
-            return proof
-
-
-_CONTEXT_PROOF_AUTHORITY = _StrongContextProofAuthority()
-
-
-def _issue_strong_context_proof(
-    *,
-    context_kind: ContextKind,
-    frame_id: str,
-    x: float,
-    y: float,
-    anchor_scores: Mapping[str, float],
-    exempted_zones: frozenset[str],
-    action_word: str = "",
-    end_x: float | None = None,
-    end_y: float | None = None,
-) -> StrongContextProof:
-    """内部受信任工厂：仅限 OpenCVVisionPipeline 在完成当前帧多锚点正向验真后调用。"""
-    return _CONTEXT_PROOF_AUTHORITY.issue(
-        context_kind=context_kind,
-        frame_id=str(frame_id),
-        x=x,
-        y=y,
-        anchor_scores=anchor_scores,
-        exempted_zones=exempted_zones,
-        action_word=action_word,
-        end_x=end_x,
-        end_y=end_y,
-    )
-
-
-def redeem_strong_context_proof(proof: object) -> StrongContextProof:
-    """核销（单次消费）强上下文证明；伪造 / 重放 / 跨帧 / 篡改副本一律抛出 ContextProofRejectedError。"""
-    return _CONTEXT_PROOF_AUTHORITY.redeem(proof)
-
-
-def is_authentic_strong_context_proof(proof: object) -> bool:
-    """校验对象是否为签发机构签发的强上下文证明（不消费；供离线审计记录器复核）。"""
-    return _CONTEXT_PROOF_AUTHORITY.is_authentic(proof)
-
-
-# ---------------------------------------------------------------------------
-# Layer A 在场付费区实时公告板（视觉管线发布 -> 输入驱动动态硬阻断）
-# ---------------------------------------------------------------------------
-
-LAYER_A_SCENE_HAZARD_KINDS: tuple[str, ...] = (
-    "refugee_item_diamond_buy",  # 解救难民物品来源子卡 `购买 💎`
-    "fleet_select_repair_speedup",  # `选择舰队` 右侧 `维修` / `>>` 加速列
-    "march_ring_speedup",  # 行军圆环 `加速`
-    "fleet_repair_button",  # `远征舰队详情` 等面板内 `维修` 按钮
-    "homeland_top_diamond_bar",  # 家园工坊顶栏钻石区
-    "homeland_bottom_sell_delete",  # 家园工坊底部卖出/红色删除按钮
-    "homeland_vip_auto_merge",  # 家园工坊左下自动合成 VIP 按钮
-    "homeland_shop_diamond_zone",  # 家园工坊商店钻石特惠/热卖区
-    "homeland_stamina_diamond_row",  # 家园工坊购买体力 100 钻行
-    "homeland_stamina_cash_pack",  # 家园工坊购买体力 3 元现金礼包横幅
-    "homeland_warehouse_expand_diamond",  # 家园工坊仓库 500 钻扩格按钮
-    "homeland_diamond_bubble",  # 家园工坊棋盘或弹窗中的钻石泡泡
-)
-
-
-@dataclass(frozen=True)
-class LiveLayerAHazard:
-    """当前实时帧中正向识别到的 Layer A 在场付费区矩形。"""
-
-    kind: str
-    x1: int
-    y1: int
-    x2: int
-    y2: int
-    frame_id: str = ""
-    detail: str = ""
-
-    @property
-    def zone_name(self) -> str:
-        return f"layer_a:{self.kind}"
-
-    def contains(self, x: float, y: float) -> bool:
-        return self.x1 <= x <= self.x2 and self.y1 <= y <= self.y2
-
-
-class LayerAHazardBoard:
-    """视觉管线最近一次 Layer A 在场付费区识别结果的共享公告板。
-
-    输入驱动对任何点击（普通 / 模态证明 / 强上下文证明）均先查询公告板，命中即硬阻断；
-    公告内容保持到下一次对新帧的识别覆盖为止（宁可多拦，绝不漏拦）。
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._frame_id: str | None = None
-        self._hazards: tuple[LiveLayerAHazard, ...] = ()
-
-    def publish(self, frame_id: str, hazards: Sequence[LiveLayerAHazard]) -> None:
-        with self._lock:
-            self._frame_id = str(frame_id)
-            self._hazards = tuple(hazards)
-
-    @property
-    def frame_id(self) -> str | None:
-        return self._frame_id
-
-    def snapshot(self) -> tuple[LiveLayerAHazard, ...]:
-        with self._lock:
-            return self._hazards
-
-    def check(self, x: float, y: float) -> LiveLayerAHazard | None:
-        for hazard in self.snapshot():
-            if hazard.contains(x, y):
-                return hazard
-        return None
-
-
-def check_forbidden_click_under_context(
-    x_ref: float,
-    y_ref: float,
-    *,
-    exempted_zones: Sequence[str] | frozenset[str],
-    zones: Sequence[ForbiddenClickZone] | None = None,
-) -> str | None:
-    """强上下文证明点击专用黑名单校验：仅可豁免 Layer B/C，Layer A（含未登记自定义禁区）永不豁免。"""
-    active_zones = DEFAULT_FORBIDDEN_CLICK_ZONES if zones is None else zones
-    effective_exempt = frozenset(exempted_zones) & CONTEXT_EXEMPTABLE_ZONES
-    for zone in active_zones:
-        if zone.contains(x_ref, y_ref) and zone.name not in effective_exempt:
-            return zone.name
-    return None
-
-
-def _issue_verified_anchor_proof(
-    *,
-    anchor_name: str,
-    frame_id: str,
-    x: float,
-    y: float,
-    evidence: Literal["template_match", "ocr_verified_panel"],
-    score: float = 1.0,
-    max_offset_px: float = 16.0,
-) -> VerifiedAnchorProof:
-    """内部受信任工厂：仅限 OpenCVVisionPipeline / HudGate 在完成当前帧正向校验后调用。"""
-    return VerifiedAnchorProof(
-        anchor_name=anchor_name,
-        frame_id=frame_id,
-        x=float(x),
-        y=float(y),
-        evidence=evidence,
-        score=float(score),
-        max_offset_px=float(max_offset_px),
-        shadowed_zone="right_shop_and_packs_col",
-        _issuer_token=_PROOF_ISSUER_TOKEN,
-    )
-
-
-def is_valid_verified_anchor_proof(proof: object) -> bool:
-    """校验对象是否为受信任视觉管线签发的有效不可伪造证明。"""
-    return (
-        isinstance(proof, VerifiedAnchorProof)
-        and proof._issuer_token is _PROOF_ISSUER_TOKEN
-        and proof.anchor_name in MODAL_RIGHT_COL_ANCHOR_NAMES
-        and proof.shadowed_zone == SHADOWABLE_BACKGROUND_ZONE
-    )
-
 # 6 大 HUD 禁区（含 24 级起向上生长至 y=695 的左侧快捷锚点栏与右侧商城高危付费列）
 DEFAULT_HUD_EXCLUSION_RECTS: tuple[Rect, ...] = (
     Rect(0, 0, REF_WIN_W, 235),  # 顶栏与货币区
@@ -675,7 +230,7 @@ DEFAULT_SEA_MASKS: dict[str, SeaMaskConfig] = {
 
 @dataclass(frozen=True)
 class VisionCalibration:
-    """不可变视觉标定集合（画布基准、9 类硬黑名单、跨面板缩放索引、海面安全掩码）。"""
+    """不可变视觉标定集合（画布基准、10 类硬黑名单、跨面板缩放索引、海面安全掩码）。"""
 
     ref_win_w: int = REF_WIN_W
     ref_win_h: int = REF_WIN_H
@@ -728,6 +283,13 @@ class VisionCalibration:
 
         if "open_sea" not in self.sea_masks:
             raise ValueError("Calibration must define 'open_sea' sea mask")
+
+    def get_forbidden_zone(self, name: str) -> ForbiddenClickZone | None:
+        """按名称查询单条禁区标定（供 HUD 门禁等避让逻辑读取单一真相源，消除像素矩形硬编码）。"""
+        for zone in self.forbidden_zones:
+            if zone.name == name:
+                return zone
+        return None
 
     def check_forbidden_click(
         self,
@@ -789,7 +351,7 @@ class VisionCalibration:
                 pts = np.array(poly, dtype=np.int32)
                 cv2.fillPoly(mask, [pts], 0)
 
-        # 叠加全部 HUD 禁区与 9 类硬黑名单矩形，杜绝任何像素漂入禁区
+        # 叠加全部 HUD 禁区与 10 类硬黑名单矩形，杜绝任何像素漂入禁区
         for rect in self.hud_exclusion_rects:
             mask[rect.y1 : rect.y2, rect.x1 : rect.x2] = 0
         for zone in self.forbidden_zones:
@@ -870,13 +432,7 @@ def normalize_to_ref_frame(
     sidebar_expanded: bool | None = None,
     content_roi_px: tuple[int, int, int, int] | None = None,
 ) -> tuple[np.ndarray, bool]:
-    """将任意合法等比缩放尺寸（含左侧栏展开态与全屏带黑边态）的整窗 BGR 截图归一化至 894×1674 基准坐标系（ADR-0018）。
-
-    与 `WindowGeometry.canvas_roi_px()` 保持同口径：
-    - 若显式传入 `content_roi_px=(x1, y1, x2, y2)`（全屏模式实测画布边界），直接裁取该 9:16
-      画布区域缩放至 `894×1586`，顶部区域按需缩放或补黑至 `894×88` 后拼接输出；
-    - 否则按固定标题栏像素高度 `title_px` 分离顶栏与下方 9:16 游戏画布，再分别归一化拼接。
-    """
+    """将任意合法等比缩放尺寸（含左侧栏展开态与全屏带黑边态）的整窗 BGR 截图归一化至 894×1674 基准坐标系（ADR-0018）。"""
     if bgr is None or bgr.ndim != 3 or bgr.shape[0] == 0 or bgr.shape[1] == 0:
         raise ValueError("Expected non-empty 3-channel BGR image array")
     h, w = bgr.shape[:2]
@@ -899,7 +455,6 @@ def normalize_to_ref_frame(
         if title_px is not None
         else (REF_TITLE_H if h > REF_TITLE_H else 0)
     )
-    # 展开左侧福利栏时整窗宽高比约为 1722/1674 ≈ 1.028，收起态约为 894/1674 ≈ 0.534
     is_expanded = (
         bool(sidebar_expanded)
         if sidebar_expanded is not None
@@ -948,9 +503,9 @@ def check_forbidden_click(
     *,
     exempt_zones: Sequence[str] | frozenset[str] = (),
 ) -> str | None:
-    """校验 (x_ref, y_ref) 是否命中 9 类高危付费/特权坐标硬黑名单；命中返回区域名，否则 None。
+    """校验 (x_ref, y_ref) 是否命中 10 类高危付费/特权坐标硬黑名单；命中返回区域名，否则 None。
 
-    安全红线：全部 8 类直接付费/钻石/VIP/扫荡禁区永远 100% 绝对零豁免，即便传入 exempt_zones 也会强制拦截。
+    安全红线：全部直接付费/钻石/VIP/扫荡禁区永远 100% 绝对零豁免，即便传入 exempt_zones 也会强制拦截。
     """
     active_zones = DEFAULT_FORBIDDEN_CLICK_ZONES if zones is None else zones
     raw_exempt = frozenset(exempt_zones) if exempt_zones else frozenset()
@@ -963,6 +518,22 @@ def check_forbidden_click(
     return None
 
 
+def check_forbidden_click_under_context(
+    x_ref: float,
+    y_ref: float,
+    *,
+    exempted_zones: Sequence[str] | frozenset[str],
+    zones: Sequence[ForbiddenClickZone] | None = None,
+) -> str | None:
+    """强上下文证明点击专用黑名单校验：仅可豁免 Layer B/C，Layer A（含未登记自定义禁区）永不豁免。"""
+    active_zones = DEFAULT_FORBIDDEN_CLICK_ZONES if zones is None else zones
+    effective_exempt = frozenset(exempted_zones) & CONTEXT_EXEMPTABLE_ZONES
+    for zone in active_zones:
+        if zone.contains(x_ref, y_ref) and zone.name not in effective_exempt:
+            return zone.name
+    return None
+
+
 def build_sea_mask_ref(
     anchor: str = "open_sea",
     erode_px: int = 20,
@@ -971,3 +542,67 @@ def build_sea_mask_ref(
     """基于标定配置构造标准 894×1674 外海二值掩码及内缩安全带 (raw_sea_mask, safe_click_mask)。"""
     cal = DEFAULT_CALIBRATION if calibration is None else calibration
     return cal.build_sea_mask(anchor=anchor, erode_px=erode_px)
+
+
+__all__ = [
+    "CONTEXT_EXEMPTABLE_ZONES",
+    "CONTEXT_PROOF_MAX_OFFSET_PX",
+    "ContextKind",
+    "ContextProofRejectedError",
+    "DEFAULT_CALIBRATION",
+    "DEFAULT_FORBIDDEN_CLICK_ZONES",
+    "DEFAULT_HUD_EXCLUSION_RECTS",
+    "DEFAULT_PANEL_ITEM_SCALES",
+    "DEFAULT_SEA_MASKS",
+    "DIRECT_PAID_FORBIDDEN_ZONES",
+    "ForbiddenClickZone",
+    "ForbiddenZoneLayer",
+    "LAYER_A_GLOBAL_ZONES",
+    "LAYER_A_SCENE_HAZARD_KINDS",
+    "LAYER_B_SHADOWABLE_ZONES",
+    "LAYER_C_LOCAL_PAID_ZONES",
+    "LayerAHazardBoard",
+    "LiveLayerAHazard",
+    "MAX_CANVAS_ASPECT",
+    "MIN_CANVAS_ASPECT",
+    "MIN_CANVAS_H_PX",
+    "MIN_CANVAS_W_PX",
+    "MODAL_RIGHT_COL_ANCHOR_NAMES",
+    "REF_CANVAS_H",
+    "REF_CANVAS_W",
+    "REF_SIDEBAR_W",
+    "REF_TITLEBAR_HEIGHT_PT",
+    "REF_TITLE_H",
+    "REF_WIN_H",
+    "REF_WIN_W",
+    "REQUIRED_FORBIDDEN_ZONE_NAMES",
+    "REQUIRED_PANEL_SCALE_NAMES",
+    "Rect",
+    "SHADOWABLE_BACKGROUND_ZONE",
+    "SIDEBAR_EXPANDED_ASPECT_THRESHOLD",
+    "STRONG_CONTEXT_KINDS",
+    "STRONG_CONTEXT_RULES",
+    "SeaMaskConfig",
+    "StrongContextProof",
+    "StrongContextRule",
+    "VerifiedAnchorProof",
+    "VisionCalibration",
+    "_CONTEXT_PROOF_AUTHORITY",
+    "_StrongContextProofAuthority",
+    "_issue_strong_context_proof",
+    "_issue_verified_anchor_proof",
+    "build_sea_mask_ref",
+    "check_forbidden_click",
+    "check_forbidden_click_under_context",
+    "crop_ref",
+    "detect_fullscreen_canvas_roi",
+    "forbidden_zone_layer",
+    "get_strong_context_rule",
+    "is_authentic_strong_context_proof",
+    "is_strong_context_kind",
+    "is_valid_verified_anchor_proof",
+    "normalize_to_ref_frame",
+    "redeem_strong_context_proof",
+    "register_strong_context_rule",
+    "unregister_strong_context_rule",
+]

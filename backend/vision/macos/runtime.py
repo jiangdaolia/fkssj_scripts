@@ -18,7 +18,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
-from backend.vision.ports import InterruptCheck, OperationInterruptedError
+from backend.vision.ports import InterruptCheck, OperationInterruptedError, PlatformError
+from backend.vision.primitives import sleep_interruptible_loop
 
 # 脚本自身注入 Quartz CGEvent 时写入 kCGEventSourceUserData 的唯一签名（ASCII "FKSS"），
 # 供 HumanActivityMonitor 精准过滤脚本事件，避免自触发人工退让。
@@ -41,7 +42,7 @@ _PERMISSION_LABELS: dict[str, str] = {
 }
 
 
-class MacOSPlatformError(RuntimeError):
+class MacOSPlatformError(PlatformError):
     """macOS 平台适配层基础错误（非 macOS 运行环境、缺失框架或权限不足）。"""
 
 
@@ -106,6 +107,70 @@ def load_macos_framework(
         return import_fn(module_name)
     except ImportError as exc:
         raise MissingMacOSDependencyError(module_name, str(exc)) from exc
+
+
+class MacOSFrameworkLoader:
+    """macOS 平台层共享 PyObjC 框架懒加载器与 Quartz 窗口服务器单次初始化守卫。
+
+    收口 `input_driver` / `ocr` / `activity_monitor` / `overlay_bar` / `window_*` 共用的
+    注入框架查找、按需懒导入缓存与首次 `Quartz.CGMainDisplayID()` 窗口服务器初始化逻辑。
+    """
+
+    def __init__(self, frameworks: Mapping[str, Any] | None = None) -> None:
+        self._injected: dict[str, Any] = dict(frameworks) if frameworks is not None else {}
+        self._loaded: dict[str, Any] = {}
+        self._quartz_initialized: bool = False
+
+    @property
+    def injected(self) -> Mapping[str, Any]:
+        return self._injected
+
+    @property
+    def has_any_injected(self) -> bool:
+        return bool(self._injected)
+
+    def get_injected(self, name: str) -> Any | None:
+        return self._injected.get(name)
+
+    def get(self, name: str, *, init_quartz: bool = True) -> Any:
+        if name in self._injected:
+            mod = self._injected[name]
+        elif name in self._loaded:
+            mod = self._loaded[name]
+        else:
+            mod = load_macos_framework(name)
+            self._loaded[name] = mod
+        if init_quartz and name == "Quartz" and not self._quartz_initialized:
+            if hasattr(mod, "CGMainDisplayID"):
+                mod.CGMainDisplayID()
+            self._quartz_initialized = True
+        return mod
+
+    def quartz(self) -> Any:
+        return self.get("Quartz", init_quartz=True)
+
+
+def post_signed_cg_event(quartz: Any, event: Any) -> None:
+    """为合成 CGEvent 写入 `SCRIPT_EVENT_USER_DATA_TAG` 脚本签名并投递至 `kCGHIDEventTap`。"""
+    if hasattr(quartz, "CGEventSetIntegerValueField") and hasattr(
+        quartz, "kCGEventSourceUserData"
+    ):
+        quartz.CGEventSetIntegerValueField(
+            event, quartz.kCGEventSourceUserData, SCRIPT_EVENT_USER_DATA_TAG
+        )
+    quartz.CGEventPost(quartz.kCGHIDEventTap, event)
+
+
+def post_signed_mouse_event(
+    quartz: Any,
+    event_type: int,
+    x_pt: float,
+    y_pt: float,
+) -> None:
+    """统一构造并投递带 `SCRIPT_EVENT_USER_DATA_TAG` 签名的 Quartz 鼠标事件（左键坐标）。"""
+    pt = quartz.CGPointMake(float(x_pt), float(y_pt))
+    ev = quartz.CGEventCreateMouseEvent(None, event_type, pt, quartz.kCGMouseButtonLeft)
+    post_signed_cg_event(quartz, ev)
 
 
 def build_permission_guidance(missing: tuple[str, ...]) -> str:
@@ -441,39 +506,15 @@ class SystemRuntimeClock:
         interrupt_check: InterruptCheck | None = None,
         slice_s: float = 0.05,
     ) -> float:
-        remaining = max(0.0, float(duration_s))
-        step = max(0.005, float(slice_s))
-        start = self.monotonic()
-
-        if interrupt_check is not None:
-            reason = interrupt_check()
-            if reason is not None:
-                raise OperationInterruptedError(reason, signal_kind=reason)
-
-        if self._sleep_fn is time.sleep and self._monotonic_fn is time.monotonic:
-            # 真机墙钟按目标截止时刻收口，避免每 50ms 切片内 interrupt_check() 开销把 0.6s 叠加膨胀成 1.5~3s
-            deadline = start + remaining
-            while True:
-                left = deadline - self.monotonic()
-                if left <= 1e-9:
-                    break
-                self._sleep_fn(min(step, left))
-                if interrupt_check is not None:
-                    reason = interrupt_check()
-                    if reason is not None:
-                        raise OperationInterruptedError(reason, signal_kind=reason)
-            return max(0.0, self.monotonic() - start)
-
-        while remaining > 1e-9:
-            dt = min(step, remaining)
-            self._sleep_fn(dt)
-            remaining -= dt
-            if interrupt_check is not None:
-                reason = interrupt_check()
-                if reason is not None:
-                    raise OperationInterruptedError(reason, signal_kind=reason)
-
-        return max(0.0, self.monotonic() - start)
+        use_deadline = self._sleep_fn is time.sleep and self._monotonic_fn is time.monotonic
+        return sleep_interruptible_loop(
+            duration_s=duration_s,
+            sleep_step_fn=self._sleep_fn,
+            monotonic_fn=self.monotonic,
+            interrupt_check=interrupt_check,
+            slice_s=slice_s,
+            use_deadline=use_deadline,
+        )
 
     async def sleep_async_interruptible(
         self,

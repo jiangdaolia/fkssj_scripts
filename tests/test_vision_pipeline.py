@@ -350,7 +350,7 @@ def test_detect_shortage_modal_reuses_same_frame_ocr_cache_and_skips_when_resolv
     from backend.engine.core.context import CycleContext
     from backend.engine.shared.modals import dismiss_shortage_modal_if_present
     from backend.engine.shared.vision_io import ocr_roi
-    from backend.engine.modules.island.factory import _dismiss_shortage_modal_fac
+    from backend.engine.modules.island.factory import dismiss_shortage_modal_fac
     from backend.vision.pipeline import SHORTAGE_MODAL_TITLE_ROI, OpenCVVisionPipeline
     from backend.vision.ports import CapturedFrame, OcrLine
     from backend.vision.templates import VisionTemplateStore
@@ -407,7 +407,7 @@ def test_detect_shortage_modal_reuses_same_frame_ocr_cache_and_skips_when_resolv
         "正常标题",
     )
     assert dismiss_shortage_modal_if_present(ctx, frame1) is False
-    assert _dismiss_shortage_modal_fac(ctx, frame1) is False
+    assert dismiss_shortage_modal_fac(ctx, frame1) is False
     cached_lines = ocr_roi(
         ctx, frame1, SHORTAGE_MODAL_TITLE_ROI, roi_name="shortage_modal_title"
     )

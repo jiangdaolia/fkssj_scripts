@@ -20,7 +20,7 @@ from backend.engine.assembly import build_default_fact_store
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry
-from backend.engine.modules.island._floater_patrol import (
+from backend.engine.modules.island.floater.geometry import (
     PATROL_EDGE_MAD_THRESHOLD,
     PATROL_MAX_ROWS,
     PATROL_STEP_H_PX,
@@ -307,7 +307,7 @@ def _build_ctx_with_world(
         daily_ledger={},
         runtime_state={},
         clock_fn=bundle.clock.now_ms,
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-flt-pan", exempt_wave_budget=True),
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-flt-pan", exempt_wave_budget=True)},
     )
     return ctx, bundle, store
 
@@ -590,9 +590,11 @@ async def test_rejected_seabeast_never_reclicked_across_overlapping_serpentine_r
     tmp_path: Path,
 ) -> None:
     """Issue #249：误触海兽弹出红返回面板后记入本轮跨视口去重记忆，后续重叠行/列不再重复点击海兽。"""
-    from backend.engine.modules.island._floater_patrol import (
-        _RejectedNonFloaterMemory,
-        _handle_non_hud_overlay_after_click,
+    from backend.engine.modules.island.floater.geometry import (
+        RejectedNonFloaterMemory as _RejectedNonFloaterMemory,
+    )
+    from backend.engine.modules.island.floater.overlay import (
+        handle_non_hud_overlay_after_click as _handle_non_hud_overlay_after_click,
     )
     from backend.vision.ports import FloaterDetection
 
@@ -828,7 +830,6 @@ def test_console_default_single_module_loop_allows_floater_and_resolves_wakeup(
         select_earliest_wakeup,
     )
     from backend.engine.core.loop_policy import (
-        CORE_ECONOMY_ALLOWED_MODULE_IDS,
         FLOATER_ALLOWED_MODULE_IDS,
     )
     from backend.engine.modules.island.floater import IslandFloaterModule
@@ -836,18 +837,19 @@ def test_console_default_single_module_loop_allows_floater_and_resolves_wakeup(
 
     assert FLOATER_ALLOWED_MODULE_IDS == ("island.floater",)
 
-    # 1. 纯净基础经济默认策略不夹带 island.floater；显式 include_floater=True 才放行
-    pure_cfg = RealSchedulerConfig.for_single_module_loop()
-    assert pure_cfg.cycle_loop_policy is not None
-    assert pure_cfg.cycle_loop_policy.allowed_module_ids == CORE_ECONOMY_ALLOWED_MODULE_IDS
-    assert "island.floater" not in pure_cfg.cycle_loop_policy.allowed_module_ids
-
-    with_floater_cfg = RealSchedulerConfig.for_single_module_loop(include_floater=True)
+    # 1. 声明式默认装配自动放行 island.floater；显式排除集可屏蔽 island.floater
+    with_floater_cfg = RealSchedulerConfig.for_single_module_loop()
     assert with_floater_cfg.cycle_loop_policy is not None
-    assert "island.floater" in with_floater_cfg.cycle_loop_policy.allowed_module_ids
+    assert with_floater_cfg.cycle_loop_policy.is_module_allowed("island.floater") is True
     assert with_floater_cfg.cycle_loop_policy.is_task_allowed(
         "island.floater", "island.floater:scan"
     )
+
+    excluded_cfg = RealSchedulerConfig.for_single_module_loop(
+        excluded_module_ids=("island.floater",)
+    )
+    assert excluded_cfg.cycle_loop_policy is not None
+    assert excluded_cfg.cycle_loop_policy.is_module_allowed("island.floater") is False
 
     # 2. create_app() 控制台默认主引擎放行 island.floater
     app = create_app(db_path=tmp_path / "floater_console.db", enable_mock_background_loop=False)
@@ -855,7 +857,7 @@ def test_console_default_single_module_loop_allows_floater_and_resolves_wakeup(
     assert isinstance(real_eng, RealExecutionEngine)
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
-    assert "island.floater" in policy.allowed_module_ids
+    assert policy.is_module_allowed("island.floater") is True
     assert policy.is_task_allowed("island.floater", "island.floater:scan") is True
 
     # 3. 唤醒解析遵循 gather.floater 开关门控：优先依据持久化的 floaterLastScannedAt + 3h 计算，缺失时再回退 floaterNextDueAt
@@ -973,10 +975,12 @@ def test_floater_retreat_closes_trade_close_x_and_dedups_drifted_seabeast_or_fle
     tmp_path: Path,
 ) -> None:
     """实机事故回归：撤退必须验签关闭 `trade_close_x`；远征舰队面板按大半径去重，跨行 450px 漂移模板仍能命中海兽。"""
-    from backend.engine.modules.island._floater_patrol import (
-        _RejectedNonFloaterMemory,
-        _handle_non_hud_overlay_after_click,
-        _safe_retreat_to_clean_hud,
+    from backend.engine.modules.island.floater.geometry import (
+        RejectedNonFloaterMemory as _RejectedNonFloaterMemory,
+    )
+    from backend.engine.modules.island.floater.overlay import (
+        handle_non_hud_overlay_after_click as _handle_non_hud_overlay_after_click,
+        safe_retreat_to_clean_hud as _safe_retreat_to_clean_hud,
     )
     from backend.vision.ports import FloaterDetection
 

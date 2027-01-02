@@ -100,6 +100,66 @@ def _validate_str_list_mapping(
     return result
 
 
+def _validate_str_list(
+    raw: Any, field_name: str, *, allow_empty: bool = False
+) -> list[str]:
+    if not isinstance(raw, list) or (not allow_empty and len(raw) == 0):
+        raise RuntimeError(f"capabilities.json 缺少有效的 {field_name} 字符串列表")
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise RuntimeError(f"capabilities.json 的 {field_name} 包含非法元素: {item!r}")
+        cleaned.append(item)
+    return cleaned
+
+
+def _validate_world_sections(raw: Any) -> list[dict[str, str]]:
+    if not isinstance(raw, list) or len(raw) == 0:
+        raise RuntimeError("capabilities.json 缺少有效的 worldSections 列表")
+    result: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            raise RuntimeError(f"capabilities.json 的 worldSections 条目必须为对象: {item!r}")
+        key = item.get("key")
+        name = item.get("name")
+        if not isinstance(key, str) or not key.strip() or not isinstance(name, str) or not name.strip():
+            raise RuntimeError(f"capabilities.json 的 worldSections 条目缺少合法 key/name: {item!r}")
+        result.append({"key": key, "name": name})
+    return result
+
+
+def _validate_zero_diamond_redline(
+    raw: Any, *, schema: Mapping[str, Any] | None = None
+) -> dict[str, list[str]]:
+    if not isinstance(raw, Mapping):
+        raise RuntimeError("capabilities.json 缺少有效的 zeroDiamondRedline 对象")
+    exact_paths = _validate_str_list(raw.get("exactPaths"), "zeroDiamondRedline.exactPaths")
+    suffixes = _validate_str_list(raw.get("suffixes"), "zeroDiamondRedline.suffixes")
+    substrings = _validate_str_list(raw.get("substrings"), "zeroDiamondRedline.substrings")
+    ci_substrings = _validate_str_list(
+        raw.get("caseInsensitiveSubstrings"), "zeroDiamondRedline.caseInsensitiveSubstrings"
+    )
+    if schema is not None:
+        all_schema_paths = {
+            str(fld["path"])
+            for tab in schema.get("tabs", [])
+            for grp in tab.get("groups", [])
+            for fld in grp.get("fields", [])
+            if isinstance(fld, Mapping) and fld.get("path")
+        }
+        unknown_paths = sorted(set(exact_paths) - all_schema_paths)
+        if unknown_paths:
+            raise RuntimeError(
+                f"capabilities.json 的 zeroDiamondRedline.exactPaths 引用了未知 schema 路径: {unknown_paths}"
+            )
+    return {
+        "exactPaths": exact_paths,
+        "suffixes": suffixes,
+        "substrings": substrings,
+        "caseInsensitiveSubstrings": ci_substrings,
+    }
+
+
 def validate_capabilities_asset(
     data: Mapping[str, Any],
     *,
@@ -125,6 +185,27 @@ def validate_capabilities_asset(
     composite_log_cards = _validate_str_list_mapping(
         data.get("compositeLogCards"), "compositeLogCards"
     )
+    default_log_card_order = _validate_str_list(
+        data.get("defaultLogCardOrder"), "defaultLogCardOrder"
+    )
+    card_short_labels = _validate_str_mapping(data.get("cardShortLabels"), "cardShortLabels")
+    log_card_display_aliases = _validate_str_mapping(
+        data.get("logCardDisplayAliases"), "logCardDisplayAliases", allow_empty=True
+    )
+    excluded_legacy_card_names = _validate_str_list(
+        data.get("excludedLegacyCardNames"), "excludedLegacyCardNames", allow_empty=True
+    )
+    world_sections = _validate_world_sections(data.get("worldSections"))
+    demand_source_labels = _validate_str_mapping(
+        data.get("demandSourceLabels"), "demandSourceLabels"
+    )
+    task_to_log_card = _validate_str_mapping(data.get("taskToLogCard"), "taskToLogCard")
+    task_prefix_to_log_card = _validate_str_mapping(
+        data.get("taskPrefixToLogCard"), "taskPrefixToLogCard"
+    )
+    zero_diamond_redline = _validate_zero_diamond_redline(
+        data.get("zeroDiamondRedline"), schema=schema
+    )
 
     if schema is not None:
         expected_sections = {
@@ -139,15 +220,30 @@ def validate_capabilities_asset(
             )
 
     if module_projections is not None:
-        expected_cards = {
+        expected_cards_list = [
             str(m["name"])
             for m in module_projections.get("modules", [])
             if isinstance(m, Mapping) and m.get("name")
-        }
+        ]
+        expected_cards = set(expected_cards_list)
         missing_cards = sorted(expected_cards - set(log_cards.keys()))
         if missing_cards:
             raise RuntimeError(
                 f"capabilities.json 缺少 module-projections.json 中的日志卡片映射: {missing_cards[:5]}"
+            )
+        if default_log_card_order != expected_cards_list:
+            raise RuntimeError(
+                "capabilities.json 的 defaultLogCardOrder 必须与 module-projections.json 25 卡顺序一致"
+            )
+        proj_world_pairs = [
+            (str(w["key"]), str(w["name"]))
+            for w in module_projections.get("worldSections", [])
+            if isinstance(w, Mapping) and w.get("key") and w.get("name")
+        ]
+        cap_world_pairs = [(w["key"], w["name"]) for w in world_sections]
+        if proj_world_pairs and cap_world_pairs != proj_world_pairs:
+            raise RuntimeError(
+                "capabilities.json 的 worldSections 必须与 module-projections.json 保持一致"
             )
 
     missing_composite_sections = sorted(set(composite_sections.keys()) - set(sections.keys()))
@@ -162,6 +258,40 @@ def validate_capabilities_asset(
             f"capabilities.json 的 compositeLogCards 引用了未知日志卡片: {missing_composite_cards}"
         )
 
+    if set(default_log_card_order) != set(log_cards.keys()) or len(default_log_card_order) != len(
+        log_cards
+    ):
+        raise RuntimeError(
+            "capabilities.json 的 defaultLogCardOrder 必须无重复且与 logCards 键集合一致"
+        )
+
+    if set(card_short_labels.keys()) != set(log_cards.keys()):
+        raise RuntimeError("capabilities.json 的 cardShortLabels 必须完整覆盖 logCards 全部卡片")
+
+    invalid_display_alias_targets = sorted(set(log_card_display_aliases.values()) - set(log_cards.keys()))
+    if invalid_display_alias_targets:
+        raise RuntimeError(
+            f"capabilities.json 的 logCardDisplayAliases 引用了未知日志卡片: {invalid_display_alias_targets}"
+        )
+
+    missing_demand_labels = sorted(set(demand_sources.keys()) - set(demand_source_labels.keys()))
+    if missing_demand_labels:
+        raise RuntimeError(
+            f"capabilities.json 的 demandSourceLabels 缺少需求源展示名: {missing_demand_labels}"
+        )
+
+    invalid_task_cards = sorted(set(task_to_log_card.values()) - set(log_cards.keys()))
+    if invalid_task_cards:
+        raise RuntimeError(
+            f"capabilities.json 的 taskToLogCard 引用了未知日志卡片: {invalid_task_cards}"
+        )
+
+    invalid_prefix_cards = sorted(set(task_prefix_to_log_card.values()) - set(log_cards.keys()))
+    if invalid_prefix_cards:
+        raise RuntimeError(
+            f"capabilities.json 的 taskPrefixToLogCard 引用了未知日志卡片: {invalid_prefix_cards}"
+        )
+
     return {
         "schemaVersion": 1,
         "sections": sections,
@@ -171,6 +301,15 @@ def validate_capabilities_asset(
         "aliasToCanonical": alias_to_canonical,
         "compositeSections": composite_sections,
         "compositeLogCards": composite_log_cards,
+        "defaultLogCardOrder": default_log_card_order,
+        "cardShortLabels": card_short_labels,
+        "logCardDisplayAliases": log_card_display_aliases,
+        "excludedLegacyCardNames": excluded_legacy_card_names,
+        "worldSections": world_sections,
+        "demandSourceLabels": demand_source_labels,
+        "taskToLogCard": task_to_log_card,
+        "taskPrefixToLogCard": task_prefix_to_log_card,
+        "zeroDiamondRedline": zero_diamond_redline,
     }
 
 
@@ -184,6 +323,12 @@ def load_schema_asset(assets_dir: Path | None = None) -> dict[str, Any]:
     """独立加载只读 schema.json（供能力解析模块在未显式传入 StaticAssetBundle 时使用）。"""
     target_dir = Path(assets_dir) if assets_dir is not None else DEFAULT_ASSETS_DIR
     return _read_json_file(target_dir, "schema.json")
+
+
+def load_editors_asset(assets_dir: Path | None = None) -> dict[str, Any]:
+    """独立加载只读 editors.json（供任务优先级规范解析等模块作为唯一真值源使用）。"""
+    target_dir = Path(assets_dir) if assets_dir is not None else DEFAULT_ASSETS_DIR
+    return _read_json_file(target_dir, "editors.json")
 
 
 def load_static_asset_bundle(assets_dir: Path | None = None) -> StaticAssetBundle:
@@ -261,7 +406,7 @@ def load_static_asset_bundle(assets_dir: Path | None = None) -> StaticAssetBundl
         module_projections=module_projections,
     )
 
-    from backend.engine.scheduling_projector import load_and_validate_recipe_catalog
+    from backend.schema.recipes import load_and_validate_recipe_catalog
 
     recipes_path = target_dir / "recipes.yaml"
     try:

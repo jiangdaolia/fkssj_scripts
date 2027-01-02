@@ -25,7 +25,7 @@ from backend.engine.shared.weekly_policy import (
     read_weekly_score_record,
     record_weekly_verified_score,
 )
-from backend.engine.modules.antique._cultivation_policy import (
+from backend.engine.modules.antique.cultivation.policy import (
     ANTIQUE_TICKET_CONSERVATIVE_SCORE_PER_TICKET,
     ANTIQUE_WEEKLY_STOP_LOSS_FLOOR,
     is_antique_activate_enabled,
@@ -33,7 +33,7 @@ from backend.engine.modules.antique._cultivation_policy import (
     is_antique_upgrade_enabled,
     plan_antique_weekly_cultivation,
 )
-from backend.engine.modules.antique._cultivation_vision import (
+from backend.engine.modules.antique.cultivation.vision import (
     ANTIQUE_DETAIL_ACTION_BADGE_ROI,
     ANTIQUE_DETAIL_ACTION_BTN_ROI,
     ANTIQUE_DETAIL_ACTION_BTN_SAFE_PT,
@@ -861,7 +861,7 @@ async def test_wednesday_downgrade_from_24000_to_16000_stops_at_16000_and_unlimi
 def test_capability_matrix_exposes_weekly_antique_and_excludes_suit_and_hidden_weekly() -> None:
     """ADR-0029：透出 activity.weekly.antique.*、antique.upgrade、antique.activate；绝不启用 antique.suit 与隐藏 .weekly。"""
     from backend.engine.core.contracts import WakeupQueryView, select_earliest_wakeup
-    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
     from backend.engine.modules.antique.cultivation import AntiqueCoreModule
 
     reg = build_default_module_registry()
@@ -908,7 +908,7 @@ def test_capability_matrix_exposes_weekly_antique_and_excludes_suit_and_hidden_w
 @pytest.mark.asyncio
 async def test_wednesday_ticket_balance_read_failure_retries_with_short_cooldown_not_stop_loss() -> None:
     """Spec #6a（#320 AC2 / #322 AC3）：周三查藏品券余额失败（OCR 读不到）绝不按 ticket_balance=0 误锁整包止损至下周三，而是 Fail-Closed 短冷却重试。"""
-    from backend.engine.modules.antique._cultivation_policy import (
+    from backend.engine.modules.antique.cultivation.policy import (
         ANTIQUE_CULTIVATION_RECHECK_COOLDOWN_S,
         read_antique_cultivation_next_due_ms,
         read_antique_cultivation_weekly_aligned_due_ms,
@@ -983,7 +983,7 @@ async def test_wednesday_ticket_balance_read_failure_retries_with_short_cooldown
 @pytest.mark.asyncio
 async def test_wednesday_hot_config_update_unlocks_stale_aligned_due_and_stop_loss() -> None:
     """Spec #6b（#322 AC3）：周三热改配置（提前 timeRange.start、切换 unlimited、调整 scoreTarget/customScore）须立即清除过期 aligned_due 解锁调度。"""
-    from backend.engine.modules.antique._cultivation_policy import (
+    from backend.engine.modules.antique.cultivation.policy import (
         ANTIQUE_CORE_MODULE_ID,
         ANTIQUE_CULTIVATION_COOLDOWN_KEY,
         ANTIQUE_CULTIVATION_WEEKLY_ALIGNED_KEY,

@@ -28,18 +28,18 @@ from backend.engine.core import (
 from backend.engine.core.contracts import WakeupCandidate, WakeupQueryView
 from backend.engine.core.time_window import (
     format_shanghai_day,
-    is_city_war_exclusive_active,
+    is_within_hosting_window,
+    next_hosting_window_open_ms,
 )
 from backend.engine.factory_progress_bridge import (
-    invalidate_factory_progress_on_human_yield,
-)
-from backend.engine.mock_engine import is_within_hosting_window
-from backend.engine.modules.island.basic import next_hosting_window_open_ms
-from backend.engine.modules.island.farm import (
-    invalidate_farm_progress_on_human_yield,
+    get_factory_progress_store,
+    set_factory_progress_store,
 )
 from backend.engine.protocol import EngineSink
-from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
+from backend.engine.rewarded_ad_ledger import (
+    RewardedAdSessionLedger,
+    set_rewarded_ad_ledger,
+)
 from backend.engine.runtime.platform_overlay_bridge import PlatformOverlayBridge
 from backend.engine.runtime.session import (
     RealAccountSession,
@@ -53,8 +53,6 @@ from backend.engine.safety_runtime import GuardedCycleOutcome, SafetyRuntime
 from backend.engine.wave_log_tracker import WaveLogTracker, build_incident_wave_kwargs
 from backend.vision.hud_gate import FaultCode
 from backend.vision.ports import ForbiddenClickError, PlatformPorts
-
-_FARM_REPLANT_TASK_ID = "island.farm:replant"
 
 
 async def drive_duty_loop(
@@ -190,13 +188,18 @@ class DutyCycleDriver:
         wake_kind: str,
         desired_config: Mapping[str, Any] | None,
         now_ms: int,
+        registry: ModuleRegistry | None = None,
     ) -> bool:
-        """仅在常规全量巡检波次且非联盟城战独占期时放行预防性定期重载。"""
+        """仅在常规全量巡检波次且无活跃独占时间窗阻止时放行预防性定期重载。"""
         if initial_drain_mode != "full":
             return False
         if wake_kind == "p0_schedule":
             return False
-        if is_city_war_exclusive_active(desired_config, now_ms):
+        if registry is not None and registry.is_exclusive_window_active(
+            desired_config,
+            now_ms,
+            blocking_periodic_reload_only=True,
+        ):
             return False
         return True
 
@@ -381,12 +384,11 @@ class DutyCycleDriver:
         ctx, _ = self._refresh_context(session, now_ms=now_ms)
         if human_interrupted:
             if (
-                ctx.factory_progress_store is None
+                get_factory_progress_store(ctx) is None
                 and session.factory_progress_store is not None
             ):
-                ctx.factory_progress_store = session.factory_progress_store
-            invalidate_factory_progress_on_human_yield(ctx, reason="human_yield")
-            invalidate_farm_progress_on_human_yield(ctx, reason="human_yield")
+                set_factory_progress_store(ctx, session.factory_progress_store)
+            self._module_registry.notify_human_yield(ctx, reason="human_yield")
             if session.demand_table is not None:
                 session.demand_table.clear_all()
         session.scheduler.on_guard_recovered(
@@ -412,7 +414,7 @@ class DutyCycleDriver:
             self.compute_quiescent_cooldown_window(session, now_ms=now_ms)
         )
         session.anchor_stage_completed_at_ms = None
-        session.farm_stage_completed_at_ms = None
+        session.task_completed_at_ms.clear()
         session.pending_window_open_jitter_until_ms = None
         if increment_cycle:
             session.completed_cycles += 1
@@ -527,7 +529,7 @@ class DutyCycleDriver:
         ctx.ledger = session.ledger
         ctx.fact_store = session.fact_store
         ctx.demand_table = session.demand_table
-        ctx.rewarded_ad_ledger = session.rewarded_ad_ledger
+        set_rewarded_ad_ledger(ctx, session.rewarded_ad_ledger)
         self._apply_execution_config_to_ctx(session, ctx)
         self._bind_factory_progress_ledger(session, ctx)
         await session.scheduler.hydrate(
@@ -880,7 +882,7 @@ class DutyCycleDriver:
             ctx, _ = self._refresh_context(session, now_ms=self._now_ms())
             scheduler.begin_wave()
             session.anchor_stage_completed_at_ms = None
-            session.farm_stage_completed_at_ms = None
+            session.task_completed_at_ms.clear()
             policy = self._get_scheduler_config().cycle_loop_policy
             anchor_task_ids = (
                 frozenset(policy.stage_task_ids(policy.wakeup_anchor_stage_index))
@@ -921,8 +923,7 @@ class DutyCycleDriver:
                     step_end_ms = self._now_ms()
                     if anchor_task_ids and rec.task_id in anchor_task_ids:
                         session.anchor_stage_completed_at_ms = step_end_ms
-                    if rec.task_id == _FARM_REPLANT_TASK_ID:
-                        session.farm_stage_completed_at_ms = step_end_ms
+                    session.task_completed_at_ms[rec.task_id] = step_end_ms
                     if rec.task_id == active_manual_tid:
                         state_box["manual_target_executed"] = True
                     session.last_checkpoint = f"task:{rec.task_id}"
@@ -973,8 +974,7 @@ class DutyCycleDriver:
                     step_end_ms = self._now_ms()
                     if anchor_task_ids and rec.task_id in anchor_task_ids:
                         session.anchor_stage_completed_at_ms = step_end_ms
-                    if rec.task_id == _FARM_REPLANT_TASK_ID:
-                        session.farm_stage_completed_at_ms = step_end_ms
+                    session.task_completed_at_ms[rec.task_id] = step_end_ms
                     if state_box["drain_mode"] == "p0_lightweight":
                         state_box["executed_lightweight"].add(rec.task_id)
                         for peer_tid in rec.outcome.peer_outcomes:
@@ -1026,6 +1026,7 @@ class DutyCycleDriver:
                     wake_kind=wake_kind,
                     desired_config=session.desired_config,
                     now_ms=self._now_ms(),
+                    registry=self._module_registry,
                 ),
             )
 

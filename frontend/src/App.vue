@@ -23,6 +23,7 @@ import {
   openConfigCenterForAccount,
 } from './stores/desiredConfigStore'
 import type { RoleProfile } from './types/console'
+import { formatLocalDateTime } from './utils/shared'
 import ConfigCenterView from './views/ConfigCenterView.vue'
 import HomeView from './views/HomeView.vue'
 
@@ -43,13 +44,9 @@ const restartCommand = computed(
   () => consoleStore.backendRuntimeHealth?.restartCommand || DEFAULT_RESTART_COMMAND
 )
 
-const backendStartedAtText = computed(() => {
-  const startedAtMs = staleBackendHealth.value?.startedAtMs
-  if (typeof startedAtMs !== 'number' || !Number.isFinite(startedAtMs)) {
-    return '--'
-  }
-  return new Date(startedAtMs).toLocaleString('zh-CN', { hour12: false })
-})
+const backendStartedAtText = computed(() =>
+  formatLocalDateTime(staleBackendHealth.value?.startedAtMs)
+)
 
 async function copyRestartCommand(): Promise<void> {
   const command = restartCommand.value

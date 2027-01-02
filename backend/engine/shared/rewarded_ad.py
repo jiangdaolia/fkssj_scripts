@@ -33,7 +33,12 @@ from backend.engine.rewarded_ad_ledger import (
     RewardedAdSessionLedger,
     build_rewarded_ad_card_contribution,
     extract_rewarded_ad_config,
+    get_rewarded_ad_ledger,
     read_ad_recheck_due_at_ms,
+)
+from backend.engine.shared.module_state import (
+    persist_module_cooldowns,
+    read_module_daily_state,
 )
 from backend.engine.shared.time_utils import format_shanghai_hhmm
 from backend.vision.ports import CapturedFrame
@@ -61,7 +66,7 @@ def sync_module_daily_state_mem(
     module_id: str,
     patch: Mapping[str, Any],
 ) -> None:
-    """无数据库 sink 场景下同步模块当日台账到内存上下文及兼容旧周期上下文。"""
+    """无数据库 sink 场景下同步模块当日台账到内存上下文。"""
     updated = dict(ctx.daily_ledger)
     mod_states = dict(updated.get("moduleStates") or {})
     cur = dict(mod_states.get(module_id) or {})
@@ -69,9 +74,6 @@ def sync_module_daily_state_mem(
     mod_states[module_id] = cur
     updated["moduleStates"] = mod_states
     ctx.daily_ledger = updated
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.daily_ledger = dict(updated)
 
 
 def read_rewarded_ad_module_daily_state(
@@ -79,13 +81,7 @@ def read_rewarded_ad_module_daily_state(
     module_id: str,
 ) -> dict[str, Any]:
     """只读读取 `daily_ledger['moduleStates'][module_id]`。"""
-    if not isinstance(daily_ledger, Mapping):
-        return {}
-    mod_states = daily_ledger.get("moduleStates")
-    if not isinstance(mod_states, Mapping):
-        return {}
-    raw = mod_states.get(module_id)
-    return dict(raw) if isinstance(raw, Mapping) else {}
+    return dict(read_module_daily_state(module_id, daily_ledger=daily_ledger))
 
 
 def compute_ad_recheck_due_at_ms(now_ms: int) -> int:
@@ -101,22 +97,11 @@ async def persist_ad_recheck_due_at_ms(
 ) -> None:
     """将激励广告下次 12 小时复检时间戳（对齐至后半小时）持久化写入冷却状态并同步内存。"""
     aligned_due = align_to_second_half_hour_ms(int(next_due_at_ms))
-    namespaced_key = f"{module_id}:{AD_EXHAUSTED_RECHECK_COOLDOWN_KEY}"
-    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
-    cooldowns[namespaced_key] = aligned_due
-    updated_rt = dict(ctx.runtime_state)
-    updated_rt["cooldowns"] = cooldowns
-    ctx.runtime_state = updated_rt
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
-
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(
-                module_id,
-                {AD_EXHAUSTED_RECHECK_COOLDOWN_KEY: aligned_due},
-            )
+    await persist_module_cooldowns(
+        ctx,
+        module_id,
+        {AD_EXHAUSTED_RECHECK_COOLDOWN_KEY: aligned_due},
+    )
 
 
 def evaluate_rewarded_ad_eligibility(
@@ -137,7 +122,7 @@ def evaluate_rewarded_ad_eligibility(
             )
 
     wait_candidates: list[tuple[int, str, bool]] = []
-    ad_ledger = getattr(view, "rewarded_ad_ledger", None)
+    ad_ledger = get_rewarded_ad_ledger(view)
     if isinstance(ad_ledger, RewardedAdSessionLedger):
         if ad_ledger.is_wave_budget_exhausted(view.desired_config):
             return TaskEligibility.finished_cycle("wave_ad_budget_exhausted")
@@ -216,7 +201,7 @@ def resolve_ad_player_outcome(
 ) -> tuple[AdOutcomeDecision | None, int]:
     """统一处理播放器 6 态返回：外跳零点击直抛 `AdExternalJumpError`，其余写入账本并返回裁决。"""
     now_ms = ctx.now_ms()
-    raw_ledger = getattr(ctx, "rewarded_ad_ledger", None)
+    raw_ledger = get_rewarded_ad_ledger(ctx)
     ledger = raw_ledger if isinstance(raw_ledger, RewardedAdSessionLedger) else None
 
     if ad_result.status is RewardedAdStatus.EXTERNAL_JUMP_DETECTED:
@@ -344,7 +329,7 @@ def build_guarded_rewarded_ad_card(
     )
     if not (
         bool(ad_cfg.get("enabled", False))
-        or getattr(ctx, "rewarded_ad_ledger", None) is not None
+        or get_rewarded_ad_ledger(ctx) is not None
         or has_state
         or has_output
         or has_degradation

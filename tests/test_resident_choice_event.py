@@ -5,7 +5,9 @@ from __future__ import annotations
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.modules.island._floater_patrol import _handle_non_hud_overlay_after_click
+from backend.engine.modules.island.floater.overlay import (
+    handle_non_hud_overlay_after_click as _handle_non_hud_overlay_after_click,
+)
 from backend.vision.calibration import REF_TITLE_H, REF_WIN_H, REF_WIN_W, check_forbidden_click
 from backend.vision.choice_event import (
     CHOICE_EVENT_CENTER_GAP_ROI,
@@ -183,7 +185,7 @@ def test_floater_patrol_overlay_handler_resolves_choice_event_and_congrats() -> 
 
 def test_choice_event_preferences_and_module_capability_wiring() -> None:
     """偏好规则命中左侧按钮时优先选「建造居民房 / 让他离开」，其余事件安全二选一，且 island.choiceEvent 能力已点亮。"""
-    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.assembly import build_default_module_registry
     from backend.engine.modules.island.choice_event import (
         ISLAND_CHOICE_EVENT_MODULE_ID,
         is_choice_event_enabled,

@@ -235,8 +235,8 @@ def test_real_exhausted_frames_05_and_09_execute_zero_clicks_and_mark_daily() ->
                 }
             }
         },
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-replay-shop"),
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-replay-shop")},
     )
     entry_shop = EntryVerificationResult.ok(
         target_name="广告商店",
@@ -265,8 +265,8 @@ def test_real_exhausted_frames_05_and_09_execute_zero_clicks_and_mark_daily() ->
                 }
             }
         },
-        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-replay-ant"),
         now_ms=1_770_000_000_000,
+        module_services={"welfare.rewarded_ad.ledger": RewardedAdSessionLedger(epoch="ep-replay-ant")},
     )
     entry_ant = EntryVerificationResult.ok(
         target_name="藏品搜集",
@@ -314,7 +314,7 @@ def test_real_player_service_e2e_replay_for_ad_shop_and_antique_recruit() -> Non
                 }
             }
         },
-        rewarded_ad_ledger=ledger_s,
+        module_services={"welfare.rewarded_ad.ledger": ledger_s},
     )
     entry_s = EntryVerificationResult.ok(
         target_name="广告商店",
@@ -356,7 +356,7 @@ def test_real_player_service_e2e_replay_for_ad_shop_and_antique_recruit() -> Non
                 }
             }
         },
-        rewarded_ad_ledger=ledger_a,
+        module_services={"welfare.rewarded_ad.ledger": ledger_a},
     )
     entry_a = EntryVerificationResult.ok(
         target_name="藏品搜集",

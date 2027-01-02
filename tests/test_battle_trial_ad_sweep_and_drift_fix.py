@@ -415,7 +415,7 @@ def _build_trial_ad_env(
     ctx = TaskExecutionContext.standalone(
         ports=bundle.ports,
         desired_config=cfg,
-        rewarded_ad_ledger=ledger,
+        module_services={"welfare.rewarded_ad.ledger": ledger},
     )
     ctx.bind_task_execution_hooks(
         task_id="battle.trial.adSweep:claim",

@@ -15,12 +15,14 @@ from backend.engine.core.contracts import (
     TaskEligibilityStatus,
     TaskOutcomeStatus,
 )
-from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
-from backend.engine.modules.island._museum_card import (
+from backend.engine.assembly import build_default_module_registry
+from backend.engine.core.registry import ModuleRegistry
+from backend.engine.modules.island.museum.card import (
     MUSEUM_CARD_NAME,
     build_museum_card,
 )
-from backend.engine.modules.island._museum_vision import (
+from backend.engine.modules.island.museum.nav import pan_to_museum_building
+from backend.engine.modules.island.museum.vision import (
     MUSEUM_COMPLETE_CLAIM_BTN_PT,
     MUSEUM_COOLDOWN_KEY,
     MUSEUM_DEFAULT_CYCLE_MS,
@@ -34,7 +36,6 @@ from backend.engine.modules.island._museum_vision import (
     clamp_safe_lower_button_point,
     compute_next_museum_due_ms,
     find_ocr_button_center,
-    pan_to_museum_building,
     parse_countdown_seconds,
     parse_form_team_supplies_sufficient,
 )
@@ -775,7 +776,9 @@ async def test_museum_explore_runs_after_single_module_loop_and_respects_cooldow
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
 
-    assert policy.allowed_module_ids == (
+    assert policy.allowed_module_ids == ()
+    assert policy.is_module_allowed(MUSEUM_MODULE_ID) is True
+    for expected_mod in (
         *CORE_ECONOMY_ALLOWED_MODULE_IDS,
         *REWARDED_AD_ALLOWED_MODULE_IDS,
         *MUSEUM_ALLOWED_MODULE_IDS,
@@ -793,7 +796,8 @@ async def test_museum_explore_runs_after_single_module_loop_and_respects_cooldow
         *CITY_WAR_ALLOWED_MODULE_IDS,
         *TRIAL_ALLOWED_MODULE_IDS,
         *ORDER_MODULES_ALLOWED_MODULE_IDS,
-    )
+    ):
+        assert policy.is_module_allowed(expected_mod) is True
 
     # 默认注册表与能力投影已点亮 island.museum（partial：实现自动探宝派遣，不含工厂需求源）
     reg = build_default_module_registry()
@@ -801,12 +805,12 @@ async def test_museum_explore_runs_after_single_module_loop_and_respects_cooldow
     caps = real_eng.get_capabilities()
     assert caps[MUSEUM_MODULE_ID] == "partial"
 
-    # 独立策略测试：未显式传入 include_museum 时严格维持纯净基础经济白名单
-    pure_cfg = RealSchedulerConfig.for_single_module_loop()
-    assert pure_cfg.cycle_loop_policy is not None
-    assert (
-        pure_cfg.cycle_loop_policy.allowed_module_ids == CORE_ECONOMY_ALLOWED_MODULE_IDS
+    # 显式排除或子集限制仍可精确屏蔽 island.museum
+    pure_cfg = RealSchedulerConfig.for_single_module_loop(
+        excluded_module_ids=(MUSEUM_MODULE_ID,)
     )
+    assert pure_cfg.cycle_loop_policy is not None
+    assert pure_cfg.cycle_loop_policy.is_module_allowed(MUSEUM_MODULE_ID) is False
 
 
 @pytest.mark.asyncio
@@ -1236,7 +1240,7 @@ def test_museum_dual_source_vision_status_pill_fallback_badge_and_padlock() -> N
     """双源视觉观测：整槽 1x OCR 为空时回退底部胶囊 OCR、紧缩卡槽白锁识锁、地图右上绿勾与中央暗化锁头正交判定。"""
     import cv2
 
-    from backend.engine.modules.island._museum_vision import (
+    from backend.engine.modules.island.museum.vision import (
         MUSEUM_MAP_CARD_BOUNDS,
         MUSEUM_TEAM_SLOT_BOX_ROIS,
         observe_map_nodes,
@@ -1325,7 +1329,7 @@ def test_museum_dual_source_vision_status_pill_fallback_badge_and_padlock() -> N
 
 def test_museum_map_node_sorting_prefers_highest_unlocked_or_configured_maps() -> None:
     """未配置 maps 时按编号降序优先高图；配置数字 ID 或中文名时按配置顺序优先。"""
-    from backend.engine.modules.island._museum_vision import observe_map_nodes
+    from backend.engine.modules.island.museum.vision import observe_map_nodes
 
     frame = CapturedFrame(
         frame_bgr=np.full((1674, 894, 3), (85, 95, 110), dtype=np.uint8),
@@ -1510,7 +1514,7 @@ def test_museum_team_slot_noise_ocr_falls_back_to_status_pill_and_padlock() -> N
     """整槽 1x OCR 返回无意义噪点（如 '快仏'）时不得短路，须回退底部胶囊识别「已完成」且不屏蔽锁头判定。"""
     import cv2
 
-    from backend.engine.modules.island._museum_vision import (
+    from backend.engine.modules.island.museum.vision import (
         MUSEUM_TEAM_SLOT_BOX_ROIS,
         observe_team_slots,
     )
@@ -1742,10 +1746,10 @@ async def test_museum_failed_claim_does_not_misclassify_as_slots_unrecognized() 
 def test_reset_cargo_camera_for_museum_zero_drag_and_invalidates_stage1_cache() -> None:
     """博物馆经贸易港口快捷入口复位后直点左上角进馆：全程零拖拽，且正常/异常均清零阶段 1 镜头缓存。"""
     from backend.engine.modules.island.cargo.vision import TRADE_PORT_SHORTCUT_PT
-    from backend.engine.modules.island._museum_vision import (
+    from backend.engine.modules.island.museum.nav import reset_cargo_camera_for_museum
+    from backend.engine.modules.island.museum.vision import (
         MUSEUM_FROM_CARGO_DEFAULT_PT,
         MUSEUM_FROM_CARGO_FALLBACK_PTS,
-        reset_cargo_camera_for_museum,
     )
     from backend.engine.modules.island.resident.vision import RESIDENT_SHORTCUT_PT
     from backend.vision.templates import VisionTemplateStore
@@ -1828,10 +1832,10 @@ def test_museum_building_anchor_uses_open_sign_offset_and_avoids_forbidden_zones
     None
 ):
     """实机仅识出相邻黄船 OPEN 招牌时自动偏移锁定博物馆核心，且全部默认/备选/推导点击点零重叠 10 类黑名单。"""
-    from backend.engine.modules.island._museum_vision import (
+    from backend.engine.modules.island.museum.nav import locate_museum_building_click_point
+    from backend.engine.modules.island.museum.vision import (
         MUSEUM_BUILDING_DEFAULT_PT,
         MUSEUM_BUILDING_FALLBACK_PTS,
-        locate_museum_building_click_point,
     )
     from backend.vision.templates import VisionTemplateStore
 
@@ -1882,7 +1886,7 @@ def test_museum_and_homeland_use_strictly_separate_entry_shortcuts() -> None:
         PAN_TO_COMMAND_CENTER_END,
         PAN_TO_COMMAND_CENTER_START,
     )
-    from backend.engine.modules.island._museum_vision import (
+    from backend.engine.modules.island.museum.vision import (
         MUSEUM_PAN_END_PT,
         MUSEUM_PAN_START_PT,
     )
@@ -1907,7 +1911,7 @@ def _paint_form_team_duration_dots(
     """在合成「组建小队」帧上绘制三枚探宝时长单选圆钮（选中项为白边+亮绿实心，其余为灰底）。"""
     import cv2
 
-    from backend.engine.modules.island._museum_vision import MUSEUM_DURATION_RADIO_PTS
+    from backend.engine.modules.island.museum.vision import MUSEUM_DURATION_RADIO_PTS
 
     img = base_bgr.copy()
     for fac, (cx, cy) in MUSEUM_DURATION_RADIO_PTS.items():
@@ -1933,7 +1937,7 @@ def test_museum_factor_normalization_and_radio_dot_observation() -> None:
     """校验探宝倍数规整、周期毫秒计算与单选圆钮绿点状态观测（含实机 10_form_team_modal 夹具）。"""
     import cv2
 
-    from backend.engine.modules.island._museum_vision import (
+    from backend.engine.modules.island.museum.vision import (
         museum_cycle_ms_for_factor,
         normalize_museum_factor,
         observe_form_team_selected_factor,
@@ -2001,6 +2005,7 @@ def test_museum_factor_normalization_and_radio_dot_observation() -> None:
 
 def test_museum_form_team_duration_proof_safety_matrix() -> None:
     """强上下文证明 `museum_form_team_duration` 正反例矩阵：合法组建小队放行 8h/12h，缺货/付费/主界面 100% 拒签。"""
+    from backend.engine.modules.island.museum.safety import MuseumSafetyVerifier
     from backend.vision.calibration import STRONG_CONTEXT_KINDS, StrongContextProof
     from backend.vision.humanized_input import ForbiddenClickError
     from backend.vision.testing import build_offline_platform_ports
@@ -2026,6 +2031,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
         jitter_scale=0.0,
         context_audit_sink=audit,
     )
+    museum_safety = MuseumSafetyVerifier(bundle.vision)
 
     # 1. 普通直接点击 8 小时单选圆钮（落在 Layer C shortage_modal_buy_diamond 内）必须 100% 硬拦截
     with pytest.raises(ForbiddenClickError):
@@ -2047,7 +2053,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
     for roi_k, lines_v in ocr_map.items():
         bundle.ocr.register(None, roi_k, lines_v)
 
-    proof_8h = bundle.vision.issue_museum_form_team_duration_proof(
+    proof_8h = museum_safety.issue_form_team_duration_proof(
         modal_img, frame_id="modal_ok", factor=2
     )
     assert isinstance(proof_8h, StrongContextProof)
@@ -2065,7 +2071,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
 
     # 3. 反例 A：干净主界面 -> 拒签
     assert (
-        bundle.vision.issue_museum_form_team_duration_proof(
+        museum_safety.issue_form_team_duration_proof(
             hud_img, frame_id="hud_neg", factor=2
         )
         is None
@@ -2078,7 +2084,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
         [OcrLine("所需产品不足", 0.99, (330, 405, 560, 455))],
     )
     assert (
-        bundle.vision.issue_museum_form_team_duration_proof(
+        museum_safety.issue_form_team_duration_proof(
             modal_img, frame_id="shortage_neg", factor=2
         )
         is None
@@ -2092,7 +2098,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
         [OcrLine("钻石购买", 0.99, (345, 1320, 540, 1385))],
     )
     assert (
-        bundle.vision.issue_museum_form_team_duration_proof(
+        museum_safety.issue_form_team_duration_proof(
             modal_img, frame_id="paid_neg", factor=2
         )
         is None
@@ -2106,7 +2112,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
     # 6. 反例 D：缺少标题或时长行锚点 -> 拒签
     bundle.ocr.register(None, "museum_form_team_duration", [])
     assert (
-        bundle.vision.issue_museum_form_team_duration_proof(
+        museum_safety.issue_form_team_duration_proof(
             modal_img, frame_id="no_duration_neg", factor=2
         )
         is None
@@ -2141,7 +2147,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
         "museum_form_team_start_btn_2x",
         [OcrLine("开始探险", 1.0, (140, 88, 524, 198))],
     )
-    proof_2x = bundle.vision.issue_museum_form_team_duration_proof(
+    proof_2x = museum_safety.issue_form_team_duration_proof(
         textured_modal, frame_id="modal_1x_fallback_ok", factor=2
     )
     assert isinstance(proof_2x, StrongContextProof)
@@ -2154,7 +2160,7 @@ def test_museum_form_team_duration_proof_safety_matrix() -> None:
         [OcrLine("钻石购买", 0.99, (345, 1320, 540, 1385))],
     )
     assert (
-        bundle.vision.issue_museum_form_team_duration_proof(
+        museum_safety.issue_form_team_duration_proof(
             textured_modal, frame_id="modal_1x_paid_blocked", factor=2
         )
         is None
@@ -2169,7 +2175,7 @@ def _run_form_team_factor_scenario(
     emit_countdown: bool = True,
 ) -> tuple[Any, dict[str, Any], _RecordingAuditSink]:
     """构建支持 4/8/12 小时单选与按档位变更物资需求的博物馆探宝端到端测试台。"""
-    from backend.engine.modules.island._museum_vision import MUSEUM_FACTOR_HOURS
+    from backend.engine.modules.island.museum.vision import MUSEUM_FACTOR_HOURS
 
     cfg: dict[str, Any] = {
         "island": {"museum": {"enabled": True, "factor": configured_factor, "maps": []}}
@@ -2468,8 +2474,8 @@ async def test_museum_explore_writes_and_clears_shared_demand_table_on_shortage(
     None
 ):
     """博物馆参与共享需求表排队：物资不足时触发缺货弹窗写表（demand_source='museum'），高优阻止贸易抢料。"""
-    from backend.engine.core.demand_table import (
-        ModuleDemandTable,
+    from backend.engine.core.demand_table import ModuleDemandTable
+    from backend.engine.demand_deduction_planner import (
         compute_higher_priority_forbidden_items,
     )
 

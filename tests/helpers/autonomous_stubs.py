@@ -134,8 +134,7 @@ class FunctionTaskUnit(BaseAutonomousTask):
                 verified_noop=True,
                 verified_noop_reason="stub_default_noop",
             )
-        raw_ctx: Any = ctx.as_legacy_cycle_context() or ctx
-        res = self._execute_fn(raw_ctx)
+        res = self._execute_fn(ctx)
         if inspect.isawaitable(res):
             res = await res
         if isinstance(res, TaskExecutionDraft):
@@ -157,8 +156,7 @@ class FunctionTaskUnit(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         if self._withdraw_fn is not None:
-            raw_ctx: Any = ctx.as_legacy_cycle_context() or ctx
-            res = self._withdraw_fn(raw_ctx, reason, session)
+            res = self._withdraw_fn(ctx, reason, session)
             if inspect.isawaitable(res):
                 await res
 

@@ -994,7 +994,7 @@ def parse_topleft_crop_bar(lines: list[OcrLine]) -> dict[str, int]:
     return counts
 
 
-def _extract_farm_plant_ocr_snapshot(
+def extract_farm_plant_ocr_snapshot(
     parsed: Mapping[str, Any],
     seed_item: str,
 ) -> tuple[int | None, int | None, bool]:
@@ -1007,7 +1007,7 @@ def _extract_farm_plant_ocr_snapshot(
     return seed_ocr, empty_ocr, is_plant_prompt
 
 
-def _filter_pre_probe_locked_points(
+def filter_pre_probe_locked_points(
     hud_frame_bgr: np.ndarray | None,
     probe_pts: Sequence[tuple[float, float]],
 ) -> tuple[list[tuple[int, tuple[float, float]]], int]:
@@ -1037,7 +1037,7 @@ def _filter_pre_probe_locked_points(
     return candidates, skipped
 
 
-def _is_acceptable_replant_panel(parsed: Mapping[str, Any]) -> bool:
+def is_acceptable_replant_panel(parsed: Mapping[str, Any]) -> bool:
     """判定当前农田面板是否为空耕地可播种态（排除生长中加速态与仅收割态）。"""
     if parsed.get("is_locked_plot_panel") or parsed.get("is_growing_plot_panel"):
         return False
@@ -1054,7 +1054,7 @@ def _is_acceptable_replant_panel(parsed: Mapping[str, Any]) -> bool:
     return False
 
 
-def _parse_growing_plot_info(header_text: str) -> tuple[str, int]:
+def parse_growing_plot_info(header_text: str) -> tuple[str, int]:
     """从生长中田块面板标题（如 `胡萝卜 49分26秒 加速`）提取作物名与剩余生长秒数。"""
     txt = str(header_text or "").strip()
     crop_found = ""
@@ -1068,7 +1068,7 @@ def _parse_growing_plot_info(header_text: str) -> tuple[str, int]:
     return crop_found, max(0, int(rem_s))
 
 
-def _are_all_unlocked_crops_physically_full(
+def are_all_unlocked_crops_physically_full(
     crop_stock: Mapping[str, int],
     crop_full_flags: Mapping[str, bool],
     *,
@@ -1103,7 +1103,7 @@ def _are_all_unlocked_crops_physically_full(
     )
 
 
-def _any_crop_full_blocking_harvest(
+def any_crop_full_blocking_harvest(
     crop_stock: Mapping[str, int],
     crop_full_flags: Mapping[str, bool],
     farm_plots: Mapping[str, Any],
@@ -1131,23 +1131,6 @@ def _any_crop_full_blocking_harvest(
     return False
 
 __all__ = [
-    "FARM_MAX_COLUMNS",
-    "FARM_NEIGHBOR_NE_PT",
-    "FARM_NEIGHBOR_NW_PT",
-    "FARM_NEIGHBOR_SW_PT",
-    "FARM_PLOT1_ANCHOR_PT",
-    "FARM_PLOTS_PER_COLUMN",
-    "FARM_PLOT_TARGET_PTS",
-    "FARM_POST_PLANT_NEIGHBOR_PROBE_PTS",
-    "FARM_SEED_BAG_PTS",
-    "_any_crop_full_blocking_harvest",
-    "_are_all_unlocked_crops_physically_full",
-    "_extract_farm_plant_ocr_snapshot",
-    "_filter_pre_probe_locked_points",
-    "_is_acceptable_replant_panel",
-    "_parse_growing_plot_info",
-    "is_growing_plot_text",
-    "parse_topleft_crop_bar",
     "CROP_BAR_ROW0_BY2",
     "CROP_BAR_ROW_STEP_Y",
     "CropBarRow",
@@ -1159,14 +1142,23 @@ __all__ = [
     "FARM_HEADER_ROI",
     "FARM_LABEL_OCR_ROI",
     "FARM_LOCKED_PLOT_KEYWORDS",
+    "FARM_MAX_COLUMNS",
+    "FARM_NEIGHBOR_NE_PT",
+    "FARM_NEIGHBOR_NW_PT",
+    "FARM_NEIGHBOR_SW_PT",
     "FARM_PLANT_PROMPT_KEYWORDS",
     "FARM_PLANT_SELECTED_PLOT_DROP_PTS",
+    "FARM_PLOT1_ANCHOR_PT",
+    "FARM_PLOTS_PER_COLUMN",
     "FARM_PLOT_ISOMETRIC_STEP_SE",
     "FARM_PLOT_ISOMETRIC_STEP_SW",
     "FARM_PLOT_LABEL_TO_BODY_OFFSET",
     "FARM_PLOT_PROBE_PTS",
+    "FARM_PLOT_TARGET_PTS",
+    "FARM_POST_PLANT_NEIGHBOR_PROBE_PTS",
     "FARM_PROMPT_ROI",
     "FARM_SAFE_DISMISS_PT",
+    "FARM_SEED_BAG_PTS",
     "FARM_SEED_STOCK_ROI",
     "FARM_SEED_TRAY_LAYOUT",
     "FARM_SELECTED_PLOT_CENTER_PT",
@@ -1185,20 +1177,28 @@ __all__ = [
     "LIVE_DEFAULT_FARM_PLOT_COUNT",
     "LOCKED_PLOT_MAX_HSV_SAT",
     "LOCKED_PLOT_MAX_R_MINUS_B",
+    "any_crop_full_blocking_harvest",
+    "are_all_unlocked_crops_physically_full",
     "build_seed_tray_composite_ocr_strip",
     "compute_dynamic_crop_caps",
     "detect_farm_plot_labels",
     "detect_topleft_crop_bar_full_crops",
+    "extract_farm_plant_ocr_snapshot",
     "farm_plot_body_point",
+    "filter_pre_probe_locked_points",
     "has_farm_seed_plant_tray",
     "has_farm_sickle_harvest_tray",
     "has_locked_plot_cost_capsules",
+    "is_acceptable_replant_panel",
     "is_empty_plot_plant_panel",
+    "is_growing_plot_text",
     "is_locked_farm_plot_body",
     "is_locked_farm_plot_text",
     "judge_crop_full",
+    "parse_growing_plot_info",
     "parse_seed_tray_composite_ocr_lines",
     "parse_seed_tray_slot_counts",
+    "parse_topleft_crop_bar",
     "parse_topleft_crop_bar_with_full_flags",
     "seed_tray_page_count",
     "seed_tray_slot_position",

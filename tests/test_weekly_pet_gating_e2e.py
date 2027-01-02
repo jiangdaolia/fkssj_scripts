@@ -24,7 +24,7 @@ from backend.engine.shared.weekly_policy import (
     record_weekly_estimated_score,
     record_weekly_verified_score,
 )
-from backend.engine.modules.island._pet_breed_vision import (
+from backend.engine.modules.island.pet_breed.vision import (
     PET_BREED_COOLDOWN_KEY,
     PET_BREED_WEEKLY_ALIGNED_COOLDOWN_KEY,
     PET_CLAIM_CARD_SAFE_PT,
@@ -36,7 +36,7 @@ from backend.engine.modules.island._pet_breed_vision import (
     choose_pet_breed_candidate,
     resolve_allowed_pet_qualities,
 )
-from backend.engine.modules.island._pet_card import (
+from backend.engine.modules.island.pet_breed.card import (
     PET_CARD_NAME,
     build_pet_breed_card,
 )

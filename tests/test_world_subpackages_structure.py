@@ -27,10 +27,11 @@ from backend.engine.core.contracts import TaskOutcomeStatus
 from backend.vision.ports import CapturedFrame
 from tests.helpers.ast_architecture import (
     REPO_ROOT,
-    find_graph_cycles,
+    analyze_subpackage_dag,
+    find_prefix_import_violations,
+    find_retired_module_import_violations,
     has_retired_python_source,
-    iter_import_records as _iter_import_records,
-    module_name_for_path as _module_name_for_path,
+    load_flat_subpackage_sources as _load_package_sources,
 )
 
 WORLD_ROOT = REPO_ROOT / "backend" / "engine" / "modules" / "world"
@@ -86,78 +87,6 @@ RETIRED_FLAT_SUBMODULE_NAMES: frozenset[str] = frozenset(
         "backend.engine.modules.world._treasure_loot_card",
     }
 )
-
-
-def _resolve_intra_package_target(
-    pkg_prefix: str,
-    target: str,
-    sym: str | None,
-    known_submodules: set[str],
-) -> str | None:
-    """将导入目标归一化为子包内子模块短名（`__init__` 表示导入包根本身），不属于本子包则返回 None。"""
-    if target == pkg_prefix:
-        if sym and sym != "*" and sym in known_submodules:
-            return sym
-        return "__init__"
-    if target.startswith(f"{pkg_prefix}."):
-        tail = target[len(pkg_prefix) + 1 :].split(".")[0]
-        if tail in known_submodules:
-            return tail
-    return None
-
-
-def analyze_subpackage_dag(
-    pkg_prefix: str,
-    sources: dict[str, tuple[str, bool]],
-    layer_rank: dict[str, int],
-) -> tuple[list[list[str]], list[str], list[str]]:
-    """分析子包源码映射 `{short_name: (source, is_init)}`，返回 `(cycles, layer_violations, lazy_violations)`。"""
-    known = set(sources.keys())
-    graph: dict[str, set[str]] = {name: set() for name in known}
-    layer_violations: list[str] = []
-    lazy_violations: list[str] = []
-
-    for short_name, (src, is_init) in sorted(sources.items()):
-        full_mod = pkg_prefix if is_init else f"{pkg_prefix}.{short_name}"
-        src_rank = layer_rank.get(short_name)
-        for lineno, scope, target, sym in _iter_import_records(
-            src,
-            module_name=full_mod,
-            is_package_init=is_init,
-            filename=f"{short_name}.py",
-        ):
-            dep = _resolve_intra_package_target(pkg_prefix, target, sym, known)
-            if dep is None:
-                continue
-            graph[short_name].add(dep)
-
-            # 禁止函数/方法内延迟导入同子包任何模块（杜绝延迟反向回环）
-            in_function = any(not seg.startswith("class:") for seg in scope)
-            if in_function:
-                scope_label = ".".join(scope)
-                lazy_violations.append(
-                    f"{short_name}.py:{lineno} ({scope_label}): lazy intra-package import -> {dep}"
-                )
-
-            # 校验严格单向分层：允许依赖严格更低层级（rank 更小）
-            dep_rank = layer_rank.get(dep)
-            if src_rank is not None and dep_rank is not None and dep_rank >= src_rank:
-                layer_violations.append(
-                    f"{short_name}.py:{lineno} (L{src_rank}) -> {dep}.py (L{dep_rank})"
-                )
-
-    # 三色 DFS 环检测
-    cycles = find_graph_cycles(graph)
-
-    return cycles, layer_violations, lazy_violations
-
-
-def _load_package_sources(pkg_root: Path) -> dict[str, tuple[str, bool]]:
-    out: dict[str, tuple[str, bool]] = {}
-    for py_path in sorted(pkg_root.glob("*.py")):
-        short = py_path.stem
-        out[short] = (py_path.read_text(encoding="utf-8"), py_path.name == "__init__.py")
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -239,43 +168,25 @@ def test_legacy_flat_world_files_deleted_and_zero_residual_imports() -> None:
         "旧平铺文件必须物理删除（不得保留双轨兼容壳）：\n" + "\n".join(still_present)
     )
 
-    residual: list[str] = []
-    for root in (REPO_ROOT / "backend", REPO_ROOT / "tests"):
-        for py_path in sorted(root.rglob("*.py")):
-            rel = py_path.relative_to(REPO_ROOT).as_posix()
-            mod_name = _module_name_for_path(py_path)
-            is_init = py_path.name == "__init__.py"
-            for lineno, _scope, target, sym in _iter_import_records(
-                py_path.read_text(encoding="utf-8"),
-                module_name=mod_name,
-                is_package_init=is_init,
-                filename=rel,
-            ):
-                candidate = f"{target}.{sym}" if (sym and sym != "*") else target
-                if (
-                    target in RETIRED_FLAT_SUBMODULE_NAMES
-                    or candidate in RETIRED_FLAT_SUBMODULE_NAMES
-                ):
-                    detail = f"from {target} import {sym}" if sym else f"import {target}"
-                    residual.append(f"{rel}:{lineno}: {detail}")
+    residual = find_retired_module_import_violations(
+        (REPO_ROOT / "backend", REPO_ROOT / "tests"),
+        retired_module_names=RETIRED_FLAT_SUBMODULE_NAMES,
+    )
     assert residual == [], "全仓残留对旧平铺子模块的导入：\n" + "\n".join(residual)
 
 
 def test_fleet_repair_does_not_depend_on_treasure_loot_subpackage() -> None:
-    fleet_repair_path = WORLD_ROOT / "fleet_repair.py"
-    src = fleet_repair_path.read_text(encoding="utf-8")
-    hits = [
-        f"{lineno}: {target}"
-        for lineno, _scope, target, sym in _iter_import_records(
-            src,
-            module_name="backend.engine.modules.world.fleet_repair",
-            is_package_init=False,
-            filename="fleet_repair.py",
-        )
-        if target.startswith("backend.engine.modules.world.treasure_loot")
-        or (sym and f"{target}.{sym}".startswith("backend.engine.modules.world.treasure_loot"))
-    ]
-    assert hits == [], f"world/fleet_repair.py 不应反向依赖 treasure_loot：{hits}"
+    fleet_repair_path = (
+        REPO_ROOT / "backend" / "engine" / "shared" / "world_fleet" / "fleet_repair.py"
+    )
+    hits = find_prefix_import_violations(
+        fleet_repair_path.read_text(encoding="utf-8"),
+        module_name="backend.engine.shared.world_fleet.fleet_repair",
+        forbidden_prefixes=("backend.engine.modules.world.treasure_loot",),
+        is_package_init=False,
+        filename="fleet_repair.py",
+    )
+    assert hits == [], f"shared/world_fleet/fleet_repair.py 不应反向依赖 treasure_loot：{hits}"
 
 
 def test_execute_methods_decomposed_below_line_budget() -> None:

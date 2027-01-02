@@ -12,10 +12,10 @@ import cv2
 import numpy as np
 import pytest
 
-from backend.engine.modules.world.fleet_service import WorldFleetService
-from backend.engine.modules.world.fleet_solver import DispatchKind, DispatchMission, FleetState
-from backend.engine.modules.world.fleet_state import CheckboxState
-from backend.engine.modules.world.layout import (
+from backend.engine.shared.world_fleet.fleet_service import WorldFleetService
+from backend.engine.shared.world_fleet.fleet_solver import DispatchKind, DispatchMission, FleetState
+from backend.engine.shared.world_fleet.fleet_state import CheckboxState
+from backend.engine.shared.world_fleet.layout import (
     FLEET_SELECT_SAFE_CLOSE_PT,
     fleet_select_checkbox_pt,
     fleet_select_row_top,

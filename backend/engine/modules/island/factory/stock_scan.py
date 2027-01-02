@@ -26,7 +26,7 @@ from backend.engine.modules.island.factory.layout import (
     FACTORY_RECIPE_SCROLL_TO_PT,
 )
 from backend.engine.modules.island.factory.vision import (
-    _read_produce_button_duration_seconds_fac,
+    read_produce_button_duration_seconds_fac,
     detect_unlocked_green_recipe_cells,
     extract_degreened_recipe_template,
     parse_detail_stock_cap,
@@ -34,9 +34,9 @@ from backend.engine.modules.island.factory.vision import (
     parse_factory_detail_stock,
     parse_recipe_ingredient_stocks,
 )
-from backend.engine.modules.island.factory.ledger_sync import _is_live_rhythm_fac
+from backend.engine.modules.island.factory.ledger_sync import is_live_rhythm_fac
 from backend.engine.modules.island.factory.navigation import (
-    _safe_drag_fac,
+    safe_drag_fac,
     click_factory_recipe_slot,
 )
 
@@ -61,7 +61,7 @@ from backend.engine.shared.vision_io import (
     ocr_roi,
 )
 from backend.engine.recipe_dag import RecipeNode
-from backend.vision.factory_badge_digits import (
+from backend.engine.shared.factory_badge_digits import (
     BadgeDigitReadResult,
     read_factory_badge_stocks,
 )
@@ -348,7 +348,7 @@ def scan_factory_green_cells_with_badge_digits(
         ):
             oasis_seed_observed = max(0, int(obs_ings["绿洲原种"]))
         if rec_node.duration_seconds is None:
-            raw_dur = _read_produce_button_duration_seconds_fac(
+            raw_dur = read_produce_button_duration_seconds_fac(
                 ctx, latest_frame
             )
             if raw_dur is not None and raw_dur > 0:
@@ -449,7 +449,7 @@ def scan_factory_green_cells_with_badge_digits(
     if len(ordered_recipes) > 10 and (
         (level is not None and level > 10) or tenth_unlocked
     ):
-        _safe_drag_fac(
+        safe_drag_fac(
             ctx,
             FACTORY_RECIPE_SCROLL_FROM_PT[0],
             FACTORY_RECIPE_SCROLL_FROM_PT[1],
@@ -463,7 +463,7 @@ def scan_factory_green_cells_with_badge_digits(
             scrolled_frame.frame_bgr, row_indices=(1,)
         )
         _scan_screen(scrolled_frame, row3_green, row_slot_bases={1: 10})
-        _safe_drag_fac(
+        safe_drag_fac(
             ctx,
             FACTORY_RECIPE_SCROLL_TO_PT[0],
             FACTORY_RECIPE_SCROLL_TO_PT[1],
@@ -531,7 +531,7 @@ def refresh_building_stock_after_claim(
     green_cells = detect_unlocked_green_recipe_cells(frame.frame_bgr)
 
     if allow_detail_fallback is None:
-        eff_fallback = bool(_is_live_rhythm_fac(ctx))
+        eff_fallback = bool(is_live_rhythm_fac(ctx))
     else:
         eff_fallback = bool(allow_detail_fallback)
 
